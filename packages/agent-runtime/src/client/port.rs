@@ -64,18 +64,16 @@ impl PiOperation {
             Self::Fork(_) | Self::NewSession | Self::SwitchSession(_) | Self::Rewind(_)
         )
     }
-    // Read-only observations and peripheral updates can time out while the
-    // current turn continues. Operations with execution or projection authority
-    // need the session barrier when their result can no longer be trusted.
+    // Optional capability discovery, rename and background work settle their
+    // request independently. State, history and execution operations keep
+    // their deadline attached to the result that can change the session.
     fn deadline_is_local(&self) -> bool {
         match self {
+            Self::GetCommands | Self::SetName(_) | Self::Background(_) => true,
             Self::GetState
             | Self::GetMessages
-            | Self::GetCommands
             | Self::GetModels
-            | Self::SetName(_)
-            | Self::Background(_) => true,
-            Self::Prompt(_)
+            | Self::Prompt(_)
             | Self::Steer(_)
             | Self::DialogReply(_)
             | Self::ClearQueue
