@@ -64,6 +64,34 @@ impl PiOperation {
             Self::Fork(_) | Self::NewSession | Self::SwitchSession(_) | Self::Rewind(_)
         )
     }
+    // Read-only observations and peripheral updates can time out while the
+    // current turn continues. Operations with execution or projection authority
+    // need the session barrier when their result can no longer be trusted.
+    fn deadline_is_local(&self) -> bool {
+        match self {
+            Self::GetState
+            | Self::GetMessages
+            | Self::GetCommands
+            | Self::GetModels
+            | Self::SetName(_)
+            | Self::Background(_) => true,
+            Self::Prompt(_)
+            | Self::Steer(_)
+            | Self::DialogReply(_)
+            | Self::ClearQueue
+            | Self::Abort
+            | Self::Compact
+            | Self::ThinkingLevel(_)
+            | Self::SetModel { .. }
+            | Self::ProjectionSync
+            | Self::Rewind(_)
+            | Self::Fork(_)
+            | Self::NewSession
+            | Self::SwitchSession(_)
+            | Self::SyncSelection => false,
+        }
+    }
+
     fn command_type(&self) -> Result<&'static str> {
         Ok(match self {
             Self::Prompt(input) => {
@@ -457,10 +485,7 @@ impl Client {
         let reserved = operation.reserved();
         let cancellation = matches!(operation, PiOperation::ClearQueue | PiOperation::Abort);
         let turn_result = operation.turn_result();
-        let deadline_is_local = matches!(
-            operation,
-            PiOperation::SetName(_) | PiOperation::Background(_)
-        );
+        let deadline_is_local = operation.deadline_is_local();
         let port = self.port.as_mut().unwrap();
         port.settle();
         if let Some(error) = &port.failed {

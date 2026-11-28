@@ -58,6 +58,7 @@ fn pi_metadata_timeout_does_not_poison_an_active_compaction() {
     for operation in [
         PiOperation::SetName("new title".into()),
         PiOperation::Background(json!({"operation":"snapshot"})),
+        PiOperation::GetCommands,
     ] {
         assert_compaction_survives_metadata_timeout(operation);
     }
