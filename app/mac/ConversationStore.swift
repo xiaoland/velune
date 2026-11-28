@@ -138,7 +138,7 @@ final class ConversationStore: ObservableObject {
         seenComposerChoicesRevision = device.composerChoicesRevision
         outgoing.changes.sink { [weak self] in
             guard let self else { return }
-            transcript.showSubmission(outgoing.message)
+            transcript.showSubmission(outgoing.preview)
             objectWillChange.send()
         }.store(in: &subscriptions)
         device.objectWillChange.sink { [weak self] in

@@ -55,7 +55,7 @@ struct TranscriptView: View {
             visibleRows = model.rows.filter { userIDs.contains($0.id) }
         } else { visibleRows = model.rows }
         return TranscriptTable(controller: reading.table, conversationID: conversationID, items: model.items(for: visibleRows, turnHeaders: !outlineCollapsed), revision: model.contentRevision,
-                               activity: recovery?.active == true && recovery?.isVisible(dismissed: dismissedRecovery) == true ? nil : activity, outlineCollapsed: outlineCollapsed, outlineAnchorID: reading.outlineAnchorID,
+                               submission: outlineCollapsed ? nil : model.submission, activity: recovery?.active == true && recovery?.isVisible(dismissed: dismissedRecovery) == true ? nil : activity, outlineCollapsed: outlineCollapsed, outlineAnchorID: reading.outlineAnchorID,
                                cwd: cwd, remoteHost: remoteHost, bottomRequest: reading.bottomRequest, jump: navigation,
                                followingChanged: { [reading] value in if reading.following != value { reading.following = value } },
                                outlineToggle: { [reading] id in reading.outlineAnchorID = id; outlineCollapsed = false }, loadPayloads: loadPayloads,

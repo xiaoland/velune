@@ -193,7 +193,7 @@ extension ConversationStore {
         let firstSubmission = tab.submission(using: composer, next: target)
         let firstIssue = ComposerContext(tab: tab, model: composer).inputIssue
         tab.send(using: composer, next: target)
-        guard composer.isEmpty, store.transcript.rows.last?.sending == true else {
+        guard composer.isEmpty, store.transcript.submission?.sending == true else {
             throw TransportError.rejected("clicking Send must stage the draft; action=\(firstSubmission.action), enabled=\(firstSubmission.enabled), issue=\(firstIssue ?? "none")")
         }
         wait { !store.checkAccess.isLoading }
@@ -204,7 +204,7 @@ extension ConversationStore {
         let retained = Set(device.composerInputs.state?.inputs.map(\.id) ?? [])
         wait { store.composerTargetIssue == nil && store.canSend }
         tab.send(using: composer, next: target)
-        guard store.transcript.rows.last?.sending == true else {
+        guard store.transcript.submission?.sending == true else {
             throw TransportError.rejected("retry must stage the retained input")
         }
         composer.restoreSavedDraft(.init(text: "new draft while sending", attachments: []))
@@ -241,8 +241,8 @@ extension ConversationStore {
         device.composerInputs.bind(warmID, input: composer)
         wait { tab.submission(using: composer, next: target).canSubmitDraft }
         tab.send(using: composer, next: target)
-        guard let staged = store.transcript.rows.last, staged.id.hasPrefix("submission:"),
-              staged.message.copiedText == prompt, staged.sending, composer.isEmpty else {
+        guard let staged = store.transcript.submission, staged.id.hasPrefix("submission:"),
+              staged.blocks == [.text(text: prompt)], staged.sending, composer.isEmpty else {
             throw TransportError.rejected("send must synchronously show its own in-flight message")
         }
         wait { store.acceptedSubmissions == 1 && !store.checkAccess.isLoading }
@@ -253,13 +253,14 @@ extension ConversationStore {
         // Release after both of the previous implementation's reads would
         // have fired. This Store has no periodic timer.
         RunLoop.main.run(until: Date().addingTimeInterval(0.5))
-        guard store.acceptedSubmissions == 1, lastUserRowID() == staged.id,
-              store.transcript.rows.last?.sending == false, store.isGenerating else {
+        guard store.acceptedSubmissions == 1, store.transcript.submission?.id == staged.id,
+              !store.transcript.rows.contains(where: { $0.message.copiedText == prompt }),
+              store.transcript.submission?.sending == false, store.isGenerating else {
             throw TransportError.rejected("ACK must remove the sending badge without hiding the bubble while waiting for native history")
         }
         let released = ProcessInfo.processInfo.systemUptime
         try Data().write(to: home.appendingPathComponent("release-user-echo"))
-        wait { lastUserRowID() != staged.id }
+        wait { store.transcript.submission == nil && lastUserRowID() != nil }
         let matching = store.transcript.rows.filter { $0.message.role == .user && $0.message.copiedText == prompt }
         guard matching.count == 1, lastUserRowID() == matching.first?.id,
               matching.first?.id.hasPrefix("submission:") == false, store.isGenerating else {
@@ -1251,7 +1252,11 @@ extension ConversationStore {
         apply(snapshot(3))
         let racing = store.checkAccess.outgoing.begin(text: "忙闲竞态：核心将这次发送实际接纳为排队。", attachments: [], sendingFrom: store.checkAccess.snapshot)
         store.checkAccess.composerRequest = .sending
-        precondition(store.transcript.rows.last?.id == racing && store.transcript.rows.last?.sending == true)
+        precondition(store.transcript.submission?.id == racing && store.transcript.submission?.sending == true)
+        assertTranscript([history])
+        let find = TranscriptFind()
+        find.query = "忙闲竞态"
+        precondition(find.matches(in: store.transcript).isEmpty, "pending submission cannot appear in history search")
         precondition(window.focused.submission(using: queueInput).action == .sending)
         inspect(window, "sending-without-native-message")
         let raced = QueuedMessage(id: "queue-race", submissionId: racing, text: "忙闲竞态：核心将这次发送实际接纳为排队。", attachments: [])
@@ -1323,12 +1328,12 @@ extension ConversationStore {
         receipt(interrupted, SnapshotResult(snapshot: snapshot(11, sent: [immediateNative]), submissionReceipt: .sending)) {
             store.checkAccess.composerRequest = nil
         }
-        precondition(store.checkAccess.snapshot?.runState == .running && store.transcript.rows.last?.id == interrupted
-                     && store.transcript.rows.last?.sending == false)
+        precondition(store.checkAccess.snapshot?.runState == .running && store.transcript.submission?.id == interrupted
+                     && store.transcript.submission?.sending == false)
         inspect(window, "accepted-without-native-message")
         apply(snapshot(12, sent: [immediateNative], runState: .idle))
         assertTranscript([history, immediateNative])
-        precondition(store.followUp.queue.isEmpty && store.pendingQueuedMessages.isEmpty)
+        precondition(store.transcript.submission == nil && store.followUp.queue.isEmpty && store.pendingQueuedMessages.isEmpty)
         inspect(window, "stopped-without-native-message")
 
         try! FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
@@ -1339,8 +1344,8 @@ extension ConversationStore {
         let rejected = store.checkAccess.outgoing.begin(text: rejectedText, attachments: [rejectedAttachment.path], sendingFrom: store.checkAccess.snapshot)
         queueInput.clear(submitted: rejectedText, attachments: [rejectedAttachment])
         let rejectedRevision = queueInput.revision
-        precondition(store.transcript.rows.last?.id == rejected && store.transcript.rows.last?.sending == true
-                     && store.transcript.rows.last?.message.blocks.contains(.file(path: rejectedAttachment.path)) == true
+        precondition(store.transcript.submission?.id == rejected && store.transcript.submission?.sending == true
+                     && store.transcript.submission?.blocks.contains(.file(path: rejectedAttachment.path)) == true
                      && store.transcript.userRows.count == 2)
         inspect(window, "sending-with-attachment")
         var rejectedSettled = false
@@ -1357,10 +1362,11 @@ extension ConversationStore {
 
         let early = store.checkAccess.outgoing.begin(text: immediateInput, attachments: [], sendingFrom: store.checkAccess.snapshot)
         // The exact same text from a previous turn must not consume the new staged row.
-        precondition(store.transcript.rows.last?.id == early)
+        precondition(store.transcript.submission?.id == early)
         let earlyNative = DeliveredMessage(id: "native-second-identical-input", role: .user, blocks: [.text(text: immediateInput)])
         apply(snapshot(13, sent: [immediateNative, earlyNative]))
         assertTranscript([history, immediateNative, earlyNative])
+        precondition(store.transcript.submission == nil)
         receipt(early, SnapshotResult(snapshot: snapshot(13, sent: [immediateNative, earlyNative]),
                                       submittedMessageId: earlyNative.id, submissionReceipt: .sending))
         assertTranscript([history, immediateNative, earlyNative])

@@ -2,6 +2,13 @@ import Combine
 import VeluneBindings
 import Foundation
 
+/// Local submission feedback until the runtime writes its native message.
+struct SubmissionPreview: Equatable {
+    let id: String
+    let blocks: [DeliveredBlock]
+    let sending: Bool
+}
+
 /// Stable presentation identity derived from the authoritative conversation
 /// projection. The revision changes only when the message content changes, so
 /// native rendering and measurement caches survive unchanged polls.
@@ -10,7 +17,6 @@ final class TranscriptRow: @MainActor Identifiable {
     let id: String
     private(set) var message: DeliveredMessage
     private(set) var contentRevision: UInt64 = 0
-    let sending: Bool
     /// Whether a copy button goes under it: the user's messages and a turn's
     /// closing reply, not the messages and text of its work.
     fileprivate(set) var copies: Bool
@@ -19,8 +25,8 @@ final class TranscriptRow: @MainActor Identifiable {
     fileprivate(set) var fork: String?
     /// The user message may be edited now; shows an edit button beside copy.
     fileprivate(set) var edit: Bool
-    init(_ message: DeliveredMessage, id: String, sending: Bool = false, copies: Bool? = nil, fork: String? = nil, edit: Bool = false) {
-        self.id = id; self.message = message; self.sending = sending
+    init(_ message: DeliveredMessage, id: String, copies: Bool? = nil, fork: String? = nil, edit: Bool = false) {
+        self.id = id; self.message = message
         self.copies = copies ?? (message.role == .user)
         self.fork = fork
         self.edit = edit
@@ -39,14 +45,14 @@ final class TranscriptModel: ObservableObject {
         var turns: [TranscriptTurn] = []
         var items: [TranscriptItem] = []
         var outline: [TranscriptOutlineEntry] = []
-        var submission: TranscriptRow?
+        var submission: SubmissionPreview?
         var revision: UInt64 = 0
     }
     @Published private var presentation = Presentation()
-    var rows: [TranscriptRow] { presentation.rows + (presentation.submission.map { [$0] } ?? []) }
-    func showSubmission(_ row: TranscriptRow?) {
-        let previous = presentation.submission
-        guard previous?.id != row?.id || previous?.sending != row?.sending else { return }
+    var rows: [TranscriptRow] { presentation.rows }
+    var submission: SubmissionPreview? { presentation.submission }
+    func showSubmission(_ row: SubmissionPreview?) {
+        guard presentation.submission != row else { return }
         var next = presentation
         next.submission = row
         next.revision &+= 1
@@ -84,7 +90,7 @@ final class TranscriptModel: ObservableObject {
                 guard !members.isEmpty else { return [] }
                 return [.work(turn, members)]
             }
-        } + (presentation.submission.flatMap { visible.contains($0.id) ? [Item.message($0)] : nil } ?? [])
+        }
     }
     func retainedExpandedTurnIDs(_ ids: Set<String>) -> Set<String> { ids.intersection(turns.map(\.id)) }
     func reset() { presentation = Presentation(revision: contentRevision &+ 1) }
