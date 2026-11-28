@@ -70,7 +70,7 @@ sealed partial class Conversation
                 ?? throw new JsonException("无法读取本机输入，原文件已保留");
             if (recovering && saved.Creation == null)
             {
-                var copy = saved.Input is { } input ? new ComposerInput(Guid.NewGuid().ToString(), 0, input.Content) : null;
+                var copy = saved.Input is { } legacyInput ? new ComposerInput(Guid.NewGuid().ToString(), 0, legacyInput.Content) : null;
                 saved = new CachedComposer(2, copy, copy != null, null, null, null, null, copy != null,
                     null, null, saved.TargetChoices, null, saved.TargetChoices?.ChoiceEdited == true, null);
             }
