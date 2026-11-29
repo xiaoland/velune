@@ -2,7 +2,7 @@
 
 [返回开发导航](../development.md)
 
-在当前 Mac 开发工作区使用 SVC CLI 18.3.0（配置 schema 5）。配置归仓库 [svc.json](../../svc.json)：`dev.resources` 声明资源的观察与动作，`run` 提供构建和重装的命令入口。CLI 仅用于开发；产品运行不依赖它。先用 `svc status` 核对配置和接入状态；`svc dev list` 只列声明，`svc dev status <资源>` 才实际探测，`svc dev act <资源> <动作>` 执行声明的动作。
+开发工作区的 SVC 配置归仓库 [svc.json](../../svc.json)，使用 schema 5。已安装 SVC 时，运行 `svc status` 查看接入状态和具名命令。`run` 提供构建和重装入口，`dev.resources` 声明资源的观察与动作。`svc dev list` 列出资源声明，`svc dev status <资源>` 探测资源，`svc dev act <资源> <动作>` 执行声明的动作。SVC CLI 仅用于开发工作区。可直接运行仓库的[平台构建脚本](platforms.md)和[常用检查](validation.md#静态检查与-ci)。
 
 | 资源 | 能力与启动依赖 |
 | --- | --- |
