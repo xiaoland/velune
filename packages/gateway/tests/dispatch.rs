@@ -409,7 +409,12 @@ struct Answer {
 }
 
 async fn send(runner: &Runner, protocol: Api, model: &str, stream: bool) -> Answer {
-    let response = reqwest::Client::new()
+    let response = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never())
+        .build()
+        .unwrap()
         .post(format!("{}{}", runner.endpoint(), protocol.path()))
         .bearer_auth(runner.token())
         .header("anthropic-version", "2023-06-01")
@@ -952,6 +957,7 @@ async fn retryable_failures_move_to_the_next_member() {
         ] {
             let (upstream, address) = Upstream::start().await;
             let runner = gateway(protocol, &address);
+            let status = failure.status;
             upstream.reply("a", failure);
             upstream.reply("b", Reply::json(200, protocol.success()));
             let answer = send(&runner, protocol, "velune/model/route", false).await;
@@ -960,7 +966,12 @@ async fn retryable_failures_move_to_the_next_member() {
                 serde_json::from_str::<Value>(&answer.body).unwrap(),
                 protocol.success()
             );
-            assert_eq!(upstream.hits().len(), 2);
+            assert_eq!(
+                upstream.hits(),
+                ["a", "b"].map(|member| format!("/{member}/v1{}", protocol.path())),
+                "route for {} after upstream {status}",
+                protocol.path(),
+            );
         }
     }
 }
