@@ -70,5 +70,54 @@ class RunnerTests(unittest.TestCase):
                 self.assertEqual(result["status"], status)
 
 
+class SuiteReceiptTests(unittest.TestCase):
+    def test_each_selected_case_has_one_receipt(self):
+        for directory_mode in (0o700, 0o500):
+            with self.subTest(directory_mode=oct(directory_mode)), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                cases, bindings, resources, work = (root / name for name in ("cases", "bindings", "resources", "work"))
+                for directory in (cases, bindings, resources, work):
+                    directory.mkdir()
+                selected = ["zeta", "alpha", "zeta"]
+                for name in set(selected):
+                    (cases / f"{name}.py").touch()
+                (bindings / "libvelune_bindings.so").write_bytes(b"synthetic fingerprint only")
+                worker = root / "worker.py"
+                worker.write_text(
+                    "import json, sys\n"
+                    "from pathlib import Path\n"
+                    "name, receipt = sys.argv[2], Path(sys.argv[4])\n"
+                    "if receipt.exists():\n"
+                    "    print(f'repeated {name}')\n"
+                    "    sys.exit(0)\n"
+                    "directory = Path(sys.argv[5]) / 'worker-state'\n"
+                    "directory.mkdir()\n"
+                    "(directory / 'state').touch()\n"
+                    f"directory.chmod({directory_mode})\n"
+                    "receipt.write_text(json.dumps(dict(case=name, status='passed', checks={'ran': True}, facts={})))\n"
+                    "print(f'ran {name}')\n"
+                )
+                output = io.StringIO()
+                args = [str(HERE / "run.py"), *selected, "--bindings", str(bindings), "--resources", str(resources)]
+                with (
+                    patch.object(runner, "__file__", str(worker)),
+                    patch.object(runner, "CASES", cases),
+                    patch.object(runner, "RESULTS", root / "results"),
+                    patch.object(tempfile, "tempdir", str(work)),
+                    patch.object(sys, "argv", args),
+                    contextlib.redirect_stdout(output),
+                ):
+                    self.assertEqual(runner.main(), 0, output.getvalue())
+                manifest, = (root / "results").glob("*/manifest.json")
+                receipts = json.loads(manifest.read_text())["cases"]
+                self.assertEqual([case["case"] for case in receipts], ["zeta", "alpha"])
+                for receipt in receipts:
+                    name = receipt["case"]
+                    self.assertEqual(receipt, json.loads((manifest.parent / f"{name}.json").read_text()))
+                    self.assertEqual((manifest.parent / f"{name}.log").read_text(), f"ran {name}\n")
+                    self.assertEqual(receipt["checks"], {"ran": True})
+                self.assertEqual(list(work.iterdir()), [])
+
+
 if __name__ == "__main__":
     unittest.main()

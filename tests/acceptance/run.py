@@ -163,18 +163,15 @@ def main() -> int:
                   for tool, path in tools.items()},
         "cases": [],
     }
-    for name in args.cases or known:
+    for name in dict.fromkeys(args.cases or known):
         result_path = out / f"{name}.json"
         log_path = out / f"{name}.log"
-        root = Path(tempfile.mkdtemp(prefix=f"velune-acceptance-{name}-")).resolve()
-        try:
-            with log_path.open("w") as log:
-                done = subprocess.run([sys.executable, "-I", str(Path(__file__).resolve()), "_worker", name,
-                                       json.dumps(config), str(result_path), str(root)],
-                                      cwd=HERE, stdout=log, stderr=subprocess.STDOUT,
-                                      env={"PATH": os.environ.get("PATH", "")})
-        finally:
-            shutil.rmtree(root)
+        with tempfile.TemporaryDirectory(prefix=f"velune-acceptance-{name}-") as temporary, log_path.open("w") as log:
+            root = Path(temporary).resolve()
+            done = subprocess.run([sys.executable, "-I", str(Path(__file__).resolve()), "_worker", name,
+                                   json.dumps(config), str(result_path), str(root)],
+                                  cwd=HERE, stdout=log, stderr=subprocess.STDOUT,
+                                  env={"PATH": os.environ.get("PATH", "")})
         result = worker_result(name, result_path, done.returncode, log_path)
         manifest["cases"].append({key: value for key, value in result.items() if key != "traceback"})
         mark = {"passed": "PASS", "skipped": "SKIP", "failed": "FAIL"}[result["status"]]
