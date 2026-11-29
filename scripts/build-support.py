@@ -329,7 +329,7 @@ def source_identity(platform):
     return snapshot_identity(source_snapshot(platform))
 
 
-def artifact_identity(platform, profile, command, purpose="development"):
+def artifact_identity(platform, profile, command, purpose="development", android_native_only=False):
     native_profile = "debug" if profile == "dev" else "release"
     ios_sdk = "iphoneos" if "iphoneos" in command or os.environ.get("PLATFORM_NAME") == "iphoneos" else "iphonesimulator"
     ios_target, _ = MOBILE_BINDINGS["ios", ios_sdk]
@@ -348,8 +348,12 @@ def artifact_identity(platform, profile, command, purpose="development"):
             if isinstance(executable, str) and executable and Path(executable).name == executable:
                 paths.append(str((bundle / "Contents/MacOS" / executable).relative_to(ROOT)))
     elif platform == "android":
+        paths = ["target/android-native/arm64-v8a/libvelune_bindings.so"]
+        if android_native_only:
+            paths.append("target/android-bindings/.velune-bindings.json")
+            return {path: digest(ROOT / path) for path in paths}
         apk, output_metadata = android_apk_output(profile)
-        paths = ["target/android-native/arm64-v8a/libvelune_bindings.so", str(apk.relative_to(ROOT)), str(output_metadata.relative_to(ROOT))]
+        paths.extend(str(path.relative_to(ROOT)) for path in (apk, output_metadata))
     elif platform == "windows":
         app = "target/windows-dev/Velune" if profile == "dev" else "target/windows/Velune"
         paths = [f"target/host-rust/{native_profile}/velune_bindings.dll",
@@ -550,6 +554,8 @@ def run(args):
     from build_lock import FileLock
     if args.purpose != "development" and args.platform != "macos":
         raise ValueError("--purpose 仅用于 Mac 构建")
+    if args.android_native_only and args.platform != "android":
+        raise ValueError("--android-native-only 仅用于 Android 构建")
     command = args.command
     if command and command[0] == "--":
         command = command[1:]
@@ -562,7 +568,8 @@ def run(args):
         environment = {**os.environ, "VELUNE_BUILD_MANAGED": args.platform}
         environment.setdefault("CARGO_BUILD_JOBS", "2")
         purpose_suffix = "-" + args.purpose if args.platform == "macos" else ""
-        path = STATE / "results" / f"{args.platform}-{args.profile}{purpose_suffix}.json"
+        target = "android-native" if args.android_native_only else args.platform
+        path = STATE / "results" / f"{target}-{args.profile}{purpose_suffix}.json"
         success_path = path.with_name(path.stem + "-success.json")
         extra_inputs = macos_dev_inputs(args, environment)
         if extra_inputs is not None and not args.rebuild:
@@ -585,11 +592,23 @@ def run(args):
         if code == 0 and extra_inputs is not None and extra_after != extra_inputs:
             code = 3
             print("构建期间本地工具链或运行时输入已变化，请重新请求构建。", file=sys.stderr)
+        artifacts = {}
+        artifact_error = None
+        if result.returncode == 0:
+            try:
+                artifacts = artifact_identity(args.platform, args.profile, command, args.purpose, args.android_native_only)
+            except (OSError, ValueError) as error:
+                artifact_error = str(error)
+                print(artifact_error, file=sys.stderr)
+                if code == 0:
+                    code = 1
         record = {"platform": args.platform, "profile": args.profile, "command": command,
                   "input_before": before, "input_after": after, "current": before == after and extra_inputs == extra_after,
                   "exit_code": code, "duration_seconds": round(time.time() - started, 3),
-                  "artifacts": artifact_identity(args.platform, args.profile, command, args.purpose),
+                  "artifacts": artifacts,
                   "changed_inputs": sorted(name for name in before_snapshot.keys() | after_snapshot.keys() if before_snapshot.get(name) != after_snapshot.get(name))}
+        if artifact_error is not None:
+            record["artifact_error"] = artifact_error
         if args.platform == "macos":
             record["purpose"] = args.purpose
         if code == 0 and extra_inputs is not None:
@@ -624,6 +643,7 @@ def main():
     p.add_argument("--purpose", choices=("development", "daily"), default="development")
     p.add_argument("--reuse-macos-dev", action="store_true")
     p.add_argument("--rebuild", action="store_true")
+    p.add_argument("--android-native-only", action="store_true")
     p.add_argument("command", nargs=argparse.REMAINDER)
     args = parser.parse_args()
     try:

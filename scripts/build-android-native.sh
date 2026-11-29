@@ -18,7 +18,7 @@ esac
 if [[ "${VELUNE_BUILD_MANAGED:-}" != android ]]; then
   arguments=(--profile "$profile")
   [[ "$variant" != diagnostics ]] || arguments+=(--diagnostics)
-  exec python3 scripts/build-support.py run --platform android --profile "$profile" -- bash "$0" "${arguments[@]}"
+  exec python3 scripts/build-support.py run --platform android --profile "$profile" --android-native-only -- bash "$0" "${arguments[@]}"
 fi
 IFS=$'\t' read -r rust_target features < <(python3 scripts/build-support.py mobile-bindings-config android "$variant")
 
