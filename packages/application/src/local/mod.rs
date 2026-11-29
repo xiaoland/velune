@@ -305,7 +305,7 @@ mod collaborators;
 mod control;
 pub(crate) mod list_refresh;
 pub(crate) mod live;
-mod model_selection;
+pub(crate) mod model_selection;
 mod native_composition;
 mod native_control;
 mod native_initialization;

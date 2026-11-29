@@ -55,6 +55,7 @@ fn route_description(route: CommandRoute<'_>) -> String {
             )
         }
         CommandRoute::ListRefresh => "list-refresh".into(),
+        CommandRoute::RuntimeCatalog(runtime_id) => format!("runtime-catalog({runtime_id})"),
         CommandRoute::ReadHistory(address) => history_description("read", address),
         CommandRoute::HistoryWithSourceRefresh(HistoryLookup::Refresh(address)) => {
             history_description("refresh", address)

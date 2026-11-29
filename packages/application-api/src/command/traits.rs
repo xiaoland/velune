@@ -25,6 +25,7 @@ pub enum CommandRoute<'a> {
     Live(LiveRoute<'a>),
     /// Concurrent readers share one in-flight configuration and history scan.
     ListRefresh,
+    RuntimeCatalog(&'a str),
     ReadHistory(ConversationAddress<'a>),
     HistoryWithSourceRefresh(HistoryLookup<'a>),
     Handoff(HandoffRoute<'a>),
@@ -536,6 +537,10 @@ impl Command {
                 route: CommandRoute::ListRefresh,
                 ..Traits::OBSERVATION
             },
+            Self::ReadRuntimeModels { runtime_id } => Traits {
+                route: CommandRoute::RuntimeCatalog(runtime_id),
+                ..Traits::OBSERVATION
+            },
             Self::ReadComposerOwner
             | Self::ReadComposerTarget { .. }
             | Self::ReadComposerAttachment { .. }
@@ -562,7 +567,6 @@ impl Command {
             | Self::ReadAcpSessionConfig { .. }
             | Self::ReadRuntimeExecution { .. }
             | Self::ReadRuntimeHomeDirectory { .. }
-            | Self::ReadRuntimeModels { .. }
             | Self::ReadComposerQuota { .. }
             | Self::ReadMessagePayloads { .. }
             | Self::ReadReasoningEfforts { .. }

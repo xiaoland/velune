@@ -64,7 +64,10 @@ impl CoreRuntime {
         &self,
         runtime: &RuntimeInstance,
     ) -> Result<PiConfig, RuntimeError> {
-        self.prepare_pi_configuration(runtime, PiUse::History)
+        let (context, preparation) = self.execution_preparation(runtime)?;
+        let config = PiUse::History.configuration(runtime, &context)?;
+        self.prepare_captured_execution(preparation)?;
+        Ok(config)
     }
 
     pub(super) fn pi_history_configuration(
@@ -72,17 +75,6 @@ impl CoreRuntime {
         runtime: &RuntimeInstance,
     ) -> Result<PiConfig, RuntimeError> {
         PiUse::History.configuration(runtime, &self.execution_context(runtime)?)
-    }
-
-    pub(super) fn prepare_pi_configuration(
-        &self,
-        runtime: &RuntimeInstance,
-        purpose: PiUse,
-    ) -> Result<PiConfig, RuntimeError> {
-        let (context, preparation) = self.execution_preparation(runtime)?;
-        let config = purpose.configuration(runtime, &context)?;
-        self.prepare_captured_execution(preparation)?;
-        Ok(config)
     }
 }
 
