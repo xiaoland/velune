@@ -137,7 +137,8 @@ class BuildSupportChecks(unittest.TestCase):
         try:
             subprocess.run(['git','init','-q',str(self.root)],check=True)
             source=self.root/'app/mac/Probe.swift'; source.parent.mkdir(parents=True); source.write_text('before')
-            args=argparse.Namespace(platform='macos',profile='dev',purpose='development',command=[sys.executable,'-c','pass'])
+            args=argparse.Namespace(platform='macos',profile='dev',purpose='development',
+                                    reuse_macos_dev=False,rebuild=False,command=[sys.executable,'-c','pass'])
             self.assertEqual(support.run(args),0)
             result = support.STATE/'results/macos-dev-development.json'
             successful_result = support.STATE/'results/macos-dev-development-success.json'
@@ -163,18 +164,27 @@ class BuildSupportChecks(unittest.TestCase):
             path.parent.mkdir(parents=True)
         executable.write_text('app'); executable.chmod(0o700)
         bindings.write_text('bindings')
-        manifest.write_text(json.dumps({'source_commit': 'test-revision'}))
-        (bundle / 'Contents/Info.plist').write_bytes(plistlib.dumps(stamp({}, self.root, 'development')))
+        plist = stamp({}, self.root, 'development')
+        provenance = {'source_commit': 'test-revision', 'dirty': False}
+        manifest.write_text(json.dumps(dict(provenance, execution_context=plist['VeluneExecutionContext'],
+                                            profile='dev', purpose='development')))
+        (bundle / 'Contents/Info.plist').write_bytes(plistlib.dumps(plist))
         source = self.root / 'Package.swift'
         source.write_text('original')
-        args = argparse.Namespace(platform='macos', profile='dev', purpose='development', command=[sys.executable, '-c', 'pass'])
+        args = argparse.Namespace(platform='macos', profile='dev', purpose='development',
+                                  reuse_macos_dev=False, rebuild=False, command=[sys.executable, '-c', 'pass'])
 
         with patch.multiple(support, ROOT=self.root, STATE=state), patch.object(support, 'is_git_checkout', return_value=False):
             self.assertEqual(support.run(args), 0)
-            with patch.object(support.subprocess, 'run') as codesign:
+            with patch.object(support, 'verify_macos_signature') as codesign, \
+                    patch.object(support, 'source_provenance', return_value=provenance) as source_provenance:
                 result = support.verify_macos_build('dev')
                 self.assertEqual(result['bindingsSHA256'], support.digest(bindings))
-                codesign.assert_called_once_with(['/usr/bin/codesign', '--verify', '--strict', str(bundle)], check=True)
+                codesign.assert_called_once_with(bundle)
+                source_provenance.return_value = dict(provenance, source_commit='later-commit')
+                with self.assertRaisesRegex(ValueError, '构建来源与当前工作树不符'):
+                    support.verify_macos_build('dev')
+                source_provenance.return_value = provenance
                 bindings.write_text('another build')
                 with self.assertRaisesRegex(ValueError, '产物与构建回执不符'):
                     support.verify_macos_build('dev')
@@ -182,6 +192,73 @@ class BuildSupportChecks(unittest.TestCase):
                 source.write_text('subsequent edit')
                 with self.assertRaisesRegex(ValueError, '回执与当前输入不符'):
                     support.verify_macos_build('dev')
+
+    def test_macos_reuse_preserves_build_receipt_and_rebuilds_when_invalidated(self):
+        from macos_identity import app_bundle_path, stamp
+
+        subprocess.run(['git', 'init', '-q', str(self.root)], check=True)
+        subprocess.run(['git', '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid',
+                        '-c', 'commit.gpgsign=false', '-c', 'core.hooksPath=/dev/null', 'commit',
+                        '--allow-empty', '-qm', 'test baseline'], cwd=self.root, check=True)
+        (self.root / '.gitignore').write_text('target/\n')
+        state = self.root / 'target/build-state'
+        source = self.root / 'app/mac/Probe.swift'
+        source.parent.mkdir(parents=True)
+        source.write_text('before')
+        bundle = app_bundle_path(self.root, 'dev')
+        plist = stamp({}, self.root, 'development')
+        packaged_library = bundle / 'Contents/Frameworks/libvelune_bindings.dylib'
+        count = self.root / 'target/count'
+        files = {
+            bundle / 'Contents/Info.plist': plistlib.dumps(plist),
+            bundle / 'Contents/MacOS/VeluneDev': b'executable',
+            packaged_library: b'packaged native library',
+            bundle.parent / 'binary-sha256.txt': b'recorded hashes',
+            self.root / 'target/host-rust/debug/libvelune_bindings.dylib': b'raw native library',
+        }
+
+        with patch.multiple(support, ROOT=self.root, STATE=state), \
+                patch.object(support, 'macos_dev_inputs', return_value='installed inputs') as inputs, \
+                patch.object(support, 'macos_dev_toolchain_matches', return_value=True), \
+                patch.object(support, 'verify_macos_signature') as verify_signature:
+            manifest = dict(support.source_provenance(), execution_context=plist['VeluneExecutionContext'],
+                            profile='dev', purpose='development')
+            files[bundle / 'Contents/Resources/build-manifest.json'] = json.dumps(manifest).encode()
+            producer = '\n'.join([
+                'from pathlib import Path',
+                f'count = Path({str(count)!r})',
+                "with count.open('a') as output: output.write('build\\n')",
+                f'files = {[(str(path), value) for path, value in files.items()]!r}',
+                'for name, value in files:',
+                '    path = Path(name)',
+                '    path.parent.mkdir(parents=True, exist_ok=True)',
+                '    path.write_bytes(value)',
+                '    path.chmod(0o755)',
+            ])
+            args = argparse.Namespace(platform='macos', profile='dev', purpose='development',
+                                      reuse_macos_dev=True, rebuild=False, command=[sys.executable, '-c', producer])
+            result = state / 'results/macos-dev-development.json'
+            success = state / 'results/macos-dev-development-success.json'
+
+            self.assertEqual(support.run(args), 0)
+            first_success = success.read_bytes()
+            self.assertEqual(support.run(args), 0)
+            self.assertEqual(count.read_text().splitlines(), ['build'])
+            self.assertTrue(json.loads(result.read_text())['reused'])
+            self.assertEqual(success.read_bytes(), first_success)
+
+            for index, invalidate in enumerate((
+                lambda: source.write_text('an edit'),
+                lambda: setattr(inputs, 'return_value', 'updated runtime'),
+                lambda: packaged_library.write_bytes(b'wrong library'),
+                lambda: setattr(verify_signature, 'side_effect', ValueError('invalid seal')),
+                lambda: setattr(args, 'rebuild', True),
+            ), start=2):
+                invalidate()
+                self.assertEqual(support.run(args), 0)
+                self.assertEqual(len(count.read_text().splitlines()), index)
+                self.assertFalse(json.loads(result.read_text()).get('reused', False))
+                verify_signature.side_effect = None
 
 
 if __name__=='__main__': unittest.main()
