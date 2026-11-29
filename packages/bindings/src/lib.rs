@@ -376,7 +376,17 @@ impl VeluneApplication {
         #[cfg(not(feature = "local-runtime"))]
         let _ = &cancellation;
         #[cfg(any(feature = "local-runtime", feature = "remote"))]
-        let backend = self.lock()?.as_ref().ok_or(BindingError::Closed)?.clone();
+        let backend = match self
+            .lock()
+            .and_then(|state| state.as_ref().cloned().ok_or(BindingError::Closed))
+        {
+            Ok(backend) => backend,
+            Err(error) => {
+                return self
+                    .diagnostics
+                    .run_context(name, self.trace_carrier.as_ref(), || Err(error));
+            }
+        };
         if matches!(
             command,
             Command::ManageComposerInputs { .. }
