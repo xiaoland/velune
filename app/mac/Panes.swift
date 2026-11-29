@@ -92,7 +92,11 @@ struct TabContentView: View {
         .alert("创建分叉会话？", isPresented: Binding(get: { forkMessageID != nil }, set: { if !$0 { forkMessageID = nil } }), presenting: forkMessageID) { id in
             Button("取消", role: .cancel) {}
             Button("创建分叉") {
-                store.forkConversation(through: id) { window.openFork(adopting: $0, device: store.device) }
+                let sourceID = tab.id
+                let opening = ForkConversationOpening.preferred
+                store.forkConversation(through: id) {
+                    window.openFork(adopting: $0, device: store.device, from: sourceID, opening: opening)
+                }
             }
         } message: { _ in
             Text("新会话包含截至这一轮结束的内容。原会话和正在执行的工作会保留。")

@@ -1603,8 +1603,8 @@ enum ForkConversationOpening: String, CaseIterable, Identifiable {
         hand(tab, toNewWindowIn: newWindowFrame(size: sheetSize, at: nil))
     }
 
-    /// Adopt the fork on its execution device before the user starts a new turn.
-    func openFork(adopting result: SnapshotResult, device: DeviceStore, opening: ForkConversationOpening = .preferred) {
+    /// Adopt the fork on its execution device, beside the tab that requested it.
+    func openFork(adopting result: SnapshotResult, device: DeviceStore, from sourceID: UUID, opening: ForkConversationOpening) {
         guard let id = result.snapshot?.conversation.id else { return }
         if select(showing: id, device: device) { return }
         let store = ConversationStore(device: device)
@@ -1616,9 +1616,11 @@ enum ForkConversationOpening: String, CaseIterable, Identifiable {
             hand(tab, toNewWindowIn: newWindowFrame(size: nil, at: nil))
             return
         case .rightSplit:
-            addPane(with: tab, beside: focusedPaneID, edge: .trailing)
+            addPane(with: tab, beside: pane(holding: sourceID)?.id ?? focusedPaneID, edge: .trailing)
         case .newTab:
-            insertTab(tab, at: afterShownTab)
+            let pane = pane(holding: sourceID)
+            let index = pane?.tabs.firstIndex { $0.id == sourceID }.map { $0 + 1 }
+            insertTab(tab, in: pane?.id, at: index ?? afterShownTab)
         }
         navigateComposer(to: id, tab: tab)
         tab.store.noteFocused()

@@ -358,7 +358,7 @@ enum MessageEditPresentation: String, CaseIterable, Identifiable {
         change(&choice)
         choices.choices[runtime] = choice
     }
-    func send(in window: ConversationWindowModel) {
+    func send(in window: ConversationWindowModel, from sourceID: UUID) {
         guard canSubmit, let placement else { return }
         if historyChanged {
             guard let revision = store.editability(of: request.message.id)?.revision else { return }
@@ -372,12 +372,13 @@ enum MessageEditPresentation: String, CaseIterable, Identifiable {
         confirmationRevision = nil
         failure = nil
         submitting = true
+        let opening = ForkConversationOpening.preferred
         store.editMessage(request.message.id, placement: placement, text: editor.submission,
                           attachments: editor.attachments.map(\.path), choices: choices, expectedRevision: acceptedRevision,
                           forked: { [weak self, weak window] result in
                               guard let self, !self.closed, let window,
                                     ConversationWindowModel.openWindows.contains(where: { $0 === window }) else { return }
-                              window.openFork(adopting: result, device: self.store.device)
+                              window.openFork(adopting: result, device: self.store.device, from: sourceID, opening: opening)
                           }, accepted: { [weak self] in self?.cancel() },
                           failed: { [weak self] detail, code in
                               guard let self, !self.closed else { return }
@@ -473,7 +474,7 @@ struct MessageEditorView: View {
                 }
             }.padding(.horizontal, 16).padding(.top, 16)
             ComposerView(store: store, model: editor, layout: window,
-                         send: { session.send(in: window) },
+                         send: { session.send(in: window, from: source.id) },
                          steer: {}, submission: { session.submission }, resume: {},
                          fillsHeight: floating, editingTarget: session.target, inputTab: session.tab)
             if session.noticeText != nil {
