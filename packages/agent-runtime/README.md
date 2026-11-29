@@ -240,7 +240,7 @@ Codex 使用 `thread/compact/start` 并消费独立 turn 与 `contextCompaction`
 
 消息编辑优先使用各运行时原生分叉。application 在独立执行上进行不带新消息的会话分叉：Codex 用 `NativeSession::fork_codex_from` 直接 `thread/fork` 到所选原生轮次，不先打开源 writer；Claude Code 在新执行中用 `fork_through` 保存固定 `from/at`，由目标首次发送时创建原生文件；Pi 用 `history::fork_pi_session` 的独立 SDK SessionManager 复制已固定的 entry 前缀，再配置目标。适配器上仍有切换自身会话的 `fork_through`／`fork_at`，不能将这种可变宿主操作施加于正在工作的源。关联段仍在目标运行时实例内时也优先原生分叉；跨实例或原生不可用时，由 application 导出边界所在段的有效模型上下文，确认可定位的消息边界后截断，再通过本 unit 的 import 写成当前上下文运行时的新原生会话。Codex 已创建副本但后续打开失败以 `fork_created` 错误标记；超时和断连同样不授权再建一份副本。Claude 尚未首发的分支／新会话名称随 `PendingFork` 或 `Fresh` 启动状态及 `--name` 保留；已落盘目标若尚未绑定当前 RPC 子进程，则用目标会话的原生元数据入口重命名，不能把快照 ID 当成空宿主的真实 ID。不把旧正文塞入 developer instructions。源会话、关联图和旧原生记录保持原样，压缩或改写导致边界无法确认时明确拒绝。源后续 turn 的运行不阻塞已完成前缀分叉。Codex 使用独立配置连接的 `fork_codex_from`，直接 `thread/fork` 后只恢复目标，不能先 resume 或释放源 writer；`NativeSession` 的 idle 检查仍保护它自身的可变执行，不再作为源会话空闲门槛。
 
-Pi 的原生分叉在活动分支上核对固定边界，复制时保留后来生效且作用于所选前缀的上下文编辑，并校验目标的模型上下文、完整显示记录和原生消息身份。编辑回退还核对用户确认时的源文件字节摘要，并在关联目标前同步目标文件和目录。
+Pi 的原生分叉在活动分支上核对固定边界，复制时保留后来生效且作用于所选前缀的上下文编辑，并校验目标的模型上下文、完整显示记录和原生消息身份。普通分叉和分叉所用的上下文导出都在下一条原生用户记录前结束。用户提示被删除后，留下的独立回复和工具记录仍属于其原生轮次。编辑回退还核对用户确认时的源文件字节摘要，并在关联目标前同步目标文件和目录。
 
 ### Pi 扩展与运行状态
 
