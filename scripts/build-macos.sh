@@ -11,6 +11,8 @@ while [[ $# -gt 0 ]]; do
     --purpose)
       [[ $# -ge 2 ]] || { echo '缺少 --purpose 的值' >&2; exit 2; }
       purpose="$2"; shift 2 ;;
+    # Native consumer CI still passes this flag.
+    --build-only) shift ;;
     *) echo '用法：scripts/build-macos.sh [--profile dev|release] [--purpose development|daily]' >&2; exit 2 ;;
   esac
 done
