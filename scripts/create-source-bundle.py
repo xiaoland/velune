@@ -28,24 +28,6 @@ RELAYKIT_MODULE = "github.com/QuantumNous/new-api/relaykit"
 TUNWG_PIN = Path("app/mac/Licenses/Tunwg/UPSTREAM.json")
 GO_MINIMUM = (1, 25, 1)
 SUPPORTED_PLATFORMS = {"macos", "windows", "android", "ios"}
-SOURCE_BUILD_OUTPUTS = {
-    ".git",
-    ".build",
-    ".swiftpm",
-    "DerivedData",
-    "dist",
-    "target",
-    "app/android/.gradle",
-    "app/android/build",
-    "app/android/.kotlin",
-    "app/android/app/build",
-    "app/windows/bin",
-    "app/windows/obj",
-    "app/ios/xcuserdata",
-    "app/ios/Velune.xcodeproj/xcuserdata",
-    "app/ios/Velune.xcodeproj/project.xcworkspace/xcuserdata",
-    "packages/agent-runtime/runtime-support/node_modules",
-}
 
 
 class BundleError(RuntimeError):
@@ -136,25 +118,6 @@ def tree_digest(root: Path) -> str:
     for path in sorted(root.rglob("*"), key=lambda item: item.relative_to(root).as_posix()):
         relative = path.relative_to(root).as_posix().encode()
         digest.update(relative + b"\0")
-        if path.is_symlink():
-            digest.update(b"L" + os.readlink(path).encode())
-        elif path.is_file():
-            digest.update(b"F" + path.read_bytes())
-        elif path.is_dir():
-            digest.update(b"D")
-    return digest.hexdigest()
-
-
-def source_tree_digest(root: Path) -> str:
-    digest = hashlib.sha256()
-    ignored = {PurePosixPath(path).parts for path in SOURCE_BUILD_OUTPUTS}
-    for path in sorted(root.rglob("*"), key=lambda item: item.relative_to(root).as_posix()):
-        relative = PurePosixPath(path.relative_to(root).as_posix())
-        if relative.as_posix() == "SOURCE-ARCHIVE.json":
-            continue
-        if any(relative.parts[: len(prefix)] == prefix for prefix in ignored):
-            continue
-        digest.update(relative.as_posix().encode() + b"\0")
         if path.is_symlink():
             digest.update(b"L" + os.readlink(path).encode())
         elif path.is_file():
@@ -899,6 +862,8 @@ def write_deterministic_tar_gz(source_root: Path, archive: Path, prefix: str, ep
 
 
 def main() -> int:
+    from build_source import source_tree_digest
+
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--tag", required=True, help="Release tag name (without refs/tags/)")
     parser.add_argument("--commit", required=True, help="Full 40-character source commit SHA")

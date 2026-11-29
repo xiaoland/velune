@@ -62,6 +62,8 @@ Windows 已准备每用户 Velopack 安装器、GitHub 更新源和原生 feed�
 
 代码 Agent 的验证分工与证据复用约束见[Agent 指引](../../AGENTS.md#构建与验收协作)。
 
+从 Git 检出构建时，产物的源码来源记录提交和工作树状态。从无 Git 的发行源码包重建时，读取 `SOURCE-ARCHIVE.json` 中的提交和源码树摘要。发布与重建共用摘要规则，`scripts/__pycache__` 和 `target` 等生成输出不计为源码改动。见[源码树摘要实现](../../scripts/build_source.py)。
+
 ## 编译与生成的边界
 
 | 用途域 | 路径 | 责任 |
