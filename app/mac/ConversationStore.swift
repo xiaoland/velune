@@ -583,7 +583,7 @@ final class ConversationStore: ObservableObject {
         let target = device.composerInputs.targetRecord(for: targetID)
             ?? ComposerTarget(context: context, revision: 1, choices: ComposerTargetChoices(runtimeId: nil, runtimeOwnerId: nil, choices: [], choiceEdited: false))
         let prepared = PreparedComposerTarget(request: request, ownerId: owner, context: context, target: target,
-                                              defaultRuntimeId: snapshot.contextRuntimeID, basis: basis, nextTurn: resolveNextTurn(input: basis))
+                                              defaultRuntimeId: snapshot.contextRuntimeID, basis: basis)
         preparedComposerTarget = prepared
         device.composerInputs.observePreparedTarget(prepared)
         composerTargetFailure = nil

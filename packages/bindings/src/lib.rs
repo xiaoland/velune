@@ -918,7 +918,6 @@ impl VeluneApplication {
                 detail: "准备期间目标执行身份发生变化，请重试".into(),
             });
         }
-        let next_turn = resolve_next_turn(basis.input.clone());
         Ok(PreparedComposerTarget {
             request,
             owner_id: basis.owner_id,
@@ -926,7 +925,6 @@ impl VeluneApplication {
             target,
             default_runtime_id: basis.default_runtime_id,
             basis: basis.input,
-            next_turn,
         })
     }
     pub fn manage_composer_inputs(
