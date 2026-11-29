@@ -18,6 +18,15 @@ svc run build-windows
 
 每个脚本也接受显式 profile；Mac 的旧 `--build-only` 参数保留为兼容的无操作标志。需要 SDK、设备或 Gradle 参数时看平台 README。直接 Xcode 与 CLI 在同工作树并行使用的边界见[iOS说明](../../app/ios/README.md#构建)。
 
+### Mac 组件预览
+
+```sh
+svc run preview-macos
+python3 scripts/macos-preview.py --watch
+```
+
+预览直接用正式的 `ReadFailureNotice` 和外观代码编译离屏宿主，生成 `target/macos-preview/read-recovery.png`。图像包含浅色界面下的可重试和重试中两态。监看在保存源码后自动更新，编译出错时保留上一次图像。渲染使用无窗口的 `NSHostingView`，适合检查组件样式。启动、交互和运行时状态用[隔离开发实例](environment.md#mac-开发实例)验收。
+
 ## 产品版本与构建号
 
 根 `version.txt` 是产品完整 SemVer 的唯一来源。`scripts/version.py` 校验并提供完整版本、数字核心版本和发布构建号。Mac、Windows、Android 和 iOS 的用户可见版本读取该来源。Apple 平台的 ShortVersion 使用数字核心，显示字段保留预发布标识。Release Please 的 manifest 记录上一次发布的基线。Rust 内部 crate 版本独立。
@@ -54,11 +63,13 @@ Windows 已准备每用户 Velopack 安装器、GitHub 更新源和原生 feed�
 
 ## 并行构建与结果来源
 
-同一工作树、同一 SVC run 入口的在途请求会合并；各调用者取得同一 execution ID、输出和退出结果。已结束后再次调用会重新检查增量，不把旧成功永久当缓存。会改变构建含义的环境差异应声明在 `run.<entry>.env` 或独立入口中；只改变临时shell环境不构成SVC的新请求身份。`svc run --follow <ID>` 跟随既有执行；follower取消只退出自身等待，不终止owner构建。
+同一工作树、同一 SVC run 入口的在途请求会合并；各调用者取得同一 execution ID、输出和退出结果。已结束后再次调用会重新核对输入或进入原生增量构建。会改变构建含义的环境差异应声明在 `run.<entry>.env` 或独立入口中；只改变临时shell环境不构成SVC的新请求身份。`svc run --follow <ID>` 跟随既有执行；follower取消只退出自身等待，不终止owner构建。
 
 项目脚本对同平台的共享生成／App输出加文件锁，dev／release也不会同时覆盖它们。跨平台保留各自输出；Cargo管理共享工具和cross域中的编译锁。安装使用独立host范围资源，不把独立worktree编译串在日常安装资源之后。没有额外的项目构建守护进程或队列。
 
 `target/build-state/results/<platform>-<profile>.json`（Mac 为 `macos-<profile>-<purpose>.json`） 记录命令、输入前后身份、变化路径、产物摘要、耗时与退出码；成功时另存 `*-success.json`。输入身份覆盖相关源码／资源、编译配置和选择的环境摘要，并包含mtime／inode来识别构建期间临时修改后还原的情况。它是工作区本地来源记录，不是跨机器源码版本号，也不替代编译器的依赖判断。若输入变化，返回3、保留产物与此前成功记录；本次不得作为当前源码的通过证据，下一次请求使用现有增量缓存继续。
+
+本地 Git 工作树中的默认 `build-macos` 可以复用最近一次成功的开发包。复用前检查源码和提交、工具链、已装运行时、构建产物摘要及 App 的完整签名。命中时本次回执标为 `reused`，实际构建的 `*-success.json` 保留。校验失败、自定义签名或编译配置、CI 和 release 用途走常规构建。需要绕过复用时，用 `agent-build bash scripts/build-macos.sh --rebuild` 执行一次常规增量构建。
 
 代码 Agent 的验证分工与证据复用约束见[Agent 指引](../../AGENTS.md#构建与验收协作)。
 
