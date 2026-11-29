@@ -18,6 +18,13 @@ import time
 
 ROOT = Path(__file__).resolve().parent.parent
 STATE = ROOT / "target/build-state"
+DESKTOP_RUNTIME_CRATES = ("agent-runtime", "ai-provider", "application", "gateway")
+MOBILE_BINDINGS = {
+    ("ios", "iphonesimulator"): ("aarch64-apple-ios-sim", "remote"),
+    ("ios", "iphoneos"): ("aarch64-apple-ios", "remote"),
+    ("android", "default"): ("aarch64-linux-android", "remote"),
+    ("android", "diagnostics"): ("aarch64-linux-android", "remote-diagnostics"),
+}
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 
@@ -201,7 +208,7 @@ def bindings(args, verify=False):
 
 def source_inputs(platform):
     paths = ["Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "version.txt", "LICENSE", ".cargo", "packages", "tools", "third-party", f"app/{platform}",
-             "scripts/build-support.py", "scripts/build_lock.py", "scripts/android-licenses.py", "scripts/version.py"]
+             "scripts/build-support.py", "scripts/build_lock.py", "scripts/android-licenses.py", "app/android/licenses", "scripts/version.py"]
     if platform in ("macos", "windows"):
         paths += ["THIRD_PARTY_NOTICES.md", "scripts/install-runtime-support.sh", "scripts/install-xurl.py"]
     if platform == "macos":
@@ -218,11 +225,33 @@ def source_inputs(platform):
     return paths
 
 
-def is_build_input(relative):
-    return (
-        relative.rsplit("/", 1)[-1] not in ("README.md", "AGENTS.md", "AGENTS.local.md")
-        and relative not in ("app/windows/PARITY.md", "app/windows/TDD.md")
-    )
+def is_build_input(platform, relative):
+    filename = relative.rsplit("/", 1)[-1]
+    if (filename in ("README.md", "AGENTS.md", "AGENTS.local.md")
+            or relative in ("app/windows/PARITY.md", "app/windows/TDD.md")):
+        return False
+    # Cargo still resolves workspace manifests, and bindgen fingerprints the
+    # workspace's UniFFI settings, even for a remote-only native consumer.
+    return (platform not in ("ios", "android") or filename in ("Cargo.toml", "uniffi.toml")
+            or not relative.startswith(tuple(f"packages/{crate}/" for crate in DESKTOP_RUNTIME_CRATES)))
+
+
+def check_remote_bindings():
+    forbidden = {f"velune-{crate}" for crate in DESKTOP_RUNTIME_CRATES}
+    remote = ["-p", "velune-bindings", "--no-default-features", "--features"]
+    configurations = [
+        ("remote host", [*remote, "remote"]),
+        ("bindgen host", ["-p", "velune-build-tools"]),
+        *((f"{platform} {variant}", [*remote, features, "--target", target])
+          for (platform, variant), (target, features) in MOBILE_BINDINGS.items()),
+    ]
+    for name, args in configurations:
+        tree = subprocess.check_output(["cargo", "tree", "--locked", "-e", "normal,build",
+                                        "--prefix", "none", *args], cwd=ROOT, text=True)
+        included = forbidden & {line.split()[0] for line in tree.splitlines() if line.strip()}
+        if included:
+            raise ValueError(f"{name} 引入了桌面运行时 crate：{', '.join(sorted(included))}")
+        print(f"{name}：通过桌面运行时依赖检查")
 
 
 def source_snapshot(platform):
@@ -249,7 +278,7 @@ def source_snapshot(platform):
     snapshot = {}
     for key in sorted(set(selected)):
         path = ROOT / key
-        if not is_build_input(key):
+        if not is_build_input(platform, key):
             continue
         if path.is_symlink():
             info = path.lstat()
@@ -342,7 +371,7 @@ def source_identity(platform):
 def artifact_identity(platform, profile, command, purpose="development"):
     native_profile = "debug" if profile == "dev" else "release"
     ios_sdk = "iphoneos" if "iphoneos" in command or os.environ.get("PLATFORM_NAME") == "iphoneos" else "iphonesimulator"
-    ios_target = "aarch64-apple-ios" if ios_sdk == "iphoneos" else "aarch64-apple-ios-sim"
+    ios_target, _ = MOBILE_BINDINGS["ios", ios_sdk]
     configuration = "Debug" if profile == "dev" else "Release"
     if platform == "macos":
         from macos_identity import app_bundle_path
@@ -621,6 +650,10 @@ def main():
     p.add_argument("--prune", action="store_true")
     p = actions.add_parser("write"); p.add_argument("path")
     actions.add_parser("source-provenance")
+    actions.add_parser("check-remote-bindings")
+    p = actions.add_parser("mobile-bindings-config")
+    p.add_argument("platform", choices=("ios", "android"))
+    p.add_argument("variant")
     p = actions.add_parser("verify-macos-build"); p.add_argument("--profile", choices=("dev", "release"), default="dev")
     for name in ("bindgen", "verify-bindings"):
         p = actions.add_parser(name); p.add_argument("--library", required=True); p.add_argument("--language", choices=("swift", "kotlin", "python", "cs"), required=True); p.add_argument("--generator"); p.add_argument("--out-dir", required=True); p.add_argument("--artifact", action="append")
@@ -638,6 +671,12 @@ def main():
         elif args.action == "stage-runtime-scripts": stage_runtime_scripts(args.destination, args.prune)
         elif args.action == "write": write(args.path, sys.stdin.buffer.read())
         elif args.action == "source-provenance": print(json.dumps(source_provenance(), sort_keys=True))
+        elif args.action == "check-remote-bindings": check_remote_bindings()
+        elif args.action == "mobile-bindings-config":
+            config = MOBILE_BINDINGS.get((args.platform, args.variant))
+            if not config:
+                raise ValueError(f"没有 {args.platform} {args.variant} 的移动端绑定配置")
+            print(*config, sep="\t")
         elif args.action == "verify-macos-build": print(json.dumps(verify_macos_build(args.profile)))
         elif args.action in ("bindgen", "verify-bindings"): bindings(args, args.action == "verify-bindings")
         elif args.action == "run": return run(args)

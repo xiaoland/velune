@@ -25,7 +25,12 @@ class NativeInputsTests(unittest.TestCase):
     def test_shared_and_platform_inputs(self):
         checks = {
             "packages/application-api/src/command.rs": {"macos", "ios", "android", "windows"},
-            "packages/application/src/local/collaboration/xurl.md": {"macos", "ios", "android", "windows"},
+            "packages/application/src/local/collaboration/xurl.md": {"macos", "windows"},
+            "packages/application/Cargo.toml": {"macos", "ios", "android", "windows"},
+            "packages/application/uniffi.toml": {"macos", "ios", "android", "windows"},
+            "packages/agent-runtime/resources/pi_rpc.mjs": {"macos", "windows"},
+            "packages/remote/src/store.rs": {"macos", "ios", "android", "windows"},
+            "app/android/licenses/MIT.txt": {"macos", "ios", "android", "windows"},
             "app/mac/RemoteNetworkSettings.swift": {"macos", "ios"},
             "app/mac/LibraryWindow.swift": {"macos"},
             "app/ios/Velune.xcodeproj/project.pbxproj": {"ios"},

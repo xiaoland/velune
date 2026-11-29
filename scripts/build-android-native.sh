@@ -1,11 +1,11 @@
 #!/bin/bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
-features=remote
+variant=default
 profile=dev
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --diagnostics) features=remote-diagnostics; shift ;;
+    --diagnostics) variant=diagnostics; shift ;;
     --profile) [[ $# -ge 2 ]] || { echo '--profile 需要 dev 或 release。' >&2; exit 1; }; profile="$2"; shift 2 ;;
     *) echo '用法：scripts/build-android-native.sh [--profile dev|release] [--diagnostics]' >&2; exit 1 ;;
   esac
@@ -17,9 +17,10 @@ case "$profile" in
 esac
 if [[ "${VELUNE_BUILD_MANAGED:-}" != android ]]; then
   arguments=(--profile "$profile")
-  [[ "$features" != remote-diagnostics ]] || arguments+=(--diagnostics)
+  [[ "$variant" != diagnostics ]] || arguments+=(--diagnostics)
   exec python3 scripts/build-support.py run --platform android --profile "$profile" -- bash "$0" "${arguments[@]}"
 fi
+IFS=$'\t' read -r rust_target features < <(python3 scripts/build-support.py mobile-bindings-config android "$variant")
 
 sdk="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-}}"
 if [[ -z "$sdk" ]]; then
@@ -38,8 +39,8 @@ esac
 toolchain="$ndk/toolchains/llvm/prebuilt/$host_tag/bin"
 compiler="$toolchain/aarch64-linux-android28-clang"
 [[ -x "$compiler" ]] || { echo "找不到 API 28 的 arm64 NDK 编译器：$compiler" >&2; exit 1; }
-rustup target list --installed | grep -Fxq aarch64-linux-android || {
-  echo '请先运行 rustup target add aarch64-linux-android。' >&2
+rustup target list --installed | grep -Fxq "$rust_target" || {
+  echo "请先运行 rustup target add $rust_target。" >&2
   exit 1
 }
 
@@ -47,7 +48,7 @@ export CC_aarch64_linux_android="$compiler"
 export AR_aarch64_linux_android="$toolchain/llvm-ar"
 export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$compiler"
 cargo build --locked --profile "$profile" --target-dir target/cross-rust -p velune-bindings --lib \
-  --target aarch64-linux-android --no-default-features --features "$features" -j "${VELUNE_BUILD_JOBS:-2}"
+  --target "$rust_target" --no-default-features --features "$features" -j "${VELUNE_BUILD_JOBS:-2}"
 
 bindings="$PWD/target/android-bindings"
 native="$PWD/target/android-native/arm64-v8a"
@@ -56,11 +57,11 @@ workspace=$(mktemp -d "${TMPDIR:-/tmp}/velune-android-native.XXXXXX")
 trap 'rm -rf "$workspace"' EXIT
 # Publish the packaged library before its interface manifest. If this fails,
 # verify-bindings cannot accept a new interface beside an old library.
-cp "target/cross-rust/aarch64-linux-android/$output_profile/libvelune_bindings.so" "$workspace/libvelune_bindings.so"
+cp "target/cross-rust/$rust_target/$output_profile/libvelune_bindings.so" "$workspace/libvelune_bindings.so"
 "$toolchain/llvm-strip" --strip-unneeded "$workspace/libvelune_bindings.so"
 python3 scripts/build-support.py copy "$workspace/libvelune_bindings.so" "$native/libvelune_bindings.so"
 # Licence content changes are propagated; a no-op run leaves the APK input alone.
-python3 -I scripts/android-licenses.py "$features" "$workspace/rust-licenses.txt"
+python3 -I scripts/android-licenses.py "$features" "$workspace/rust-licenses.txt" "$rust_target"
 python3 scripts/build-support.py copy "$workspace/rust-licenses.txt" target/android-licenses/rust-licenses.txt
 python3 scripts/build-support.py copy LICENSE target/android-licenses/LICENSE
 

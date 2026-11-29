@@ -27,14 +27,13 @@ def changed_paths(base):
 def consumers(names):
     if names & WORKFLOW_INPUTS:
         return set(PLATFORMS)
-    paths = [name for name in names if build["is_build_input"](name)]
     return {
         platform
         for platform in PLATFORMS
         if any(
-            path == root or path.startswith(root + "/")
+            (path == root or path.startswith(root + "/")) and build["is_build_input"](platform, path)
             for root in build["source_inputs"](platform)
-            for path in paths
+            for path in names
         )
     }
 

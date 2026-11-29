@@ -99,14 +99,7 @@ jobs:
           cargo clippy --locked -p velune-bindings --no-default-features --features remote --all-targets -- -D warnings
       - name: Keep the remote-only bindings free of local runtime crates
         if: steps.changes.outputs.rust == 'true'
-        run: |
-          set -euo pipefail
-          tree=$(cargo tree --locked -p velune-bindings --no-default-features --features remote -e normal --prefix none)
-          if forbidden=$(grep -E '^velune-(application|agent-runtime|gateway|ai-provider) ' <<<"$tree"); then
-            echo "::error::remote-only velune-bindings depends on local runtime crates:"
-            echo "$forbidden"
-            exit 1
-          fi
+        run: python3 -B scripts/build-support.py check-remote-bindings
       - name: Run the Rust workspace tests
         if: steps.changes.outputs.rust == 'true'
         timeout-minutes: 30

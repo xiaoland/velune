@@ -11,11 +11,7 @@ while [[ $# -gt 0 ]]; do
     *) echo '用法：scripts/build-ios-native.sh [iphonesimulator|iphoneos] [--profile dev|release]' >&2; exit 1 ;;
   esac
 done
-case "$sdk" in
-  iphonesimulator) rust_target=aarch64-apple-ios-sim ;;
-  iphoneos) rust_target=aarch64-apple-ios ;;
-  *) echo 'iOS SDK 必须为 iphonesimulator 或 iphoneos。' >&2; exit 1 ;;
-esac
+[[ "$sdk" == iphonesimulator || "$sdk" == iphoneos ]] || { echo 'iOS SDK 必须为 iphonesimulator 或 iphoneos。' >&2; exit 1; }
 case "$profile" in
   dev) output_profile=debug ;;
   release) output_profile=release ;;
@@ -24,6 +20,7 @@ esac
 if [[ "${VELUNE_BUILD_MANAGED:-}" != ios ]]; then
   exec python3 scripts/build-support.py run --platform ios --profile "$profile" -- bash "$0" "$sdk" --profile "$profile"
 fi
+IFS=$'\t' read -r rust_target features < <(python3 scripts/build-support.py mobile-bindings-config ios "$sdk")
 IFS=$'\t' read -r product_version version_core build_number < <(python3 scripts/version.py --format build-info)
 output="$PWD/target/ios-generated"
 mkdir -p "$output"
@@ -39,7 +36,7 @@ sys.stdout.buffer.write(plistlib.dumps(plist))
 PY
 export IPHONEOS_DEPLOYMENT_TARGET=18.0
 cargo rustc --locked --target-dir target/cross-rust -p velune-bindings --lib \
-  --target "$rust_target" --no-default-features --features remote --profile "$profile" \
+  --target "$rust_target" --no-default-features --features "$features" --profile "$profile" \
   -j "${VELUNE_BUILD_JOBS:-2}" --crate-type staticlib
 python3 scripts/build-support.py bindgen --library "target/cross-rust/$rust_target/$output_profile/libvelune_bindings.a" \
   --language swift --out-dir "$output"
@@ -53,7 +50,7 @@ python3 scripts/build-support.py bindgen --library "target/cross-rust/$rust_targ
 } | python3 scripts/build-support.py write "$output/module.modulemap"
 workspace=$(mktemp -d "${TMPDIR:-/tmp}/velune-ios-native.XXXXXX")
 trap 'rm -rf "$workspace"' EXIT
-python3 -I scripts/android-licenses.py remote "$workspace/rust-licenses.txt" "$rust_target"
+python3 -I scripts/android-licenses.py "$features" "$workspace/rust-licenses.txt" "$rust_target"
 python3 scripts/build-support.py copy "$workspace/rust-licenses.txt" "$output/rust-licenses.txt"
 python3 scripts/build-support.py copy LICENSE "$output/project-license.txt"
 {
