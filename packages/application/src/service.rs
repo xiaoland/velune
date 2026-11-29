@@ -25,7 +25,9 @@ use velune_agent_runtime::creation::{DataRetention, Retained};
 mod list_refresh;
 use velune_application_api::{CommandRoute, ExecutionCommandKind, HandoffRoute, HistoryLookup};
 mod queued_handoff;
+mod runtime_catalog;
 use list_refresh::PendingListRefresh;
+use runtime_catalog::{CatalogWorker, FinishedCatalog};
 
 #[derive(Clone)]
 pub struct ApplicationService {
@@ -79,6 +81,7 @@ enum Job {
         reply: mpsc::Sender<Result<ApplicationReply, Failure>>,
     },
     HistoryFinished(Box<FinishedHistory>),
+    CatalogFinished(Box<FinishedCatalog>),
     Close {
         stop_work: bool,
         reply: mpsc::Sender<Result<(), Failure>>,
@@ -459,6 +462,7 @@ struct Owner {
     view_clock: u64,
     revision: Revision,
     history: HistoryWorkers,
+    catalogs: CatalogWorker,
     pending_history: BTreeMap<u64, PendingHistory>,
     pending_list_refresh: Option<PendingListRefresh>,
     pending_execution:
@@ -2692,6 +2696,15 @@ impl Owner {
                                     history_completion,
                                 );
                             }
+                            CommandRoute::RuntimeCatalog(runtime_id) => {
+                                self.start_runtime_catalog(
+                                    view,
+                                    context.is_some(),
+                                    runtime_id,
+                                    reply,
+                                    history_completion,
+                                );
+                            }
                             CommandRoute::ReadHistory(address) => {
                                 self.start_history(StartHistoryRequest {
                                     view,
@@ -2756,6 +2769,7 @@ impl Owner {
                     self.application.runtime.publish_execution();
                 }
                 Ok(Job::HistoryFinished(history)) => self.finish_history(*history),
+                Ok(Job::CatalogFinished(catalog)) => self.finish_runtime_catalog(*catalog),
                 Ok(Job::Close { stop_work, reply }) => {
                     let result = if !self.pending_execution.is_empty() {
                         Err(Error::Busy)
@@ -2850,6 +2864,13 @@ impl ApplicationService {
                             return;
                         }
                     };
+                    let catalogs = match CatalogWorker::start() {
+                        Ok(catalogs) => catalogs,
+                        Err(error) => {
+                            let _ = initialized.send(Err(Failure::from(Error::from(error))));
+                            return;
+                        }
+                    };
                     let _ = initialized.send(Ok(()));
                     let revision = Revision(
                         std::time::SystemTime::now()
@@ -2865,6 +2886,7 @@ impl ApplicationService {
                         view_clock: 0,
                         revision,
                         history,
+                        catalogs,
                         pending_history: BTreeMap::new(),
                         pending_list_refresh: None,
                         pending_execution: BTreeMap::new(),

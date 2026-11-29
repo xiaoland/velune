@@ -173,6 +173,11 @@ final class Transport: @unchecked Sendable {
         let reading: Bool = if case .read = operation { true } else { false }
         return try withApplication("composerInputs", reading ? .reads : .writes, reading ? .conversationRead : .conversationWrite) { try $0.manageComposerInputs(operation: operation) }
     }
+    func promoteComposerInput(_ promotion: ComposerPromotion, sinceRevision: UInt64?) throws -> ComposerInputUpdate {
+        try withApplication("promoteComposerInput", .writes, .conversationWrite) {
+            try $0.promoteComposerInput(promotion: promotion, sinceRevision: sinceRevision)
+        }
+    }
     func prepareComposerTarget(_ request: ComposerTargetRequest, overlayChoices: ComposerTargetChoices?) throws -> PreparedComposerTarget {
         try withApplication("prepareComposerTarget", .preparesComposer, .conversationRead) { try $0.prepareComposerTarget(request: request, overlayChoices: overlayChoices) }
     }
@@ -496,7 +501,7 @@ final class Transport: @unchecked Sendable {
     func deleteUserMessage(runtimeID: String, conversationID: String, messageID: String, truncate: Bool, expectedRevision: String) throws -> SnapshotResult {
         try withApplication("deleteUserMessage", .writes, .conversationWrite) { try $0.deleteUserMessage(runtimeId: runtimeID, conversationId: conversationID, messageId: messageID, truncate: truncate, expectedRevision: expectedRevision) }
     }
-    func editMessage(runtimeID: String, conversationID: String, messageID: String, placement: EditPlacement, targetRuntimeID: String? = nil, selection: ModelSelection?, turn: ComposedTurn, expectedRevision: String? = nil) throws -> SnapshotResult {
+    func editMessage(runtimeID: String, conversationID: String, messageID: String, placement: EditPlacement, targetRuntimeID: String? = nil, selection: ModelSelection?, turn: ComposedTurn, expectedRevision: String) throws -> SnapshotResult {
         try withApplication("editMessage", .writes, .conversationWrite) { application in
             let message = BindingMessageReference(runtimeId: runtimeID, conversationId: conversationID, messageId: messageID)
             return try application.editMessageWithRuntime(message: message, placement: placement,

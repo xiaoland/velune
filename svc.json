@@ -345,6 +345,12 @@
         "CARGO_BUILD_JOBS": "2"
       }
     },
+    "preview-macos": {
+      "argv": [
+        "python3",
+        "scripts/macos-preview.py"
+      ]
+    },
     "start-macos-dev": {
       "argv": [
         "python3",

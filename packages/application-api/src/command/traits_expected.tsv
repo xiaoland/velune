@@ -59,7 +59,7 @@ SelectRuntime	Effect	false	false	true	false	[false, false, false]	owner	SelectRu
 ReadRuntimeExecution	Observation	false	false	true	false	[false, false, false]	owner	ReadRuntimeExecution	-	-
 ReadRuntimeHomeDirectory	Observation	false	false	true	false	[false, false, false]	owner	ReadRuntimeHomeDirectory	-	-
 CreateConversation	Effect	false	true	true	false	[false, false, false]	live(Create,runtime,,true,createConversation)	CreateConversation	runtime	-
-ReadRuntimeModels	Observation	false	false	true	false	[false, false, false]	owner	ReadRuntimeModels	-	-
+ReadRuntimeModels	Observation	false	false	true	false	[false, false, false]	runtime-catalog(runtime)	ReadRuntimeModels	-	-
 ReadComposerQuota	Observation	false	false	true	false	[false, false, false]	owner	ReadComposerQuota	-	-
 OpenConversation	Effect	false	false	true	true	[false, false, false]	history:refresh(runtime,conversation)	OpenConversation	runtime	conversation
 ReadConversation	Observation	false	false	true	true	[false, false, false]	history:read(runtime,conversation)	ReadConversation	-	-
@@ -137,6 +137,7 @@ ManageComposerInputs/ensureTarget	Effect	false	false	true	false	[false, false, f
 ManageComposerInputs/saveTarget	Effect	false	false	true	false	[false, false, false]	owner	ManageComposerInputs	-	-
 ManageComposerInputs/bind	Effect	false	false	true	false	[false, false, false]	owner	ManageComposerInputs	-	-
 ManageComposerInputs/promote	Effect	false	false	true	false	[false, false, false]	owner	ManageComposerInputs	-	-
+ManageComposerInputs/promoteWithTarget	Effect	false	false	true	false	[false, false, false]	owner	ManageComposerInputs	-	-
 ManageComposerInputs/forget	Effect	false	false	true	false	[false, false, false]	owner	ManageComposerInputs	-	-
 ManageScheduledTasks/save	Effect	false	true	true	false	[false, false, false]	owner	ManageScheduledTasks	-	-
 ManageScheduledTasks/setEnabled	Effect	false	true	true	false	[false, false, false]	owner	ManageScheduledTasks	-	-

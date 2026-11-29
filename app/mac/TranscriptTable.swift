@@ -31,6 +31,7 @@ struct TranscriptTable: NSViewRepresentable {
     let conversationID: String?
     let items: [TranscriptModel.Item]
     let revision: UInt64
+    var submission: SubmissionPreview? = nil
     let activity: TranscriptActivity?
     /// The list shows only user messages; their bubbles expand it again.
     let outlineCollapsed: Bool
@@ -72,6 +73,7 @@ struct TranscriptTable: NSViewRepresentable {
 @MainActor final class TranscriptTableController: NSObject, NSTextViewDelegate {
     enum Entry {
         case message(TranscriptRow)
+        case submission(SubmissionPreview)
         /// `expandable` is false for a header with no work under it.
         case work(TranscriptTurn, label: String, expandable: Bool, settings: TurnSettingsSummary?)
         case workActions(id: String, text: String)
@@ -80,6 +82,7 @@ struct TranscriptTable: NSViewRepresentable {
         var id: String {
             switch self {
             case .message(let row): return row.id
+            case .submission(let preview): return preview.id
             case .work(let turn, _, _, _): return "work:" + turn.id
             case .workActions(let id, _): return "work-actions:" + id
             case .activity: return "transcript-activity"
@@ -88,7 +91,7 @@ struct TranscriptTable: NSViewRepresentable {
         }
     }
     private enum ContentKey: Equatable {
-        case message(UInt64, [String], Bool, Bool, Bool, Bool), work(String, Bool?, TurnSettingsSummary?), workActions(String), activity(TranscriptActivity), end
+        case message(UInt64, [String], Bool, Bool, Bool), submission(Bool), work(String, Bool?, TurnSettingsSummary?), workActions(String), activity(TranscriptActivity), end
     }
     private struct Measured {
         var key: ContentKey
@@ -152,7 +155,9 @@ struct TranscriptTable: NSViewRepresentable {
         let query = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard findQuery != query else { return }
         findQuery = query
-        for cell in visibleCells.values { cell.highlight(query) }
+        for (id, cell) in visibleCells {
+            if let index = indexByID[id], case .message = entries[index] { cell.highlight(query) }
+        }
         requestFindPayloads()
     }
 
@@ -400,6 +405,7 @@ struct TranscriptTable: NSViewRepresentable {
                 if !copied.isEmpty { next.append(.workActions(id: turn.id, text: copied)) }
             }
         }
+        if let submission = parent?.submission { next.append(.submission(submission)) }
         if let activity = parent?.activity { next.append(.activity(activity)) }
         if !next.isEmpty { next.append(.end) }
         return next
@@ -621,8 +627,12 @@ struct TranscriptTable: NSViewRepresentable {
         switch entries[index] {
         case .message(let row):
             let expanded = expandedBlocks[row.id] ?? []
-            return (.message(row.contentRevision, expanded.sorted(), row.sending, row.copies, row.edit, row.fork != nil),
-                    .message(row.message, revision: row.contentRevision, expanded: expanded, sending: row.sending, copies: row.copies, edits: row.edit, forks: row.fork != nil))
+            return (.message(row.contentRevision, expanded.sorted(), row.copies, row.edit, row.fork != nil),
+                    .message(row.message, revision: row.contentRevision, expanded: expanded, sending: false, copies: row.copies, edits: row.edit, forks: row.fork != nil))
+        case .submission(let preview):
+            let message = DeliveredMessage(id: preview.id, role: .user, blocks: preview.blocks)
+            return (.submission(preview.sending),
+                    .message(message, revision: 0, expanded: [], sending: preview.sending, copies: false, edits: false, forks: false))
         case .work(let turn, let label, let expandable, let settings):
             let expanded = expandable ? showsWork(turn) : nil
             return (.work(label, expanded, settings), .work(label: label, expanded: expanded, settings: settings))
@@ -650,11 +660,11 @@ struct TranscriptTable: NSViewRepresentable {
         let (key, content) = content(index)
         let id = entries[index].id
         var renderedMessage: RenderedMessage?
-        if case .message(let row) = entries[index] {
-            if let cached = rendered[id], cached.revision == row.contentRevision { renderedMessage = cached.value }
+        if case .message(let message, let revision, _, _, _, _, _) = content {
+            if let cached = rendered[id], cached.revision == revision { renderedMessage = cached.value }
             else {
-                let value = RenderedMessage(row.message)
-                rendered[id] = (row.contentRevision, value)
+                let value = RenderedMessage(message)
+                rendered[id] = (revision, value)
                 renderedMessage = value
             }
         }
@@ -1216,7 +1226,7 @@ struct TranscriptTable: NSViewRepresentable {
             guard let self, let index = self.indexByID[entry.id], case .message(let row) = self.entries[index] else { return nil }
             return self.messageMenu(row)
         }
-        cell.highlight(findQuery)
+        if case .message = entry { cell.highlight(findQuery) } else { cell.highlight("") }
         cell.setAccessibilityIdentifier(entry.id)
         cell.configurationToken = token
     }
@@ -2225,13 +2235,6 @@ private struct TurnSettingsPopover: View {
 
 #if VELUNE_DEV_CHECKS
 extension TranscriptTableController {
-    var messageEntryIDsForCheck: [String] {
-        entries.compactMap { entry in
-            if case .message(let row) = entry { return row.id }
-            return nil
-        }
-    }
-
     var selectionOutlineIsFrontmostForCheck: Bool { document?.subviews.last === selectionOutline }
 }
 #endif

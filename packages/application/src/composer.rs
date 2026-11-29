@@ -11,21 +11,61 @@ use velune_application_api::*;
 mod migration;
 pub(crate) use migration::prepare_migration;
 
-const CURRENT_SCHEMA: u32 = 2;
-
+const CURRENT_SCHEMA: u32 = 3;
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct Stored {
     schema_version: u32,
     state: ComposerInputState,
     attachments: Vec<ComposerAttachment>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    unseeded_targets: BTreeSet<ComposerContextKey>,
+}
+
+impl Stored {
+    fn insert_target(
+        &mut self,
+        context: ComposerContextKey,
+        choices: ComposerTargetChoices,
+        revision: u64,
+    ) {
+        if choices == ComposerTargetChoices::default() {
+            self.unseeded_targets.insert(context.clone());
+        }
+        self.state.targets.push(ComposerTarget {
+            context,
+            choices,
+            revision,
+        });
+    }
+
+    fn ensure_target(
+        &mut self,
+        context: ComposerContextKey,
+        seed: ComposerTargetChoices,
+        revision: u64,
+    ) {
+        if let Some(target) = self
+            .state
+            .targets
+            .iter_mut()
+            .find(|target| target.context == context)
+        {
+            if seed != ComposerTargetChoices::default() && self.unseeded_targets.remove(&context) {
+                target.choices = seed;
+                target.revision = revision;
+            }
+        } else {
+            self.insert_target(context, seed, revision);
+        }
+    }
 }
 
 fn decode_stored(value: serde_json::Value) -> Result<Stored, Error> {
     if value
         .get("schemaVersion")
         .and_then(serde_json::Value::as_u64)
-        != Some(2)
+        != Some(u64::from(CURRENT_SCHEMA))
     {
         return Err(Error::invalid(
             "composer-inputs.json schema 不受支持；原文件保留",
@@ -63,6 +103,106 @@ fn identity() -> String {
     )
 }
 
+fn apply_promotion(
+    next: &mut Stored,
+    revision: u64,
+    promotion: ComposerPromotion,
+) -> Result<(), Error> {
+    let ComposerPromotion {
+        input_id,
+        owner_id,
+        conversation_id,
+        runtime_id,
+        choices,
+    } = promotion;
+    let context = ComposerContextKey::Conversation {
+        owner_id: owner_id.clone(),
+        conversation_id: conversation_id.clone(),
+    };
+    validate_context(&context)?;
+    if LocalConversation::of(&conversation_id).is_some() {
+        return Err(Error::invalid(
+            "composer promotion requires a native identity",
+        ));
+    }
+    if let Some(choices) = &choices {
+        validate_choices(choices)?;
+    }
+    if runtime_id.is_empty() {
+        return Err(Error::invalid("composer creation runtime"));
+    }
+    if let Some(creation) = next.state.creations.iter().find(|creation| {
+        creation.owner_id == owner_id && creation.conversation_id == conversation_id
+    }) {
+        if creation.input_id != input_id || creation.runtime_id != runtime_id {
+            return Err(Error::invalid("composer creation identity changed"));
+        }
+        return Ok(());
+    }
+    next.state.creations.push(ComposerCreation {
+        input_id: input_id.clone(),
+        owner_id: owner_id.clone(),
+        runtime_id: runtime_id.clone(),
+        conversation_id,
+        revision,
+    });
+    if !next.state.inputs.iter().any(|input| input.id == input_id) {
+        return Err(Error::invalid("composer input does not exist"));
+    }
+    if let Some(seed) = choices.map(normalize_composer_target_choices) {
+        next.ensure_target(context.clone(), seed, revision);
+    } else if !next
+        .state
+        .targets
+        .iter()
+        .any(|target| target.context == context)
+    {
+        next.insert_target(
+            context.clone(),
+            ComposerTargetChoices {
+                runtime_id: Some(runtime_id),
+                runtime_owner_id: Some(owner_id),
+                ..Default::default()
+            },
+            revision,
+        );
+    }
+    if let Some(binding) = next
+        .state
+        .bindings
+        .iter_mut()
+        .find(|binding| binding.context == context)
+    {
+        if binding.input_id != input_id {
+            binding.input_id = input_id.clone();
+            binding.revision = revision;
+        }
+    } else {
+        next.state.bindings.push(ComposerInputBinding {
+            context,
+            input_id: input_id.clone(),
+            revision,
+        });
+    }
+    let new = next
+        .state
+        .bindings
+        .iter_mut()
+        .find(|binding| binding.context == ComposerContextKey::NewConversation)
+        .unwrap();
+    if new.input_id == input_id {
+        let fresh = ComposerInput {
+            id: identity(),
+            revision: 1,
+            content: Default::default(),
+        };
+        new.input_id = fresh.id.clone();
+        new.revision = revision;
+        next.state.inputs.push(fresh);
+    }
+    Ok(())
+}
+
 impl ComposerInputs {
     pub(crate) fn target(&self, context: &ComposerContextKey) -> Option<ComposerTarget> {
         self.stored
@@ -82,12 +222,12 @@ impl ComposerInputs {
             .iter()
             .filter_map(|binding| {
                 let conversation_id = match &binding.context {
-                    ComposerContextKey::NewConversation => "draft:new-conversation".to_owned(),
-                    ComposerContextKey::Conversation {
-                        owner_id,
-                        conversation_id,
-                    } if owner_id == &self.stored.state.owner_id => conversation_id.clone(),
-                    _ => return None,
+                    ComposerContextKey::Conversation { owner_id, .. }
+                        if owner_id != &self.stored.state.owner_id =>
+                    {
+                        return None;
+                    }
+                    context => context.conversation_id().to_owned(),
                 };
                 self.stored
                     .state
@@ -108,12 +248,12 @@ impl ComposerInputs {
             .iter()
             .filter_map(|target| {
                 let conversation_id = match &target.context {
-                    ComposerContextKey::NewConversation => "draft:new-conversation".into(),
-                    ComposerContextKey::Conversation {
-                        owner_id,
-                        conversation_id,
-                    } if owner_id == &self.owner_id() => conversation_id.clone(),
-                    _ => return None,
+                    ComposerContextKey::Conversation { owner_id, .. }
+                        if owner_id != &self.owner_id() =>
+                    {
+                        return None;
+                    }
+                    context => context.conversation_id().to_owned(),
                 };
                 Some(NextTurnIntent {
                     conversation_id,
@@ -133,7 +273,7 @@ impl ComposerInputs {
             .collect()
     }
     fn legacy_context(&self, id: &str) -> ComposerContextKey {
-        if id.is_empty() || id == "draft:new-conversation" {
+        if id.is_empty() || id == LocalConversation::LEGACY_NEW_CONVERSATION_ID {
             ComposerContextKey::NewConversation
         } else {
             ComposerContextKey::Conversation {
@@ -223,12 +363,14 @@ impl ComposerInputs {
             return Ok(ComposerInputUpdate {
                 revision: self.stored.state.revision,
                 state: None,
+                atomic_creation: true,
             });
         }
         let state = self.operate(operation)?;
         Ok(ComposerInputUpdate {
             revision: state.revision,
             state: Some(state),
+            atomic_creation: true,
         })
     }
     pub(crate) fn open(home: &Path) -> Result<Self, Error> {
@@ -261,6 +403,7 @@ impl ComposerInputs {
                         inputs: vec![input],
                     },
                     attachments: Vec::new(),
+                    unseeded_targets: BTreeSet::from([ComposerContextKey::NewConversation]),
                 };
                 commit(&path, &serde_json::to_vec_pretty(&stored)?)?;
                 stored
@@ -283,7 +426,11 @@ impl ComposerInputs {
             return Ok(self.stored.state.clone());
         }
         let mut next = self.stored.clone();
-        let revision = next.state.revision + 1;
+        let revision = next
+            .state
+            .revision
+            .checked_add(1)
+            .ok_or_else(|| Error::invalid("共享输入修订已达上限"))?;
         match operation {
             Op::Read { .. } => unreachable!(),
             Op::Ensure {
@@ -373,27 +520,7 @@ impl ComposerInputs {
             Op::EnsureTarget { context, seed } => {
                 validate_context(&context)?;
                 validate_choices(&seed)?;
-                let seed = normalize_composer_target_choices(seed);
-                if let Some(target) = next
-                    .state
-                    .targets
-                    .iter_mut()
-                    .find(|target| target.context == context)
-                {
-                    if target.revision == 1
-                        && target.choices == ComposerTargetChoices::default()
-                        && seed != ComposerTargetChoices::default()
-                    {
-                        target.choices = seed;
-                        target.revision += 1;
-                    }
-                } else {
-                    next.state.targets.push(ComposerTarget {
-                        context,
-                        revision: 1,
-                        choices: seed,
-                    });
-                }
+                next.ensure_target(context, normalize_composer_target_choices(seed), revision);
             }
             Op::SaveTarget {
                 context,
@@ -411,16 +538,13 @@ impl ComposerInputs {
                 {
                     Some(target) if expected_revision == Some(target.revision) => {
                         if target.choices != choices {
+                            next.unseeded_targets.remove(&context);
                             target.choices = choices;
-                            target.revision += 1;
+                            target.revision = revision;
                         }
                     }
                     None if expected_revision.is_none() => {
-                        next.state.targets.push(ComposerTarget {
-                            context,
-                            revision: 1,
-                            choices,
-                        })
+                        next.insert_target(context, choices, revision);
                     }
                     _ => {
                         return Err(Failure::new(
@@ -474,84 +598,20 @@ impl ComposerInputs {
                 conversation_id,
                 runtime_id,
             } => {
-                let context = ComposerContextKey::Conversation {
-                    owner_id: owner_id.clone(),
-                    conversation_id: conversation_id.clone(),
-                };
-                validate_context(&context)?;
-                if runtime_id.is_empty() {
-                    return Err(Error::invalid("composer creation runtime"));
-                }
-                if let Some(creation) = next.state.creations.iter().find(|creation| {
-                    creation.owner_id == owner_id && creation.conversation_id == conversation_id
-                }) {
-                    if creation.input_id != input_id || creation.runtime_id != runtime_id {
-                        return Err(Error::invalid("composer creation identity changed"));
-                    }
-                    return Ok(self.stored.state.clone());
-                }
-                next.state.creations.push(ComposerCreation {
-                    input_id: input_id.clone(),
-                    owner_id: owner_id.clone(),
-                    runtime_id: runtime_id.clone(),
-                    conversation_id,
-                    revision: next.state.revision + 1,
-                });
-                if !next.state.inputs.iter().any(|input| input.id == input_id) {
-                    return Err(Error::invalid("composer input does not exist"));
-                }
-                // The native target starts from the creation's execution snapshot;
-                // the global new target remains independent for the next creation.
-                if !next
-                    .state
-                    .targets
-                    .iter()
-                    .any(|target| target.context == context)
-                {
-                    let choices = ComposerTargetChoices {
-                        runtime_id: Some(runtime_id),
-                        runtime_owner_id: Some(owner_id),
-                        ..Default::default()
-                    };
-                    next.state.targets.push(ComposerTarget {
-                        context: context.clone(),
-                        revision: 1,
-                        choices,
-                    });
-                }
-                if let Some(binding) = next
-                    .state
-                    .bindings
-                    .iter_mut()
-                    .find(|binding| binding.context == context)
-                {
-                    if binding.input_id != input_id {
-                        binding.input_id = input_id.clone();
-                        binding.revision = revision;
-                    }
-                } else {
-                    next.state.bindings.push(ComposerInputBinding {
-                        context,
-                        input_id: input_id.clone(),
-                        revision,
-                    });
-                }
-                let new = next
-                    .state
-                    .bindings
-                    .iter_mut()
-                    .find(|binding| binding.context == ComposerContextKey::NewConversation)
-                    .unwrap();
-                if new.input_id == input_id {
-                    let fresh = ComposerInput {
-                        id: identity(),
-                        revision: 1,
-                        content: Default::default(),
-                    };
-                    new.input_id = fresh.id.clone();
-                    new.revision = revision;
-                    next.state.inputs.push(fresh);
-                }
+                apply_promotion(
+                    &mut next,
+                    revision,
+                    ComposerPromotion {
+                        input_id,
+                        owner_id,
+                        conversation_id,
+                        runtime_id,
+                        choices: None,
+                    },
+                )?;
+            }
+            Op::PromoteWithTarget { promotion } => {
+                apply_promotion(&mut next, revision, promotion)?;
             }
             Op::Forget { context } => {
                 if context == ComposerContextKey::NewConversation {
@@ -566,10 +626,11 @@ impl ComposerInputs {
                 next.state
                     .targets
                     .retain(|target| target.context != context);
+                next.unseeded_targets.remove(&context);
             }
         }
         if next.state != self.stored.state {
-            next.state.revision += 1;
+            next.state.revision = revision;
             self.publish(next)?;
         }
         Ok(self.stored.state.clone())
@@ -638,10 +699,8 @@ impl ComposerInputs {
             });
         }
         validate_choices(&target.choices)?;
-        target.revision = target
-            .revision
-            .checked_add(1)
-            .ok_or_else(|| Error::invalid("目标执行配置修订已达上限"))?;
+        target.revision = revision;
+        next.unseeded_targets.remove(&target.context);
         state
             .targets
             .retain(|record| record.context != target.context);
@@ -856,9 +915,21 @@ fn validate_state(stored: &Stored) -> Result<(), Error> {
     for target in &stored.state.targets {
         validate_context(&target.context)?;
         validate_choices(&target.choices)?;
-        if target.revision == 0 || !targets.insert(&target.context) {
+        if target.revision == 0
+            || target.revision > stored.state.revision
+            || !targets.insert(&target.context)
+            || (stored.unseeded_targets.contains(&target.context)
+                && target.choices != ComposerTargetChoices::default())
+        {
             return Err(Error::invalid("composer target record"));
         }
+    }
+    if !stored
+        .unseeded_targets
+        .iter()
+        .all(|context| targets.contains(context))
+    {
+        return Err(Error::invalid("composer unseeded target missing"));
     }
     if !targets.contains(&ComposerContextKey::NewConversation) {
         return Err(Error::invalid("global new-conversation target missing"));

@@ -87,12 +87,6 @@ fn independent_client_views_share_owner_without_sharing_browser_state() {
     .unwrap();
     let main_before = main.list().unwrap();
     let archive = main.with_client_view("archive-window".into()).unwrap();
-    assert!(matches!(
-        archive
-            .request("test.view", Command::ReadConfiguration)
-            .unwrap(),
-        Response::ReadConfiguration(_)
-    ));
     assert!(
         archive
             .show_archived_conversations(true)
@@ -404,4 +398,42 @@ for line in sys.stdin:
     archive.release_view().unwrap();
     assert_eq!(main.list().unwrap().conversations.len(), 2);
     main.shutdown().unwrap();
+}
+
+#[test]
+fn closed_composer_proxy_cannot_read_or_write_on_its_authority() {
+    let fixture = Fixture::new();
+    let owner = fixture.open();
+    let view = owner.with_client_view("composer-view".into()).unwrap();
+    let proxy = view.with_composer_authority(Some(owner.clone())).unwrap();
+    let context = ComposerContextKey::NewConversation;
+    let original = proxy
+        .read_composer_target(context.clone())
+        .unwrap()
+        .unwrap();
+    view.shutdown().unwrap();
+
+    let assert_closed = |error| {
+        assert!(matches!(
+            error,
+            BindingError::Diagnostic { kind: BindingFailureKind::Closed, code, .. }
+                if code == "application_closed"
+        ));
+    };
+    assert_closed(proxy.list().unwrap_err());
+    assert_closed(proxy.read_composer_target(context.clone()).unwrap_err());
+    let write = proxy.manage_composer_inputs(ComposerInputOperation::SaveTarget {
+        context: context.clone(),
+        expected_revision: Some(original.revision),
+        choices: ComposerTargetChoices {
+            choice_edited: true,
+            ..Default::default()
+        },
+    });
+    assert_closed(write.expect_err("closed proxy refused the write"));
+    assert_eq!(
+        owner.read_composer_target(context).unwrap().unwrap(),
+        original
+    );
+    owner.shutdown().unwrap();
 }

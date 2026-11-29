@@ -375,6 +375,18 @@ impl VeluneApplication {
     ) -> Result<Response, BindingError> {
         #[cfg(not(feature = "local-runtime"))]
         let _ = &cancellation;
+        #[cfg(any(feature = "local-runtime", feature = "remote"))]
+        let backend = match self
+            .lock()
+            .and_then(|state| state.as_ref().cloned().ok_or(BindingError::Closed))
+        {
+            Ok(backend) => backend,
+            Err(error) => {
+                return self
+                    .diagnostics
+                    .run_context(name, self.trace_carrier.as_ref(), || Err(error));
+            }
+        };
         if matches!(
             command,
             Command::ManageComposerInputs { .. }
@@ -401,7 +413,6 @@ impl VeluneApplication {
             .run_context(name, self.trace_carrier.as_ref(), || {
                 #[cfg(any(feature = "local-runtime", feature = "remote"))]
                 {
-                    let backend = self.lock()?.as_ref().ok_or(BindingError::Closed)?.clone();
                     match backend {
                         #[cfg(feature = "local-runtime")]
                         Backend::Local(service) => match (self.owns_backend, cancellation) {
@@ -926,6 +937,40 @@ impl VeluneApplication {
             "manage_composer_inputs",
             ManageComposerInputs { operation }
         )
+    }
+    pub fn promote_composer_input(
+        &self,
+        promotion: ComposerPromotion,
+        since_revision: Option<u64>,
+    ) -> Result<ComposerInputUpdate, BindingError> {
+        let capabilities =
+            self.manage_composer_inputs(ComposerInputOperation::Read { since_revision })?;
+        if capabilities.atomic_creation {
+            return self
+                .manage_composer_inputs(ComposerInputOperation::PromoteWithTarget { promotion });
+        }
+        let ComposerPromotion {
+            input_id,
+            owner_id,
+            conversation_id,
+            runtime_id,
+            choices,
+        } = promotion;
+        if let Some(seed) = choices {
+            self.manage_composer_inputs(ComposerInputOperation::EnsureTarget {
+                context: ComposerContextKey::Conversation {
+                    owner_id: owner_id.clone(),
+                    conversation_id: conversation_id.clone(),
+                },
+                seed,
+            })?;
+        }
+        self.manage_composer_inputs(ComposerInputOperation::Promote {
+            input_id,
+            owner_id,
+            conversation_id,
+            runtime_id,
+        })
     }
     pub fn upload_composer_attachment(
         &self,
@@ -1902,22 +1947,21 @@ impl VeluneApplication {
         )
     }
 
-    /// Send `turn` in place of an editable user message; a fork answers
-    /// with the new conversation's snapshot.
-    #[uniffi::method(default(expected_revision = None))]
+    /// Replace an editable message using its conversation's source runtime
+    /// and the revision offered when the message was opened for editing.
+    /// A fork returns the new conversation's snapshot.
     pub fn edit_message(
         &self,
         message: BindingMessageReference,
         placement: EditPlacement,
         selection: Option<ModelSelection>,
         turn: ComposedTurn,
-        expected_revision: Option<String>,
+        expected_revision: String,
     ) -> Result<SnapshotResult, BindingError> {
         self.edit_message_with_runtime(message, placement, None, selection, turn, expected_revision)
     }
 
     /// Editing with a different runtime creates a translated branch.
-    #[uniffi::method(default(expected_revision = None))]
     pub fn edit_message_with_runtime(
         &self,
         message: BindingMessageReference,
@@ -1925,13 +1969,14 @@ impl VeluneApplication {
         target_runtime_id: Option<String>,
         selection: Option<ModelSelection>,
         turn: ComposedTurn,
-        expected_revision: Option<String>,
+        expected_revision: String,
     ) -> Result<SnapshotResult, BindingError> {
         let BindingMessageReference {
             runtime_id,
             conversation_id,
             message_id,
         } = message;
+        let expected_revision = Some(expected_revision);
         request!(
             self,
             "edit_message",

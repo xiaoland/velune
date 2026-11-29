@@ -6,6 +6,66 @@ use velune_agent_runtime::creation::{DataRetention, Retained};
 use velune_agent_runtime::native::CLAUDE_EFFORT_LEVELS;
 use velune_agent_runtime::native::codex_projects::NativeProject;
 
+pub(crate) enum RuntimeCatalog {
+    Ready(Retained<Vec<RuntimeModel>>),
+    Load(Box<RuntimeCatalogRead>),
+}
+
+pub(crate) struct RuntimeCatalogRead {
+    runtime: RuntimeInstance,
+    preparation: runtime_execution::ExecutionPreparation,
+    reader: CatalogReader,
+}
+
+enum CatalogReader {
+    Pi(PiConfig),
+    Native(NativeConfig),
+}
+
+pub(crate) struct LoadedRuntimeCatalog {
+    runtime: RuntimeInstance,
+    prepared_resources: Option<String>,
+    models: Result<Retained<Vec<velune_agent_runtime::native::ModelOption>>, RuntimeError>,
+}
+
+impl RuntimeCatalogRead {
+    pub(crate) fn load(self) -> LoadedRuntimeCatalog {
+        let mut prepared_resources = None;
+        let models = (|| {
+            prepared_resources = self.preparation.prepare()?;
+            match self.reader {
+                CatalogReader::Pi(config) => {
+                    let mut client = pi::Client::spawn(config)
+                        .map_err(|error| RuntimeError::context("Pi 模型目录", error))?;
+                    let result = client.models();
+                    let shutdown = client.shutdown();
+                    let native =
+                        result.map_err(|error| RuntimeError::context("Pi 模型目录", error))?;
+                    shutdown
+                        .map_err(|error| RuntimeError::context("Pi 模型目录连接关闭", error))?;
+                    Ok(Retained::from_parts(native, DataRetention::default()))
+                }
+                CatalogReader::Native(config) => {
+                    let mut session = NativeSession::connect(config)
+                        .map_err(|error| RuntimeError::context("原生模型目录连接", error))?;
+                    let result = session.models();
+                    let shutdown = session.shutdown();
+                    let native =
+                        result.map_err(|error| RuntimeError::context("原生模型目录", error))?;
+                    shutdown
+                        .map_err(|error| RuntimeError::context("原生模型目录连接关闭", error))?;
+                    Ok(native)
+                }
+            }
+        })();
+        LoadedRuntimeCatalog {
+            runtime: self.runtime,
+            prepared_resources,
+            models,
+        }
+    }
+}
+
 pub(super) struct PiBindingAliases {
     config: GatewayConfig,
     model_keys: std::collections::HashMap<String, String>,
@@ -528,9 +588,7 @@ impl CoreRuntime {
                 return Err(error);
             }
         }
-        if let Some(configuration) = &mut self.session.execution_configuration {
-            configuration.native_project |= project.is_some();
-        }
+        self.session.mark_native_project(project.is_some());
         self.session.model_selection = Some(selection.cloned());
         self.session.model_record_key = match selection {
             Some(ModelSelection::Managed { model_record_key }) => Some(model_record_key.clone()),
@@ -590,20 +648,19 @@ impl CoreRuntime {
         })
         .map_err(|error| RuntimeError::context("运行时版本检查", error))?;
         self.shutdown_active()?;
-        self.capture_execution_configuration(&runtime, None);
-        self.session.execution_runtime_id = Some(runtime.id.clone());
         if runtime.type_id == RuntimeKind::Pi {
             let servers = self.collaboration_servers();
-            let mut config = self.pi_history_config(&runtime)?;
+            let mut config = pi_composition::PiUse::Native.configuration(&runtime, &context)?;
             config.mcp_servers = servers;
             config.model_compaction_reserves =
                 pi_composition::pi_compaction_reserves(&runtime, None)?;
             config.provider = native.as_ref().and_then(|(provider, _)| provider.clone());
             config.model = native.as_ref().map(|(_, model)| (*model).to_owned());
-            config.rpc_entry = Some(context.resources.join("pi_rpc.mjs"));
-            config.extension = Some(context.resources.join("pi_virtual_model.mjs"));
-            self.session.active_state = ActiveState::Pi(Box::new(pi::PiSession::new(config)));
-            self.start_pi_for_session(cwd, (!is_new).then_some(snapshot), None, None)?;
+            self.session.install_execution(
+                ActiveState::Pi(Box::new(pi::PiSession::new(config))),
+                execution::SessionExecution::native(runtime),
+            );
+            self.start_pi_for_session(cwd, (!is_new).then_some(snapshot), None)?;
             let side = self.session.side.is_some();
             let session = self.session.pi()?;
             if side {
@@ -618,7 +675,7 @@ impl CoreRuntime {
             self.sync_projection()?;
         } else {
             let servers = self.collaboration_servers();
-            let mut config = self.native_config(&runtime, None)?;
+            let mut config = Self::native_config_at(&runtime, context, None)?;
             let uses_default_model = native.is_none();
             let auto_compaction = native
                 .as_ref()
@@ -712,7 +769,10 @@ impl CoreRuntime {
                 };
                 session.set_auto_compaction(auto_compaction);
             }
-            self.session.active_state = ActiveState::Native(Box::new(session));
+            self.session.install_execution(
+                ActiveState::Native(Box::new(session)),
+                execution::SessionExecution::native(runtime),
+            );
         }
         Ok(())
     }
@@ -722,7 +782,14 @@ impl CoreRuntime {
         runtime: &RuntimeInstance,
         gateway: Option<GatewayInjection>,
     ) -> Result<NativeConfig, RuntimeError> {
-        let context = self.prepare_execution_context(runtime)?;
+        Self::native_config_at(runtime, self.prepare_execution_context(runtime)?, gateway)
+    }
+
+    pub(super) fn native_config_at(
+        runtime: &RuntimeInstance,
+        context: runtime_execution::ExecutionContext,
+        gateway: Option<GatewayInjection>,
+    ) -> Result<NativeConfig, RuntimeError> {
         let kind = NativeKind::of(runtime.type_id)
             .ok_or_else(|| RuntimeError::invalid("native runtime type"))?;
         Ok(NativeConfig {
@@ -745,7 +812,17 @@ impl CoreRuntime {
         &mut self,
         runtime_id: String,
     ) -> Result<Retained<Vec<RuntimeModel>>, RuntimeError> {
-        let runtime = self.runtime_instance(&runtime_id)?.clone();
+        match self.prepare_runtime_catalog(&runtime_id)? {
+            RuntimeCatalog::Ready(models) => Ok(models),
+            RuntimeCatalog::Load(read) => self.finish_runtime_catalog(read.load()),
+        }
+    }
+
+    pub(crate) fn prepare_runtime_catalog(
+        &self,
+        runtime_id: &str,
+    ) -> Result<RuntimeCatalog, RuntimeError> {
+        let runtime = self.runtime_instance(runtime_id)?.clone();
         if !runtime.enabled {
             return Err(RuntimeError::invalid("此运行时已停用"));
         }
@@ -754,7 +831,7 @@ impl CoreRuntime {
             // only while one runs; the Agent's own default is no selection.
             let mut models = Vec::new();
             if let ActiveState::Acp(session) = &self.session.active_state
-                && self.session.execution_runtime_id.as_deref() == Some(&runtime.id)
+                && self.session.execution_runtime_id() == Some(&runtime.id)
                 && session.snapshot().is_some()
             {
                 let native = session
@@ -769,29 +846,41 @@ impl CoreRuntime {
                     reasoning_efforts: option.reasoning_efforts,
                 }));
             }
-            return Ok(Retained::from_parts(models, DataRetention::default()));
+            return Ok(RuntimeCatalog::Ready(Retained::from_parts(
+                models,
+                DataRetention::default(),
+            )));
         }
-        let native = if runtime.type_id == RuntimeKind::Pi {
-            let context = self.prepare_execution_context(&runtime)?;
-            let mut config = self.pi_history_config(&runtime)?;
-            config.rpc_entry = Some(context.resources.join("pi_rpc.mjs"));
-            config.extension = Some(context.resources.join("pi_virtual_model.mjs"));
-            let mut client = pi::Client::spawn(config)
-                .map_err(|error| RuntimeError::context("Pi 模型目录", error))?;
-            let result = client.models();
-            let shutdown = client.shutdown();
-            let native = result.map_err(|error| RuntimeError::context("Pi 模型目录", error))?;
-            shutdown.map_err(|error| RuntimeError::context("Pi 模型目录连接关闭", error))?;
-            Retained::from_parts(native, DataRetention::default())
+        let (context, preparation) = self.execution_preparation(&runtime)?;
+        let reader = if runtime.type_id == RuntimeKind::Pi {
+            CatalogReader::Pi(pi_composition::PiUse::Native.configuration(&runtime, &context)?)
         } else {
-            let mut session = NativeSession::connect(self.native_config(&runtime, None)?)
-                .map_err(|error| RuntimeError::context("原生模型目录连接", error))?;
-            let result = session.models();
-            let shutdown = session.shutdown();
-            let native = result.map_err(|error| RuntimeError::context("原生模型目录", error))?;
-            shutdown.map_err(|error| RuntimeError::context("原生模型目录连接关闭", error))?;
-            native
+            CatalogReader::Native(Self::native_config_at(&runtime, context, None)?)
         };
+        Ok(RuntimeCatalog::Load(Box::new(RuntimeCatalogRead {
+            runtime,
+            preparation,
+            reader,
+        })))
+    }
+
+    pub(crate) fn finish_runtime_catalog(
+        &self,
+        loaded: LoadedRuntimeCatalog,
+    ) -> Result<Retained<Vec<RuntimeModel>>, RuntimeError> {
+        if let Some(key) = loaded.prepared_resources {
+            self.prepared_remote_resources.borrow_mut().insert(key);
+        }
+        let runtime = self.runtime_instance(&loaded.runtime.id)?;
+        if !runtime.enabled
+            || runtime.execution_configuration() != loaded.runtime.execution_configuration()
+        {
+            return Err(RuntimeError::Contract(crate::Failure::new(
+                crate::FailureKind::Conflict,
+                "读取期间运行时配置已改变，请重新读取模型目录",
+            )));
+        }
+        let native = loaded.models?;
         let (native, retention) = native.into_parts();
         let mut models: Vec<_> = native
             .into_iter()
@@ -825,7 +914,7 @@ impl CoreRuntime {
                     },
                     // Managed records may share a model name across providers.
                     name: format!("{model_name}（{}）", provider.name),
-                    reasoning_efforts: self.reasoning_efforts(&runtime, &model.record_key)?,
+                    reasoning_efforts: self.reasoning_efforts(runtime, &model.record_key)?,
                 });
             }
             for route in &gateway.routes {
@@ -834,7 +923,7 @@ impl CoreRuntime {
                         model_record_key: route.record_key.clone(),
                     },
                     name: format!("模型路由：{}", route.name),
-                    reasoning_efforts: self.reasoning_efforts(&runtime, &route.record_key)?,
+                    reasoning_efforts: self.reasoning_efforts(runtime, &route.record_key)?,
                 });
             }
         }

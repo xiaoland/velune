@@ -269,7 +269,7 @@ def android_preferences(paths, old, apply):
 
 
 def migrate_combined(home, target, value, apply):
-    if require_schema(value, "schemaVersion", (1, 2), "输入目录") == 2:
+    if require_schema(value, "schemaVersion", (1, 2, 3), "输入目录") >= 2:
         # A prior interruption may have committed the catalog before caches.
         backup = home / "composer-inputs.schema1.backup.json"
         # Older first-time imports did not preserve a combined catalog. Their

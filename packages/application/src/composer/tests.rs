@@ -33,7 +33,7 @@ fn blank_tab_contexts_keep_independent_content_and_choices_after_promotion() {
     let contexts: Vec<_> = (0..2)
         .map(|_| ComposerContextKey::Conversation {
             owner_id: owner_id.clone(),
-            conversation_id: format!("draft:{}", identity()),
+            conversation_id: LocalConversation::draft_id(&identity()),
         })
         .collect();
     let inputs = [identity(), identity()];
@@ -69,14 +69,86 @@ fn blank_tab_contexts_keep_independent_content_and_choices_after_promotion() {
             .unwrap();
         assert_eq!(store.legacy_input(conversation_id).unwrap().id, inputs[1]);
     }
-    store
-        .operate(ComposerInputOperation::Promote {
-            input_id: inputs[0].clone(),
-            owner_id: owner_id.clone(),
-            conversation_id: "native-created".into(),
-            runtime_id: "runtime-0".into(),
+    let destination = ComposerContextKey::Conversation {
+        owner_id: owner_id.clone(),
+        conversation_id: "native-created".into(),
+    };
+    let choices = store.target(&contexts[0]).unwrap().choices;
+    let mut promotion = ComposerPromotion {
+        input_id: identity(),
+        owner_id: owner_id.clone(),
+        conversation_id: "native-created".into(),
+        runtime_id: "runtime-0".into(),
+        choices: Some(choices.clone()),
+    };
+    let before = store.stored.state.revision;
+    assert!(
+        store
+            .operate(ComposerInputOperation::PromoteWithTarget {
+                promotion: promotion.clone(),
+            })
+            .is_err()
+    );
+    assert!(store.target(&destination).is_none());
+    assert_eq!(store.stored.state.revision, before);
+
+    promotion.input_id = inputs[0].clone();
+    assert!(
+        store
+            .operate(ComposerInputOperation::PromoteWithTarget {
+                promotion: ComposerPromotion {
+                    conversation_id: contexts[1].conversation_id().to_owned(),
+                    choices: None,
+                    ..promotion.clone()
+                }
+            })
+            .is_err(),
+        "a draft cannot be the destination of a native handoff"
+    );
+    assert_eq!(store.stored.state.revision, before);
+    let committed = store
+        .operate(ComposerInputOperation::PromoteWithTarget {
+            promotion: promotion.clone(),
         })
         .unwrap();
+    assert_eq!(committed.revision, before + 1);
+    assert_eq!(store.target(&destination).unwrap().choices, choices);
+    assert_eq!(
+        committed
+            .bindings
+            .iter()
+            .find(|binding| binding.context == destination)
+            .unwrap()
+            .input_id,
+        inputs[0],
+    );
+    promotion.choices = None;
+    assert_eq!(
+        store
+            .operate(ComposerInputOperation::PromoteWithTarget {
+                promotion: promotion.clone(),
+            })
+            .unwrap(),
+        committed
+    );
+    let default_destination = ComposerContextKey::Conversation {
+        owner_id,
+        conversation_id: "native-with-default".into(),
+    };
+    store
+        .operate(ComposerInputOperation::PromoteWithTarget {
+            promotion: ComposerPromotion {
+                conversation_id: default_destination.conversation_id().to_owned(),
+                choices: Some(ComposerTargetChoices::default()),
+                ..promotion
+            },
+        })
+        .unwrap();
+    assert_eq!(
+        store.target(&default_destination).unwrap().choices,
+        ComposerTargetChoices::default(),
+        "an explicit unedited seed continues to follow runtime defaults"
+    );
     drop(store);
     let restored = ComposerInputs::open(&home).unwrap();
     for (index, context) in contexts.iter().enumerate() {
@@ -465,6 +537,19 @@ fn directory_and_attachments_outlive_views_and_native_promotion() {
         ),
         promoted
     );
+    let Response::ReadComposerAttachment(restored) = service
+        .execute(
+            ClientViewId("after-restart".into()),
+            Command::ReadComposerAttachment {
+                attachment_id: attachment.id,
+            },
+        )
+        .unwrap()
+    else {
+        panic!("expected persisted attachment content")
+    };
+    assert_eq!(restored.attachment.name, "pasted.png");
+    assert_eq!(restored.bytes, b"synthetic-image");
     service.close(false).unwrap();
     fs::remove_dir_all(home).unwrap();
 }
@@ -493,6 +578,7 @@ fn content_and_target_choices_have_independent_revisions_and_stale_targets_canno
             choices: pi.clone(),
         })
         .unwrap();
+    let target_revision = store.target(&target).unwrap().revision;
     store
         .operate(ComposerInputOperation::Save {
             input_id: id.clone(),
@@ -512,7 +598,7 @@ fn content_and_target_choices_have_independent_revisions_and_stale_targets_canno
             .find(|value| value.context == target)
             .unwrap()
             .revision,
-        1
+        target_revision
     );
     let mut changed = pi.clone();
     changed.choices.push(ComposerRuntimeChoice {
@@ -526,7 +612,7 @@ fn content_and_target_choices_have_independent_revisions_and_stale_targets_canno
     store
         .operate(ComposerInputOperation::SaveTarget {
             context: target.clone(),
-            expected_revision: Some(1),
+            expected_revision: Some(target_revision),
             choices: changed.clone(),
         })
         .unwrap();
@@ -534,7 +620,7 @@ fn content_and_target_choices_have_independent_revisions_and_stale_targets_canno
         store
             .operate(ComposerInputOperation::SaveTarget {
                 context: target.clone(),
-                expected_revision: Some(1),
+                expected_revision: Some(target_revision),
                 choices: pi
             })
             .is_err()
@@ -644,4 +730,117 @@ fn stale_write_cannot_resurrect_consumed_input_or_attachment_path() {
     );
     assert!(store.upload("../escape.png".into(), vec![0]).is_err());
     fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
+fn forgotten_target_revision_cannot_write_recreated_target_after_reopen() {
+    let home = velune_test_support::TempRoot::new("composer-target-generation");
+    let mut store = ComposerInputs::open(home.path()).unwrap();
+    let owner_id = store.owner_id();
+    let context = ComposerContextKey::Conversation {
+        owner_id: owner_id.clone(),
+        conversation_id: "native-session".into(),
+    };
+    let choices = |runtime: &str| ComposerTargetChoices {
+        runtime_id: Some(runtime.into()),
+        runtime_owner_id: Some(owner_id.clone()),
+        choice_edited: true,
+        ..Default::default()
+    };
+    let save = |expected_revision, choices| ComposerInputOperation::SaveTarget {
+        context: context.clone(),
+        expected_revision,
+        choices,
+    };
+
+    store.operate(save(None, choices("client-a"))).unwrap();
+    let old_revision = store.target(&context).unwrap().revision;
+    store
+        .operate(ComposerInputOperation::Forget {
+            context: context.clone(),
+        })
+        .unwrap();
+    store.operate(save(None, choices("client-b"))).unwrap();
+    drop(store);
+
+    let mut store = ComposerInputs::open(home.path()).unwrap();
+    assert!(matches!(
+        store.operate(save(Some(old_revision), choices("client-a"))),
+        Err(Error::Contract(Failure {
+            kind: FailureKind::Conflict,
+            ..
+        }))
+    ));
+    assert_eq!(store.target(&context).unwrap().choices, choices("client-b"));
+}
+
+#[test]
+fn schema_two_upgrade_preserves_seed_eligibility_and_exact_backup() {
+    let home = velune_test_support::TempRoot::new("composer-target-seed-migration");
+    let open = || ComposerInputs::open(home.path()).unwrap();
+    let owner_id = open().owner_id();
+    let scoped = |conversation: &str| ComposerContextKey::Conversation {
+        owner_id: owner_id.clone(),
+        conversation_id: conversation.into(),
+    };
+    let prepared = scoped("prepared");
+    let explicitly_reset = scoped("reset");
+    let path = home.join("composer-inputs.json");
+    let mut legacy: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    legacy["schemaVersion"] = 2.into();
+    legacy.as_object_mut().unwrap().remove("unseededTargets");
+    legacy["state"]["revision"] = 8.into();
+    legacy["state"]["targets"].as_array_mut().unwrap().extend(
+        [(prepared.clone(), 1), (explicitly_reset.clone(), 2)]
+            .into_iter()
+            .map(|(context, revision)| {
+                serde_json::to_value(ComposerTarget {
+                    context,
+                    revision,
+                    choices: ComposerTargetChoices::default(),
+                })
+                .unwrap()
+            }),
+    );
+    let bytes = serde_json::to_vec(&legacy).unwrap();
+    fs::write(&path, &bytes).unwrap();
+
+    crate::persistence_migrations::prepare(home.path()).unwrap();
+    let backup = fs::read_dir(home.path())
+        .unwrap()
+        .flatten()
+        .find(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with("before-beta-migration-")
+        })
+        .unwrap()
+        .path();
+    assert_eq!(
+        fs::read(backup.join("composer-inputs.json")).unwrap(),
+        bytes
+    );
+
+    let mut store = open();
+    let seeded = ComposerTargetChoices {
+        runtime_id: Some("selected".into()),
+        runtime_owner_id: Some(owner_id),
+        choice_edited: true,
+        ..Default::default()
+    };
+    for context in [prepared.clone(), explicitly_reset.clone()] {
+        store
+            .operate(ComposerInputOperation::EnsureTarget {
+                context,
+                seed: seeded.clone(),
+            })
+            .unwrap();
+    }
+    let prepared = store.target(&prepared).unwrap();
+    assert_eq!(prepared.choices, seeded);
+    assert!(prepared.revision > 8);
+    let reset = store.target(&explicitly_reset).unwrap();
+    assert_eq!(reset.revision, 2);
+    assert_eq!(reset.choices, ComposerTargetChoices::default());
 }

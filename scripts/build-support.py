@@ -6,9 +6,11 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import platform
 import plistlib
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -16,6 +18,13 @@ import time
 
 ROOT = Path(__file__).resolve().parent.parent
 STATE = ROOT / "target/build-state"
+DESKTOP_RUNTIME_CRATES = ("agent-runtime", "ai-provider", "application", "gateway")
+MOBILE_BINDINGS = {
+    ("ios", "iphonesimulator"): ("aarch64-apple-ios-sim", "remote"),
+    ("ios", "iphoneos"): ("aarch64-apple-ios", "remote"),
+    ("android", "default"): ("aarch64-linux-android", "remote"),
+    ("android", "diagnostics"): ("aarch64-linux-android", "remote-diagnostics"),
+}
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 
@@ -105,6 +114,19 @@ def sync(source, destination, prune=False, includes=()):
                     path.rmdir()
 
 
+def stage_runtime_scripts(destination, prune=False):
+    package = ROOT / "packages/agent-runtime"
+    names = (package / "resource-scripts.txt").read_text().splitlines()
+    destination = Path(destination)
+    for name in names:
+        copy(package / "resources" / name, destination / name)
+    if prune:
+        staged_names = {os.path.normcase(name) for name in names}
+        for old in destination.glob("*.mjs"):
+            if os.path.normcase(old.name) not in staged_names and (old.is_file() or old.is_symlink()):
+                old.unlink()
+
+
 def ensure_bindgen():
     subprocess.run(["cargo", "build", "--locked", "--target-dir", "target/build-tools", "-p", "velune-build-tools", "--bin", "velune-bindgen", "-j", os.environ.get("CARGO_BUILD_JOBS", "2")], cwd=ROOT, check=True)
     return ROOT / "target/build-tools/debug" / ("velune-bindgen.exe" if os.name == "nt" else "velune-bindgen")
@@ -184,19 +206,56 @@ def bindings(args, verify=False):
         print(f"绑定已更新：{directory}")
 
 
-def source_snapshot(platform):
-    paths = ["Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "version.txt", ".cargo", "packages", "tools", "third-party", f"app/{platform}",
-             "scripts/build-support.py", "scripts/build_lock.py", "scripts/android-licenses.py", "scripts/version.py"]
+def source_inputs(platform):
+    paths = ["Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "version.txt", "LICENSE", ".cargo", "packages", "tools", "third-party", f"app/{platform}",
+             "scripts/build-support.py", "scripts/build_lock.py", "scripts/android-licenses.py", "app/android/licenses", "scripts/version.py"]
+    if platform in ("macos", "windows"):
+        paths += ["THIRD_PARTY_NOTICES.md", "scripts/install-runtime-support.sh", "scripts/install-xurl.py"]
     if platform == "macos":
         paths = ["app/mac" if p == "app/macos" else p for p in paths]
         paths += ["Package.swift", "Package.resolved", "assets", "scripts/build-macos.sh", "scripts/macos_identity.py", "scripts/render-app-icon.swift",
-                  "scripts/install-hapi-tunwg.sh", "scripts/hapi-relay-supervisor.c"]
+                  "scripts/install-hapi-tunwg.sh", "scripts/hapi-relay-supervisor.c", "scripts/install-xurl.sh"]
     elif platform == "windows":
-        paths += ["assets", "app/mac/Licenses", "scripts/build-windows.ps1"]
+        paths += ["global.json", ".gitattributes", "assets", "app/mac/Licenses", "scripts/build-windows.ps1", "scripts/render-windows-icon.ps1",
+                  "scripts/dotnet-licenses.py", "scripts/install-xurl.ps1"]
     elif platform == "ios":
         paths += ["app/mac/Licenses", "app/mac/ClientTelemetry.swift", "app/mac/TelemetryExporters.swift", "app/mac/TelemetrySettings.swift", "app/mac/RemoteNetworkSettings.swift", "scripts/build-ios.sh", "scripts/build-ios-native.sh"]
     elif platform == "android":
         paths += ["scripts/build-android.sh", "scripts/build-android-native.sh"]
+    return paths
+
+
+def is_build_input(platform, relative):
+    filename = relative.rsplit("/", 1)[-1]
+    if (filename in ("README.md", "AGENTS.md", "AGENTS.local.md")
+            or relative in ("app/windows/PARITY.md", "app/windows/TDD.md")):
+        return False
+    # Cargo still resolves workspace manifests, and bindgen fingerprints the
+    # workspace's UniFFI settings, even for a remote-only native consumer.
+    return (platform not in ("ios", "android") or filename in ("Cargo.toml", "uniffi.toml")
+            or not relative.startswith(tuple(f"packages/{crate}/" for crate in DESKTOP_RUNTIME_CRATES)))
+
+
+def check_remote_bindings():
+    forbidden = {f"velune-{crate}" for crate in DESKTOP_RUNTIME_CRATES}
+    remote = ["-p", "velune-bindings", "--no-default-features", "--features"]
+    configurations = [
+        ("remote host", [*remote, "remote"]),
+        ("bindgen host", ["-p", "velune-build-tools"]),
+        *((f"{platform} {variant}", [*remote, features, "--target", target])
+          for (platform, variant), (target, features) in MOBILE_BINDINGS.items()),
+    ]
+    for name, args in configurations:
+        tree = subprocess.check_output(["cargo", "tree", "--locked", "-e", "normal,build",
+                                        "--prefix", "none", *args], cwd=ROOT, text=True)
+        included = forbidden & {line.split()[0] for line in tree.splitlines() if line.strip()}
+        if included:
+            raise ValueError(f"{name} 引入了桌面运行时 crate：{', '.join(sorted(included))}")
+        print(f"{name}：通过桌面运行时依赖检查")
+
+
+def source_snapshot(platform):
+    paths = source_inputs(platform)
     if is_git_checkout():
         output = subprocess.check_output(["git", "ls-files", "--cached", "--others", "--exclude-standard", "-z", "--", *paths], cwd=ROOT)
         selected = [os.fsdecode(name) for name in sorted(set(output.split(b"\0")) - {b""})]
@@ -219,7 +278,7 @@ def source_snapshot(platform):
     snapshot = {}
     for key in sorted(set(selected)):
         path = ROOT / key
-        if path.name in ("README.md", "AGENTS.md", "AGENTS.local.md"):
+        if not is_build_input(platform, key):
             continue
         if path.is_symlink():
             info = path.lstat()
@@ -312,7 +371,7 @@ def source_identity(platform):
 def artifact_identity(platform, profile, command, purpose="development"):
     native_profile = "debug" if profile == "dev" else "release"
     ios_sdk = "iphoneos" if "iphoneos" in command or os.environ.get("PLATFORM_NAME") == "iphoneos" else "iphonesimulator"
-    ios_target = "aarch64-apple-ios" if ios_sdk == "iphoneos" else "aarch64-apple-ios-sim"
+    ios_target, _ = MOBILE_BINDINGS["ios", ios_sdk]
     configuration = "Debug" if profile == "dev" else "Release"
     if platform == "macos":
         from macos_identity import app_bundle_path
@@ -320,7 +379,9 @@ def artifact_identity(platform, profile, command, purpose="development"):
         info_path = bundle / "Contents/Info.plist"
         paths = [f"target/host-rust/{native_profile}/libvelune_bindings.dylib",
                  str(info_path.relative_to(ROOT)),
-                 str((bundle / "Contents/Resources/build-manifest.json").relative_to(ROOT))]
+                 str((bundle / "Contents/Frameworks/libvelune_bindings.dylib").relative_to(ROOT)),
+                 str((bundle / "Contents/Resources/build-manifest.json").relative_to(ROOT)),
+                 str((bundle.parent / "binary-sha256.txt").relative_to(ROOT))]
         if info_path.is_file():
             executable = plistlib.loads(info_path.read_bytes()).get("CFBundleExecutable")
             if isinstance(executable, str) and executable and Path(executable).name == executable:
@@ -328,12 +389,67 @@ def artifact_identity(platform, profile, command, purpose="development"):
     elif platform == "android":
         apk, output_metadata = android_apk_output(profile)
         paths = ["target/android-native/arm64-v8a/libvelune_bindings.so", str(apk.relative_to(ROOT)), str(output_metadata.relative_to(ROOT))]
+    elif platform == "windows":
+        app = "target/windows-dev/Velune" if profile == "dev" else "target/windows/Velune"
+        paths = [f"target/host-rust/{native_profile}/velune_bindings.dll",
+                 f"{app}/Velune.exe", f"{app}/Velune.dll"]
     else:
-        paths = {
-            "windows": [f"target/host-rust/{native_profile}/velune_bindings.dll", f"target/{'windows-dev' if profile == 'dev' else 'windows'}/Velune/Velune.exe"],
-            "ios": [f"target/cross-rust/{ios_target}/{native_profile}/libvelune_bindings.a", f"target/ios/Build/Products/{configuration}-{ios_sdk}/Velune.app/Velune"],
-        }[platform]
+        # Xcode Debug's launcher can be unchanged while the Swift library changes.
+        bundle = f"target/ios/Build/Products/{configuration}-{ios_sdk}/Velune.app"
+        paths = [f"target/cross-rust/{ios_target}/{native_profile}/libvelune_bindings.a",
+                 f"{bundle}/Velune", f"{bundle}/Velune.debug.dylib"]
     return {p: digest(ROOT / p) for p in paths if (ROOT / p).is_file()}
+
+
+def verify_macos_signature(bundle):
+    result = subprocess.run(["/usr/bin/codesign", "--verify", "--deep", "--strict", str(bundle)],
+                            capture_output=True, text=True)
+    if result.returncode:
+        raise ValueError(f"Mac 开发包签名校验失败：{result.stderr.strip()}")
+
+
+def verify_macos_development_outputs(profile, receipt):
+    from macos_identity import app_bundle_path, identity, validate_bundle
+
+    bundle = app_bundle_path(ROOT, profile)
+    context = validate_bundle(bundle, purpose="development")
+    if context != identity(ROOT, "development")["context"]:
+        raise ValueError("Mac 开发包属于其他工作树")
+
+    artifacts = artifact_identity("macos", profile, receipt["command"])
+    executable = str((bundle / "Contents/MacOS" / context["executable"]).relative_to(ROOT))
+    bindings = str((bundle / "Contents/Frameworks/libvelune_bindings.dylib").relative_to(ROOT))
+    manifest_path = bundle / "Contents/Resources/build-manifest.json"
+    if not {executable, bindings, str(manifest_path.relative_to(ROOT))} <= artifacts.keys() or artifacts != receipt["artifacts"]:
+        raise ValueError("Mac 开发包产物与构建回执不符，请重新请求构建")
+    manifest = json.loads(manifest_path.read_text())
+    provenance = source_provenance()
+    if (manifest["execution_context"] != context or manifest["profile"] != profile
+            or manifest["purpose"] != "development"
+            or any(manifest[key] != provenance[key] for key in ("source_commit", "dirty"))):
+        raise ValueError("Mac 开发包的构建来源与当前工作树不符，请重新请求构建")
+    verify_macos_signature(bundle)
+    build = {
+        "app": str(bundle),
+        "executableSHA256": artifacts[executable],
+        "bindingsSHA256": artifacts[bindings],
+    }
+    return build, manifest
+
+
+def verify_macos_build(profile):
+    from build_lock import FileLock
+
+    receipt_path = STATE / "results" / f"macos-{profile}-development-success.json"
+    with FileLock(STATE / "locks/macos.lock"):
+        source = source_identity("macos")
+        receipt = json.loads(receipt_path.read_text())
+        if receipt["exit_code"] != 0 or not receipt["current"] or receipt["input_after"] != source:
+            raise ValueError("Mac 构建回执与当前输入不符，请重新请求构建")
+        build, manifest = verify_macos_development_outputs(profile, receipt)
+        if source_identity("macos") != source:
+            raise ValueError("核验期间 Mac 源码已变化，请重新请求构建")
+        return dict(build, source=manifest["source_commit"], buildReceipt=str(receipt_path))
 
 
 def android_apk_output(profile, root=None, require_signing=None):
@@ -370,6 +486,105 @@ def android_apk_output(profile, root=None, require_signing=None):
     return apk, output_metadata
 
 
+def macos_dev_inputs(args, environment):
+    """Only reuse the standard local build with managed dependencies."""
+    if ((args.platform, args.profile, args.purpose) != ("macos", "dev", "development") or not args.reuse_macos_dev
+            or sys.platform != "darwin" or environment.get("CI")
+            or (environment.get("VELUNE_CODESIGN_IDENTITY") or "-") != "-"):
+        return None
+    overrides = ("CC", "CXX", "CPPFLAGS", "CFLAGS", "CXXFLAGS", "LDFLAGS", "GO", "SDKROOT",
+                 "CPATH", "LIBRARY_PATH", "TOOLCHAINS", "SWIFT_EXEC", "MACOSX_DEPLOYMENT_TARGET",
+                 "CARGO_ENCODED_RUSTFLAGS", "BASH_ENV")
+    prefixes = ("CARGO_BUILD_", "CARGO_PROFILE_", "CARGO_TARGET_", "CARGO_SOURCE_", "RUSTFLAGS",
+                "RUSTC", "CC_", "CXX_", "CGO_", "GOFLAGS", "GOROOT", "GOENV", "DYLD_", "SWIFTPM_")
+    if any(value and name != "CARGO_BUILD_JOBS" and (name in overrides or name.startswith(prefixes))
+           for name, value in environment.items()):
+        return None
+    try:
+        if not is_git_checkout():
+            return None
+        home = Path.home()
+        cargo_home = Path(environment.get("CARGO_HOME") or home / ".cargo")
+        if any((directory / name).exists() for directory in
+               [cargo_home, *(parent / ".cargo" for parent in ROOT.parents)] for name in ("config", "config.toml")):
+            return None
+        if (home / "Library/Application Support/go/env").exists():
+            return None
+        swift_configs = (ROOT / ".swiftpm/configuration", home / ".swiftpm/configuration",
+                         home / "Library/org.swift.swiftpm/configuration")
+        if any((directory / name).exists() for directory in swift_configs for name in ("mirrors.json", "registries.json")):
+            return None
+        swift_state = ROOT / ".build/workspace-state.json"
+        if swift_state.is_file():
+            dependencies = json.loads(swift_state.read_text())["object"]["dependencies"]
+            if any(item["state"]["name"] != "sourceControlCheckout" for item in dependencies):
+                return None
+
+        runtime = ROOT / "target/runtime-support"
+        modules = runtime / "node_modules"
+        if (not (modules / "huihua").is_dir()
+                or not os.access(runtime / "xurl/bin/xurl", os.X_OK)):
+            return None
+        inputs = {**source_provenance(), "sdk": subprocess.check_output(
+            ["xcrun", "--sdk", "macosx", "--show-sdk-build-version"], text=True, stderr=subprocess.DEVNULL,
+        ).strip()}
+        for name in ("PATH", "CARGO_BUILD_JOBS", "CARGO_HOME", "RUSTUP_HOME", "RUSTUP_TOOLCHAIN", "DEVELOPER_DIR"):
+            inputs["env:" + name] = environment.get(name, "")
+        for name in ("cargo", "rustc", "go", "swift", "xcrun", "xcodebuild", "codesign"):
+            executable = shutil.which(name, path=environment.get("PATH"))
+            if executable is None:
+                return None
+            path = Path(executable).resolve(strict=True)
+            info = path.stat()
+            inputs["tool:" + name] = [str(path), info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns]
+        # Hapi is authenticated against the tracked catalog by the producer.
+        # Hash only the prepared runtime inputs that can otherwise change in place.
+        runtime_files = [runtime / name for name in ("THIRD_PARTY_NOTICES.md", "xurl/bin/xurl", "xurl/REVISION", "xurl/LICENSE")]
+        def raise_walk_error(error):
+            raise error
+
+        for directory, folders, files in os.walk(modules, onerror=raise_walk_error):
+            base = Path(directory)
+            if any((base / name).is_symlink() for name in folders):
+                return None
+            runtime_files.extend(base / name for name in files)
+        if modules.resolve() != modules or runtime.resolve() != runtime:
+            return None
+        for path in runtime_files:
+            info = path.lstat()
+            if not stat.S_ISREG(info.st_mode) or path.resolve() != path:
+                return None
+            inputs[str(path.relative_to(runtime))] = [digest(path), info.st_mode, info.st_ctime_ns]
+        return snapshot_identity(inputs)
+    except (OSError, ValueError, KeyError, TypeError, subprocess.CalledProcessError):
+        return None
+
+
+def macos_dev_toolchain_matches(manifest):
+    if manifest["architecture"] != platform.machine() or manifest["macos"] != platform.mac_ver()[0]:
+        return False
+    for key, argv in (("rust", ["rustc", "--version"]), ("go", ["go", "version"]),
+                      ("swift", ["xcrun", "swiftc", "--version"]), ("xcode", ["xcodebuild", "-version"])):
+        if subprocess.check_output(argv, text=True, stderr=subprocess.DEVNULL).strip() != manifest[key]:
+            return False
+    return True
+
+
+def reusable_macos_dev(success_path, command, source, extra_inputs):
+    try:
+        record = json.loads(success_path.read_text())
+        if (record.get("macos_dev_inputs") != extra_inputs or record.get("command") != command
+                or record.get("exit_code") != 0 or not record.get("current")
+                or record.get("input_before") != source or record.get("input_after") != source):
+            return None
+        _, manifest = verify_macos_development_outputs("dev", record)
+        if macos_dev_toolchain_matches(manifest):
+            return record
+    except (OSError, ValueError, AttributeError, KeyError, TypeError, subprocess.CalledProcessError):
+        pass
+    return None
+
+
 def run(args):
     from build_lock import FileLock
     if args.purpose != "development" and args.platform != "macos":
@@ -385,6 +600,19 @@ def run(args):
         before = snapshot_identity(before_snapshot)
         environment = {**os.environ, "VELUNE_BUILD_MANAGED": args.platform}
         environment.setdefault("CARGO_BUILD_JOBS", "2")
+        purpose_suffix = "-" + args.purpose if args.platform == "macos" else ""
+        path = STATE / "results" / f"{args.platform}-{args.profile}{purpose_suffix}.json"
+        success_path = path.with_name(path.stem + "-success.json")
+        extra_inputs = macos_dev_inputs(args, environment)
+        if extra_inputs is not None and not args.rebuild:
+            old = reusable_macos_dev(success_path, command, before, extra_inputs)
+            if (old is not None and source_identity(args.platform) == before
+                    and macos_dev_inputs(args, environment) == extra_inputs):
+                from macos_identity import app_bundle_path
+                reused = dict(old, reused=True, duration_seconds=round(time.time() - started, 3))
+                write(path, (json.dumps(reused, indent=2, ensure_ascii=False) + "\n").encode())
+                print(f"已复用当前 Mac 开发包：{app_bundle_path(ROOT, 'dev')}")
+                return 0
         result = subprocess.run(command, cwd=ROOT, env=environment)
         after_snapshot = source_snapshot(args.platform)
         after = snapshot_identity(after_snapshot)
@@ -392,20 +620,23 @@ def run(args):
         if code == 0 and before != after:
             code = 3
             print("构建期间输入已变化；产物保留，本次不作为当前源码的通过结果。请重新请求构建。", file=sys.stderr)
+        extra_after = macos_dev_inputs(args, environment) if code == 0 and extra_inputs is not None else None
+        if code == 0 and extra_inputs is not None and extra_after != extra_inputs:
+            code = 3
+            print("构建期间本地工具链或运行时输入已变化，请重新请求构建。", file=sys.stderr)
         record = {"platform": args.platform, "profile": args.profile, "command": command,
-                  "input_before": before, "input_after": after, "current": before == after,
+                  "input_before": before, "input_after": after, "current": before == after and extra_inputs == extra_after,
                   "exit_code": code, "duration_seconds": round(time.time() - started, 3),
                   "artifacts": artifact_identity(args.platform, args.profile, command, args.purpose),
                   "changed_inputs": sorted(name for name in before_snapshot.keys() | after_snapshot.keys() if before_snapshot.get(name) != after_snapshot.get(name))}
-        purpose_suffix = ""
         if args.platform == "macos":
             record["purpose"] = args.purpose
-            purpose_suffix = "-" + args.purpose
+        if code == 0 and extra_inputs is not None:
+            record["macos_dev_inputs"] = extra_inputs
         data = (json.dumps(record, indent=2, ensure_ascii=False) + "\n").encode()
-        path = STATE / "results" / f"{args.platform}-{args.profile}{purpose_suffix}.json"
         write(path, data)
         if code == 0:
-            write(path.with_name(path.stem + "-success.json"), data)
+            write(success_path, data)
         return code
 
 
@@ -414,24 +645,49 @@ def main():
     actions = parser.add_subparsers(dest="action", required=True)
     p = actions.add_parser("copy"); p.add_argument("source"); p.add_argument("destination")
     p = actions.add_parser("sync"); p.add_argument("source"); p.add_argument("destination"); p.add_argument("--prune", action="store_true"); p.add_argument("--include", action="append", default=[])
+    p = actions.add_parser("stage-runtime-scripts")
+    p.add_argument("destination")
+    p.add_argument("--prune", action="store_true")
     p = actions.add_parser("write"); p.add_argument("path")
     actions.add_parser("source-provenance")
+    actions.add_parser("check-remote-bindings")
+    p = actions.add_parser("mobile-bindings-config")
+    p.add_argument("platform", choices=("ios", "android"))
+    p.add_argument("variant")
+    p = actions.add_parser("verify-macos-build"); p.add_argument("--profile", choices=("dev", "release"), default="dev")
     for name in ("bindgen", "verify-bindings"):
         p = actions.add_parser(name); p.add_argument("--library", required=True); p.add_argument("--language", choices=("swift", "kotlin", "python", "cs"), required=True); p.add_argument("--generator"); p.add_argument("--out-dir", required=True); p.add_argument("--artifact", action="append")
-    p = actions.add_parser("run"); p.add_argument("--platform", choices=("macos", "ios", "android", "windows"), required=True); p.add_argument("--profile", choices=("dev", "release"), required=True); p.add_argument("--purpose", choices=("development", "daily"), default="development"); p.add_argument("command", nargs=argparse.REMAINDER)
+    p = actions.add_parser("run")
+    p.add_argument("--platform", choices=("macos", "ios", "android", "windows"), required=True)
+    p.add_argument("--profile", choices=("dev", "release"), required=True)
+    p.add_argument("--purpose", choices=("development", "daily"), default="development")
+    p.add_argument("--reuse-macos-dev", action="store_true")
+    p.add_argument("--rebuild", action="store_true")
+    p.add_argument("command", nargs=argparse.REMAINDER)
     args = parser.parse_args()
     try:
         if args.action == "copy": copy(args.source, args.destination)
         elif args.action == "sync": sync(args.source, args.destination, args.prune, args.include)
+        elif args.action == "stage-runtime-scripts": stage_runtime_scripts(args.destination, args.prune)
         elif args.action == "write": write(args.path, sys.stdin.buffer.read())
         elif args.action == "source-provenance": print(json.dumps(source_provenance(), sort_keys=True))
+        elif args.action == "check-remote-bindings": check_remote_bindings()
+        elif args.action == "mobile-bindings-config":
+            config = MOBILE_BINDINGS.get((args.platform, args.variant))
+            if not config:
+                raise ValueError(f"没有 {args.platform} {args.variant} 的移动端绑定配置")
+            print(*config, sep="\t")
+        elif args.action == "verify-macos-build": print(json.dumps(verify_macos_build(args.profile)))
         elif args.action in ("bindgen", "verify-bindings"): bindings(args, args.action == "verify-bindings")
         elif args.action == "run": return run(args)
-    except (OSError, ValueError, subprocess.CalledProcessError) as error:
+    except (OSError, ValueError, KeyError, subprocess.CalledProcessError) as error:
         print(f"构建失败：{error}", file=sys.stderr)
         return 1
     return 0
 
 
 if __name__ == "__main__":
+    # Redirected Windows streams can otherwise use a legacy code page.
+    sys.stdout.reconfigure(encoding="utf-8")
+    sys.stderr.reconfigure(encoding="utf-8")
     sys.exit(main())

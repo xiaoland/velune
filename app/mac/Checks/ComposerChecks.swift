@@ -2,31 +2,27 @@
 import AppKit
 import VeluneBindings
 
-extension ConversationWindowModel {
-    /// Local invariant check; UI navigation and restoration are verified in
-    /// the running preview separately. No runtime request is issued here.
-    func checkComposerSharing() {
-        let store = ConversationStore(device: application)
+/// Isolated, hidden native checks. Never registers hotkeys, creates scenes or activates a window.
+@MainActor func composerOwnershipCheck() -> Never {
+    NSApplication.shared.setActivationPolicy(.prohibited)
+    do {
+        let device = DeviceStore(preview: true)
+        let store = ConversationStore(device: device)
         let tab = ConversationTab(store: store, start: {})
-        let first = ComposerDrafts(device: application), second = ComposerDrafts(device: application)
-        let owner = ComposerDrafts.Owner.conversation("check-composer-sharing")
+        let first = ComposerDrafts(device: device), second = ComposerDrafts(device: device)
+        precondition(tab.store.loadedConversationID == "sample-0")
+        let owner = ComposerDrafts.Owner.conversation("sample-0")
         let a = first.model(for: owner, tab: tab), b = second.model(for: owner, tab: tab)
         a.restore("SHARED LOCAL DRAFT", attachments: [])
-        precondition(b.submission == a.submission, "同一会话的不同编辑器必须同步输入与明确选择")
+        precondition(b.submission == "SHARED LOCAL DRAFT", "同一会话的不同编辑器必须同步输入与明确选择")
         a.clear(submitted: a.submission, attachments: [])
         precondition(b.isEmpty, "消费输入必须在其他编辑器中原子清空")
         a.restore("MOVED LOCAL DRAFT", attachments: [])
         first.move(a, to: .shared, tab: tab)
-        precondition(first.shared === a && b.id == a.id && b.submission == a.submission, "移动保留同一输入身份")
+        precondition(first.shared === a && b.id == a.id && b.submission == "MOVED LOCAL DRAFT", "移动保留同一输入身份")
         a.clear(submitted: a.submission, attachments: [])
         precondition(b.isEmpty, "消费后所有引用必须一同清空，不能留下独立副本")
-        FileHandle.standardError.write(Data("CHECK composer-sharing: session editors share input + intent; atomic consumption; move leaves no duplicate PASSED\n".utf8))
     }
-}
-
-/// Isolated, hidden native checks. Never registers hotkeys, creates scenes or activates a window.
-@MainActor func composerOwnershipCheck() -> Never {
-    NSApplication.shared.setActivationPolicy(.prohibited)
     if CommandLine.arguments.contains("--composer-check-tab-state") { composerTabStateCheck() }
     if CommandLine.arguments.contains("--composer-check-content-target") { composerContentTargetCheck() }
     func wait(_ condition: () -> Bool) {
@@ -73,7 +69,7 @@ extension ConversationWindowModel {
     precondition(window.tabCount == tabsBeforeFailure, "不可用的运行时不新建标签、不改变窗口")
     note("step: invalid runtime ok")
     let reuse = ConversationWindowModel(application: device, kind: .workspace)
-    reuse.focused.store.restoreUnsentConversation(Conversation(id: ConversationStore.draftConversationPrefix + "new-conversation", title: "新会话", updatedAtUnixMs: nil, runtimeID: runtime.id, cwd: nil, canRename: false, canDelete: false))
+    reuse.focused.store.restoreUnsentConversation(Conversation(id: ConversationStore.legacyNewConversationID, title: "新会话", updatedAtUnixMs: nil, runtimeID: runtime.id, cwd: nil, canRename: false, canDelete: false))
     let reuseTab = reuse.focused
     precondition(reuse.createConversation() === reuseTab && reuse.tabCount == 1, "未发送的新会话原地恢复，不叠加空标签")
     note("step: reuse ok")
@@ -112,13 +108,13 @@ extension ConversationWindowModel {
     _ = try! raceTransport.upsertRuntime(RuntimeInstance(id: "synthetic-runtime", name: "合成", typeId: .pi, gatewayId: "default", settings: ["binary": "/usr/bin/false", "nodeBinary": "/usr/bin/false", "agentDir": agentDirectory.path]))
     let raceDevice = DeviceStore(transport: raceTransport)
     let raceWindow = ConversationWindowModel(application: raceDevice, kind: .workspace)
-    raceWindow.focused.store.restoreUnsentConversation(Conversation(id: ConversationStore.draftConversationPrefix + "new-conversation", title: "新会话", updatedAtUnixMs: nil, runtimeID: "synthetic-runtime", cwd: nil, canRename: false, canDelete: false))
+    raceWindow.focused.store.restoreUnsentConversation(Conversation(id: ConversationStore.legacyNewConversationID, title: "新会话", updatedAtUnixMs: nil, runtimeID: "synthetic-runtime", cwd: nil, canRename: false, canDelete: false))
     raceWindow.tools.move(.composer, to: .docked(.bottom))
     let sending = raceWindow.focused
     let sentInput = raceWindow.composer(for: sending)
     sentInput.restore("FIRST MESSAGE IN FLIGHT", attachments: [])
-    raceDevice.composerInputs.saveTarget(ConversationStore.draftConversationPrefix + "new-conversation", choices: .init(runtimeId: "synthetic-runtime", runtimeOwnerId: raceDevice.composerInputs.ownerID, choices: [], choiceEdited: true))
-    wait { raceDevice.composerInputs.inputID(for: ConversationStore.draftConversationPrefix + "new-conversation") == sentInput.id }
+    raceDevice.composerInputs.saveTarget(ConversationStore.legacyNewConversationID, choices: .init(runtimeId: "synthetic-runtime", runtimeOwnerId: raceDevice.composerInputs.ownerID, choices: [], choiceEdited: true))
+    wait { raceDevice.composerInputs.inputID(for: ConversationStore.legacyNewConversationID) == sentInput.id }
     // The send consumes the input; the global new entry takes the next one.
     sentInput.clear(submitted: sentInput.submission, attachments: [])
     raceDevice.composerInputs.consumeNewConversationInput(sentInput)
@@ -140,10 +136,10 @@ extension ConversationWindowModel {
     wait { blank.store.isUnsentConversation }
     wait { raceWindow.composer(for: blank).id != sentInput.id }
     let freshInput = raceWindow.composer(for: blank)
-    precondition(freshInput.submission.isEmpty && raceDevice.composerInputs.targetChoices(for: ConversationStore.draftConversationPrefix + "new-conversation")?.runtimeId == "synthetic-runtime", "发送期间新建的标签应取到下一份空输入并保留选择")
+    precondition(freshInput.submission.isEmpty && raceDevice.composerInputs.targetChoices(for: ConversationStore.legacyNewConversationID)?.runtimeId == "synthetic-runtime", "发送期间新建的标签应取到下一份空输入并保留选择")
     // A failure before native creation can return the consumed input while
     // the replacement is still empty.
-    let entryID = ConversationStore.draftConversationPrefix + "new-conversation"
+    let entryID = ConversationStore.legacyNewConversationID
     raceDevice.composerInputs.restoreConsumedNewConversationInput(sentInput, whileCreating: sending.store)
     precondition(raceDevice.composerInputs.inputID(for: entryID) == sentInput.id, "原生创建前失败应换回原输入")
     raceDevice.composerInputs.consumeNewConversationInput(sentInput)
@@ -156,7 +152,7 @@ extension ConversationWindowModel {
     _ = try! raceTransport.composerInputs(.promote(inputId: sentInput.id.uuidString.lowercased(), ownerId: raceDevice.composerInputs.ownerID!, conversationId: "synthetic-created-race", runtimeId: "synthetic-runtime"))
     raceDevice.composerInputs.poll(force: true)
     wait { raceDevice.composerInputs.state?.creations.contains(where: { $0.conversationId == "synthetic-created-race" }) == true }
-    precondition(blank.store.isUnsentConversation && blank.store.loadedConversationID == ConversationStore.draftConversationPrefix + "new-conversation", "发送期间新建的空白标签不得变成刚创建的会话")
+    precondition(blank.store.isUnsentConversation && blank.store.loadedConversationID == ConversationStore.legacyNewConversationID, "发送期间新建的空白标签不得变成刚创建的会话")
     // Native creation commits ownership even when its first dispatch fails.
     // Test an empty replacement too, so content protection cannot hide it.
     let afterCreation = ComposerModel()
@@ -231,7 +227,7 @@ extension ConversationWindowModel {
     if CommandLine.arguments.contains("--composer-check-targets") {
         let device = firstDevice
         let window = ConversationWindowModel(application: device, kind: .workspace)
-        let unsent = Conversation(id: ConversationStore.draftConversationPrefix + "new-conversation", title: "新会话", updatedAtUnixMs: nil, runtimeID: "synthetic-runtime", cwd: "/tmp/creation-a", canRename: false, canDelete: false)
+        let unsent = Conversation(id: ConversationStore.legacyNewConversationID, title: "新会话", updatedAtUnixMs: nil, runtimeID: "synthetic-runtime", cwd: "/tmp/creation-a", canRename: false, canDelete: false)
         window.focused.store.restoreUnsentConversation(unsent)
         window.tools.move(.composer, to: .docked(.bottom))
         let firstTab = window.focused
@@ -259,7 +255,7 @@ extension ConversationWindowModel {
     if CommandLine.arguments.contains("--composer-check-lifecycle") {
         let origin = ConversationWindowModel(application: firstDevice, kind: .workspace)
         let mirror = ConversationWindowModel(application: secondDevice, kind: .workspace)
-        let unsent = Conversation(id: ConversationStore.draftConversationPrefix + "new-conversation", title: "新会话", updatedAtUnixMs: nil, runtimeID: "synthetic-runtime", cwd: nil, canRename: false, canDelete: false)
+        let unsent = Conversation(id: ConversationStore.legacyNewConversationID, title: "新会话", updatedAtUnixMs: nil, runtimeID: "synthetic-runtime", cwd: nil, canRename: false, canDelete: false)
         origin.focused.store.restoreUnsentConversation(unsent); mirror.focused.store.restoreUnsentConversation(unsent)
         origin.tools.move(.composer, to: .docked(.bottom)); mirror.tools.move(.composer, to: .docked(.bottom))
         let persistence = UUID().uuidString
@@ -295,7 +291,8 @@ extension ConversationWindowModel {
         first.restore(saved)
         let restored = first.model(for: .conversation("synthetic-A"), tab: tab)
         precondition(restored.id == saved.conversations["synthetic-A"] && restored.submission == "跨设备完整输入" && restored.attachments.count == 1 && firstDevice.composerInputs.targetChoices(for: "synthetic-A")?.runtimeId == "synthetic-runtime")
-        precondition(FileManager.default.isReadableFile(atPath: restored.attachments[0].path))
+        precondition(try! Data(contentsOf: restored.attachments[0]) == Data("synthetic attachment bytes".utf8),
+                     "新进程必须从持久化附件恢复原始字节")
         note("PASS new process: same InputID, text, attachment bytes and execution choices restored")
         exit(0)
     }

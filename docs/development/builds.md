@@ -18,6 +18,15 @@ svc run build-windows
 
 每个脚本也接受显式 profile；Mac 的旧 `--build-only` 参数保留为兼容的无操作标志。需要 SDK、设备或 Gradle 参数时看平台 README。直接 Xcode 与 CLI 在同工作树并行使用的边界见[iOS说明](../../app/ios/README.md#构建)。
 
+### Mac 组件预览
+
+```sh
+svc run preview-macos
+python3 scripts/macos-preview.py --watch
+```
+
+预览直接用正式的 `ReadFailureNotice` 和外观代码编译离屏宿主，生成 `target/macos-preview/read-recovery.png`。图像包含浅色界面下的可重试和重试中两态。监看在保存源码后自动更新，编译出错时保留上一次图像。渲染使用无窗口的 `NSHostingView`，适合检查组件样式。启动、交互和运行时状态用[隔离开发实例](environment.md#mac-开发实例)验收。
+
 ## 产品版本与构建号
 
 根 `version.txt` 是产品完整 SemVer 的唯一来源。`scripts/version.py` 校验并提供完整版本、数字核心版本和发布构建号。Mac、Windows、Android 和 iOS 的用户可见版本读取该来源。Apple 平台的 ShortVersion 使用数字核心，显示字段保留预发布标识。Release Please 的 manifest 记录上一次发布的基线。Rust 内部 crate 版本独立。
@@ -36,11 +45,11 @@ svc run build-windows
 
 合并版本 PR 前，核对目标版本、`version.txt`、Release Please manifest 和生成的 `CHANGELOG.md`。需要显式选定版本时，在进入 `main` 的 Conventional Commit 正文中单独放一行 `Release-As: <目标版本>`。上次 Alpha 通过该方式指定版本。 [上游版本规则](https://github.com/googleapis/release-please/blob/main/src/versioning-strategies/prerelease.ts)
 
-release-please PR 和回流 PR 由 `GITHUB_TOKEN` 创建。GitHub 会将 bot 创建 PR 的 `pull_request` 检查置于待维护者批准状态。维护者须在 Actions 中选择 **Approve workflows to run**，让 `PR checks / validate` 对该 PR head SHA 运行并通过后再合并。检查由真实 `pull_request` 事件触发，因此也满足 main 规则集的必需检查。工作流不另行派发诊断检查。Release workflow 用第一个 tag 构建 run 的 `run_number` 作为 `VELUNE_BUILD_NUMBER`，并先写入草稿 Release 的 `release-build.json`。同 tag 的 `workflow_dispatch` 补跑从该文件恢复同一序号和 SHA。补跑只接受仍为草稿的 tag。不能为补跑另起序号、移动 tag 或替换已公开资产。
+release-please PR 和回流 PR 由 `GITHUB_TOKEN` 创建。GitHub 会将 bot 创建 PR 的 `pull_request` 检查置于待维护者批准状态。维护者须在 Actions 中选择 **Approve workflows to run**，等待 `PR checks / validate` 对 GitHub 为该次 `pull_request` 事件生成的合并候选运行并通过。检查由真实 `pull_request` 事件触发，因此也满足 main 规则集的必需检查。工作流不另行派发诊断检查。Release workflow 用第一个 tag 构建 run 的 `run_number` 作为 `VELUNE_BUILD_NUMBER`，并先写入草稿 Release 的 `release-build.json`。同 tag 的 `workflow_dispatch` 补跑从该文件恢复同一序号和 SHA。补跑只接受仍为草稿的 tag。不能为补跑另起序号、移动 tag 或替换已公开资产。
 
 PR 检查先验证版本、Release Please manifest、脚本语法和差异空白，再运行合成脚本检查。涉及 Rust 构建输入时，Linux CI 还会检查 Rust 格式、Clippy 和依赖边界，构建 `velune-bindings` 以核对共享 core 与 RelayKit 的链接，并运行默认测试。门禁范围与本地入口见[静态检查与 CI](validation.md#静态检查与-ci)。
 
-[Release workflow](../../.github/workflows/release.yml) 配置 macOS arm64、macOS x86_64 与 Android arm64 构建，以及对应的 runner 镜像、Xcode 和 Node 版本。缓存只复用 Rust／Swift／Gradle 的构建输入产物。最终资产从固定 tag 的干净 checkout 生产。
+[Release workflow](../../.github/workflows/release.yml) 从[发行资产定义](../../scripts/release_assets.py)取得目标架构、runner 镜像和对应源码的平台范围，并指定 Xcode 与 Node 版本。缓存只复用 Rust／Swift／Gradle 的构建输入产物。最终资产从固定 tag 的干净 checkout 生产。
 
 Android 发行采用固定 keystore，由以下 GitHub repository secrets 提供材料。 `ANDROID_RELEASE_KEYSTORE_BASE64`、`ANDROID_RELEASE_STORE_PASSWORD`、`ANDROID_RELEASE_KEY_ALIAS`、`ANDROID_RELEASE_KEY_PASSWORD`。CI 要求四项齐全、APK 签名验证通过，且证书 SHA-256 与已保管发行公钥相符。不提供无签名发布回退。不要打印或提交密钥材料。
 
@@ -50,15 +59,17 @@ Windows 已准备每用户 Velopack 安装器、GitHub 更新源和原生 feed�
 
 正式包封装会读取实际二进制版本：macOS 核对 Info.plist 的 SemVer／数字核心／构建号及 daily manifest，并用 `lipo` 核对架构；Android 用 SDK `aapt` 核对 APK 的 applicationId、versionName、versionCode 与 arm64 ABI；Windows 从 `Velune.dll` 读取 ProductVersion。任一值和根 `version.txt` 或发布身份不符，封装失败。Android 构建回执根据 Gradle `output-metadata.json` 选择当前签名模式的 APK，不依赖旧文件路径猜测。
 
-发布前核对 macOS 双架构、Android APK 和 `velune-<tag>-source.tar.gz` 及其四份 `.build.json`，确认源码 SHA、完整 SemVer、构建号、架构、签名状态和包摘要与本次发行一致。源码包包含 vendored RelayKit 源码与 macOS、Android 对应源码，`SHA256SUMS.txt` 覆盖资产清单。暂时性失败可重跑原 run 的失败 job。需要新 run 时使用同一草稿 tag 补跑。全部资产成功后解除草稿状态并建立回流 PR。
+发布检查核对 macOS 双架构、Android APK、对应源码包和四份构建记录的源码 SHA、完整 SemVer、构建号、架构和摘要，同时核对 Android 发行证书及源码覆盖平台。检查拒绝多余文件，按通过核对的清单生成 `SHA256SUMS.txt` 并上传。草稿上的资产名称回读一致后才公开并建立回流 PR。暂时性失败可重跑原 run 的失败 job。需要新 run 时使用同一草稿 tag 补跑。
 
 ## 并行构建与结果来源
 
-同一工作树、同一 SVC run 入口的在途请求会合并；各调用者取得同一 execution ID、输出和退出结果。已结束后再次调用会重新检查增量，不把旧成功永久当缓存。会改变构建含义的环境差异应声明在 `run.<entry>.env` 或独立入口中；只改变临时shell环境不构成SVC的新请求身份。`svc run --follow <ID>` 跟随既有执行；follower取消只退出自身等待，不终止owner构建。
+同一工作树、同一 SVC run 入口的在途请求会合并；各调用者取得同一 execution ID、输出和退出结果。已结束后再次调用会重新核对输入或进入原生增量构建。会改变构建含义的环境差异应声明在 `run.<entry>.env` 或独立入口中；只改变临时shell环境不构成SVC的新请求身份。`svc run --follow <ID>` 跟随既有执行；follower取消只退出自身等待，不终止owner构建。
 
 项目脚本对同平台的共享生成／App输出加文件锁，dev／release也不会同时覆盖它们。跨平台保留各自输出；Cargo管理共享工具和cross域中的编译锁。安装使用独立host范围资源，不把独立worktree编译串在日常安装资源之后。没有额外的项目构建守护进程或队列。
 
 `target/build-state/results/<platform>-<profile>.json`（Mac 为 `macos-<profile>-<purpose>.json`） 记录命令、输入前后身份、变化路径、产物摘要、耗时与退出码；成功时另存 `*-success.json`。输入身份覆盖相关源码／资源、编译配置和选择的环境摘要，并包含mtime／inode来识别构建期间临时修改后还原的情况。它是工作区本地来源记录，不是跨机器源码版本号，也不替代编译器的依赖判断。若输入变化，返回3、保留产物与此前成功记录；本次不得作为当前源码的通过证据，下一次请求使用现有增量缓存继续。
+
+本地 Git 工作树中的默认 `build-macos` 可以复用最近一次成功的开发包。复用前检查源码和提交、工具链、已装运行时、构建产物摘要及 App 的完整签名。命中时本次回执标为 `reused`，实际构建的 `*-success.json` 保留。校验失败、自定义签名或编译配置、CI 和 release 用途走常规构建。需要绕过复用时，用 `agent-build bash scripts/build-macos.sh --rebuild` 执行一次常规增量构建。
 
 代码 Agent 的验证分工与证据复用约束见[Agent 指引](../../AGENTS.md#构建与验收协作)。
 

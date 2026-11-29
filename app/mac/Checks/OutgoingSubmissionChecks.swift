@@ -89,16 +89,18 @@ import VeluneBindings
             guard let bitmap = frame.bitmapImageRepForCachingDisplay(in: frame.bounds) else { fail("native window capture unavailable") }
             frame.cacheDisplay(in: frame.bounds, to: bitmap)
             try! bitmap.representation(using: .png, properties: [:])!.write(to: directory.appendingPathComponent(name + ".png"))
-            let expected = store.transcript.rows.map(\.id)
+            let submission = store.transcript.submission
+            let history = store.transcript.rows.map(\.id)
+            let expected = history + (submission.map { [$0.id] } ?? [])
             let expectedSet = Set(expected)
             let cells = descendants(host.view).compactMap { $0 as? TranscriptCellView }.filter { !$0.isHidden && $0.rowID != nil }
-            let sending = store.transcript.rows.filter(\.sending).map(\.id)
+            let sending = submission.flatMap { $0.sending ? [$0.id] : nil } ?? []
             let nativeSending = cells.filter { cell in
                 descendants(cell).compactMap { $0 as? NSTextView }.contains { !$0.isHidden && $0.string == "发送中" }
             }.compactMap(\.rowID)
             require(nativeSending == sending, "sending caption must match the staged message: \(name), \(nativeSending), \(sending)")
             let nativeIDs = cells.compactMap(\.rowID).filter(expectedSet.contains)
-            evidence.append(["case": name, "transcriptIDs": expected, "nativeIDs": nativeIDs, "sendingIDs": nativeSending,
+            evidence.append(["case": name, "transcriptIDs": history, "submissionID": submission?.id ?? "", "nativeIDs": nativeIDs, "sendingIDs": nativeSending,
                              "canonicalQueueIDs": store.followUp.queue.map(\.id),
                              "pendingQueueIDs": store.pendingQueuedMessages.map(\.id),
                              "nativeTableRowCounts": descendants(host.view).compactMap { ($0 as? NSTableView)?.numberOfRows },

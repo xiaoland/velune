@@ -45,18 +45,20 @@ def inherited(value, pascal=False):
 
 def directory(value):
     result = copy.deepcopy(value)
-    if type(result.get("schemaVersion")) is not int or result["schemaVersion"] != 2:
-        raise ValueError("输入目录不是 schema 2，请先完成 composer-state 迁移")
+    version = result.get("schemaVersion")
+    if type(version) is not int or version not in {2, 3}:
+        raise ValueError("输入目录不是已知的分离格式，请先完成 composer-state 迁移")
     state = result["state"]
-    changed = False
+    changed = []
     for target in state["targets"]:
         choices = inherited(target["choices"])
         if choices is not None and choices != target["choices"]:
             target["choices"] = choices
-            target["revision"] = advance_revision(target["revision"])
-            changed = True
+            changed.append(target)
     if changed:
         state["revision"] = advance_revision(state["revision"])
+        for target in changed:
+            target["revision"] = state["revision"] if version == 3 else advance_revision(target["revision"])
     return result
 
 

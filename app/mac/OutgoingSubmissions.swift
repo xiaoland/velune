@@ -20,14 +20,13 @@ import VeluneBindings
     }
     private var submissions: [Submission] = []
     let changes = PassthroughSubject<Void, Never>()
-    var message: TranscriptRow? {
+    var preview: SubmissionPreview? {
         guard let submission = submissions.last(where: {
             $0.showsInTranscript && $0.visible && !$0.echoVisible && !$0.queueObserved && $0.pendingQueueID == nil
         }) else { return nil }
         let blocks = (submission.text.isEmpty ? [] : [DeliveredBlock.text(text: submission.text)])
             + submission.attachments.map(Self.attachmentBlock)
-        return TranscriptRow(DeliveredMessage(id: submission.id, role: .user, blocks: blocks),
-                             id: submission.id, sending: !submission.receiptSettled, copies: false)
+        return SubmissionPreview(id: submission.id, blocks: blocks, sending: !submission.receiptSettled)
     }
     private static func attachmentBlock(_ path: String) -> DeliveredBlock {
         let mediaType: String? = switch URL(fileURLWithPath: path).pathExtension.lowercased() {

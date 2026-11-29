@@ -15,6 +15,14 @@ use velune_application_api::{
 
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct CatalogV2 {
+    schema_version: u32,
+    state: ComposerInputState,
+    attachments: Vec<ComposerAttachment>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct CatalogV1 {
     schema_version: u32,
     state: StateV1,
@@ -56,19 +64,54 @@ pub(crate) fn prepare_migration(home: &Path, changes: &mut Vec<Change>) -> Resul
         return guard_missing_catalog(home);
     };
     let value: Value = serde_json::from_slice(&original)?;
-    match value["schemaVersion"].as_u64() {
+    let (state, attachments) = match value["schemaVersion"].as_u64() {
         Some(version) if version == u64::from(CURRENT_SCHEMA) => {
             decode_stored(value)?;
             return Ok(());
         }
-        Some(1) => {}
+        Some(1) => read_v1(value)?,
+        Some(2) => {
+            let legacy: CatalogV2 = serde_json::from_value(value.clone())?;
+            if serde_json::to_value(&legacy)? != value {
+                return Err(Error::invalid(
+                    "旧 composer 含无法保留的未知字段；原文件保留",
+                ));
+            }
+            (legacy.state, legacy.attachments)
+        }
         _ => {
             return Err(Error::invalid(
                 "composer-inputs.json schema 不受支持；原文件保留",
             ));
         }
-    }
+    };
+    let unseeded_targets = state
+        .targets
+        .iter()
+        .filter(|target| target.revision == 1 && target.choices == ComposerTargetChoices::default())
+        .map(|target| target.context.clone())
+        .collect();
+    let mut migrated = Stored {
+        schema_version: CURRENT_SCHEMA,
+        state,
+        attachments,
+        unseeded_targets,
+    };
+    validate_state(&migrated)?;
+    migrated.state.revision = migrated
+        .state
+        .revision
+        .checked_add(1)
+        .ok_or_else(|| Error::invalid("旧 composer 修订无法推进；原文件保留"))?;
+    changes.push(Change {
+        path,
+        original,
+        replacement: serde_json::to_vec_pretty(&migrated)?,
+    });
+    Ok(())
+}
 
+fn read_v1(value: Value) -> Result<(ComposerInputState, Vec<ComposerAttachment>), Error> {
     let legacy: CatalogV1 = serde_json::from_value(value.clone()).map_err(|error| {
         Error::context(
             "旧 composer 无法安全转换；原文件保留。已知 pre-beta 格式请参照数据迁移说明",
@@ -127,27 +170,17 @@ pub(crate) fn prepare_migration(home: &Path, changes: &mut Vec<Change>) -> Resul
             })
         })
         .collect::<Result<_, Error>>()?;
-    let migrated = Stored {
-        schema_version: CURRENT_SCHEMA,
-        state: ComposerInputState {
+    Ok((
+        ComposerInputState {
             owner_id,
-            revision: revision
-                .checked_add(1)
-                .ok_or_else(|| Error::invalid("旧 composer 修订无法推进；原文件保留"))?,
+            revision,
             inputs: content,
             bindings,
             targets,
             creations,
         },
-        attachments: legacy.attachments,
-    };
-    validate_state(&migrated)?;
-    changes.push(Change {
-        path,
-        original,
-        replacement: serde_json::to_vec_pretty(&migrated)?,
-    });
-    Ok(())
+        legacy.attachments,
+    ))
 }
 
 /// Early shared drafts must be imported before a new catalog can be created.

@@ -653,43 +653,6 @@ impl CoreRuntime {
         }
         self.list()
     }
-    pub(super) fn pi_history_config(
-        &self,
-        runtime: &RuntimeInstance,
-    ) -> Result<PiConfig, RuntimeError> {
-        let config = self.pi_history_configuration(runtime)?;
-        self.prepare_execution_context(runtime)?;
-        Ok(config)
-    }
-
-    pub(super) fn pi_history_configuration(
-        &self,
-        runtime: &RuntimeInstance,
-    ) -> Result<PiConfig, RuntimeError> {
-        let context = self.execution_context(runtime)?;
-        Ok(PiConfig {
-            mcp_servers: Vec::new(),
-            execution: context.target,
-            os_home: context.os_home,
-            binary: setting_path(runtime, "binary")?,
-            node_binary: Some(setting_path(runtime, "nodeBinary")?),
-            sdk_helper: Some(context.resources.join("pi_sessions.mjs")),
-            agent_dir: Some(context.agent_dir),
-            session_dir: setting_path_optional(runtime, "sessionDir"),
-            working_dir: None,
-            provider: None,
-            model: None,
-            session: None,
-            side: false,
-            name: None,
-            extension: None,
-            rpc_entry: None,
-            models_path: None,
-            selection_file: None,
-            model_compaction_reserves: Default::default(),
-            gateway_token: None,
-        })
-    }
     pub(super) fn store_history_index(
         &self,
         source: runtime_source::RuntimeSourceKey,
@@ -1158,20 +1121,7 @@ impl CoreRuntime {
                 }
                 return Ok(());
             }
-            let gateway = self
-                .gateways
-                .iter()
-                .find(|g| g.id == runtime.gateway_id)
-                .expect("prepared gateway");
-            let physical = gateway
-                .pi_binding_id(key, gateway.authentication_revision(key))
-                .map_err(RuntimeError::invalid)?;
-            self.start_pi_for_session(
-                cwd.as_deref(),
-                (!is_new).then_some(&snapshot),
-                Some(key),
-                Some(&physical),
-            )?;
+            self.start_pi_for_session(cwd.as_deref(), (!is_new).then_some(&snapshot), Some(key))?;
             if self.session.side.is_some() {
                 self.session.pi()?.restore_context(&snapshot);
             }

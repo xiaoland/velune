@@ -46,7 +46,6 @@ pub enum PiOperation {
     Background(Value),
     Rewind(String),
     Fork(String),
-    Clone,
     NewSession,
     SetName(String),
     SwitchSession(PathBuf),
@@ -62,13 +61,35 @@ impl PiOperation {
     fn changes_scope(&self) -> bool {
         matches!(
             self,
-            Self::Fork(_)
-                | Self::Clone
-                | Self::NewSession
-                | Self::SwitchSession(_)
-                | Self::Rewind(_)
+            Self::Fork(_) | Self::NewSession | Self::SwitchSession(_) | Self::Rewind(_)
         )
     }
+    // Optional capability discovery, rename and background work settle their
+    // request independently. State, history and execution operations keep
+    // their deadline attached to the result that can change the session.
+    fn deadline_is_local(&self) -> bool {
+        match self {
+            Self::GetCommands | Self::SetName(_) | Self::Background(_) => true,
+            Self::GetState
+            | Self::GetMessages
+            | Self::GetModels
+            | Self::Prompt(_)
+            | Self::Steer(_)
+            | Self::DialogReply(_)
+            | Self::ClearQueue
+            | Self::Abort
+            | Self::Compact
+            | Self::ThinkingLevel(_)
+            | Self::SetModel { .. }
+            | Self::ProjectionSync
+            | Self::Rewind(_)
+            | Self::Fork(_)
+            | Self::NewSession
+            | Self::SwitchSession(_)
+            | Self::SyncSelection => false,
+        }
+    }
+
     fn command_type(&self) -> Result<&'static str> {
         Ok(match self {
             Self::Prompt(input) => {
@@ -106,7 +127,6 @@ impl PiOperation {
                 "prompt"
             }
             Self::Fork(_) => "fork",
-            Self::Clone => "clone",
             Self::NewSession => "new_session",
             Self::SetName(_) => "set_session_name",
             Self::SwitchSession(_) => "switch_session",
@@ -463,10 +483,7 @@ impl Client {
         let reserved = operation.reserved();
         let cancellation = matches!(operation, PiOperation::ClearQueue | PiOperation::Abort);
         let turn_result = operation.turn_result();
-        let deadline_is_local = matches!(
-            operation,
-            PiOperation::SetName(_) | PiOperation::Background(_)
-        );
+        let deadline_is_local = operation.deadline_is_local();
         let port = self.port.as_mut().unwrap();
         port.settle();
         if let Some(error) = &port.failed {
@@ -718,7 +735,7 @@ impl Client {
         port.settle(); // latch before consuming even an already queued terminal
         let sequences = port.operations.keys().copied().collect::<Vec<_>>();
         // Reserved replies/cancellation get dispatch capacity before business writes.
-        for reserved in [true, false] {
+        'dispatch: for reserved in [true, false] {
             for seq in &sequences {
                 port.settle();
                 let writer_busy = port
@@ -778,6 +795,15 @@ impl Client {
                     {
                         Ok(receipt) => {
                             op.write = Some(receipt);
+                        }
+                        Err(rejected)
+                            if rejected.error.kind() == std::io::ErrorKind::WouldBlock =>
+                        {
+                            // The bounded writer has not accepted any bytes. Keep
+                            // the same queued frame, identity and deadline until
+                            // physical capacity returns; later controls cannot pass it.
+                            op.bytes = Some(rejected.frame.bytes);
+                            break 'dispatch;
                         }
                         Err(rejected) => {
                             // The writer returned the original buffer/deadline without

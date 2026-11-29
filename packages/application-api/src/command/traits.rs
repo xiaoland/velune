@@ -25,6 +25,7 @@ pub enum CommandRoute<'a> {
     Live(LiveRoute<'a>),
     /// Concurrent readers share one in-flight configuration and history scan.
     ListRefresh,
+    RuntimeCatalog(&'a str),
     ReadHistory(ConversationAddress<'a>),
     HistoryWithSourceRefresh(HistoryLookup<'a>),
     Handoff(HandoffRoute<'a>),
@@ -205,6 +206,7 @@ impl Command {
                 | ComposerInputOperation::SaveTarget { .. }
                 | ComposerInputOperation::Bind { .. }
                 | ComposerInputOperation::Promote { .. }
+                | ComposerInputOperation::PromoteWithTarget { .. }
                 | ComposerInputOperation::Forget { .. } => Traits::EFFECT,
             },
             Self::ManageScheduledTasks { operation } => match operation {
@@ -300,7 +302,7 @@ impl Command {
                 let address = request
                     .conversation_id
                     .as_deref()
-                    .filter(|id| !id.starts_with("draft:") && !id.starts_with("side-chat:"))
+                    .filter(|id| crate::LocalConversation::of(id).is_none())
                     .map(|conversation_id| ConversationAddress {
                         runtime_id: &request.runtime_id,
                         conversation_id,
@@ -535,6 +537,10 @@ impl Command {
                 route: CommandRoute::ListRefresh,
                 ..Traits::OBSERVATION
             },
+            Self::ReadRuntimeModels { runtime_id } => Traits {
+                route: CommandRoute::RuntimeCatalog(runtime_id),
+                ..Traits::OBSERVATION
+            },
             Self::ReadComposerOwner
             | Self::ReadComposerTarget { .. }
             | Self::ReadComposerAttachment { .. }
@@ -561,7 +567,6 @@ impl Command {
             | Self::ReadAcpSessionConfig { .. }
             | Self::ReadRuntimeExecution { .. }
             | Self::ReadRuntimeHomeDirectory { .. }
-            | Self::ReadRuntimeModels { .. }
             | Self::ReadComposerQuota { .. }
             | Self::ReadMessagePayloads { .. }
             | Self::ReadReasoningEfforts { .. }

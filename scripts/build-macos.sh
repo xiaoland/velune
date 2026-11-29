@@ -3,7 +3,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 profile=dev
 purpose=development
-build_only=false
+rebuild=false
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --profile)
@@ -12,8 +12,9 @@ while [[ $# -gt 0 ]]; do
     --purpose)
       [[ $# -ge 2 ]] || { echo '缺少 --purpose 的值' >&2; exit 2; }
       purpose="$2"; shift 2 ;;
-    --build-only) build_only=true; shift ;;
-    *) echo '用法：scripts/build-macos.sh [--profile dev|release] [--purpose development|daily] [--build-only]' >&2; exit 2 ;;
+    --build-only) shift ;;
+    --rebuild) rebuild=true; shift ;;
+    *) echo '用法：scripts/build-macos.sh [--profile dev|release] [--purpose development|daily] [--rebuild]' >&2; exit 2 ;;
   esac
 done
 [[ "$profile" == dev || "$profile" == release ]] || { echo 'profile 必须是 dev 或 release' >&2; exit 2; }
@@ -23,9 +24,10 @@ command -v cargo >/dev/null
 command -v go >/dev/null
 xcrun --find swiftc >/dev/null
 if [[ "${VELUNE_BUILD_MANAGED:-}" != macos ]]; then
-  args=(--profile "$profile" --purpose "$purpose")
-  [[ "$build_only" == true ]] && args+=(--build-only)
-  exec python3 scripts/build-support.py run --platform macos --profile "$profile" --purpose "$purpose" -- bash "$0" "${args[@]}"
+  reuse=(--reuse-macos-dev)
+  [[ "$rebuild" == true ]] && reuse+=(--rebuild)
+  exec python3 scripts/build-support.py run --platform macos --profile "$profile" --purpose "$purpose" "${reuse[@]}" -- \
+    bash scripts/build-macos.sh --profile "$profile" --purpose "$purpose"
 fi
 identity_json=$(python3 scripts/macos_identity.py describe --purpose "$purpose" --profile "$profile" --root "$PWD")
 app=$(printf '%s' "$identity_json" | python3 -c 'import json,sys; print(json.load(sys.stdin)["bundlePath"])')
@@ -130,9 +132,7 @@ python3 scripts/build-support.py copy "$swift_binary_directory/VeluneMac" "$app/
 # JavaScript is a sealed resource, not a nested macOS executable.
 resources="$app/Contents/Resources"
 python3 scripts/build-support.py copy LICENSE "$resources/ThirdParty/LICENSE"
-for script in pi_sdk pi_sessions pi_rpc pi_virtual_model pi_transcript pi_background_work pi_subagents pi_auth pi_provider_import huihua_sessions; do
-  python3 scripts/build-support.py copy "packages/agent-runtime/resources/$script.mjs" "$resources/$script.mjs"
-done
+python3 scripts/build-support.py stage-runtime-scripts "$resources"
 python3 scripts/build-support.py sync target/runtime-support/node_modules "$resources/node_modules" --include '*' --prune
 python3 scripts/build-support.py copy target/runtime-support/xurl/bin/xurl "$resources/xurl/bin/xurl"
 python3 scripts/build-support.py copy target/runtime-support/xurl/LICENSE "$resources/xurl/LICENSE"
