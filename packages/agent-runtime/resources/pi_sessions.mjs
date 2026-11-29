@@ -116,6 +116,19 @@ function inspectedSummary(path, source, manager, entries, name) {
   };
 }
 
+// Later native edits still apply to entries retained by this boundary.
+function effectivePiPrefix(branch, end) {
+  const prefix = branch.slice(0, end);
+  const retained = new Set(prefix.map(entry => entry.id));
+  const latest = new Map(branch.filter(entry => entry.type === "context_edit").map(entry => [entry.targetId, entry]));
+  for (const edit of latest.values()) {
+    if (retained.has(edit.targetId) && !retained.has(edit.id)) {
+      prefix.push({...edit, parentId:prefix.at(-1)?.id ?? null});
+    }
+  }
+  return prefix;
+}
+
 if (forkPath) {
   const sdk = await sessionManager();
   const { SessionManager, CURRENT_SESSION_VERSION, loadEntriesFromFile, buildSessionProjection, sessionEntryToContextMessages } = sdk;
@@ -128,10 +141,11 @@ if (forkPath) {
   let copyStarted = false;
   let targetPath;
   try {
-    const { position, entryId, preservePrefixEdits = false, expectedDigest } = JSON.parse(input);
-    if (preservePrefixEdits && position !== "before") throw new Error("Edit fork requires a before boundary");
-    const original = preservePrefixEdits ? readFileSync(forkPath) : undefined;
-    if (original) {
+    const { position, entryId, expectedDigest = null } = JSON.parse(input);
+    let original;
+    if (expectedDigest !== null) {
+      if (position !== "before") throw new Error("Edit fork requires a before boundary");
+      original = readFileSync(forkPath);
       if (typeof expectedDigest !== "string" || !/^[0-9a-f]{64}$/.test(expectedDigest)
           || createHash("sha256").update(original).digest("hex") !== expectedDigest) {
         throw new Error("Pi edit source differs from the authorized byte digest");
@@ -148,74 +162,63 @@ if (forkPath) {
       throw new Error("Pi source must use the current native format before forking");
     }
     const source = SessionManager.open(forkPath, sessionDir);
-    const entry = source.getEntry(entryId);
-    if (!entry || !["at", "before"].includes(position)) throw new Error("Invalid Pi fork boundary");
-    const leaf = position === "at" ? entry.id : entry.parentId;
-    let carry = [], expectedProjection, expectedDisplay, retainedEntries = [];
-    if (preservePrefixEdits) {
-      const branch = source.getBranch();
-      if (entry.type !== "message" || entry.message.role !== "user" || !branch.some(item => item.id === entry.id)) {
-        throw new Error("Edit boundary is not an active native user entry");
-      }
-      retainedEntries = leaf ? source.getBranch(leaf) : [];
-      const retained = new Set(retainedEntries.map(item => item.id));
-      const latest = new Map(branch.filter(item => item.type === "context_edit").map(item => [item.targetId, item]));
-      carry = [...latest.values()].filter(item => retained.has(item.targetId) && !retained.has(item.id));
-      const prefix = source.getEntries().slice(0, source.getEntries().findIndex(item => item.id === entry.id));
-      let projectedLeaf = leaf;
-      for (const edit of carry) {
-        prefix.push({...edit, parentId:projectedLeaf});
-        projectedLeaf = edit.id;
-      }
-      expectedProjection = buildSessionProjection(prefix, projectedLeaf);
-      // Model compaction and complete display history are distinct contracts.
-      // Use the same full-branch producer as cold/live readers for identities
-      // and every displayed message before the selected native entry.
-      expectedDisplay = projectPiDisplayHistory(
-        {getBranch:() => [...retainedEntries, ...carry]}, sessionEntryToContextMessages);
-      if (!readFileSync(forkPath).equals(original)) throw new Error("Pi edit source changed before fork");
+    const branch = source.getBranch();
+    const boundary = branch.findIndex(entry => entry.id === entryId);
+    if (!["at", "before"].includes(position)) throw new Error("Invalid Pi fork position");
+    if (boundary < 0) throw new Error("Pi fork boundary is not on the active branch");
+    const entry = branch[boundary];
+    if (position === "before" && (entry.type !== "message" || entry.message.role !== "user")) {
+      throw new Error("Pi before boundary is not a native user entry");
     }
+    const end = position === "at" ? boundary + 1 : boundary;
+    const prefix = effectivePiPrefix(branch, end);
+    const leaf = branch[end - 1]?.id ?? null;
+    const expectedProjection = buildSessionProjection(prefix, prefix.at(-1)?.id ?? null);
+    const expectedDisplay = projectPiDisplayHistory(
+      {getBranch:() => prefix}, sessionEntryToContextMessages);
+    if (original && !readFileSync(forkPath).equals(original)) throw new Error("Pi edit source changed before fork");
+
     copyStarted = true;
+    let target = source;
     if (leaf) {
-      targetPath = source.createBranchedSession(leaf);
+      targetPath = target.createBranchedSession(leaf);
     } else {
-      const target = SessionManager.create(source.getCwd(), source.getSessionDir());
+      target = SessionManager.create(source.getCwd(), source.getSessionDir());
       target.newSession({parentSession:forkPath});
       targetPath = target.getSessionFile();
-      // An empty fork is still an addressable target before its first turn.
-      writeFileSync(targetPath, `${JSON.stringify(target.getHeader())}\n`, {flag:"wx", mode:0o600});
     }
     if (!targetPath) throw new Error("Pi did not create a fork identity");
     if (!existsSync(targetPath)) {
       // SDK persistence normally waits for conversation content. Materialize
       // only the SDK-produced new records, never rewrite the source file.
-      const records = [source.getHeader(), ...source.getEntries()];
+      const records = [target.getHeader(), ...target.getEntries()];
       writeFileSync(targetPath, records.map(record => JSON.stringify(record)).join("\n") + "\n", {flag:"wx", mode:0o600});
     }
-    if (preservePrefixEdits) {
-      const target = SessionManager.open(targetPath, sessionDir);
-      for (const edit of carry) target.appendContextEdit(edit.targetId, edit.replacement);
-      // Persist the SDK-selected leaf even when the effective prefix is empty.
-      target.appendSessionInfo(target.getSessionName() ?? "");
-      const reopened = SessionManager.open(targetPath, sessionDir);
-      // The SDK creates a new session header and new carry-edit entry IDs.
-      // Compare effective native message payloads, including images/tool pairs
-      // and custom messages, without confusing those new identities with loss.
-      const normalized = projection => projection.entries.filter(item => item.messages.length)
-        .map(item => item.messages);
-      if (!isDeepStrictEqual(normalized(reopened.buildSessionProjection()), normalized(expectedProjection))) {
-        throw new Error("Pi edit fork did not preserve the effective native prefix");
+    if (prefix.length > end) {
+      target = SessionManager.open(targetPath, sessionDir);
+      for (const edit of prefix.slice(end)) target.appendContextEdit(edit.targetId, edit.replacement);
+    }
+    const reopened = SessionManager.open(targetPath, sessionDir);
+    // The model projection applies compaction; display preserves every row and
+    // its native entry identity. Validate each against the effective prefix.
+    if (!isDeepStrictEqual(reopened.buildSessionProjection().messages, expectedProjection.messages)) {
+      throw new Error("Pi fork did not preserve the effective native prefix");
+    }
+    const displayIdentity = projection => projection.entries.flatMap(entry =>
+      entry.messages.map((message, ordinal) => ({sourceEntryId:entry.sourceEntry.id, ordinal, message})));
+    if (!isDeepStrictEqual(displayIdentity(projectPiDisplayHistory(reopened, sessionEntryToContextMessages)),
+        displayIdentity(expectedDisplay))) {
+      throw new Error("Pi fork did not preserve the complete display prefix or native message identities");
+    }
+    // Native custom payloads can affect extensions without rendering a row.
+    // The SDK rebuilds labels at the new leaf, reparenting any children.
+    for (const entry of prefix.filter(item => item.type === "custom" || item.type === "custom_message")) {
+      const copied = reopened.getEntry(entry.id);
+      if (!copied || !isDeepStrictEqual({...copied, parentId:entry.parentId}, entry)) {
+        throw new Error("Pi fork lost native custom data");
       }
-      const displayIdentity = projection => projection.entries.flatMap(entry =>
-        entry.messages.map((message, ordinal) => ({sourceEntryId:entry.sourceEntry.id, ordinal, message})));
-      if (!isDeepStrictEqual(displayIdentity(projectPiDisplayHistory(reopened, sessionEntryToContextMessages)),
-          displayIdentity(expectedDisplay))) {
-        throw new Error("Pi edit fork did not preserve the complete display prefix or native message identities");
-      }
-      // Native custom payloads can affect extensions without rendering a row.
-      for (const entry of retainedEntries.filter(item => item.type === "custom" || item.type === "custom_message")) {
-        if (!isDeepStrictEqual(reopened.getEntry(entry.id), entry)) throw new Error("Pi edit fork lost native custom data");
-      }
+    }
+    if (original) {
       if (!readFileSync(forkPath).equals(original)) throw new Error("Pi edit source changed during fork; recovery copy retained");
       // Reopening proves visibility, not durability. Flush the complete SDK
       // target (including carry edits), then its directory, before links may
@@ -357,30 +360,18 @@ if (forkPath) {
     if (parts.length !== 2 || !/^\d+$/.test(parts[1])) throw new Error("Invalid Pi message boundary");
     const [entryId, ordinalText] = parts;
     const ordinal = Number(ordinalText);
-    const entries = manager.getEntries();
-    const boundary = entries.findIndex(entry => entry.id === entryId);
-    if (boundary < 0 || !manager.getBranch().some(entry => entry.id === entryId)) throw new Error("Pi user message is no longer on the active branch");
-    const selected = entries[boundary];
-    // Reconstruct the boundary with the active branch's latest edits to its
-    // surviving entries. Those edits may have been appended in the future we
-    // are discarding; replay only their effects, never future messages/tools.
-    const projectAt = (leaf, end) => {
-      const retained = new Set(leaf ? manager.getBranch(leaf).map(entry => entry.id) : []);
-      const latest = new Map(manager.getBranch().filter(entry => entry.type === "context_edit")
-        .map(entry => [entry.targetId, entry]));
-      const prefix = entries.slice(0, end);
-      for (const edit of latest.values()) {
-        if (!retained.has(edit.targetId) || retained.has(edit.id)) continue;
-        prefix.push({...edit, parentId:leaf});
-        leaf = edit.id;
-      }
-      return buildSessionProjection(prefix, leaf);
+    const branch = manager.getBranch();
+    const boundary = branch.findIndex(entry => entry.id === entryId);
+    if (boundary < 0) throw new Error("Pi user message is no longer on the active branch");
+    const projectAt = end => {
+      const prefix = effectivePiPrefix(branch, end);
+      return buildSessionProjection(prefix, prefix.at(-1)?.id ?? null);
     };
-    const through = projectAt(selected.id, boundary + 1);
+    const through = projectAt(boundary + 1);
     const projected = through.entries.find(entry => entry.sourceEntry.id === entryId);
     if (projected?.messages[ordinal]?.role !== "user") throw new Error("Pi boundary is not a user message");
     if (ordinal === 0) {
-      context = projectAt(selected.parentId, boundary);
+      context = projectAt(boundary);
     } else {
       const at = through.entries.indexOf(projected);
       context = {messages: through.entries.slice(0, at).flatMap(entry => entry.messages).concat(projected.messages.slice(0, ordinal))};

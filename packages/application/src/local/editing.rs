@@ -1046,22 +1046,21 @@ impl CoreRuntime {
             .enumerate()
             .find(|(_, message)| message.id == message_id)
             .ok_or_else(|| RuntimeError::invalid("会话中没有这条用户消息"))?;
-        let ordinal = if branching == Branching::Claude {
-            claude_fork_user_index(current, &users, ordinal, expected).ok_or_else(|| {
-                let mut failure = crate::Failure::new(
-                    crate::FailureKind::Conflict,
-                    "无法在原生历史中确认所选消息，请刷新会话后再分叉。",
-                );
-                failure.code = "fork_source_changed".into();
-                failure.phase = "fork_source_read".into();
-                RuntimeError::Contract(failure)
-            })?
-        } else {
-            users
+        let ordinal = match branching {
+            Branching::Claude => claude_fork_user_index(current, &users, ordinal, expected)
+                .ok_or_else(fork_source_changed)?,
+            Branching::Pi => users
+                .get(ordinal)
+                .filter(|message| {
+                    message.id == expected.id && message_text(message) == message_text(expected)
+                })
+                .map(|_| ordinal)
+                .ok_or_else(fork_source_changed)?,
+            Branching::Codex => users
                 .get(ordinal)
                 .filter(|message| message_text(message) == message_text(expected))
-                .ok_or_else(|| RuntimeError::invalid("会话已在别处改变，请重新打开后再分叉"))?;
-            ordinal
+                .map(|_| ordinal)
+                .ok_or_else(|| RuntimeError::invalid("会话已在别处改变，请重新打开后再分叉"))?,
         };
         let message_id = users[ordinal].id.clone();
         // Pin a native boundary, never the helper's later 'current leaf'.
@@ -1377,21 +1376,22 @@ impl CoreRuntime {
             .messages
             .iter()
             .filter(|message| message.role == MessageRole::User);
+        let source_id = if self.link_of(conversation_id).is_some() {
+            message_id.strip_prefix("segment-0:").unwrap_or(message_id)
+        } else {
+            message_id
+        };
         let original = if branching == Branching::Claude {
-            let source_id = if self.link_of(conversation_id).is_some() {
-                message_id.strip_prefix("segment-0:").unwrap_or(message_id)
-            } else {
-                message_id
-            };
             users.find(|message| {
                 message.id == source_id
                     && message.blocks == expected.blocks
                     && message.branch_point == expected.branch_point
             })
         } else {
-            users
-                .nth(ordinal)
-                .filter(|message| message_text(message) == message_text(expected))
+            users.nth(ordinal).filter(|message| {
+                (branching != Branching::Pi || message.id == source_id)
+                    && message_text(message) == message_text(expected)
+            })
         }
         .ok_or_else(|| edit_history_changed("source_read"))?;
         let first = ordinal == 0;
@@ -2174,12 +2174,16 @@ impl CoreRuntime {
             });
             native.and_then(|native| displayed.iter().position(|message| message.id == native.id))
         } else if simple {
+            let source_id = message_id.strip_prefix("segment-0:").unwrap_or(message_id);
             displayed
                 .iter()
                 .enumerate()
                 .filter(|(_, message)| message.role == MessageRole::User)
                 .nth(ordinal)
-                .filter(|(_, message)| message_text(message) == message_text(expected))
+                .filter(|(_, message)| {
+                    (link.segments[0].runtime_type_id != RuntimeKind::Pi || message.id == source_id)
+                        && message_text(message) == message_text(expected)
+                })
                 .map(|(index, _)| index)
         } else {
             displayed.iter().position(|message| {
@@ -2464,6 +2468,16 @@ fn edit_history_changed(phase: &'static str) -> RuntimeError {
     );
     failure.code = "edit_history_changed".into();
     failure.phase = phase.into();
+    RuntimeError::Contract(failure)
+}
+
+fn fork_source_changed() -> RuntimeError {
+    let mut failure = crate::Failure::new(
+        crate::FailureKind::Conflict,
+        "无法在原生历史中确认所选消息，请刷新会话后再分叉。",
+    );
+    failure.code = "fork_source_changed".into();
+    failure.phase = "fork_source_read".into();
     RuntimeError::Contract(failure)
 }
 

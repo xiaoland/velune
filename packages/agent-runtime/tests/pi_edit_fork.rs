@@ -14,7 +14,7 @@ use velune_test_support::TempRoot;
 
 #[test]
 #[ignore = "requires explicitly authorized installed Pi SDK and Node; run with --ignored"]
-fn pi_edit_fork_preserves_later_prefix_edits_deletions_images_tool_pairs_and_custom() {
+fn pi_forks_preserve_the_effective_native_prefix() {
     let binary = std::env::var("VELUNE_TEST_PI_BINARY")
         .expect("enabled SDK test requires VELUNE_TEST_PI_BINARY");
     let node = std::env::var("VELUNE_TEST_NODE_BINARY")
@@ -32,6 +32,9 @@ fn pi_edit_fork_preserves_later_prefix_edits_deletions_images_tool_pairs_and_cus
         "user-leaf",
         "carry-edits",
         "compaction-carry-edits",
+        "ordinary-before",
+        "ordinary-through",
+        "ordinary-inactive",
         "empty",
         "stale",
         "sync-file-fail",
@@ -46,13 +49,21 @@ const {resolvePiSdk}=await import(pathToFileURL(sdk).href);
 const {SessionManager}=await resolvePiSdk({binary,runtimeTypeId:'pi-1.0'}).importModule('dist/core/session-manager.js');
 const manager=SessionManager.create(root,root+'/sessions');
 const image={type:'image',mimeType:'image/png',data:'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Y9Zl1sAAAAASUVORK5CYII='};
-let first,removed,compaction;
+const ordinary=mode.startsWith('ordinary-');
+const reply=(text,timestamp)=>manager.appendMessage({role:'assistant',content:[{type:'text',text}],api:'openai-responses',provider:'synthetic',model:'alpha',stopReason:'stop',timestamp});
+let first,removed,compaction,closing,abandoned;
 if(mode!=='empty') {
  first=manager.appendMessage({role:'user',content:[{type:'text',text:'retained original'},image],timestamp:1});
  manager.appendMessage({role:'assistant',content:[{type:'toolCall',id:'paired-tool',name:'read',arguments:{path:'synthetic'}}],api:'openai-responses',provider:'synthetic',model:'alpha',stopReason:'toolUse',timestamp:2});
  manager.appendMessage({role:'toolResult',toolCallId:'paired-tool',toolName:'read',content:[{type:'text',text:'synthetic tool result'}],isError:false,timestamp:3});
+ if(ordinary) manager.appendLabelChange(first,'synthetic label');
  manager.appendCustomEntry('synthetic.preserved',{payload:'native custom payload'});
  manager.appendMessage({role:'custom',customType:'synthetic-notice',content:'native custom message',display:true,timestamp:4});
+ if(ordinary) {
+   closing=reply('retained closing reply',5);
+   abandoned=manager.appendMessage({role:'user',content:'abandoned input',timestamp:5});
+   manager.branch(closing);
+ }
  removed=manager.appendMessage({role:'user',content:'retained but later deleted',timestamp:5});
 }
 if(mode==='compaction-carry-edits') {
@@ -60,6 +71,11 @@ if(mode==='compaction-carry-edits') {
  compaction=manager.appendCompaction('synthetic compaction display summary',removed,12);
 }
 const selected=manager.appendMessage({role:'user',content:'selected old input',timestamp:6});
+if(ordinary) {
+ reply('later closing reply',7);
+ manager.appendContextEdit(first,{content:'retained edited'});
+ manager.appendContextEdit(removed,null);
+}
 if(mode==='carry-edits' || mode==='compaction-carry-edits') {
  manager.appendContextEdit(first,{content:[{type:'text',text:'retained edited'},image]});
  manager.appendContextEdit(removed,null);
@@ -68,7 +84,7 @@ const path=manager.getSessionFile();
 // A user-only synthetic source may not have crossed the SDK persistence fence.
 // Materialize only its own SDK-produced header/entries, never real history.
 if(!existsSync(path)) writeFileSync(path,[manager.getHeader(),...manager.getEntries()].map(record=>JSON.stringify(record)).join('\n')+'\n',{flag:'wx',mode:0o600});
-console.log(JSON.stringify({path,selected,compaction}));
+console.log(JSON.stringify({path,selected,compaction,closing,abandoned}));
 "#]).arg(resources.join("pi_sdk.mjs")).arg(&binary).arg(&root).arg(mode);
         let value: Value = serde_json::from_slice(
             &ExecutionTarget::Local
@@ -81,6 +97,21 @@ console.log(JSON.stringify({path,selected,compaction}));
         let expected_digest = format!("{:x}", Sha256::digest(&before));
         let count_targets = || std::fs::read_dir(root.join("sessions")).unwrap().count();
         let target_count = count_targets();
+        if mode == "ordinary-inactive" {
+            let abandoned = value["abandoned"].as_str().unwrap();
+            let closing = value["closing"].as_str().unwrap();
+            for boundary in [
+                PiForkBoundary::BeforeEntry(abandoned),
+                PiForkBoundary::ThroughEntry(abandoned),
+                PiForkBoundary::BeforeEntry(closing),
+            ] {
+                let error = history::fork_pi_session(&config, &source, boundary).unwrap_err();
+                assert_eq!(error.code(), "fork_rejected");
+                assert_eq!(count_targets(), target_count);
+            }
+            assert_eq!(std::fs::read(&source).unwrap(), before);
+            continue;
+        }
         if mode == "stale" {
             // An external writer after authorization but before helper's first read.
             std::fs::OpenOptions::new()
@@ -156,14 +187,16 @@ syncBuiltinESMExports();
             std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o700)).unwrap();
             active_config.node_binary = Some(wrapper);
         }
-        let result = history::fork_pi_session(
-            &active_config,
-            &source,
-            PiForkBoundary::BeforeEditedEntry {
-                entry: value["selected"].as_str().unwrap(),
+        let selected = value["selected"].as_str().unwrap();
+        let fork_boundary = match mode {
+            "ordinary-before" => PiForkBoundary::BeforeEntry(selected),
+            "ordinary-through" => PiForkBoundary::ThroughEntry(value["closing"].as_str().unwrap()),
+            _ => PiForkBoundary::BeforeEditedEntry {
+                entry: selected,
                 expected_digest: &expected_digest,
             },
-        );
+        };
+        let result = history::fork_pi_session(&active_config, &source, fork_boundary);
         if mode.starts_with("sync-") {
             let error = result.unwrap_err();
             assert_eq!(
@@ -188,6 +221,7 @@ syncBuiltinESMExports();
         let projection = history::read_pi(&config, &target).unwrap();
         let text = projection.to_string();
         assert!(!text.contains("selected old input"));
+        assert!(!text.contains("later closing reply") && !text.contains("abandoned input"));
         let target_messages = projection["messages"].as_array().unwrap();
         assert_eq!(
             target_messages.len(),
@@ -227,6 +261,19 @@ syncBuiltinESMExports();
             );
             assert!(text.contains("synthetic compaction display summary"));
         }
+        let ordinary = mode.starts_with("ordinary-");
+        if ordinary {
+            assert!(text.contains("retained closing reply"));
+            let exported = history::export_pi_context(&config, &target)
+                .expect("export the fork's model context");
+            let expected = history::export_pi_context_before(
+                &config,
+                &source,
+                original_messages[boundary]["id"].as_str().unwrap(),
+            )
+            .expect("export the source's model prefix");
+            assert_eq!(exported, expected);
+        }
         if mode == "empty" {
             assert!(projection["messages"].as_array().unwrap().is_empty());
             let header: Value = serde_json::from_str(
@@ -240,24 +287,23 @@ syncBuiltinESMExports();
             assert_eq!(header["type"], "session");
         } else {
             assert!(text.contains("paired-tool") && text.contains("synthetic tool result"));
-            assert!(text.contains("image/png") && text.contains("iVBORw0KGgo"));
+            assert_eq!(
+                text.contains("image/png") && text.contains("iVBORw0KGgo"),
+                !ordinary
+            );
             assert!(text.contains("native custom message"));
             assert!(
                 std::fs::read_to_string(&target)
                     .unwrap()
                     .contains("native custom payload")
             );
-            assert!(text.contains(
-                if matches!(mode, "carry-edits" | "compaction-carry-edits") {
-                    "retained edited"
-                } else {
-                    "retained original"
-                }
-            ));
-            assert_eq!(
-                text.contains("retained but later deleted"),
-                !matches!(mode, "carry-edits" | "compaction-carry-edits")
-            );
+            let edited = ordinary || matches!(mode, "carry-edits" | "compaction-carry-edits");
+            assert!(text.contains(if edited {
+                "retained edited"
+            } else {
+                "retained original"
+            }));
+            assert_eq!(text.contains("retained but later deleted"), !edited);
         }
     }
     std::fs::remove_dir_all(root).unwrap();

@@ -860,7 +860,7 @@ pub fn export_pi_context_before(
 pub enum PiForkBoundary<'a> {
     ThroughEntry(&'a str),
     BeforeEntry(&'a str),
-    /// An in-place edit fallback retains active-branch context edits on the prefix.
+    /// An in-place edit fallback also requires the exact authorized source bytes.
     BeforeEditedEntry {
         entry: &'a str,
         expected_digest: &'a str,
@@ -880,8 +880,10 @@ pub fn fork_pi_session(
             expected_digest,
         } => ("before", entry, Some(expected_digest)),
     };
-    let input = serde_json::to_vec(&json!({"position":position,"entryId":entry,"preservePrefixEdits":expected_digest.is_some(),"expectedDigest":expected_digest}))
-        .map_err(|error| Error::new(error.to_string()))?;
+    let input = serde_json::to_vec(
+        &json!({"position":position,"entryId":entry,"expectedDigest":expected_digest}),
+    )
+    .map_err(|error| Error::new(error.to_string()))?;
     let value = execute_pi(config, PiOperation::Fork(source), Some(input))
         .map_err(|error| Error::with_code(error.to_string(), "fork_outcome_unknown"))?;
     if let Some(error) = value["error"].as_str() {
