@@ -186,7 +186,7 @@ Mermaid 11.12.0 与许可随 bundle 本地分发，使用固定版本和本地 W
 
 ComposerDrafts 管理 InputID、正文、附件与编辑对象；窗口负责 Tab／group 导航和内容与目标的配对。读取已有模型不绑定编辑器，命令可用性读取当前投影。原生编辑器的实际焦点和编辑动作决定绑定；输入、光标及明确目标变化驱动补全，attach 本身只记录 Store。
 
-ConversationStore 拥有目标准备请求、事实观察、配置刷新及迟到结果拒收，普通会话通过共享 `prepare_composer_target` 获取保存端实际记录与有效下一轮。ComposerContext、View、菜单和补全消费该投影并转发操作。原生模型目录到达后仍使用共享 resolver，不将观测到的默认值保存成手选配置。未手选项持续继承，选择某一项只固定该项；正文恢复和编辑独立于目标准备失败。
+ConversationStore 拥有目标准备请求、事实观察、配置刷新及迟到结果拒收，普通会话通过共享 `prepare_composer_target` 获取保存端记录及解析依据，再用共享 resolver 按实际选择和可用模型目录得出下一轮配置。ComposerContext、View、菜单和补全消费该投影并转发操作。原生模型目录到达时重新解析，保留用户明确选择的配置。未手选项持续继承，选择某一项只固定该项；正文恢复和编辑独立于目标准备失败。
 
 目标读取结果只合并对应记录，不确认其它待同步修改或重置 CAS 基线。Tab 的观察共同归一组 cancellables，移出标签和关闭整组共用释放入口。显式旧数据迁移见[迁移说明](../../docs/development/migrations.md#composer-未手选默认)。
 

@@ -53,7 +53,7 @@ Running、Unknown、ResultExpired、ServerRestarted 与传输不明保留 pendin
 
 ## Composer 目标准备
 
-`prepare_composer_target(request, overlay_choices)` 在现有执行端与 composer authority 路由上组合完整用例。已有会话先验证来源身份，再读取保存端目标，缺失时以空意图初始化，最后使用实际保存记录或只读的本地 pending overlay 在执行端解析。回复包含 owner、ContextKey、真实目标 revision、核心依据及有效 NextTurn，保持 InputID 独立。后续目录使用共享纯 helper 重解，明确选择用 raw intent 逐字段更新。保存成功后解析失败保留记录，再次调用重读恢复。
+`prepare_composer_target(request, overlay_choices)` 在现有执行端与 composer authority 路由上组合完整用例。已有会话先验证来源身份，再读取保存端目标，缺失时以空意图初始化，最后用实际保存记录或只读的本地 pending overlay 取得执行端解析依据。回复包含 owner、ContextKey、真实目标 revision 和核心依据，保持 InputID 独立。平台将当前选择及可用模型目录交由共享 resolver 解析有效 NextTurn，目录变化时复用同一入口。明确选择用 raw intent 逐字段更新。保存成功后准备失败保留记录，再次调用重读恢复。
 
 内容同步继续使用既有目录、附件和 CAS。目标准备失败应保留内容编辑和目标修复入口。各端的正常路径消费此 facade，共同规则归[Composer 契约](../../docs/product-tdd/composer-state.md#目标准备用例)。
 
