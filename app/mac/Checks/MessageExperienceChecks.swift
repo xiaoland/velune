@@ -262,6 +262,39 @@ import VeluneBindings
     try! bitmap.representation(using: .png, properties: [:])!.write(to: home.appendingPathComponent("fork-loading.png"))
     store.close()
     FileHandle.standardError.write(Data("PASS fork: tab, right split and new window preserve the source and adopt the named snapshot on its execution device; composer is ready immediately\n".utf8))
+    delayedForkPlacementChecks(adopting: result, application: local, device: source)
+}
+
+@MainActor private func delayedForkPlacementChecks(adopting result: SnapshotResult, application: DeviceStore, device: DeviceStore) {
+    for opening in [ForkConversationOpening.newTab, .rightSplit] {
+        let window = ConversationWindowModel(application: application, kind: .workspace)
+        let source = window.focused.id, sourcePane = window.focusedPaneID
+        let sibling = ConversationTab(store: ConversationStore(device: application), start: {})
+        window.insertTab(sibling)
+        window.split(.horizontal)
+        let otherPane = window.focusedPaneID
+        window.selectTab(source)
+        let receive = { (receipt: SnapshotResult) in
+            window.openFork(adopting: receipt, device: device, from: source, opening: opening)
+        }
+        window.selectTab(sibling.id)
+        window.focus(otherPane)
+        receive(result)
+        let fork = window.focused.id
+        if opening == .newTab {
+            precondition(window.focusedPaneID == sourcePane &&
+                         window.pane(holding: source)?.tabs.map(\.id) == [source, fork, sibling.id],
+                         "新标签应在发起标签后打开，即使切换了显示的标签和聚焦分栏")
+        } else {
+            precondition(window.layout.paneIDs == [sourcePane, window.focusedPaneID, otherPane],
+                         "新分栏应紧邻发起分栏右侧，即使聚焦已移到另一栏")
+        }
+        window.focus(otherPane)
+        receive(result)
+        precondition(window.tabCount == 4 && window.focused.id == fork, "重复回执应选择已经打开的分叉")
+        window.focused.store.close()
+    }
+    print("PASS fork placement: delayed tab and split receipts follow the source; duplicate results select the existing tab")
 }
 
 private struct ExpectedWorkspace: Codable {
