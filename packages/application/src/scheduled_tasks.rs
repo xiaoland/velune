@@ -108,7 +108,7 @@ impl Store {
         let mut store = Self { connection };
         // A prior owner may have crossed the native acceptance boundary. Never
         // replay it, even when the process died before recording its reply.
-        for mut run in store.runs()? {
+        for mut run in store.active_runs()? {
             match run.phase {
                 ScheduledRunPhase::Dispatching | ScheduledRunPhase::Running => {
                     run.phase = ScheduledRunPhase::OutcomeUnknown;
@@ -150,7 +150,20 @@ impl Store {
             .collect()
     }
     pub(crate) fn runs(&self) -> Result<Vec<ScheduledRun>, Error> {
-        let mut statement = self.connection.prepare("SELECT body FROM runs WHERE phase IN ('Waiting','Dispatching','Running') OR id IN (SELECT id FROM runs ORDER BY due DESC,id DESC LIMIT 200) ORDER BY due DESC,id DESC").map_err(db)?;
+        self.query_runs(
+            "SELECT body FROM runs WHERE phase IN ('Waiting','Dispatching','Running') \
+             OR id IN (SELECT id FROM runs ORDER BY due DESC,id DESC LIMIT 200) \
+             ORDER BY due DESC,id DESC",
+        )
+    }
+    pub(crate) fn active_runs(&self) -> Result<Vec<ScheduledRun>, Error> {
+        self.query_runs(
+            "SELECT body FROM runs WHERE phase IN ('Waiting','Dispatching','Running') \
+             ORDER BY due DESC,id DESC",
+        )
+    }
+    fn query_runs(&self, sql: &str) -> Result<Vec<ScheduledRun>, Error> {
+        let mut statement = self.connection.prepare(sql).map_err(db)?;
         statement
             .query_map([], |row| row.get::<_, String>(0))
             .map_err(db)?
@@ -160,7 +173,7 @@ impl Store {
     pub(crate) fn state(&self) -> Result<ScheduledTasksState, Error> {
         Ok(ScheduledTasksState {
             tasks: self.tasks()?,
-            runs: self.runs()?.into_iter().take(200).collect(),
+            runs: self.query_runs("SELECT body FROM runs ORDER BY due DESC,id DESC LIMIT 200")?,
             ..Default::default()
         })
     }
@@ -226,7 +239,7 @@ impl Store {
             .execute("DELETE FROM tasks WHERE id=?1", [&task.id])
             .map_err(db)?;
         for mut run in self
-            .runs()?
+            .active_runs()?
             .into_iter()
             .filter(|r| r.task_id == task.id && r.phase == ScheduledRunPhase::Waiting)
         {
@@ -257,7 +270,7 @@ impl Store {
         due: i64,
         next: Option<i64>,
     ) -> Result<(), Error> {
-        let runs = self.runs()?;
+        let runs = self.active_runs()?;
         let executing = runs
             .iter()
             .filter(|run| {
@@ -479,6 +492,67 @@ mod tests {
         assert_eq!(store.tasks().unwrap()[0].next_run_at_unix_ms, Some(3000));
         drop(store);
         std::fs::remove_dir_all(home).unwrap();
+    }
+    #[test]
+    fn scheduled_availability_includes_waiting_run_older_than_recent_history() {
+        use crate::config::{RuntimeInstance, RuntimeKind};
+        use crate::{Application, Options, ScheduledTasksOperation as Operation};
+        use velune_test_support::TempRoot;
+
+        let root = TempRoot::new("scheduled-history");
+        let mut application = Application::open(Options {
+            home_directory: root.path().into(),
+            resources_directory: root.path().into(),
+        })
+        .unwrap();
+        application
+            .runtime
+            .upsert_runtime(RuntimeInstance {
+                id: "synthetic".into(),
+                name: "合成运行时".into(),
+                enabled: true,
+                type_id: RuntimeKind::Acp,
+                gateway_id: "default".into(),
+                settings: [("binary".into(), root.join("unused").display().to_string())].into(),
+            })
+            .unwrap();
+        let mut store = Store::open(root.path()).unwrap();
+        store.save(task()).unwrap();
+        let task = store.tasks().unwrap().remove(0);
+        for due in 1..=202 {
+            store.claim(&task, due, None).unwrap();
+        }
+        for mut run in store
+            .active_runs()
+            .unwrap()
+            .into_iter()
+            .filter(|run| run.due_at_unix_ms > 1)
+        {
+            run.phase = ScheduledRunPhase::Completed;
+            store.put_run(&run).unwrap();
+        }
+
+        let active = store.active_runs().unwrap();
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].due_at_unix_ms, 1);
+        let state = application
+            .runtime
+            .scheduled_tasks(Operation::List)
+            .unwrap();
+        assert_eq!(state.runs.len(), 200);
+        assert_eq!(state.runs.last().unwrap().due_at_unix_ms, 3);
+        let refusal = application.runtime.scheduled_tasks(Operation::RunNow {
+            id: task.id.clone(),
+            revision: task.revision,
+        });
+        assert!(
+            matches!(refusal, Err(Error::Invalid(message)) if message == "此任务已有待执行或正在运行的触发")
+        );
+        assert_eq!(state.availability[0].enable_issue, None);
+        assert_eq!(
+            state.availability[0].run_issue.as_deref(),
+            Some("已有待执行或正在运行的触发")
+        );
     }
     #[test]
     fn stale_definition_cannot_overwrite_and_waiting_skips_on_reopen() {
