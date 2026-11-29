@@ -60,13 +60,12 @@ impl CoreRuntime {
                 active.status = Status::Active;
                 self.validate_scheduled_target(&active)?;
                 self.check_handover(&task)?;
-                if self.scheduled_tasks.runs()?.iter().any(|r| {
-                    r.task_id == id
-                        && matches!(
-                            r.phase,
-                            Phase::Waiting | Phase::Dispatching | Phase::Running
-                        )
-                }) {
+                if self
+                    .scheduled_tasks
+                    .active_runs()?
+                    .iter()
+                    .any(|run| run.task_id == id)
+                {
                     return Err(RuntimeError::invalid("此任务已有待执行或正在运行的触发"));
                 }
                 self.scheduled_tasks
@@ -147,6 +146,12 @@ impl CoreRuntime {
             }
         }
         let mut state = self.scheduled_tasks.state()?;
+        let active_tasks = self
+            .scheduled_tasks
+            .active_runs()?
+            .into_iter()
+            .map(|run| run.task_id)
+            .collect::<BTreeSet<_>>();
         state.availability = state
             .tasks
             .iter()
@@ -159,16 +164,8 @@ impl CoreRuntime {
                     .err()
                     .map(|error| crate::Failure::from(error).message);
                 let run_issue = enable_issue.clone().or_else(|| {
-                    state
-                        .runs
-                        .iter()
-                        .any(|run| {
-                            run.task_id == task.id
-                                && matches!(
-                                    run.phase,
-                                    Phase::Waiting | Phase::Dispatching | Phase::Running
-                                )
-                        })
+                    active_tasks
+                        .contains(&task.id)
                         .then(|| "已有待执行或正在运行的触发".into())
                 });
                 crate::ScheduledTaskAvailability {
@@ -276,7 +273,7 @@ impl CoreRuntime {
     }
     fn sweep_scheduled_tasks(&mut self) -> Result<(), RuntimeError> {
         self.scheduled_tasks.retry_run_updates();
-        let mut runs = self.scheduled_tasks.runs()?;
+        let mut runs = self.scheduled_tasks.active_runs()?;
         for run in &mut runs {
             if run.phase != Phase::Running || self.scheduled_tasks.has_pending_run_update(&run.id) {
                 continue;
@@ -334,7 +331,7 @@ impl CoreRuntime {
         // approve work between launches. The session pool owns running turns.
         let mut waiting = self
             .scheduled_tasks
-            .runs()?
+            .active_runs()?
             .into_iter()
             .filter(|r| r.phase == Phase::Waiting)
             .collect::<Vec<_>>();

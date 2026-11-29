@@ -227,6 +227,33 @@ fn migrate_choices(home: &Path, changes: &mut Vec<Change>) -> Result<(), Error> 
             error,
         )
     })?;
+    let runtimes = migrate_runtime_choices(home, legacy.runtimes, changes)?;
+    let choices = ComposerChoices {
+        conversations: legacy.conversations,
+        runtimes,
+    };
+    // Commit the instance settings first. Until then, v1 retains the original
+    // policy so a failed or interrupted upgrade can be retried.
+    changes.push(Change {
+        path,
+        original,
+        replacement: serde_json::to_vec_pretty(&serde_json::json!({
+            "schemaVersion": COMPOSER_CHOICES_SCHEMA,
+            "choices": choices,
+        }))?,
+    });
+    Ok(())
+}
+
+fn migrate_runtime_choices(
+    home: &Path,
+    legacy: Vec<RuntimeChoiceV1>,
+    changes: &mut Vec<Change>,
+) -> Result<Vec<RuntimeComposerChoices>, Error> {
+    if legacy.is_empty() {
+        return Ok(Vec::new());
+    }
+
     let config_path = home.join("generic-config.json");
     let config_change = changes.iter_mut().find(|change| change.path == config_path);
     let config_bytes = match config_change.as_ref() {
@@ -238,8 +265,8 @@ fn migrate_choices(home: &Path, changes: &mut Vec<Change>) -> Result<(), Error> 
     let mut config = decode_config(serde_json::from_slice(&config_bytes)?)?;
     let mut config_changed = false;
     let mut seen = BTreeSet::new();
-    let mut runtimes = Vec::with_capacity(legacy.runtimes.len());
-    for choice in legacy.runtimes {
+    let mut runtimes = Vec::with_capacity(legacy.len());
+    for choice in legacy {
         if !seen.insert(choice.runtime_id.clone()) {
             return Err(Error::invalid(
                 "旧 composer runtime choices 含重复实例身份；原文件保留",
@@ -284,21 +311,7 @@ fn migrate_choices(home: &Path, changes: &mut Vec<Change>) -> Result<(), Error> 
             });
         }
     }
-    // Commit the destination first. Until then, v1 retains the original
-    // policy so a failed or interrupted upgrade can be retried.
-    let choices = ComposerChoices {
-        conversations: legacy.conversations,
-        runtimes,
-    };
-    changes.push(Change {
-        path,
-        original,
-        replacement: serde_json::to_vec_pretty(&serde_json::json!({
-            "schemaVersion": COMPOSER_CHOICES_SCHEMA,
-            "choices": choices,
-        }))?,
-    });
-    Ok(())
+    Ok(runtimes)
 }
 
 #[cfg(test)]

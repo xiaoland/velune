@@ -77,6 +77,8 @@ agent-build python3 -B tests/acceptance/release_pair.py \
 
 ## 静态检查与 CI
 
+首次检出后，可从仓库根目录运行与改动相关的合成检查。修改构建回执时，先运行 `python3 -B scripts/check-build-support.py`，它用临时目录和合成输入验证回执。其余合成检查按下方 PR 工作流中的清单选跑。
+
 Rust 工作区的静态检查与默认测试：
 
 ```sh

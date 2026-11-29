@@ -24,6 +24,42 @@ class BuildSupportChecks(unittest.TestCase):
         self.root = Path(self.temporary.name)
     def tearDown(self):
         self.temporary.cleanup()
+
+    def test_source_archive_stays_clean_after_managed_run(self):
+        scripts = self.root / 'scripts'
+        scripts.mkdir()
+        original_scripts = Path(support.__file__).parent
+        for name in ('build-support.py', 'build_lock.py', 'build_source.py', 'macos_identity.py'):
+            (scripts / name).write_bytes((original_scripts / name).read_bytes())
+        source = scripts / 'build_lock.py'
+        manifest = {
+            'source_commit': 'a' * 40,
+            'source_tag': 'v0.0.0-test',
+            'source_tree_sha256': support.source_tree_digest(self.root),
+        }
+        (self.root / 'SOURCE-ARCHIVE.json').write_text(json.dumps(manifest))
+
+        # Write local caches even with Xcode Python or inherited Python settings.
+        python = [sys.executable, '-E', '-X', 'pycache_prefix=']
+        script = 'scripts/build-support.py'
+        provenance = [*python, '-B', script, 'source-provenance']
+        cli = [*python, script]
+        clean = {'source_commit': manifest['source_commit'], 'source_tag': manifest['source_tag'], 'dirty': False}
+
+        def run(command):
+            return json.loads(subprocess.check_output(command, cwd=self.root))
+
+        self.assertEqual(run(provenance), clean)
+        managed = [*cli, 'run', '--platform', 'macos', '--profile', 'dev', '--', *cli, 'source-provenance']
+        self.assertEqual(run(managed), clean)
+        self.assertTrue(list((scripts / '__pycache__').glob('*.pyc')))
+        receipt = self.root / 'target/build-state/results/macos-dev-development-success.json'
+        self.assertTrue(receipt.is_file())
+        self.assertEqual(run(provenance), clean)
+
+        source.write_bytes(source.read_bytes() + b'\n# edited source\n')
+        self.assertEqual(run(provenance), {**clean, 'dirty': True})
+
     def test_stable_generated_inputs_and_selective_prune(self):
         source, destination = self.root/'source', self.root/'destination'
         source.mkdir(); destination.mkdir()

@@ -20,7 +20,7 @@ Mac 的停靠／独立窗口共享 composer 只是呈现宿主。按 Tab 查询�
 
 共享记录保存用户明确意图。未手选的运行时、模型、推理与权限继续沿用当前会话或运行时默认，手选后才固定。选择某一字段只修改该字段，解析后的其他有效值不随同写成明确选择。当前轮使用提交时捕获的有效配置。
 
-`VeluneApplication.prepare_composer_target` 是普通输入目标的完整准备入口。请求说明读取来源运行时及会话。`draft:` 身份在核心作为尚未创建的目标处理，跳过原生历史读取并使用新会话默认；空会话只为旧调用方保留全局目标。application 确定规范目标身份、默认依据与解析规则，bindings 在既有 execution／composer authority 边界组合读取和初始化，返回执行 owner、实际保存记录及 revision、核心解析依据和有效 NextTurn。
+`VeluneApplication.prepare_composer_target` 是普通输入目标的完整准备入口。请求说明读取来源运行时及会话。`draft:` 身份在核心作为尚未创建的目标处理，跳过原生历史读取并使用新会话默认；空会话只为旧调用方保留全局目标。application 确定规范目标身份、默认依据与解析规则，bindings 在既有 execution／composer authority 边界组合读取和初始化，返回执行 owner、实际保存记录及 revision 和核心解析依据。平台把当前选择与可用模型目录交给共享 resolver，得到有效 NextTurn。
 
 首次记录采用空明确意图，已有记录优先。执行端与保存端可以分离，结果以保存端实际返回的记录为准。初始化已提交而后续解析失败时，记录保留，下一次读取继续；重试复用幂等 ensure 和既有 CAS。准备过程复用会话事实，原生目录按既有缓存和加载寿命到达后，用共享 `resolve_composer_target` 重解。
 

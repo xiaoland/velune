@@ -4,14 +4,12 @@
 
 ## Mac 构建
 
-Mac 应用的结构与界面见 [Mac README](../../app/mac/README.md)。先安装[历史读取依赖](runtimes.md)与 xURL，再通过[开发环境](environment.md)中的 SVC 入口构建或重装：
+Mac 应用的结构与界面见 [Mac README](../../app/mac/README.md)。在仓库根目录准备[历史读取依赖](runtimes.md)与 xURL，再构建开发版。已安装 SVC 时，可用 `svc run build-macos` 调用同一个构建脚本。
 
 ```sh
 ./scripts/install-runtime-support.sh
 bash scripts/install-xurl.sh
-svc run build-macos
-# 需要更新日常应用时，在应用外执行：
-svc run reinstall-macos
+bash scripts/build-macos.sh --profile dev
 ```
 
 Mac 与 Windows 的 xURL 安装入口共用 [xURL 安装脚本](../../scripts/install-xurl.py)。安装器从同一固定 Git 提交编译 CLI、复制许可证并写入版本记录。

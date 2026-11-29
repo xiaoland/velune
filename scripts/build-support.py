@@ -27,6 +27,8 @@ MOBILE_BINDINGS = {
 }
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+from build_source import ignored_source_path, source_tree_digest
+
 
 def digest(path):
     value = hashlib.sha256()
@@ -220,7 +222,8 @@ def source_inputs(platform):
                   "scripts/dotnet-licenses.py", "scripts/install-xurl.ps1"]
     elif platform == "ios":
         paths += ["app/mac/Licenses", "app/mac/ClientTelemetry.swift", "app/mac/TelemetryExporters.swift", "app/mac/TelemetrySettings.swift", "app/mac/RemoteNetworkSettings.swift", "scripts/build-ios.sh", "scripts/build-ios-native.sh"]
-    elif platform == "android":
+    paths.append("scripts/build_source.py")
+    if platform == "android":
         paths += ["scripts/build-android.sh", "scripts/build-android-native.sh"]
     return paths
 
@@ -298,48 +301,6 @@ def source_snapshot(platform):
     return snapshot
 
 
-SOURCE_OUTPUT_PATHS = (
-    ".git", "target", ".build", ".swiftpm", "DerivedData", "dist",
-    "app/android/.gradle", "app/android/build", "app/android/.kotlin", "app/android/app/build",
-    "app/windows/bin", "app/windows/obj",
-    "app/ios/xcuserdata", "app/ios/Velune.xcodeproj/xcuserdata",
-    "app/ios/Velune.xcodeproj/project.xcworkspace/xcuserdata",
-    "packages/agent-runtime/runtime-support/node_modules",
-)
-
-
-def ignored_source_path(relative):
-    return any(relative == path or relative.startswith(path + "/") for path in SOURCE_OUTPUT_PATHS)
-
-
-def archive_source_tree_digest(root=ROOT):
-    value = hashlib.sha256()
-    root = Path(root)
-    paths = []
-    for directory, folders, files in os.walk(root, topdown=True, followlinks=False):
-        base = Path(directory)
-        relative_base = base.relative_to(root).as_posix()
-        prefix = "" if relative_base == "." else relative_base + "/"
-        links = [name for name in folders if (base / name).is_symlink()]
-        folders[:] = [name for name in folders if not ignored_source_path(prefix + name) and name not in links]
-        paths.extend(base / name for name in links + folders + files)
-    for path in sorted(paths, key=lambda item: item.relative_to(root).as_posix()):
-        relative = path.relative_to(root).as_posix()
-        if relative == "SOURCE-ARCHIVE.json" or ignored_source_path(relative):
-            continue
-        value.update(relative.encode() + b"\0")
-        if path.is_symlink():
-            value.update(b"L" + os.readlink(path).encode())
-        elif path.is_file():
-            value.update(b"F")
-            with path.open("rb") as source:
-                for block in iter(lambda: source.read(1024 * 1024), b""):
-                    value.update(block)
-        elif path.is_dir():
-            value.update(b"D")
-    return value.hexdigest()
-
-
 def source_provenance():
     if is_git_checkout():
         return {
@@ -357,7 +318,7 @@ def source_provenance():
         raise ValueError("SOURCE-ARCHIVE.json contains an invalid source_commit")
     if not isinstance(expected_tree, str) or not re.fullmatch(r"[0-9a-f]{64}", expected_tree):
         raise ValueError("SOURCE-ARCHIVE.json contains an invalid source_tree_sha256")
-    return {"source_commit": commit, "dirty": archive_source_tree_digest() != expected_tree, "source_tag": metadata.get("source_tag")}
+    return {"source_commit": commit, "dirty": source_tree_digest(ROOT) != expected_tree, "source_tag": metadata.get("source_tag")}
 
 
 def snapshot_identity(snapshot):
