@@ -122,7 +122,7 @@ private final class ComposerInputWorker: @unchecked Sendable {
     }
     func saveTarget(context: ComposerContextKey, observed: UInt64?, choices: ComposerTargetChoices, policy: TargetWritePolicy) throws -> (ComposerInputState, [UUID: SavedComposerDraft], String) {
         if policy == .initializeFork {
-            // Showing the new fork can have already prepared its revision-one
+            // Showing the new fork can have already prepared its empty
             // default. Core seeds that default and preserves any real choice.
             let seeded = try perform(.ensureTarget(context: context, seed: choices))
             if seeded.0.targets.first(where: { $0.context == context })?.choices == choices { return seeded }

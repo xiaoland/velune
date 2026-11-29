@@ -323,25 +323,28 @@ import VeluneBindings
     let targetRevision = first.composerInputs.state!.targets.first { $0.context == targetContext }!.revision
     first.composerInputs.save(contentID, draft: .init(text: "synchronized body", attachments: [attachment]))
     first.composerInputs.saveTarget(draftID, choices: .init(runtimeId: "pi", runtimeOwnerId: owner, choices: [], choiceEdited: true))
-    wait { first.composerInputs.state?.targets.first(where: { $0.context == targetContext })?.revision == targetRevision + 1 && !first.composerInputs.isDirty(contentID) }
+    wait { (first.composerInputs.state?.targets.first(where: { $0.context == targetContext })?.revision ?? 0) > targetRevision && !first.composerInputs.isDirty(contentID) }
     second.composerInputs.poll(force: true)
     wait { second.composerInputs.draft(contentID)?.text == "synchronized body" && second.composerInputs.targetChoices(for: draftID)?.runtimeId == "pi" }
     precondition(second.composerInputs.draft(contentID)?.attachments.count == 1)
+    let firstSaveRevision = first.composerInputs.targetRecord(for: draftID)!.revision
     let contentRevision = first.composerInputs.state!.inputs.first { $0.id == contentID.uuidString.lowercased() }!.revision
     first.composerInputs.saveTarget(draftID, choices: .init(runtimeId: "pi", runtimeOwnerId: owner, choices: [.init(ownerId: owner, runtimeId: "pi", choice: .init(model: nil, effort: "high", permissionMode: nil))], choiceEdited: true))
-    wait { first.composerInputs.state?.targets.first(where: { $0.context == targetContext })?.revision == targetRevision + 2 }
+    wait { (first.composerInputs.state?.targets.first(where: { $0.context == targetContext })?.revision ?? 0) > firstSaveRevision }
     precondition(first.composerInputs.state!.inputs.first { $0.id == contentID.uuidString.lowercased() }!.revision == contentRevision)
     second.composerInputs.poll(force: true)
     wait { second.composerInputs.targetChoices(for: draftID)?.choices.first?.choice.effort == "high" }
     precondition(second.composerInputs.inputID(for: draftID) == contentID)
     note("PASS actual application clients synchronize content+attachment bytes and target choices separately; changing choices leaves content revision and scoped blank input identity unchanged")
     let localChoices = first.composerInputs.targetChoices(for: draftID)!
+    let localRevision = first.composerInputs.targetRecord(for: draftID)!.revision
     second.composerInputs.saveTarget(draftID, choices: .init(runtimeId: "pi", runtimeOwnerId: owner, choices: [.init(ownerId: owner, runtimeId: "pi", choice: .init(model: nil, effort: "low", permissionMode: nil))], choiceEdited: true))
-    wait { second.composerInputs.state?.targets.first(where: { $0.context == targetContext })?.revision == targetRevision + 3 }
-    first.composerInputs.restoreTarget(draftID, value: .init(choices: localChoices, revision: targetRevision + 2))
+    wait { (second.composerInputs.state?.targets.first(where: { $0.context == targetContext })?.revision ?? 0) > localRevision }
+    let remoteRevision = second.composerInputs.targetRecord(for: draftID)!.revision
+    first.composerInputs.restoreTarget(draftID, value: .init(choices: localChoices, revision: localRevision))
     wait { first.composerInputs.targetIssue(for: draftID)?.contains("重新选择") == true }
     first.composerInputs.poll(force: true)
-    wait { first.composerInputs.state?.targets.first(where: { $0.context == targetContext })?.revision == targetRevision + 3 }
+    wait { first.composerInputs.state?.targets.first(where: { $0.context == targetContext })?.revision == remoteRevision }
     precondition(first.composerInputs.targetChoices(for: draftID) == localChoices, "后台读取保留冲突选择且不得重基线")
     conflictStore.restoreUnsentConversation(Conversation(id: draftID, title: "synthetic target", updatedAtUnixMs: nil, runtimeID: "pi", cwd: nil, canRename: false, canDelete: false))
     let conflictInput = ComposerModel(id: contentID)
@@ -350,7 +353,7 @@ import VeluneBindings
     let reselect = ComposerContext(tab: conflictTab, model: conflictInput)
     precondition(reselect.chosenModel == nil)
     reselect.selectModel(nil) // The same visible value is an explicit choice.
-    wait { first.composerInputs.targetIssue(for: draftID) == nil && first.composerInputs.state?.targets.first(where: { $0.context == targetContext })?.revision == targetRevision + 4 }
+    wait { first.composerInputs.targetIssue(for: draftID) == nil && (first.composerInputs.state?.targets.first(where: { $0.context == targetContext })?.revision ?? 0) > remoteRevision }
     precondition(first.composerInputs.state!.inputs.first { $0.id == contentID.uuidString.lowercased() }!.revision == contentRevision)
     second.composerInputs.poll(force: true)
     wait { second.composerInputs.targetChoices(for: draftID)?.choices.first?.choice.effort == "high" }
@@ -376,15 +379,15 @@ import VeluneBindings
     let openedContext = ComposerContextKey.conversation(ownerId: owner, conversationId: openedForkID)
     let emptyTarget = ComposerTargetChoices(runtimeId: nil, runtimeOwnerId: nil, choices: [], choiceEdited: false)
     let prepared = try! transport.composerInputs(.ensureTarget(context: openedContext, seed: emptyTarget))
-    let initial = prepared.state?.targets.first { $0.context == openedContext }
-    precondition(initial?.revision == 1 && initial?.choices == emptyTarget)
+    let initial = prepared.state!.targets.first { $0.context == openedContext }!
+    precondition(initial.choices == emptyTarget)
     first.composerInputs.saveEditedTarget(openedForkID, choices: editedChoices, expectedRevision: nil, placement: .fork)
     wait {
         first.composerInputs.targetIssue(for: openedForkID)?.contains("重新选择") == true ||
         first.composerInputs.targetRecord(for: openedForkID)?.choices == editedChoices
     }
     let saved = try! transport.composerInputs(.read(sinceRevision: nil)).state?.targets.first { $0.context == openedContext }
-    precondition(saved?.revision == 2 && saved?.choices == editedChoices && first.composerInputs.targetIssue(for: openedForkID) == nil,
+    precondition((saved?.revision ?? 0) > initial.revision && saved?.choices == editedChoices && first.composerInputs.targetIssue(for: openedForkID) == nil,
                  "新分叉已经被窗口准备的空目标必须接纳编辑所选配置")
     let forkRevision = first.composerInputs.targetRecord(for: forkID)!.revision
     let competingForkChoices = ComposerTargetChoices(runtimeId: "pi", runtimeOwnerId: owner, choices: [], choiceEdited: true)
@@ -402,9 +405,10 @@ import VeluneBindings
     wait { second.composerInputs.targetRecord(for: draftID)?.revision == editBaseline }
     let newerChoices = ComposerTargetChoices(runtimeId: "pi", runtimeOwnerId: owner, choices: [], choiceEdited: true)
     second.composerInputs.saveTarget(draftID, choices: newerChoices, userEdit: true)
-    wait { second.composerInputs.targetRecord(for: draftID)?.revision == editBaseline + 1 }
+    wait { (second.composerInputs.targetRecord(for: draftID)?.revision ?? 0) > editBaseline }
+    let newerRevision = second.composerInputs.targetRecord(for: draftID)!.revision
     first.composerInputs.poll(force: true)
-    wait { first.composerInputs.targetRecord(for: draftID)?.revision == editBaseline + 1 }
+    wait { first.composerInputs.targetRecord(for: draftID)?.revision == newerRevision }
     first.composerInputs.saveEditedTarget(draftID, choices: editedChoices, expectedRevision: editBaseline)
     wait { first.composerInputs.targetIssue(for: draftID)?.contains("重新选择") == true }
     precondition(first.composerInputs.targetRecord(for: draftID)?.choices == newerChoices && first.composerInputs.targetChoices(for: draftID) == editedChoices,

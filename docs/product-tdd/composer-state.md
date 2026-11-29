@@ -42,7 +42,7 @@ Pi 编辑专用接口在来源历史完成同步、或回退的原生结果确�
 
 ## 共享存储与修订
 
-application 在 `ClientState` 之外持有 `VELUNE_HOME/composer-inputs.json`（schema 2）。`inputs` 保存正文／附件和内容 revision；`bindings` 保存恢复关联及其 revision；`targets` 保存 ContextKey、选择及独立 revision。内容、关联与目标配置分别 CAS，目录 revision 用于条件读取；编辑正文不会覆盖刚在另一端改变的模型。旧正文／会话选择 API 分别桥接对应记录。实例的新会话策略归 `generic-config.json` 的 `settings.newConversation`，由 typed codec 与执行环境、ACP launch 一次提交。`composer-choices.json`（schema 2）只管理带 Adapter Type 的 `lastChosen`，不成为目标选择的另一份权威存储；类型不匹配的记录不参与默认。改变新会话策略不使已准备的执行或原生历史失效。
+application 在 `ClientState` 之外持有 `VELUNE_HOME/composer-inputs.json`（schema 3）。`inputs` 保存正文／附件和内容 revision；`bindings` 保存恢复关联及其 revision；`targets` 保存 ContextKey、选择及独立 revision。内容、关联与目标配置分别 CAS。目标配置写入使用此次目录提交的 revision，删除重建后旧修订无法写入。可先准备空目标，再由首次初始化补上选择，其资格随目录存储。目录 revision 用于条件读取；编辑正文不会覆盖刚在另一端改变的模型。旧正文／会话选择 API 分别桥接对应记录。实例的新会话策略归 `generic-config.json` 的 `settings.newConversation`，由 typed codec 与执行环境、ACP launch 一次提交。`composer-choices.json`（schema 2）只管理带 Adapter Type 的 `lastChosen`，不成为目标选择的另一份权威存储；类型不匹配的记录不参与默认。改变新会话策略不使已准备的执行或原生历史失效。
 
 原子文件提交成功才推进内存状态。客户端分别保存内容与目标的未同步标记和原修订基线；干净缓存只用于显示。旧基线不能覆盖另一端已消费的内容或更新的选择；冲突留在本地并阻止提交，不建设多人合并或 CRDT。后台读取只记录最新修订，不替待同步编辑重设基线；用户明确重新选择（包括同值重选）才表示采用当前整套本地执行配置，并以最近观察的目标修订重新提交。此动作不触碰正文／附件，后续并发变化仍受CAS保护，提示必须说明如何恢复，不能只要求不可操作的“接续”。导航、光标、撤销和窗口安排不跟随目录跨设备同步。
 

@@ -375,7 +375,7 @@ mod tests {
         );
         drop(app);
         let migrated: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-        assert_eq!(migrated["schemaVersion"], 2);
+        assert_eq!(migrated["schemaVersion"], 3);
         assert_eq!(migrated["state"]["inputs"][0]["id"], input);
         let backup = fs::read_dir(&home)
             .unwrap()

@@ -277,6 +277,7 @@ pub struct ComposerTargetChoices {
 #[serde(rename_all = "camelCase")]
 pub struct ComposerTarget {
     pub context: ComposerContextKey,
+    /// Opaque version of the target record. Compare it for equality when saving.
     pub revision: u64,
     pub choices: ComposerTargetChoices,
 }
