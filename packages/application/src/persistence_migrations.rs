@@ -130,6 +130,8 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), Error> {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicU64, Ordering};
+    use velune_test_support::TempRoot;
+
     fn home() -> PathBuf {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let path = std::env::temp_dir().join(format!(
@@ -145,6 +147,19 @@ mod tests {
         path
     }
 
+    fn migration_backups(home: &Path) -> Vec<PathBuf> {
+        fs::read_dir(home)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| {
+                path.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with("before-beta-migration-")
+            })
+            .collect()
+    }
+
     #[test]
     fn migrates_schema_ten_with_private_exact_backup() {
         let home = home();
@@ -155,18 +170,9 @@ mod tests {
         let migrated: Value =
             serde_json::from_slice(&fs::read(home.join("generic-config.json")).unwrap()).unwrap();
         assert_eq!(migrated["schemaVersion"], 11);
-        let backup_dir = fs::read_dir(&home)
-            .unwrap()
-            .map(|entry| entry.unwrap().path())
-            .find(|path| {
-                path.file_name()
-                    .unwrap()
-                    .to_string_lossy()
-                    .starts_with("before-beta-migration-")
-            })
-            .unwrap();
+        let backups = migration_backups(&home);
         assert_eq!(
-            fs::read(backup_dir.join("generic-config.json")).unwrap(),
+            fs::read(backups[0].join("generic-config.json")).unwrap(),
             source
         );
         fs::remove_dir_all(home).unwrap();
@@ -240,6 +246,64 @@ mod tests {
     }
 
     #[test]
+    fn legacy_conversation_intents_migrate_without_configuration() {
+        let home = TempRoot::new("composer-intent-migration");
+        let options = crate::Options {
+            home_directory: home.path().to_owned(),
+            resources_directory: home.path().to_owned(),
+        };
+        drop(crate::Application::open(options.clone()).unwrap());
+        assert!(home.exists("composer-inputs.json"));
+        assert!(!home.exists("generic-config.json"));
+
+        let source = br#"{"schemaVersion":1,"choices":{"conversations":[{"conversationID":"synthetic","runtimeID":"previous-runtime","choices":[{"runtimeID":"previous-runtime","choice":{"model":null,"effort":"high","permissionMode":null}}]}],"runtimes":[]}}"#;
+        let path = home.write("composer-choices.json", source);
+        drop(crate::Application::open(options.clone()).unwrap());
+
+        let migrated: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        let original: Value = serde_json::from_slice(source).unwrap();
+        assert_eq!(migrated["schemaVersion"], 2);
+        assert_eq!(migrated["choices"], original["choices"]);
+        assert!(!home.exists("generic-config.json"));
+        let backups = migration_backups(home.path());
+        assert_eq!(backups.len(), 1);
+        assert_eq!(
+            fs::read(backups[0].join("composer-choices.json")).unwrap(),
+            source
+        );
+
+        // Use valid JSON with different formatting to detect an unnecessary rewrite.
+        let reformatted = format!("{migrated}\n");
+        fs::write(&path, &reformatted).unwrap();
+        drop(crate::Application::open(options).unwrap());
+        assert_eq!(fs::read_to_string(path).unwrap(), reformatted);
+        assert_eq!(migration_backups(home.path()), backups);
+        assert!(!home.exists("generic-config.json"));
+    }
+
+    #[test]
+    fn legacy_instance_choices_without_configuration_are_rejected() {
+        let home = TempRoot::new("composer-instance-migration");
+        crate::composer::ComposerInputs::open(home.path()).unwrap();
+        let catalog = fs::read(home.join("composer-inputs.json")).unwrap();
+        let source = br#"{"schemaVersion":1,"choices":{"conversations":[],"runtimes":[{"runtimeID":"missing-runtime","lastChosen":{"effort":"high"}}]}}"#;
+        let path = home.write("composer-choices.json", source);
+
+        let result = crate::Application::open(crate::Options {
+            home_directory: home.path().to_owned(),
+            resources_directory: home.path().to_owned(),
+        });
+        assert!(matches!(result, Err(error) if error.to_string().contains("缺少关联普通配置")));
+        assert_eq!(fs::read(path).unwrap(), source);
+        assert_eq!(
+            fs::read(home.join("composer-inputs.json")).unwrap(),
+            catalog
+        );
+        assert!(migration_backups(home.path()).is_empty());
+        assert!(!home.exists("generic-config.json"));
+    }
+
+    #[test]
     fn resumes_policy_transfer_after_configuration_commit() {
         let home = home();
         let config_path = home.join("generic-config.json");
@@ -264,22 +328,13 @@ mod tests {
             r#"{"kind":"lastChosen"}"#
         );
         assert_eq!(fs::read(&choices_path).unwrap(), choices_bytes);
-        let backup = fs::read_dir(&home)
-            .unwrap()
-            .map(|entry| entry.unwrap().path())
-            .find(|path| {
-                path.file_name()
-                    .unwrap()
-                    .to_string_lossy()
-                    .starts_with("before-beta-migration-")
-            })
-            .unwrap();
+        let backups = migration_backups(&home);
         assert_eq!(
-            fs::read(backup.join("generic-config.json")).unwrap(),
+            fs::read(backups[0].join("generic-config.json")).unwrap(),
             config_bytes
         );
         assert_eq!(
-            fs::read(backup.join("composer-choices.json")).unwrap(),
+            fs::read(backups[0].join("composer-choices.json")).unwrap(),
             choices_bytes
         );
 
@@ -377,18 +432,9 @@ mod tests {
         let migrated: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         assert_eq!(migrated["schemaVersion"], 2);
         assert_eq!(migrated["state"]["inputs"][0]["id"], input);
-        let backup = fs::read_dir(&home)
-            .unwrap()
-            .map(|entry| entry.unwrap().path())
-            .find(|path| {
-                path.file_name()
-                    .unwrap()
-                    .to_string_lossy()
-                    .starts_with("before-beta-migration-")
-            })
-            .unwrap();
+        let backups = migration_backups(&home);
         assert_eq!(
-            fs::read(backup.join("composer-inputs.json")).unwrap(),
+            fs::read(backups[0].join("composer-inputs.json")).unwrap(),
             original
         );
         fs::remove_dir_all(home).unwrap();
