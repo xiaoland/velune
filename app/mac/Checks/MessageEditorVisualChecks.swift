@@ -313,7 +313,7 @@ import ObjectiveC
     var closed = false
     edit.onClose = { closed = true }
     precondition(!edit.historyChanged, "主线程尚未poll，必须实际覆盖Core先发现变化的竞争")
-    edit.send(in: workspace, from: source.id)
+    edit.send(in: workspace)
     wait { edit.failure != nil }
     precondition(!closed && edit.editor.submission == long && !edit.submitting)
     wait { edit.historyChanged }
@@ -329,7 +329,7 @@ import ObjectiveC
             turn: ComposedTurn(text: "SECOND CONCURRENT MESSAGE", effort: nil, permissionMode: nil, attachments: []))
     } catch { fatalError("第二次合成写入失败：\(error.localizedDescription)") }
     wait { edit.store.editability(of: messageID)?.revision != confirmedRevision && !edit.store.isGenerating }
-    edit.send(in: workspace, from: source.id)
+    edit.send(in: workspace)
     precondition(edit.confirmationRevision != confirmedRevision && !edit.submitting && !closed,
                  "再次变化必须再次确认，不能无条件覆盖")
     unchanged()
@@ -357,7 +357,7 @@ import ObjectiveC
         precondition(ComposerContext(tab: fresh.tab, model: fresh.editor, editingTarget: fresh.target).submission().canSubmitDraft,
                      "生产发送绑定必须可用")
         sentViaNativeButton = false
-        fresh.send(in: workspace, from: source.id)
+        fresh.send(in: workspace)
     }
     wait { closed }
     wait { source.store.transcript.rows.contains { $0.message.blocks.contains { if case .text(let text) = $0 { text == "OFFSCREEN EDITED MESSAGE" } else { false } } } == true && !source.store.isGenerating }

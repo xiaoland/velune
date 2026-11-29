@@ -358,7 +358,7 @@ enum MessageEditPresentation: String, CaseIterable, Identifiable {
         change(&choice)
         choices.choices[runtime] = choice
     }
-    func send(in window: ConversationWindowModel, from sourceID: UUID) {
+    func send(in window: ConversationWindowModel) {
         guard canSubmit, let placement else { return }
         if historyChanged {
             guard let revision = store.editability(of: request.message.id)?.revision else { return }
@@ -372,6 +372,7 @@ enum MessageEditPresentation: String, CaseIterable, Identifiable {
         confirmationRevision = nil
         failure = nil
         submitting = true
+        let sourceID = window.conversationTabs.first { $0.editing === self }?.id
         let opening = ForkConversationOpening.preferred
         store.editMessage(request.message.id, placement: placement, text: editor.submission,
                           attachments: editor.attachments.map(\.path), choices: choices, expectedRevision: acceptedRevision,
@@ -474,7 +475,7 @@ struct MessageEditorView: View {
                 }
             }.padding(.horizontal, 16).padding(.top, 16)
             ComposerView(store: store, model: editor, layout: window,
-                         send: { session.send(in: window, from: source.id) },
+                         send: { session.send(in: window) },
                          steer: {}, submission: { session.submission }, resume: {},
                          fillsHeight: floating, editingTarget: session.target, inputTab: session.tab)
             if session.noticeText != nil {

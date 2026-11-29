@@ -88,7 +88,7 @@ import VeluneBindings
             editor.insertText(replacement, replacementRange: NSRange(location: 0, length: (editor.string as NSString).length))
             guard edit.editor.submission == replacement else { fail("原生编辑器没有提交修改后的正文") }
             guard until({ edit.canSubmit }) else { fail(edit.noticeText ?? "编辑器禁止提交") }
-            edit.send(in: workspace, from: source.id)
+            edit.send(in: workspace)
             guard until({ edit.failure != nil || (source.editing == nil && textVisible("edited reply received")) }),
                   edit.failure == nil else { fail(edit.failure ?? "编辑提交后未收到 Claude 回复") }
             guard source.store.loadedConversationID == sourceID, workspace.focused.id == source.id else {
@@ -106,10 +106,7 @@ import VeluneBindings
             fail("旧轮次未提供分叉入口")
         }
         let originalText = source.store.transcript.rows.map(\.id)
-        let sourceTabID = source.id
-        source.store.forkConversation(through: userID) {
-            workspace.openFork(adopting: $0, device: device, from: sourceTabID, opening: .newTab)
-        }
+        source.store.forkConversation(through: userID) { workspace.openFork(adopting: $0, device: device, opening: .newTab) }
         guard until({ workspace.focused.id != source.id && workspace.focused.store.nextTurn != nil }),
               let targetID = workspace.focused.store.loadedConversationID, targetID != sourceID else {
             fail("分叉未打开独立标签页")
@@ -182,26 +179,9 @@ import VeluneBindings
         actions: .init(inputAccess: .editable, canSend: true, canCancel: false, canSwitch: true),
         followUp: .init(), subAgents: [], collaborators: []))
     let originalTab = window.focused.id
-    let originalPane = window.focusedPaneID
-    let sibling = ConversationTab(store: ConversationStore(device: local), start: {})
-    window.insertTab(sibling)
-    window.split(.horizontal)
-    let otherPane = window.focusedPaneID
-    window.selectTab(originalTab)
-    let receiveTabFork = { (receipt: SnapshotResult) in
-        window.openFork(adopting: receipt, device: source, from: originalTab, opening: .newTab)
-    }
-    window.selectTab(sibling.id)
-    window.focus(otherPane)
-    receiveTabFork(result)
+    window.openFork(adopting: result, device: source, opening: .newTab)
     let store = window.focused.store
-    let forkTab = window.focused.id
-    precondition(window.tabCount == 4 && window.focusedPaneID == originalPane &&
-                 window.pane(holding: originalTab)?.tabs.map(\.id) == [originalTab, forkTab, sibling.id],
-                 "新标签应在发起标签后打开，即使切换了显示的标签和聚焦分栏")
-    window.focus(otherPane)
-    receiveTabFork(result)
-    precondition(window.tabCount == 4 && window.focused.id == forkTab, "重复回执应选择已经打开的分叉")
+    precondition(window.tabCount == 2 && window.allTabs.contains { $0.id == originalTab })
     precondition(window.focused.title == title)
     let tabItem = TabItemView(tab: window.focused, bar: nil, model: window)
     tabItem.refresh()
@@ -218,18 +198,9 @@ import VeluneBindings
     precondition(store.nextTurn?.choice.effort == "high", "新分支可立即更改推理配置")
 
     let split = ConversationWindowModel(application: local, kind: .workspace)
-    let splitSource = split.focused.id
-    let splitSourcePane = split.focusedPaneID
-    split.split(.horizontal)
-    let splitOtherPane = split.focusedPaneID
-    split.focus(splitSourcePane)
-    let receiveSplitFork = { (receipt: SnapshotResult) in
-        split.openFork(adopting: receipt, device: source, from: splitSource, opening: .rightSplit)
-    }
-    split.focus(splitOtherPane)
-    receiveSplitFork(result)
-    precondition(split.layout.paneIDs == [splitSourcePane, split.focusedPaneID, splitOtherPane] && split.tabCount == 3,
-                 "新分栏应紧邻发起分栏右侧，即使聚焦已移到另一栏")
+    let originalPane = split.focusedPaneID
+    split.openFork(adopting: result, device: source, opening: .rightSplit)
+    precondition(split.layout.paneIDs == [originalPane, split.focusedPaneID] && split.tabCount == 2)
     precondition(split.focused.store.device === source && split.focused.title == title)
     split.focused.store.close()
 
@@ -242,7 +213,7 @@ import VeluneBindings
         model.start(restoring: nil, seed: seed)
         openedWindow = model
     }
-    sourceWindow.openFork(adopting: result, device: source, from: sourceTab, opening: .newWindow)
+    sourceWindow.openFork(adopting: result, device: source, opening: .newWindow)
     precondition(sourceWindow.tabCount == 1 && sourceWindow.focused.id == sourceTab)
     precondition(openedWindow?.focused.store.device === source && openedWindow?.focused.title == title)
     precondition(openedWindow?.focused.store.nextTurn != nil)
@@ -262,7 +233,40 @@ import VeluneBindings
     view.cacheDisplay(in: view.bounds, to: bitmap)
     try! bitmap.representation(using: .png, properties: [:])!.write(to: home.appendingPathComponent("fork-loading.png"))
     store.close()
-    FileHandle.standardError.write(Data("PASS fork: delayed tab and split receipts follow the source across focus changes; duplicate results select the existing tab; new windows, device and immediate composer readiness work\n".utf8))
+    FileHandle.standardError.write(Data("PASS fork: tab, right split and new window preserve the source and adopt the named snapshot on its execution device; composer is ready immediately\n".utf8))
+    delayedForkPlacementChecks(adopting: result, application: local, device: source)
+}
+
+@MainActor private func delayedForkPlacementChecks(adopting result: SnapshotResult, application: DeviceStore, device: DeviceStore) {
+    for opening in [ForkConversationOpening.newTab, .rightSplit] {
+        let window = ConversationWindowModel(application: application, kind: .workspace)
+        let source = window.focused.id, sourcePane = window.focusedPaneID
+        let sibling = ConversationTab(store: ConversationStore(device: application), start: {})
+        window.insertTab(sibling)
+        window.split(.horizontal)
+        let otherPane = window.focusedPaneID
+        window.selectTab(source)
+        let receive = { (receipt: SnapshotResult) in
+            window.openFork(adopting: receipt, device: device, from: source, opening: opening)
+        }
+        window.selectTab(sibling.id)
+        window.focus(otherPane)
+        receive(result)
+        let fork = window.focused.id
+        if opening == .newTab {
+            precondition(window.focusedPaneID == sourcePane &&
+                         window.pane(holding: source)?.tabs.map(\.id) == [source, fork, sibling.id],
+                         "新标签应在发起标签后打开，即使切换了显示的标签和聚焦分栏")
+        } else {
+            precondition(window.layout.paneIDs == [sourcePane, window.focusedPaneID, otherPane],
+                         "新分栏应紧邻发起分栏右侧，即使聚焦已移到另一栏")
+        }
+        window.focus(otherPane)
+        receive(result)
+        precondition(window.tabCount == 4 && window.focused.id == fork, "重复回执应选择已经打开的分叉")
+        window.focused.store.close()
+    }
+    print("PASS fork placement: delayed tab and split receipts follow the source; duplicate results select the existing tab")
 }
 
 /// Synthetic, hidden checks: no scenes, hotkeys, orderFront, activation or input injection.

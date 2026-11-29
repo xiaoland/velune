@@ -1604,23 +1604,24 @@ enum ForkConversationOpening: String, CaseIterable, Identifiable {
     }
 
     /// Adopt the fork on its execution device, beside the tab that requested it.
-    func openFork(adopting result: SnapshotResult, device: DeviceStore, from sourceID: UUID, opening: ForkConversationOpening) {
+    func openFork(adopting result: SnapshotResult, device: DeviceStore, from sourceID: UUID? = nil,
+                  opening: ForkConversationOpening = .preferred) {
         guard let id = result.snapshot?.conversation.id else { return }
         if select(showing: id, device: device) { return }
         let store = ConversationStore(device: device)
         let tab = ConversationTab(store: store, start: {
             store.start(adopting: result)
         })
+        let sourcePane = sourceID.flatMap { pane(holding: $0) }
         switch opening {
         case .newWindow:
             hand(tab, toNewWindowIn: newWindowFrame(size: nil, at: nil))
             return
         case .rightSplit:
-            addPane(with: tab, beside: pane(holding: sourceID)?.id ?? focusedPaneID, edge: .trailing)
+            addPane(with: tab, beside: sourcePane?.id ?? focusedPaneID, edge: .trailing)
         case .newTab:
-            let pane = pane(holding: sourceID)
-            let index = pane?.tabs.firstIndex { $0.id == sourceID }.map { $0 + 1 }
-            insertTab(tab, in: pane?.id, at: index ?? afterShownTab)
+            let sourceIndex = sourcePane?.tabs.firstIndex { $0.id == sourceID }
+            insertTab(tab, in: sourcePane?.id, at: sourceIndex.map { $0 + 1 } ?? afterShownTab)
         }
         navigateComposer(to: id, tab: tab)
         tab.store.noteFocused()
