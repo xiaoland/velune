@@ -8,7 +8,7 @@ use velune_application::{
     Response, RuntimeExecution, RuntimeHome, RuntimeTransport, config::RuntimeInstance,
     conversation::RuntimeKind,
 };
-use velune_test_support::TempRoot;
+use velune_test_support::{TempRoot, wait_until};
 
 struct Fixture {
     root: TempRoot,
@@ -160,5 +160,41 @@ fn pending_catalog_keeps_owner_available_and_rejects_models_from_changed_runtime
         };
         assert_eq!(failure.kind, FailureKind::Conflict);
         other.join().unwrap();
+    });
+}
+
+#[test]
+fn waiting_catalogs_leave_capacity_for_configuration_history() {
+    let fixture = fixture();
+    fixture.root.touch("hold-catalog");
+    std::thread::scope(|threads| {
+        let first = threads.spawn(|| fixture.read_catalog());
+        assert!(
+            fixture
+                .root
+                .wait_for("catalog-entered", Duration::from_secs(5))
+        );
+        let second = threads.spawn(|| fixture.read_catalog());
+        let both_readers_entered = wait_until(Duration::from_millis(750), || {
+            fixture.root.read("catalog-readers").lines().count() == 2
+        });
+
+        let (done, result) = mpsc::channel();
+        let fixture = &fixture;
+        threads.spawn(move || {
+            let _ = done.send(fixture.send(Command::ReadConfiguration));
+        });
+        let configuration = result.recv_timeout(Duration::from_secs(1));
+        fixture.root.touch("release-catalog");
+        for catalog in [first, second] {
+            assert!(matches!(
+                catalog.join().unwrap().unwrap(),
+                Response::ReadRuntimeModels(_)
+            ));
+        }
+        assert!(
+            matches!(configuration, Ok(Ok(Response::ReadConfiguration(_)))),
+            "configuration blocked with both catalog readers active: {both_readers_entered}"
+        );
     });
 }

@@ -20,6 +20,8 @@ if operation == "launch":
         query = json.loads(line)
         assert query["type"] == "get_available_models"
         if (root / "hold-catalog").is_file():
+            with (root / "catalog-readers").open("a") as readers:
+                readers.write("started\n")
             (root / "catalog-entered").touch()
             deadline = time.monotonic() + 8
             while not (root / "release-catalog").exists():

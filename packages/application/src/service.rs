@@ -5,7 +5,6 @@ use crate::local::{
         ConversationHistoryRequest, ConversationRead, LoadedConversationHistory,
     },
     list_refresh::{CodexIndexWarmup, ListRefresh, LoadedListRefresh},
-    model_selection::{LoadedRuntimeCatalog, RuntimeCatalog, RuntimeCatalogRead},
 };
 use crate::{
     Application, ApplicationReply, ClientViewId, Command, Error, ExecutionContext, Failure,
@@ -26,7 +25,9 @@ use velune_agent_runtime::creation::{DataRetention, Retained};
 mod list_refresh;
 use velune_application_api::{CommandRoute, ExecutionCommandKind, HandoffRoute, HistoryLookup};
 mod queued_handoff;
+mod runtime_catalog;
 use list_refresh::PendingListRefresh;
+use runtime_catalog::{CatalogWorker, FinishedCatalog};
 
 #[derive(Clone)]
 pub struct ApplicationService {
@@ -80,6 +81,7 @@ enum Job {
         reply: mpsc::Sender<Result<ApplicationReply, Failure>>,
     },
     HistoryFinished(Box<FinishedHistory>),
+    CatalogFinished(Box<FinishedCatalog>),
     Close {
         stop_work: bool,
         reply: mpsc::Sender<Result<(), Failure>>,
@@ -133,13 +135,6 @@ impl ViewObservations {
 }
 
 type CommandReply = mpsc::Sender<Result<ApplicationReply, Failure>>;
-
-struct RuntimeCatalogReply {
-    view: ClientViewId,
-    created: u64,
-    remote: bool,
-    reply: CommandReply,
-}
 
 struct PendingHistory {
     view: ClientViewId,
@@ -202,7 +197,6 @@ struct HistoryJob {
 
 enum HistoryWork {
     Conversation(ConversationHistoryRequest),
-    RuntimeCatalog(Box<RuntimeCatalogRead>, RuntimeCatalogReply),
     ListRefresh(ListRefresh),
     WarmCodexIndex(CodexIndexWarmup),
     HandoffRequirements {
@@ -241,7 +235,6 @@ struct FinishedHistory {
 
 enum HistoryResult {
     Conversation(Box<LoadedConversationHistory>),
-    RuntimeCatalog(Box<LoadedRuntimeCatalog>, RuntimeCatalogReply),
     ListRefreshed(Box<LoadedListRefresh>),
     CodexIndexWarmed,
     HandoffRequirements(Box<Result<Retained<HandoffRequirementFacts>, (String, String)>>),
@@ -351,10 +344,6 @@ impl HistoryWorkers {
                                 HistoryWork::Conversation(request) => {
                                     tracing::info!(target: "velune_application", event = "conversation_history_read", phase = "worker_queue", elapsed_ms = queued_at.elapsed().as_millis() as u64);
                                     HistoryResult::Conversation(Box::new(request.load()))
-                                }
-                                HistoryWork::RuntimeCatalog(read, client) => {
-                                    tracing::info!(target: "velune_application", event = "runtime_catalog_read", phase = "worker_queue", elapsed_ms = queued_at.elapsed().as_millis() as u64);
-                                    HistoryResult::RuntimeCatalog(Box::new(read.load()), client)
                                 }
                                 HistoryWork::ListRefresh(request) => {
                                     tracing::info!(target: "velune_application", event = "conversation_list", phase = "worker_queue", elapsed_ms = queued_at.elapsed().as_millis() as u64);
@@ -473,6 +462,7 @@ struct Owner {
     view_clock: u64,
     revision: Revision,
     history: HistoryWorkers,
+    catalogs: CatalogWorker,
     pending_history: BTreeMap<u64, PendingHistory>,
     pending_list_refresh: Option<PendingListRefresh>,
     pending_execution:
@@ -2404,83 +2394,6 @@ impl Owner {
         });
     }
 
-    fn start_runtime_catalog(
-        &mut self,
-        view: ClientViewId,
-        remote: bool,
-        runtime_id: &str,
-        reply: CommandReply,
-        completion: mpsc::Sender<Job>,
-    ) {
-        let catalog = self.with_view(&view, remote, |application| {
-            application
-                .runtime
-                .serve(Focus::None, Login::Blocks, |core| {
-                    core.prepare_runtime_catalog(runtime_id)
-                })
-        });
-        let result = match catalog {
-            Ok(RuntimeCatalog::Ready(models)) => {
-                self.response_for(remote, Response::ReadRuntimeModels(models.into_parts().0))
-            }
-            Ok(RuntimeCatalog::Load(read)) => {
-                let created = self.views[&view].created;
-                let client = RuntimeCatalogReply {
-                    view,
-                    created,
-                    remote,
-                    reply: reply.clone(),
-                };
-                let job = HistoryJob {
-                    completion,
-                    id: self.view_clock,
-                    work: HistoryWork::RuntimeCatalog(read, client),
-                    queued_at: Instant::now(),
-                    dispatch: tracing::dispatcher::get_default(Clone::clone),
-                    span: tracing::Span::current(),
-                };
-                if self.history.jobs.try_send(job).is_ok() {
-                    return;
-                }
-                Err(Failure::new(
-                    FailureKind::Unavailable,
-                    "模型目录读取繁忙，请重试",
-                ))
-            }
-            Err(error) => Err(error.into()),
-        };
-        let _ = reply.send(result);
-    }
-
-    fn finish_runtime_catalog(
-        &mut self,
-        loaded: LoadedRuntimeCatalog,
-        client: RuntimeCatalogReply,
-    ) {
-        let result = if self
-            .views
-            .get(&client.view)
-            .is_some_and(|view| view.created == client.created)
-        {
-            self.with_view(&client.view, client.remote, |application| {
-                application.runtime.finish_runtime_catalog(loaded)
-            })
-            .map_err(Failure::from)
-            .and_then(|models| {
-                self.response_for(
-                    client.remote,
-                    Response::ReadRuntimeModels(models.into_parts().0),
-                )
-            })
-        } else {
-            Err(Failure::new(
-                FailureKind::Conflict,
-                "会话视图已关闭，模型目录读取结果已过期",
-            ))
-        };
-        let _ = client.reply.send(result);
-    }
-
     fn finish_history(&mut self, job: FinishedHistory) {
         let FinishedHistory {
             id,
@@ -2491,12 +2404,6 @@ impl Owner {
         } = job;
         let history = match result {
             HistoryResult::Conversation(history) => *history,
-            HistoryResult::RuntimeCatalog(loaded, client) => {
-                tracing::dispatcher::with_default(&dispatch, || {
-                    span.in_scope(|| self.finish_runtime_catalog(*loaded, client));
-                });
-                return;
-            }
             HistoryResult::ListRefreshed(loaded) => {
                 tracing::dispatcher::with_default(&dispatch, || {
                     span.in_scope(|| self.finish_list_refresh(*loaded, completion));
@@ -2862,6 +2769,7 @@ impl Owner {
                     self.application.runtime.publish_execution();
                 }
                 Ok(Job::HistoryFinished(history)) => self.finish_history(*history),
+                Ok(Job::CatalogFinished(catalog)) => self.finish_runtime_catalog(*catalog),
                 Ok(Job::Close { stop_work, reply }) => {
                     let result = if !self.pending_execution.is_empty() {
                         Err(Error::Busy)
@@ -2956,6 +2864,13 @@ impl ApplicationService {
                             return;
                         }
                     };
+                    let catalogs = match CatalogWorker::start() {
+                        Ok(catalogs) => catalogs,
+                        Err(error) => {
+                            let _ = initialized.send(Err(Failure::from(Error::from(error))));
+                            return;
+                        }
+                    };
                     let _ = initialized.send(Ok(()));
                     let revision = Revision(
                         std::time::SystemTime::now()
@@ -2971,6 +2886,7 @@ impl ApplicationService {
                         view_clock: 0,
                         revision,
                         history,
+                        catalogs,
                         pending_history: BTreeMap::new(),
                         pending_list_refresh: None,
                         pending_execution: BTreeMap::new(),
