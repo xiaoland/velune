@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Select native consumers for a merge candidate using build input ownership."""
+"""Select native build and acceptance jobs for a merge candidate."""
 
 import json
 import os
@@ -15,6 +15,8 @@ WORKFLOW_INPUTS = {
     ".github/workflows/pr-native-consumers.yml",
     "scripts/native-pr-inputs.py",
 }
+# These files run on the native job but do not contribute to the artifact.
+ACCEPTANCE_INPUTS = {"macos": {"scripts/check-macos-composer.py"}}
 
 
 def changed_paths(base):
@@ -30,7 +32,7 @@ def consumers(names):
     return {
         platform
         for platform in PLATFORMS
-        if any(
+        if names.intersection(ACCEPTANCE_INPUTS.get(platform, ())) or any(
             (path == root or path.startswith(root + "/")) and build["is_build_input"](platform, path)
             for root in build["source_inputs"](platform)
             for path in names

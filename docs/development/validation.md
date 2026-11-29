@@ -101,7 +101,7 @@ cargo test --locked --workspace
 
 平台代码的第一道检查是各平台构建本身（Swift、Kotlin、C# 均把警告视为错误）。`bash scripts/check-token-units.sh` 用同一组样例检查 Mac 与 Windows 的 token 数量格式化与解析。Mac 的额度展示、来源和时区在开发包的 `controls` 入口检查。
 
-[PR 原生消费者检查](../../.github/workflows/pr-native-consumers.yml)比较 PR 合并候选与目标提交，并复用构建回执的源码输入范围。选中的平台从本次候选重新生成 Swift、Kotlin 或 C# 绑定，再编译实际应用。iOS 与 Android 使用纯控制端绑定，桌面本地运行时 crate 的内部变更只编译 Mac 与 Windows。共享 Cargo 清单、绑定配置、许可证模板和远控代码变更覆盖四端。Linux 门禁用实际目标及 feature 验证这条依赖边界，包含 Android 诊断配置与宿主绑定生成器。纯文档变更运行路径判断与结果汇总。汇总检查名为 `native consumers`，发布包签名和运行时、界面验收仍走各自入口。
+[PR 原生消费者检查](../../.github/workflows/pr-native-consumers.yml)比较 PR 合并候选与目标提交。调度依据是构建回执的源码输入和各端验收入口的输入。单独修改 Mac 原生验收脚本会触发 Mac 验收，构建回执仍只记录产物输入。选中的平台从本次候选重新生成 Swift、Kotlin 或 C# 绑定，再编译实际应用。iOS 与 Android 使用纯控制端绑定，桌面本地运行时 crate 的内部变更只编译 Mac 与 Windows。共享 Cargo 清单、绑定配置、许可证模板和远控代码变更覆盖四端。Linux 门禁用实际目标及 feature 验证这条依赖边界，包含 Android 诊断配置与宿主绑定生成器。纯文档变更运行路径判断与结果汇总。汇总检查名为 `native consumers`，发布包签名和运行时、界面验收仍走各自入口。
 
 Mac 的程序化检查只编入定义 `VELUNE_DEV_CHECKS` 的开发构建，由 `app/mac/Checks/` 中的分派表按生命周期阶段启动，日常构建不含这些入口。界面证据分为四种覆盖范围，记录时写明属于哪一种：离屏渲染只证明布局与绘制；本地控件调用证明模型与控件连接，不经过事件分发；系统键盘输入经过真实的事件与焦点链；AX 查询证明辅助功能树的结构与顺序。前一种不能代替后一种的结论。Apple 原生控件的系统明暗适配不另设完整验收矩阵，自绘 logo、固定色位图、阴影与边框则按所在背景核对可见性。
 

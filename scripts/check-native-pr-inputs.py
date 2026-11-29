@@ -47,6 +47,10 @@ class NativeInputsTests(unittest.TestCase):
             with self.subTest(path=path):
                 self.assertEqual(consumers({path}), expected)
 
+    def test_native_acceptance_is_selected_when_its_runner_changes(self):
+        self.assertEqual(consumers({"scripts/check-macos-composer.py"}), {"macos"})
+        self.assertEqual(consumers({"scripts/check-macos-composer-runner.py"}), set())
+
     def test_merge_candidate_routes_both_sides_of_a_rename(self):
         with tempfile.TemporaryDirectory(prefix="velune-native-pr-") as directory:
             root = Path(directory)
