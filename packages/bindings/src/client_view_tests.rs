@@ -399,3 +399,38 @@ for line in sys.stdin:
     assert_eq!(main.list().unwrap().conversations.len(), 2);
     main.shutdown().unwrap();
 }
+
+#[test]
+fn closed_composer_proxy_cannot_read_or_write_on_its_authority() {
+    let fixture = Fixture::new();
+    let owner = fixture.open();
+    let view = owner.with_client_view("composer-view".into()).unwrap();
+    let proxy = view.with_composer_authority(Some(owner.clone())).unwrap();
+    let context = ComposerContextKey::NewConversation;
+    let original = proxy
+        .read_composer_target(context.clone())
+        .unwrap()
+        .unwrap();
+    view.shutdown().unwrap();
+
+    assert!(matches!(
+        proxy.read_composer_target(context.clone()),
+        Err(BindingError::Closed)
+    ));
+    assert!(matches!(
+        proxy.manage_composer_inputs(ComposerInputOperation::SaveTarget {
+            context: context.clone(),
+            expected_revision: Some(original.revision),
+            choices: ComposerTargetChoices {
+                choice_edited: true,
+                ..Default::default()
+            },
+        }),
+        Err(BindingError::Closed)
+    ));
+    assert_eq!(
+        owner.read_composer_target(context).unwrap().unwrap(),
+        original
+    );
+    owner.shutdown().unwrap();
+}
