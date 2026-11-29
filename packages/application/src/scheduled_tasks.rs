@@ -170,6 +170,7 @@ impl Store {
             .map(|row| Ok(serde_json::from_str(&row.map_err(db)?)?))
             .collect()
     }
+    #[cfg(test)]
     pub(crate) fn runs(&self) -> Result<Vec<ScheduledRun>, Error> {
         self.query_runs(
             "SELECT body FROM runs WHERE phase IN ('Waiting','Dispatching','Running') \
