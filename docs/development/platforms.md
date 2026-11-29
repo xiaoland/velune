@@ -4,15 +4,13 @@
 
 ## Mac 构建
 
-Mac 应用的结构与界面见 [Mac README](../../app/mac/README.md)。在仓库根目录准备[历史读取依赖](runtimes.md)与 xURL，再构建开发版。
+Mac 应用的结构与界面见 [Mac README](../../app/mac/README.md)。在仓库根目录准备[历史读取依赖](runtimes.md)与 xURL，再构建开发版。已安装 SVC 时，可用 `svc run build-macos` 调用同一个构建脚本。
 
 ```sh
 ./scripts/install-runtime-support.sh
 bash scripts/install-xurl.sh
 bash scripts/build-macos.sh --profile dev
 ```
-
-已安装 SVC 时，可用 `svc run build-macos` 调用同一个构建脚本。
 
 构建脚本先生成 UniFFI 模块，再用 SwiftPM 的 Xcode 后端构建本机架构产品，固定 macOS 15 部署底线。swift-markdown 0.9.0 的 manifest 需要 Swift 6.2 或以上工具链。应用与生成绑定目标各自启用 warnings-as-errors，依赖保持其声明的 Swift 语言模式；不构建或执行依赖的测试 targets。生成文件只放在 `target/` 下，未变化的文件保留mtime；开发使用Swift debug，发布显式release。
 
