@@ -377,18 +377,17 @@ impl Controller {
     }
     async fn reconcile_pending(&self) -> Result<()> {
         let owner = self.owner()?;
-        let pending = owner.state.store.snapshot()?.pending;
+        let request_ids = owner.state.store.pending_request_ids(
+            &self.peer,
+            &[
+                PendingStatus::Recorded,
+                PendingStatus::Running,
+                PendingStatus::TransportFailed,
+            ],
+        )?;
         drop(owner);
-        for operation in pending.into_iter().filter(|operation| {
-            operation.peer_id == self.peer
-                && matches!(
-                    operation.status,
-                    PendingStatus::Recorded
-                        | PendingStatus::Running
-                        | PendingStatus::TransportFailed
-                )
-        }) {
-            match self.query(operation.request_id).await {
+        for id in request_ids {
+            match self.query(id).await {
                 Ok(_) | Err(RemoteError::ServerRestarted) => {}
                 Err(error) => return Err(error),
             }

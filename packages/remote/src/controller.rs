@@ -192,14 +192,8 @@ impl Controller {
         if service
             .state
             .store
-            .snapshot()?
-            .pending
-            .iter()
-            .any(|operation| {
-                operation.peer_id == self.peer
-                    && operation.request_id == *id
-                    && operation.status != status
-            })
+            .pending_status(&self.peer, id)?
+            .is_some_and(|current| current != status)
         {
             service.state.store.update_pending(&self.peer, id, status)?;
         }

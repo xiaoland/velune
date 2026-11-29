@@ -802,6 +802,31 @@ impl DeviceStore {
             Ok(())
         })
     }
+    pub(crate) fn pending_status(
+        &self,
+        peer: &str,
+        id: &RequestId,
+    ) -> Result<Option<PendingStatus>> {
+        Ok(self
+            .lock_state()?
+            .pending
+            .iter()
+            .find(|operation| operation.peer_id == peer && operation.request_id == *id)
+            .map(|operation| operation.status))
+    }
+    pub(crate) fn pending_request_ids(
+        &self,
+        peer: &str,
+        statuses: &[PendingStatus],
+    ) -> Result<Vec<RequestId>> {
+        Ok(self
+            .lock_state()?
+            .pending
+            .iter()
+            .filter(|operation| operation.peer_id == peer && statuses.contains(&operation.status))
+            .map(|operation| operation.request_id.clone())
+            .collect())
+    }
     pub(crate) fn update_pending(
         &self,
         peer: &str,
