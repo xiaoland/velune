@@ -34,6 +34,8 @@ fn pi_forks_preserve_the_effective_native_prefix() {
         "compaction-carry-edits",
         "ordinary-before",
         "ordinary-through",
+        "ordinary-orphan",
+        "ordinary-orphan-before-visible",
         "ordinary-inactive",
         "empty",
         "stale",
@@ -51,7 +53,7 @@ const manager=SessionManager.create(root,root+'/sessions');
 const image={type:'image',mimeType:'image/png',data:'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Y9Zl1sAAAAASUVORK5CYII='};
 const ordinary=mode.startsWith('ordinary-');
 const reply=(text,timestamp)=>manager.appendMessage({role:'assistant',content:[{type:'text',text}],api:'openai-responses',provider:'synthetic',model:'alpha',stopReason:'stop',timestamp});
-let first,removed,compaction,closing,abandoned;
+let first,removed,compaction,closing,abandoned,orphan;
 if(mode!=='empty') {
  first=manager.appendMessage({role:'user',content:[{type:'text',text:'retained original'},image],timestamp:1});
  manager.appendMessage({role:'assistant',content:[{type:'toolCall',id:'paired-tool',name:'read',arguments:{path:'synthetic'}}],api:'openai-responses',provider:'synthetic',model:'alpha',stopReason:'toolUse',timestamp:2});
@@ -63,16 +65,18 @@ if(mode!=='empty') {
    closing=reply('retained closing reply',5);
    abandoned=manager.appendMessage({role:'user',content:'abandoned input',timestamp:5});
    manager.branch(closing);
+   manager.appendCustomEntry('synthetic.turn-metadata',{payload:'metadata after the retained reply'});
  }
  removed=manager.appendMessage({role:'user',content:'retained but later deleted',timestamp:5});
+ if(mode.startsWith('ordinary-orphan')) orphan=reply('later orphan reply',6);
 }
 if(mode==='compaction-carry-edits') {
  manager.appendMessage({role:'system',content:'synthetic retained system checkpoint',timestamp:6});
  compaction=manager.appendCompaction('synthetic compaction display summary',removed,12);
 }
-const selected=manager.appendMessage({role:'user',content:'selected old input',timestamp:6});
+const selected=mode==='ordinary-orphan' ? undefined : manager.appendMessage({role:'user',content:'selected old input',timestamp:6});
 if(ordinary) {
- reply('later closing reply',7);
+ if(selected) reply('later closing reply',7);
  manager.appendContextEdit(first,{content:'retained edited'});
  manager.appendContextEdit(removed,null);
 }
@@ -84,7 +88,7 @@ const path=manager.getSessionFile();
 // A user-only synthetic source may not have crossed the SDK persistence fence.
 // Materialize only its own SDK-produced header/entries, never real history.
 if(!existsSync(path)) writeFileSync(path,[manager.getHeader(),...manager.getEntries()].map(record=>JSON.stringify(record)).join('\n')+'\n',{flag:'wx',mode:0o600});
-console.log(JSON.stringify({path,selected,compaction,closing,abandoned}));
+console.log(JSON.stringify({path,selected,first,compaction,closing,abandoned,orphan}));
 "#]).arg(resources.join("pi_sdk.mjs")).arg(&binary).arg(&root).arg(mode);
         let value: Value = serde_json::from_slice(
             &ExecutionTarget::Local
@@ -138,7 +142,13 @@ console.log(JSON.stringify({path,selected,compaction,closing,abandoned}));
             continue;
         }
         let original_display = history::read_pi(&config, &source).unwrap();
-        let selected_suffix = format!(":{}:0", value["selected"].as_str().unwrap());
+        let selected_suffix = format!(
+            ":{}:0",
+            value["orphan"]
+                .as_str()
+                .or_else(|| value["selected"].as_str())
+                .unwrap()
+        );
         let original_messages = original_display["messages"].as_array().unwrap();
         let boundary = original_messages
             .iter()
@@ -187,12 +197,18 @@ syncBuiltinESMExports();
             std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o700)).unwrap();
             active_config.node_binary = Some(wrapper);
         }
-        let selected = value["selected"].as_str().unwrap();
         let fork_boundary = match mode {
-            "ordinary-before" => PiForkBoundary::BeforeEntry(selected),
+            "ordinary-before" => PiForkBoundary::BeforeEntry(value["selected"].as_str().unwrap()),
             "ordinary-through" => PiForkBoundary::ThroughEntry(value["closing"].as_str().unwrap()),
+            "ordinary-orphan" | "ordinary-orphan-before-visible" => PiForkBoundary::ThroughTurn {
+                user: value["first"].as_str().unwrap(),
+                through: value["selected"]
+                    .as_str()
+                    .or_else(|| value["orphan"].as_str())
+                    .unwrap(),
+            },
             _ => PiForkBoundary::BeforeEditedEntry {
-                entry: selected,
+                entry: value["selected"].as_str().unwrap(),
                 expected_digest: &expected_digest,
             },
         };
@@ -222,6 +238,7 @@ syncBuiltinESMExports();
         let text = projection.to_string();
         assert!(!text.contains("selected old input"));
         assert!(!text.contains("later closing reply") && !text.contains("abandoned input"));
+        assert!(!text.contains("later orphan reply"));
         let target_messages = projection["messages"].as_array().unwrap();
         assert_eq!(
             target_messages.len(),
@@ -266,11 +283,24 @@ syncBuiltinESMExports();
             assert!(text.contains("retained closing reply"));
             let exported = history::export_pi_context(&config, &target)
                 .expect("export the fork's model context");
-            let expected = history::export_pi_context_before(
-                &config,
-                &source,
-                original_messages[boundary]["id"].as_str().unwrap(),
-            )
+            let expected = if mode.starts_with("ordinary-orphan") {
+                assert!(
+                    std::fs::read_to_string(&target)
+                        .unwrap()
+                        .contains("metadata after the retained reply")
+                );
+                let user_id = original_messages[0]["id"].as_str().unwrap();
+                let next_visible = original_messages
+                    .get(boundary + 1)
+                    .and_then(|message| message["id"].as_str());
+                history::export_pi_context_through_turn(&config, &source, user_id, next_visible)
+            } else {
+                history::export_pi_context_before(
+                    &config,
+                    &source,
+                    original_messages[boundary]["id"].as_str().unwrap(),
+                )
+            }
             .expect("export the source's model prefix");
             assert_eq!(exported, expected);
         }
@@ -287,10 +317,8 @@ syncBuiltinESMExports();
             assert_eq!(header["type"], "session");
         } else {
             assert!(text.contains("paired-tool") && text.contains("synthetic tool result"));
-            assert_eq!(
-                text.contains("image/png") && text.contains("iVBORw0KGgo"),
-                !ordinary
-            );
+            assert_eq!(text.contains("image/png"), !ordinary);
+            assert_eq!(text.contains("iVBORw0KGgo"), !ordinary);
             assert!(text.contains("native custom message"));
             assert!(
                 std::fs::read_to_string(&target)

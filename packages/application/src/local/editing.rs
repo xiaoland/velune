@@ -1096,23 +1096,24 @@ impl CoreRuntime {
                 .ok_or_else(|| RuntimeError::invalid("会话已在别处改变，请重新打开后再分叉"))?,
         };
         let message_id = users[ordinal].id.clone();
-        // Pin a native boundary, never the helper's later 'current leaf'.
-        // Before the known next user also retains intervening native metadata.
+        // Pin the observed limit, while letting Pi find the next native
+        // prompt, including one hidden by a context edit.
         let pi_boundary = if branching == Branching::Pi {
             use velune_agent_runtime::history::PiForkBoundary;
-            if let Some(next) = users.get(ordinal + 1) {
-                Some(PiForkBoundary::BeforeEntry(pi_entry(&next.id).ok_or_else(
-                    || RuntimeError::invalid("这条消息没有 Pi 条目身份"),
-                )?))
+            let through = if let Some(next) = users.get(ordinal + 1) {
+                pi_entry(&next.id)
             } else {
-                let leaf = fresh
+                fresh
                     .messages
                     .iter()
                     .rev()
                     .find_map(|message| pi_entry(&message.id))
-                    .ok_or_else(|| RuntimeError::invalid("这轮消息没有 Pi 条目身份"))?;
-                Some(PiForkBoundary::ThroughEntry(leaf))
             }
+            .ok_or_else(fork_source_changed)?;
+            Some(PiForkBoundary::ThroughTurn {
+                user: pi_entry(&message_id).ok_or_else(fork_source_changed)?,
+                through,
+            })
         } else {
             None
         };
@@ -2213,14 +2214,16 @@ impl CoreRuntime {
             ForkBoundary::BeforeTurn => Some(boundary),
             ForkBoundary::ThroughTurn => next_user,
         };
-        let before = end.and_then(|index| {
+        let namespace = format!("segment-{boundary_segment}:");
+        let native_message_id = |index: usize| {
             let id = displayed[index].id.as_str();
             if simple {
                 Some(id)
             } else {
-                id.strip_prefix(&format!("segment-{boundary_segment}:"))
+                id.strip_prefix(&namespace)
             }
-        });
+        };
+        let before = end.and_then(native_message_id);
         if Branching::of(runtime.type_id).is_some() && segment.cutoff.is_some() && before.is_none()
         {
             // The persisted cutoff authenticates display content, but does
@@ -2234,16 +2237,22 @@ impl CoreRuntime {
             return Err(RuntimeError::Contract(failure));
         }
         let export = match runtime.type_id {
-            RuntimeKind::Pi => match before {
-                Some(before) => velune_agent_runtime::history::export_pi_context_before(
-                    &self.pi_history_config(runtime)?,
-                    Path::new(native_id),
-                    before,
-                ),
-                None => velune_agent_runtime::history::export_pi_context(
-                    &self.pi_history_config(runtime)?,
-                    Path::new(native_id),
-                ),
+            RuntimeKind::Pi => {
+                let config = self.pi_history_config(runtime)?;
+                let session = Path::new(native_id);
+                let selected = native_message_id(boundary).ok_or_else(fork_source_changed)?;
+                match placement {
+                    ForkBoundary::BeforeTurn => {
+                        velune_agent_runtime::history::export_pi_context_before(
+                            &config, session, selected,
+                        )
+                    }
+                    ForkBoundary::ThroughTurn => {
+                        velune_agent_runtime::history::export_pi_context_through_turn(
+                            &config, session, selected, before,
+                        )
+                    }
+                }
             }
             .map(|context| {
                 velune_agent_runtime::creation::Retained::from_parts(

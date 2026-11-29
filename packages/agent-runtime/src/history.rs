@@ -826,10 +826,32 @@ pub fn export_pi_context_before(
         &serde_json::to_vec(&value).map_err(|error| Error::new(error.to_string()))?,
     )
 }
+
+pub fn export_pi_context_through_turn(
+    config: &crate::Config,
+    session: &std::path::Path,
+    user_message_id: &str,
+    next_visible_user_id: Option<&str>,
+) -> NativeResult<crate::import::Context> {
+    let value = execute_pi(
+        config,
+        PiOperation::ExportThroughTurn(session, user_message_id, next_visible_user_id),
+        None,
+    )?;
+    crate::import::Context::parse(
+        &serde_json::to_vec(&value).map_err(|error| Error::new(error.to_string()))?,
+    )
+}
+
 /// A stable source entry, never a live Agent/RPC host to switch.
 #[derive(Clone, Copy)]
 pub enum PiForkBoundary<'a> {
     ThroughEntry(&'a str),
+    /// Stop before the next native user entry, bounded by the observed prefix.
+    ThroughTurn {
+        user: &'a str,
+        through: &'a str,
+    },
     BeforeEntry(&'a str),
     /// An in-place edit fallback also requires the exact authorized source bytes.
     BeforeEditedEntry {
@@ -843,16 +865,17 @@ pub fn fork_pi_session(
     source: &std::path::Path,
     boundary: PiForkBoundary<'_>,
 ) -> NativeResult<std::path::PathBuf> {
-    let (position, entry, expected_digest) = match boundary {
-        PiForkBoundary::ThroughEntry(entry) => ("at", entry, None),
-        PiForkBoundary::BeforeEntry(entry) => ("before", entry, None),
+    let (position, entry, through, expected_digest) = match boundary {
+        PiForkBoundary::ThroughEntry(entry) => ("at", entry, None, None),
+        PiForkBoundary::ThroughTurn { user, through } => ("turn", user, Some(through), None),
+        PiForkBoundary::BeforeEntry(entry) => ("before", entry, None, None),
         PiForkBoundary::BeforeEditedEntry {
             entry,
             expected_digest,
-        } => ("before", entry, Some(expected_digest)),
+        } => ("before", entry, None, Some(expected_digest)),
     };
     let input = serde_json::to_vec(
-        &json!({"position":position,"entryId":entry,"expectedDigest":expected_digest}),
+        &json!({"position":position,"entryId":entry,"throughEntryId":through,"expectedDigest":expected_digest}),
     )
     .map_err(|error| Error::new(error.to_string()))?;
     let value = execute_pi(config, PiOperation::Fork(source), Some(input))
@@ -920,6 +943,7 @@ enum PiOperation<'a> {
     Inspect(&'a std::path::Path, bool),
     ExportContext(&'a std::path::Path),
     ExportBefore(&'a std::path::Path, &'a str),
+    ExportThroughTurn(&'a std::path::Path, &'a str, Option<&'a str>),
     Fork(&'a std::path::Path),
     Rename(&'a std::path::Path),
     Delete(&'a std::path::Path),
@@ -965,6 +989,16 @@ fn execute_pi(
                 .arg(session)
                 .arg("--before-message-id")
                 .arg(message_id);
+        }
+        PiOperation::ExportThroughTurn(session, user_message_id, next_visible_user_id) => {
+            command
+                .arg("--export-context")
+                .arg(session)
+                .arg("--through-turn-message-id")
+                .arg(user_message_id);
+            if let Some(id) = next_visible_user_id {
+                command.arg("--before-message-id").arg(id);
+            }
         }
         PiOperation::Fork(session) => {
             command.arg("--fork-session").arg(session);

@@ -350,6 +350,7 @@ sealed partial class Conversation
         if (!await PrepareComposerSubmission()) return false;
         Attached.RemoveAll(sentAttachments.Contains);
         var existing = Snapshot is { } snapshot ? (snapshot.ContextRuntimeId, snapshot.Conversation.Id) : default((string, string)?);
+        var creating = existing == null;
         Busy = true;
         composerRequest = ComposerSubmission.Phase.Sending;
         Sending = text;
@@ -381,7 +382,7 @@ sealed partial class Conversation
             }
             Accepted = true;
             this.sent = true;
-            if (created != null)
+            if (creating)
             {
                 // The choices made before the first message are the created conversation's.
                 CacheComposer();

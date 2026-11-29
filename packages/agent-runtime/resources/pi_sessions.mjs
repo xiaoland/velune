@@ -129,6 +129,21 @@ function effectivePiPrefix(branch, end) {
   return prefix;
 }
 
+const isPiUser = entry => entry?.type === "message" && entry.message.role === "user";
+
+function piTurnEnd(branch, user, through) {
+  if (!isPiUser(branch[user]) || through < user
+      || branch.findLast(entry => entry.type === "context_edit" && entry.targetId === branch[user].id)?.replacement === null) {
+    throw new Error("Pi turn boundary is not an active native user entry");
+  }
+  // A removed prompt still starts its native turn. Its surviving replies and
+  // tools must not be picked up by the preceding turn's fork.
+  for (let next = user + 1; next <= through; next++) {
+    if (isPiUser(branch[next])) return next;
+  }
+  return through + 1;
+}
+
 if (forkPath) {
   const sdk = await sessionManager();
   const { SessionManager, CURRENT_SESSION_VERSION, loadEntriesFromFile, buildSessionProjection, sessionEntryToContextMessages } = sdk;
@@ -141,7 +156,7 @@ if (forkPath) {
   let copyStarted = false;
   let targetPath;
   try {
-    const { position, entryId, expectedDigest = null } = JSON.parse(input);
+    const { position, entryId, throughEntryId, expectedDigest = null } = JSON.parse(input);
     let original;
     if (expectedDigest !== null) {
       if (position !== "before") throw new Error("Edit fork requires a before boundary");
@@ -164,13 +179,14 @@ if (forkPath) {
     const source = SessionManager.open(forkPath, sessionDir);
     const branch = source.getBranch();
     const boundary = branch.findIndex(entry => entry.id === entryId);
-    if (!["at", "before"].includes(position)) throw new Error("Invalid Pi fork position");
+    if (!["at", "before", "turn"].includes(position)) throw new Error("Invalid Pi fork position");
     if (boundary < 0) throw new Error("Pi fork boundary is not on the active branch");
-    const entry = branch[boundary];
-    if (position === "before" && (entry.type !== "message" || entry.message.role !== "user")) {
+    if (position === "before" && !isPiUser(branch[boundary])) {
       throw new Error("Pi before boundary is not a native user entry");
     }
-    const end = position === "at" ? boundary + 1 : boundary;
+    const end = position === "turn"
+      ? piTurnEnd(branch, boundary, branch.findIndex(entry => entry.id === throughEntryId))
+      : boundary + Number(position === "at");
     const prefix = effectivePiPrefix(branch, end);
     const leaf = branch[end - 1]?.id ?? null;
     const expectedProjection = buildSessionProjection(prefix, prefix.at(-1)?.id ?? null);
@@ -350,31 +366,49 @@ if (forkPath) {
   const { convertToLlm } = await installation.importModule("dist/core/messages.js");
   const manager = SessionManager.open(exportPath);
   const before = value("--before-message-id");
+  const throughTurn = value("--through-turn-message-id");
   let context;
-  if (before === undefined) {
+  if (before === undefined && throughTurn === undefined) {
     context = manager.buildSessionContext();
   } else {
     const prefix = `pi:${manager.getSessionId()}:`;
-    if (!before.startsWith(prefix)) throw new Error("Pi message belongs to another session");
-    const parts = before.slice(prefix.length).split(":");
-    if (parts.length !== 2 || !/^\d+$/.test(parts[1])) throw new Error("Invalid Pi message boundary");
-    const [entryId, ordinalText] = parts;
-    const ordinal = Number(ordinalText);
     const branch = manager.getBranch();
-    const boundary = branch.findIndex(entry => entry.id === entryId);
-    if (boundary < 0) throw new Error("Pi user message is no longer on the active branch");
+    const locate = id => {
+      if (!id.startsWith(prefix)) throw new Error("Pi message belongs to another session");
+      const parts = id.slice(prefix.length).split(":");
+      if (parts.length !== 2 || !/^\d+$/.test(parts[1])) throw new Error("Invalid Pi message boundary");
+      const [entryId, ordinalText] = parts;
+      const boundary = branch.findIndex(entry => entry.id === entryId);
+      if (boundary < 0) throw new Error("Pi user message is no longer on the active branch");
+      return {boundary, ordinal:Number(ordinalText)};
+    };
     const projectAt = end => {
       const prefix = effectivePiPrefix(branch, end);
       return buildSessionProjection(prefix, prefix.at(-1)?.id ?? null);
     };
-    const through = projectAt(boundary + 1);
-    const projected = through.entries.find(entry => entry.sourceEntry.id === entryId);
-    if (projected?.messages[ordinal]?.role !== "user") throw new Error("Pi boundary is not a user message");
-    if (ordinal === 0) {
-      context = projectAt(boundary);
+    if (throughTurn !== undefined) {
+      const {boundary, ordinal} = locate(throughTurn);
+      if (ordinal !== 0) throw new Error("Pi turn boundary is not a native user entry");
+      let limit = branch.length - 1;
+      if (before !== undefined) {
+        const next = locate(before);
+        if (next.ordinal !== 0 || !isPiUser(branch[next.boundary])) {
+          throw new Error("Pi turn limit is not a native user entry");
+        }
+        limit = next.boundary;
+      }
+      context = projectAt(piTurnEnd(branch, boundary, limit));
     } else {
-      const at = through.entries.indexOf(projected);
-      context = {messages: through.entries.slice(0, at).flatMap(entry => entry.messages).concat(projected.messages.slice(0, ordinal))};
+      const {boundary, ordinal} = locate(before);
+      const through = projectAt(boundary + 1);
+      const projected = through.entries.find(entry => entry.sourceEntry.id === branch[boundary].id);
+      if (projected?.messages[ordinal]?.role !== "user") throw new Error("Pi boundary is not a user message");
+      if (ordinal === 0) {
+        context = projectAt(boundary);
+      } else {
+        const at = through.entries.indexOf(projected);
+        context = {messages: through.entries.slice(0, at).flatMap(entry => entry.messages).concat(projected.messages.slice(0, ordinal))};
+      }
     }
   }
   const blocks = content => typeof content === "string" ? [{type:"text", text:content}] : content.flatMap(block => {
