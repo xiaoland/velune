@@ -494,33 +494,28 @@ impl SchedulePermit {
             probing: false,
         });
     }
-    pub(crate) fn completed(&self, route: &str, model: &str, session: Option<&SessionIdentity>) {
+    pub(crate) fn bind_session(&self, route: &str, model: &str, session: &SessionIdentity) {
         let mut state = self.state.0.lock().expect("scheduling state");
         let provider = state
             .providers
-            .get_mut(&(self.gateway.clone(), self.provider.clone()))
+            .get(&(self.gateway.clone(), self.provider.clone()))
             .expect("captured provider");
         if provider.epoch != self.epoch {
             return;
         }
-        if self.probe && provider.cooldown_generation == self.generation {
-            provider.cooldown = None;
-        }
-        if let Some(session) = session {
-            state.sessions.insert(
-                (
-                    self.gateway.clone(),
-                    session.namespace.clone(),
-                    session.id.clone(),
-                    route.into(),
-                ),
-                Binding {
-                    provider: self.provider.clone(),
-                    model: model.into(),
-                    epoch: self.epoch,
-                },
-            );
-        }
+        state.sessions.insert(
+            (
+                self.gateway.clone(),
+                session.namespace.clone(),
+                session.id.clone(),
+                route.into(),
+            ),
+            Binding {
+                provider: self.provider.clone(),
+                model: model.into(),
+                epoch: self.epoch,
+            },
+        );
     }
 }
 impl Drop for SchedulePermit {
@@ -757,7 +752,15 @@ mod tests {
             .unwrap();
         next.cool(Duration::from_secs(5));
         current.responded(200);
-        current.completed("route", "model", None);
+        current.bind_session(
+            "route",
+            "model",
+            &SessionIdentity {
+                namespace: "test".into(),
+                id: "session".into(),
+            },
+        );
+        assert!(state.0.lock().unwrap().sessions.is_empty());
         assert!(
             state
                 .acquire("gateway", &candidate, &UnknownQuotaSource)

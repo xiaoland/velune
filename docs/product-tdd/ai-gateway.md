@@ -34,11 +34,11 @@ Chat Completions、Responses、Messages 与 Gemini GenerateContent 共用原生�
 
 gateway 按路由绑定写入精确的 `providerModelId`，其余请求字段保持原样；原生 JSON／SSE、HTTP 状态与安全响应头经同一保真边界。保真以非路由字段与响应事件的内容、顺序及含义为准，不要求 JSON 空白与成员顺序不变；同协议的未知扩展不丢弃。原生事件 sink 可等待，下游以容量为 1 的通道施加背压；取消关闭派发 Future。HTTP 入口使用 Axum。
 
-- **Messages**：baseURL 追加 `/v1/messages`，同协议请求的版本由调用方的 `anthropic-version` 决定，异协议转换为 Messages 时使用 `2023-06-01`；API key 以 `x-api-key` 发送。缺少请求输出上限时使用目标模型配置的上限，不用硬编码常数。
+- **Messages**：baseURL 追加 `/v1/messages`，同协议请求的版本由调用方的 `anthropic-version` 决定，API key 以 `x-api-key` 发送。
 - **Gemini GenerateContent**：在配置的版本化 base URL 下，按路由解析的模型 ID 构建 `models/{model}:generateContent` 或 `models/{model}:streamGenerateContent?alt=sse`。Gemini Developer API key 以 `x-goog-api-key` 发送。网关提供 `/v1beta/models/{model}:…` 入口，从路径取得路由别名和执行方式。原生请求保留内容分块、思考签名和额外字段。
 - **注入地址**：Pi 与 DSH 的 Messages 注入使用网关 origin，OpenAI 协议使用 `/v1`。Pi 的原生 Gemini 入口使用 `/v1beta`。Codex 发给网关的协议是 Responses，上游可经转换使用其他协议。
 
-协议终态与传输结束分别观察：原生 completed、incomplete、failed 与 finish reason 保留原义；HTTP 200、EOF 或客户端没有收到事件都不能单独证明成功或未执行。用量不足时保持未知，不补零。
+协议终态与传输结束分别观察。Chat Completions 的 `length` 和 Messages 的 `max_tokens` 在各自协议终点归为 incomplete，保留原始正文与用量。HTTP 200、EOF 或客户端没有收到事件都不能单独证明成功或未执行。用量不足时保持未知，不补零。显式会话的黏性路由在上游业务完成且完整响应写入下游通道后更新绑定。转换失败保留上游原始统计，已经提交的执行不重放。
 
 网关观测记录关联 ID、协议、是否流式、目标在当前配置快照中的序号、HTTP 状态、阶段、耗时与结束归因，不记录正文、实际模型 ID、地址或认证引用。`gateway_response_ready` 只表示响应元数据已准备，不证明客户端已接收，也不是允许重放的提交闸门；request 的 `transport_completed` 表示转发通道结束，不代表模型业务成功。调用方断开与网关关闭分别记为 `downstream_closed` 与 `gateway_stopped`。日志装配见[架构](architecture.md#本地可观测性装配)与[开发说明](../development.md#本地诊断)。
 
@@ -47,6 +47,8 @@ gateway 按路由绑定写入精确的 `providerModelId`，其余请求字段保
 异协议转换由 ai-provider 内部链接的 New API RelayKit Go 库完成（AGPLv3，见 [ai-provider](../../packages/ai-provider/README.md)），不引入 New API 管理服务。Rust 继续拥有 HTTP/SSE、认证、路由、取消、背压与原始计量；私有桥接封装请求范围的转换状态，不暴露给平台，也不建立常驻 Host 或 IPC。正常结束、失败与释放分别表达，取消与截断不调用成功收尾；同协议绕过转换。
 
 网关在实际候选派发前，以已解析的提供商型号和该模型的输出上限准备转换；排序、fail-over 或认证失败后改选成员时重新准备，响应使用同一次派发的计划。失败且未交付 headers 的尝试不产生转换响应，最终错误仍由调度交付。
+
+转换为 Messages 时，`max_tokens` 优先取请求携带的输出上限，再取当前候选模型配置的上限。两者均无值时返回配置错误。缺少 `anthropic-version` 时使用 `2023-06-01`。
 
 转换是 best-effort：无法完整表达的字段尽量保留可用内容、映射参数，并记录不含正文的降级诊断，不整次拒绝；不伪造历史、工具执行或上游成功。
 
