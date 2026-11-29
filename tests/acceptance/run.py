@@ -133,6 +133,8 @@ def main() -> int:
     parser.add_argument("--timeout", type=float, default=15.0, help="per-step timeout in seconds")
     parser.add_argument("--label", default="", help="free-form build label recorded in the manifest")
     args = parser.parse_args()
+    if sys.version_info < (3, 11):
+        parser.error("the acceptance runner requires Python 3.11 or newer")
 
     known = discover()
     unknown = sorted(set(args.cases) - set(known))

@@ -4,6 +4,8 @@
 
 ## 运行
 
+入口需要 Python 3.11 或更新版本。
+
 ```sh
 # 构建宿主机绑定库并生成匹配的 Python 模块，然后运行全部用例
 python3 tests/acceptance/run.py --build

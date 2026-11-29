@@ -119,5 +119,21 @@ class SuiteReceiptTests(unittest.TestCase):
                 self.assertEqual(list(work.iterdir()), [])
 
 
+class RunnerEntryPointTests(unittest.TestCase):
+    def test_unsupported_python_exits_before_build(self):
+        stderr = io.StringIO()
+        with (
+            patch.object(sys, "version_info", (3, 9, 6)),
+            patch.object(sys, "argv", [str(HERE / "run.py"), "--build"]),
+            patch.object(runner, "build", side_effect=AssertionError("build started")) as build,
+            contextlib.redirect_stderr(stderr),
+            self.assertRaises(SystemExit) as error,
+        ):
+            runner.main()
+        self.assertEqual(error.exception.code, 2)
+        self.assertIn("requires Python 3.11 or newer", stderr.getvalue())
+        build.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()
