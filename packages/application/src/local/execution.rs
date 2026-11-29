@@ -172,14 +172,15 @@ impl CoreRuntime {
         let conversation = self.session.conversation_id().map(str::to_owned);
         if runtime.type_id != RuntimeKind::Pi {
             self.shutdown_active()?;
-            let runtime_projection = self.execution_context(&runtime)?.projection;
-            let lane = self.lane_projection(&runtime_projection);
+            let (context, preparation) = self.execution_preparation(&runtime)?;
+            let lane = self.lane_projection(&context.projection);
             let aliases = self.native_aliases(&runtime, model_record_key)?;
             let gateway = self
                 .gateway_launch(gateway, aliases, conversation)
                 .start()?;
             let injection = Self::native_injection(&runtime, &gateway, model_record_key)?;
-            let mut config = self.native_config(&runtime, Some(injection))?;
+            self.prepare_captured_execution(preparation)?;
+            let mut config = Self::native_config_at(&runtime, context, Some(injection))?;
             config.auto_compaction =
                 runtime.model_auto_compaction(&crate::ModelSelection::Managed {
                     model_record_key: model_record_key.to_owned(),
@@ -210,34 +211,15 @@ impl CoreRuntime {
             .start()?
             .via(&context.target)?;
         let projection_dir = self.lane_projection(&context.projection);
-        let config = PiConfig {
-            mcp_servers: self.collaboration_servers(),
-            binary: setting_path(&runtime, "binary")?,
-            node_binary: setting_path_optional(&runtime, "nodeBinary"),
-            sdk_helper: setting_path_optional(&runtime, "sdkHelper")
-                .or_else(|| Some(context.resources.join("pi_sessions.mjs"))),
-            extension: Some(context.resources.join("pi_virtual_model.mjs")),
-            agent_dir: Some(context.agent_dir),
-            execution: context.target,
-            os_home: context.os_home,
-            working_dir: None,
-            provider: Some("velune".into()),
-            model: Some("auto".into()),
-            rpc_entry: Some(context.resources.join("pi_rpc.mjs")),
-            models_path: Some(projection_dir.join("models.json")),
-            selection_file: Some(projection_dir.join("velune-selection.json")),
-            model_compaction_reserves: pi_composition::pi_compaction_reserves(
-                &runtime,
-                Some(model_record_key),
-            )?,
-            gateway_token: Some(gateway.runner().token().into()),
-            session_dir: setting_path_optional(&runtime, "sessionDir"),
-            session: None,
-            side: false,
-            // A session's Pi name belongs to its persisted session_info entry.
-            // Runtime names must not overwrite it when reopening a session.
-            name: None,
-        };
+        let mut config = pi_composition::PiUse::Managed.configuration(&runtime, &context)?;
+        config.mcp_servers = self.collaboration_servers();
+        config.provider = Some("velune".into());
+        config.model = Some("auto".into());
+        config.models_path = Some(projection_dir.join("models.json"));
+        config.selection_file = Some(projection_dir.join("velune-selection.json"));
+        config.model_compaction_reserves =
+            pi_composition::pi_compaction_reserves(&runtime, Some(model_record_key))?;
+        config.gateway_token = Some(gateway.runner().token().into());
         config
             .validate_sdk()
             .map_err(|error| RuntimeError::Invalid(error.to_string()))?;

@@ -590,14 +590,12 @@ impl CoreRuntime {
         self.shutdown_active()?;
         if runtime.type_id == RuntimeKind::Pi {
             let servers = self.collaboration_servers();
-            let mut config = self.pi_history_config(&runtime)?;
+            let mut config = pi_composition::PiUse::Native.configuration(&runtime, &context)?;
             config.mcp_servers = servers;
             config.model_compaction_reserves =
                 pi_composition::pi_compaction_reserves(&runtime, None)?;
             config.provider = native.as_ref().and_then(|(provider, _)| provider.clone());
             config.model = native.as_ref().map(|(_, model)| (*model).to_owned());
-            config.rpc_entry = Some(context.resources.join("pi_rpc.mjs"));
-            config.extension = Some(context.resources.join("pi_virtual_model.mjs"));
             self.session.install_execution(
                 ActiveState::Pi(Box::new(pi::PiSession::new(config))),
                 execution::SessionExecution::native(runtime),
@@ -617,7 +615,7 @@ impl CoreRuntime {
             self.sync_projection()?;
         } else {
             let servers = self.collaboration_servers();
-            let mut config = self.native_config(&runtime, None)?;
+            let mut config = Self::native_config_at(&runtime, context, None)?;
             let uses_default_model = native.is_none();
             let auto_compaction = native
                 .as_ref()
@@ -724,7 +722,14 @@ impl CoreRuntime {
         runtime: &RuntimeInstance,
         gateway: Option<GatewayInjection>,
     ) -> Result<NativeConfig, RuntimeError> {
-        let context = self.prepare_execution_context(runtime)?;
+        Self::native_config_at(runtime, self.prepare_execution_context(runtime)?, gateway)
+    }
+
+    pub(super) fn native_config_at(
+        runtime: &RuntimeInstance,
+        context: runtime_execution::ExecutionContext,
+        gateway: Option<GatewayInjection>,
+    ) -> Result<NativeConfig, RuntimeError> {
         let kind = NativeKind::of(runtime.type_id)
             .ok_or_else(|| RuntimeError::invalid("native runtime type"))?;
         Ok(NativeConfig {
@@ -774,10 +779,7 @@ impl CoreRuntime {
             return Ok(Retained::from_parts(models, DataRetention::default()));
         }
         let native = if runtime.type_id == RuntimeKind::Pi {
-            let context = self.prepare_execution_context(&runtime)?;
-            let mut config = self.pi_history_config(&runtime)?;
-            config.rpc_entry = Some(context.resources.join("pi_rpc.mjs"));
-            config.extension = Some(context.resources.join("pi_virtual_model.mjs"));
+            let config = self.prepare_pi_configuration(&runtime, pi_composition::PiUse::Native)?;
             let mut client = pi::Client::spawn(config)
                 .map_err(|error| RuntimeError::context("Pi 模型目录", error))?;
             let result = client.models();

@@ -1,5 +1,90 @@
 //! Pi catalog, selection and session materialization at the application composition boundary.
 use super::*;
+use runtime_execution::ExecutionContext;
+
+#[derive(Clone, Copy)]
+pub(super) enum PiUse {
+    History,
+    Native,
+    HistoricalEdit,
+    Managed,
+}
+
+impl PiUse {
+    pub(super) fn configuration(
+        self,
+        runtime: &RuntimeInstance,
+        context: &ExecutionContext,
+    ) -> Result<PiConfig, RuntimeError> {
+        let node_binary = match self {
+            Self::Managed => setting_path_optional(runtime, "nodeBinary"),
+            Self::History | Self::Native | Self::HistoricalEdit => {
+                Some(setting_path(runtime, "nodeBinary")?)
+            }
+        };
+        let sdk_helper = match self {
+            Self::HistoricalEdit | Self::Managed => setting_path_optional(runtime, "sdkHelper"),
+            Self::History | Self::Native => None,
+        }
+        .unwrap_or_else(|| context.resources.join("pi_sessions.mjs"));
+        let (rpc_entry, extension) = match self {
+            Self::History => (None, None),
+            Self::Native | Self::HistoricalEdit | Self::Managed => (
+                Some(context.resources.join("pi_rpc.mjs")),
+                Some(context.resources.join("pi_virtual_model.mjs")),
+            ),
+        };
+        Ok(PiConfig {
+            execution: context.target.clone(),
+            os_home: context.os_home.clone(),
+            agent_dir: Some(context.agent_dir.clone()),
+            binary: setting_path(runtime, "binary")?,
+            node_binary,
+            sdk_helper: Some(sdk_helper),
+            extension,
+            rpc_entry,
+            session_dir: setting_path_optional(runtime, "sessionDir"),
+            mcp_servers: Vec::new(),
+            working_dir: None,
+            provider: None,
+            model: None,
+            session: None,
+            side: false,
+            name: None,
+            models_path: None,
+            selection_file: None,
+            model_compaction_reserves: Default::default(),
+            gateway_token: None,
+        })
+    }
+}
+
+impl CoreRuntime {
+    pub(super) fn pi_history_config(
+        &self,
+        runtime: &RuntimeInstance,
+    ) -> Result<PiConfig, RuntimeError> {
+        self.prepare_pi_configuration(runtime, PiUse::History)
+    }
+
+    pub(super) fn pi_history_configuration(
+        &self,
+        runtime: &RuntimeInstance,
+    ) -> Result<PiConfig, RuntimeError> {
+        PiUse::History.configuration(runtime, &self.execution_context(runtime)?)
+    }
+
+    pub(super) fn prepare_pi_configuration(
+        &self,
+        runtime: &RuntimeInstance,
+        purpose: PiUse,
+    ) -> Result<PiConfig, RuntimeError> {
+        let (context, preparation) = self.execution_preparation(runtime)?;
+        let config = purpose.configuration(runtime, &context)?;
+        self.prepare_captured_execution(preparation)?;
+        Ok(config)
+    }
+}
 
 pub(super) fn setting_path(runtime: &RuntimeInstance, key: &str) -> Result<PathBuf, RuntimeError> {
     setting_path_optional(runtime, key).ok_or_else(|| RuntimeError::invalid("runtime setting path"))

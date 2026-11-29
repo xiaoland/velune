@@ -1554,7 +1554,7 @@ impl CoreRuntime {
         let source = source.into();
         let runtime = &edit.runtime;
         let (context, preparation) = self.execution_preparation(runtime)?;
-        let mut config = self.pi_history_configuration(runtime)?;
+        let mut config = pi_composition::PiUse::HistoricalEdit.configuration(runtime, &context)?;
         let managed_key = match &edit.selection {
             Some(crate::ModelSelection::Managed { model_record_key }) => {
                 Some(model_record_key.as_str())
@@ -1564,9 +1564,6 @@ impl CoreRuntime {
         config.model_compaction_reserves =
             crate::local::pi_composition::pi_compaction_reserves(runtime, managed_key)?;
         config.mcp_servers = self.collaboration_servers();
-        config.rpc_entry = Some(context.resources.join("pi_rpc.mjs"));
-        config.extension = Some(context.resources.join("pi_virtual_model.mjs"));
-        config.sdk_helper = setting_path_optional(runtime, "sdkHelper").or(config.sdk_helper);
         config.working_dir = source.conversation.cwd.as_ref().map(PathBuf::from);
         config.session = Some(PathBuf::from(
             source
