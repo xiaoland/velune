@@ -129,17 +129,10 @@ pub(super) async fn dispatch(
         .with_subscriber(dispatcher)
         .await;
         if matches!(&end, AttemptEnd::Completed)
-            || tracker.lock().expect("owned analytics tracker").completed()
+            && target.sticky
+            && let Some(session) = &state.session
         {
-            permit.completed(
-                &target.route_key,
-                &target.model_record_key,
-                if target.sticky {
-                    state.session.as_ref()
-                } else {
-                    None
-                },
-            );
+            permit.bind_session(&target.route_key, &target.model_record_key, session);
         }
         drop(analytics);
         let failure = match end {
@@ -229,8 +222,8 @@ struct Attempt<'a> {
 }
 
 impl Attempt<'_> {
-    fn track(&self, record: impl FnOnce(&mut Tracker)) {
-        record(&mut self.tracker.lock().expect("owned analytics tracker"));
+    fn track<T>(&self, record: impl FnOnce(&mut Tracker) -> T) -> T {
+        record(&mut self.tracker.lock().expect("owned analytics tracker"))
     }
 
     fn cli(&self) -> bool {
@@ -345,7 +338,11 @@ impl Attempt<'_> {
         };
         let conversion =
             crate::translation::deliver(plan, model, exchange.stream, receiver, sender);
-        tokio::join!(native, conversion).0
+        let (end, delivered) = tokio::join!(native, conversion);
+        match end {
+            AttemptEnd::Completed if !delivered => AttemptEnd::Settled,
+            end => end,
+        }
     }
 
     async fn execute(mut self, request: NativeRequest) -> AttemptEnd {
@@ -536,32 +533,22 @@ impl Attempt<'_> {
             Err(_) => "upstream_failed",
         });
         match completion {
-            Ok(NativeSuccess {
-                output: NativeOutput::Json(body),
-                completed,
-            }) => {
-                self.permit.responded(body.meta.status);
-                tracing::info!(
-                    event = "gateway_upstream_headers",
-                    http_status = body.meta.status
-                );
-                self.track(|tracker| tracker.json(body.meta.status, body.body.get()));
-                let delivered = send_json(self.sender, body).await;
-                if !delivered {
-                    self.track(|tracker| tracker.finish(AnalyticsOutcome::Cancelled));
-                    self.observation.finish("downstream_closed");
+            Ok(NativeSuccess { output, completed }) => {
+                if let NativeOutput::Json(body) = output {
+                    self.permit.responded(body.meta.status);
+                    tracing::info!(
+                        event = "gateway_upstream_headers",
+                        http_status = body.meta.status
+                    );
+                    self.track(|tracker| tracker.json(body.meta.status, body.body.get()));
+                    if !send_json(self.sender, body).await {
+                        self.track(|tracker| tracker.finish(AnalyticsOutcome::Cancelled));
+                        self.observation.finish("downstream_closed");
+                        return AttemptEnd::Settled;
+                    }
                 }
-                if delivered && completed {
-                    AttemptEnd::Completed
-                } else {
-                    AttemptEnd::Settled
-                }
-            }
-            Ok(NativeSuccess {
-                output: NativeOutput::Stream(_),
-                completed,
-            }) => {
-                if completed {
+                // Stream success already required the native sink to accept every event.
+                if completed || self.track(|tracker| tracker.completed()) {
                     AttemptEnd::Completed
                 } else {
                     AttemptEnd::Settled

@@ -96,6 +96,6 @@ OpenAI Platform 与 Anthropic API 提供可选的“用量与账单”入口，�
 
 AI 服务增加原生 Anthropic Messages 协议，与既有原生 OpenAI 协议并列；同协议保持原生路径，异协议按后续授权采用best-effort转换；运行时是否支持由具体版本适配器的真实能力决定。
 
-2026-10-06 用户授权为跨 Harness 对话增加 OpenAI ChatCompletions v1、Responses v1 与 Anthropic Messages 的全部双向转换，修订此前仅同协议透传的阶段限制。同协议调用继续保留原生请求、响应与流式事件；异协议转换采用 best-effort，不采用 fail-closed。尽量映射消息、工具与参数，不可等价的协议特性允许降级或省略，并通过不含正文的诊断说明转换情况；不能伪造缺失历史、工具执行结果或上游成功。Anthropic 必须的输出上限优先取请求，未提供时采用所选模型配置的最大输出；两者均无值时说明必要配置缺失。
+2026-10-06 用户授权为跨 Harness 对话增加 OpenAI ChatCompletions v1、Responses v1 与 Anthropic Messages 的全部双向转换，修订此前仅同协议透传的阶段限制。同协议调用继续保留原生请求、响应与流式事件；异协议转换采用 best-effort，不采用 fail-closed。尽量映射消息、工具与参数，不可等价的协议特性允许降级或省略，并通过不含正文的诊断说明转换情况；不能伪造缺失历史、工具执行结果或上游成功。其他协议转换为 Messages 时，必需的输出上限优先取请求，未提供时采用所选模型配置的最大输出。两者均无值时说明必要配置缺失。
 
 Gemini GenerateContent 同协议调用保留原生思考签名。跨协议调用按转换能力传递模型产出的内容，依赖原生签名的后续工具轮次使用 Gemini 同协议入口。

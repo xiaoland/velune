@@ -2,7 +2,7 @@
 
 [返回开发导航](../development.md)
 
-在当前 Mac 开发工作区使用 SVC CLI 18.3.0（配置 schema 5）。配置归仓库 [svc.json](../../svc.json)：`dev.resources` 声明资源的观察与动作，`run` 提供构建和重装的命令入口。CLI 仅用于开发；产品运行不依赖它。先用 `svc status` 核对配置和接入状态；`svc dev list` 只列声明，`svc dev status <资源>` 才实际探测，`svc dev act <资源> <动作>` 执行声明的动作。
+开发工作区的 SVC 配置归仓库 [svc.json](../../svc.json)，使用 schema 5。已安装 SVC 时，运行 `svc status` 查看接入状态和具名命令。`run` 提供构建和重装入口，`dev.resources` 声明资源的观察与动作。`svc dev list` 列出资源声明，`svc dev status <资源>` 探测资源，`svc dev act <资源> <动作>` 执行声明的动作。SVC CLI 仅用于开发工作区。可直接运行仓库的[平台构建脚本](platforms.md)和[常用检查](validation.md#静态检查与-ci)。
 
 | 资源 | 能力与启动依赖 |
 | --- | --- |
@@ -33,7 +33,7 @@ svc dev act telemetry-windows stop
 
 ## Mac 重装
 
-Mac 重装先调用既有构建脚本并验证新 bundle 签名，成功后才通过 AppKit 请求目标位置的旧版正常退出。未保存修改或运行中任务仍由应用自己的退出确认处理；取消退出或 30 秒内未退出时停止重装，保留旧版。安装器校验同 bundle ID 的运行实例（拒绝时列出 PID 与路径）、暂存复制、签名与失败回滚。重装在任何退出动作前验证来源为签名完整的 daily 用途产物，目的地可显式接受保留原身份的旧日常版。日常目录固定由 OS 账号确定为 `~/.velune`；继承的 `VELUNE_HOME` 如指向其它目录会先拒绝，避免迁移与实际启动使用不同目录。安装完成后、启动前对该状态目录执行 `scripts/run-migrations.py`：目录锁仍被占用或任一迁移失败时不启动新版，由用户按输出处理。成功后 `open -g` 在后台启动新版。此命令须由用户从 Velune 外部执行，Agent 配置和验证入口时不执行日常重装。`svc run package-macos` 只准备日常产物，不退出或安装。只重装已有 daily 产物可直接运行 `bash scripts/reinstall-macos.sh --skip-build`；隔离目标可加 `--destination /absolute/Velune.app`。
+Mac 重装先调用既有构建脚本并验证新 bundle 签名，成功后才通过 AppKit 请求目标位置的旧版正常退出。未保存修改或运行中任务仍由应用自己的退出确认处理；取消退出或 30 秒内未退出时停止重装，保留旧版。安装器校验同 bundle ID 的运行实例（拒绝时列出 PID 与路径）、暂存复制、签名与失败回滚。重装在任何退出动作前验证来源为签名完整的 daily 用途产物，目的地可显式接受保留原身份的旧日常版。日常目录固定由 OS 账号确定为 `~/.velune`；继承的 `VELUNE_HOME` 如指向其它目录会先拒绝，避免迁移与实际启动使用不同目录。安装完成后，重装脚本通过 `open -g` 请求在后台启动新版。应用启动时按[启动迁移约定](migrations.md#破坏性变更与启动迁移)处理受支持的旧格式。此命令须由用户从 Velune 外部执行，Agent 配置和验证入口时不执行日常重装。`svc run package-macos` 只准备日常产物，不退出或安装。只重装已有 daily 产物可直接运行 `bash scripts/reinstall-macos.sh --skip-build`；隔离目标可加 `--destination /absolute/Velune.app`。
 
 ## Mac 开发实例
 

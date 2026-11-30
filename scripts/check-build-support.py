@@ -24,6 +24,42 @@ class BuildSupportChecks(unittest.TestCase):
         self.root = Path(self.temporary.name)
     def tearDown(self):
         self.temporary.cleanup()
+
+    def test_source_archive_stays_clean_after_managed_run(self):
+        scripts = self.root / 'scripts'
+        scripts.mkdir()
+        original_scripts = Path(support.__file__).parent
+        for name in ('build-support.py', 'build_lock.py', 'build_source.py', 'macos_identity.py'):
+            (scripts / name).write_bytes((original_scripts / name).read_bytes())
+        source = scripts / 'build_lock.py'
+        manifest = {
+            'source_commit': 'a' * 40,
+            'source_tag': 'v0.0.0-test',
+            'source_tree_sha256': support.source_tree_digest(self.root),
+        }
+        (self.root / 'SOURCE-ARCHIVE.json').write_text(json.dumps(manifest))
+
+        # Write local caches even with Xcode Python or inherited Python settings.
+        python = [sys.executable, '-E', '-X', 'pycache_prefix=']
+        script = 'scripts/build-support.py'
+        provenance = [*python, '-B', script, 'source-provenance']
+        cli = [*python, script]
+        clean = {'source_commit': manifest['source_commit'], 'source_tag': manifest['source_tag'], 'dirty': False}
+
+        def run(command):
+            return json.loads(subprocess.check_output(command, cwd=self.root))
+
+        self.assertEqual(run(provenance), clean)
+        managed = [*cli, 'run', '--platform', 'macos', '--profile', 'dev', '--', *cli, 'source-provenance']
+        self.assertEqual(run(managed), clean)
+        self.assertTrue(list((scripts / '__pycache__').glob('*.pyc')))
+        receipt = self.root / 'target/build-state/results/macos-dev-development-success.json'
+        self.assertTrue(receipt.is_file())
+        self.assertEqual(run(provenance), clean)
+
+        source.write_bytes(source.read_bytes() + b'\n# edited source\n')
+        self.assertEqual(run(provenance), {**clean, 'dirty': True})
+
     def test_stable_generated_inputs_and_selective_prune(self):
         source, destination = self.root/'source', self.root/'destination'
         source.mkdir(); destination.mkdir()
@@ -105,7 +141,7 @@ class BuildSupportChecks(unittest.TestCase):
             first={stub:b'fixed Xcode Debug launcher',library:b'first Swift implementation',native:b'native implementation'}
             for name, data in first.items():
                 path=self.root/name; path.parent.mkdir(parents=True,exist_ok=True); path.write_bytes(data)
-            args=argparse.Namespace(platform='ios',profile='dev',purpose='development',command=[sys.executable,'-c','pass'])
+            args=argparse.Namespace(platform='ios',profile='dev',purpose='development',android_native_only=False,command=[sys.executable,'-c','pass'])
             with patch.dict('os.environ',{'PLATFORM_NAME':'iphonesimulator'}):
                 self.assertEqual(support.run(args),0)
                 before=json.loads((support.STATE/'results/ios-dev.json').read_text())['artifacts']
@@ -138,7 +174,7 @@ class BuildSupportChecks(unittest.TestCase):
             subprocess.run(['git','init','-q',str(self.root)],check=True)
             source=self.root/'app/mac/Probe.swift'; source.parent.mkdir(parents=True); source.write_text('before')
             args=argparse.Namespace(platform='macos',profile='dev',purpose='development',
-                                    reuse_macos_dev=False,rebuild=False,command=[sys.executable,'-c','pass'])
+                                    android_native_only=False, reuse_macos_dev=False,rebuild=False,command=[sys.executable,'-c','pass'])
             self.assertEqual(support.run(args),0)
             result = support.STATE/'results/macos-dev-development.json'
             successful_result = support.STATE/'results/macos-dev-development-success.json'
@@ -172,7 +208,7 @@ class BuildSupportChecks(unittest.TestCase):
         source = self.root / 'Package.swift'
         source.write_text('original')
         args = argparse.Namespace(platform='macos', profile='dev', purpose='development',
-                                  reuse_macos_dev=False, rebuild=False, command=[sys.executable, '-c', 'pass'])
+                                  android_native_only=False, reuse_macos_dev=False, rebuild=False, command=[sys.executable, '-c', 'pass'])
 
         with patch.multiple(support, ROOT=self.root, STATE=state), patch.object(support, 'is_git_checkout', return_value=False):
             self.assertEqual(support.run(args), 0)
@@ -236,7 +272,7 @@ class BuildSupportChecks(unittest.TestCase):
                 '    path.chmod(0o755)',
             ])
             args = argparse.Namespace(platform='macos', profile='dev', purpose='development',
-                                      reuse_macos_dev=True, rebuild=False, command=[sys.executable, '-c', producer])
+                                      android_native_only=False, reuse_macos_dev=True, rebuild=False, command=[sys.executable, '-c', producer])
             result = state / 'results/macos-dev-development.json'
             success = state / 'results/macos-dev-development-success.json'
 
@@ -259,6 +295,76 @@ class BuildSupportChecks(unittest.TestCase):
                 self.assertEqual(len(count.read_text().splitlines()), index)
                 self.assertFalse(json.loads(result.read_text()).get('reused', False))
                 verify_signature.side_effect = None
+
+    def test_android_build_receipts_follow_the_outputs_of_each_entry_point(self):
+        state = self.root / 'target/build-state'
+        results = state / 'results'
+        library = self.root / 'target/android-native/arm64-v8a/libvelune_bindings.so'
+        bindings = self.root / 'target/android-bindings/.velune-bindings.json'
+        native_result = results / 'android-native-dev.json'
+        native_success = results / 'android-native-dev-success.json'
+        apk_result = results / 'android-dev.json'
+        apk_success = results / 'android-dev-success.json'
+        args = argparse.Namespace(platform='android', profile='dev', purpose='development',
+                                  android_native_only=True, command=[sys.executable, '-c', 'pass'])
+        subprocess.run(['git', 'init', '-q', str(self.root)], check=True)
+        (self.root / 'LICENSE').write_text('original license')
+        for path in (library, bindings):
+            path.parent.mkdir(parents=True)
+            path.write_text('synthetic artifact')
+
+        with patch.multiple(support, ROOT=self.root, STATE=state):
+            self.assertEqual(support.run(args), 0)
+            native = json.loads(native_result.read_text())
+            self.assertEqual(set(native['artifacts']), {
+                library.relative_to(self.root).as_posix(),
+                bindings.relative_to(self.root).as_posix(),
+            })
+            self.assertFalse(apk_result.exists())
+            bindings.unlink()
+            self.assertEqual(support.run(args), 1, 'a missing binding manifest must fail a native build')
+            self.assertEqual(json.loads(native_result.read_text())['exit_code'], 1)
+            self.assertEqual(json.loads(native_success.read_text()), native)
+            bindings.write_text('synthetic artifact')
+
+            args.android_native_only = False
+            args.command = [sys.executable, '-c', 'raise SystemExit(17)']
+            self.assertEqual(support.run(args), 17)
+            failure = json.loads(apk_result.read_text())
+            self.assertEqual(failure['exit_code'], 17)
+            self.assertEqual(failure['artifacts'], {})
+            self.assertFalse(apk_success.exists())
+
+            args.command = [sys.executable, '-c', 'pass']
+            self.assertEqual(support.run(args), 1, 'a missing APK must still fail a full build')
+            self.assertIn('output-metadata.json', json.loads(apk_result.read_text())['artifact_error'])
+            self.assertFalse(apk_success.exists())
+
+            apk_dir = self.root / 'app/android/app/build/outputs/apk/debug'
+            apk_dir.mkdir(parents=True)
+            (apk_dir / 'app-debug.apk').write_text('synthetic APK')
+            (apk_dir / 'output-metadata.json').write_text(json.dumps({
+                'variantName': 'debug', 'elements': [{'outputFile': 'app-debug.apk'}],
+            }))
+            self.assertEqual(support.run(args), 0)
+            success = apk_success.read_bytes()
+            self.assertIn('app/android/app/build/outputs/apk/debug/app-debug.apk',
+                          json.loads(success)['artifacts'])
+            args.command = [sys.executable, '-c', 'raise SystemExit(17)']
+            self.assertEqual(support.run(args), 17)
+            latest_apk_result = apk_result.read_bytes()
+            self.assertEqual(apk_success.read_bytes(), success)
+
+            args.android_native_only = True
+            args.command = [sys.executable, '-c', 'pass']
+            self.assertEqual(support.run(args), 0)
+            self.assertEqual(apk_result.read_bytes(), latest_apk_result)
+            self.assertEqual(apk_success.read_bytes(), success)
+            self.assertEqual(json.loads(native_result.read_text())['artifacts'], native['artifacts'])
+
+            args.command = [sys.executable, '-c', 'from pathlib import Path; Path("LICENSE").write_text("updated")']
+            self.assertEqual(support.run(args), 3)
+            self.assertEqual(json.loads(native_result.read_text())['changed_inputs'], ['LICENSE'])
 
 
 if __name__=='__main__': unittest.main()

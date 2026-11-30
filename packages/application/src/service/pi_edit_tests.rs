@@ -69,7 +69,7 @@ if '--inspect-session' in sys.argv:
  if '--with-summary' in sys.argv: history['summary']={'path':str(source),'cwd':header['cwd'],'name':'Synthetic'}
  print(json.dumps(history))
 elif '--fork-session' in sys.argv:
- request=json.load(sys.stdin); assert request['preservePrefixEdits'] is True
+ request=json.load(sys.stdin); assert request['position']=='before'
  mode=(root/'gate').read_text()
  if mode=='fallback-stale-before-read':
   (root/'entered-fork-before-read').touch()

@@ -14,7 +14,7 @@ python3 tests/acceptance/run.py codex_conversation_lifecycle --codex /absolute/p
 # 用例按 REQUIRES 声明所需 CLI（--codex、--claude、--pi、--node），未提供的跳过
 ```
 
-同一入口也注册为 `svc run acceptance`。缺少外部程序的用例记为跳过而非通过。默认绑定目录为 `target/acceptance/bindings`；`--bindings` 可指向另一次构建生成的目录，用于比较两个版本。`--resources` 指定某次构建自带的运行时资源，缺省时使用源码中的 helper 脚本与 `target/runtime-support` 的依赖。
+`svc run acceptance` 复用 `target/acceptance/bindings` 中已生成的绑定。首次生成绑定用上面的 `--build` 命令。比较不同构建时，直接运行脚本，用 `--bindings` 指定已有绑定目录。缺少外部程序的用例记为跳过而非通过。`--resources` 指定某次构建自带的运行时资源，缺省时使用源码中的 helper 脚本与 `target/runtime-support` 的依赖。
 
 默认包含不需要 CLI 的配置持久化与历史缓存用例；其它用例按所需 CLI 明确跳过。`configuration_persistence` 经生成的 Python 绑定保存提供商与合成 key，关闭后重新打开核对，再修改配置、保存未发送正文和二进制附件，第二次重开后读取原始字节。它证明跨语言调用与实际持久化路径；不代替真实 Harness 发送或原生界面验收。
 
@@ -31,6 +31,8 @@ python3 -m unittest discover -s tests/acceptance -p 'test_*.py'
 ## 编写用例
 
 用例是 `cases/` 下的一个模块，声明 `REQUIRES`（所需的外部程序，例如 `("codex",)`）并实现 `run(ctx)`。runner 为每个用例启动独立进程，使用私有临时 HOME、状态与项目目录。遵循代理环境变量的客户端直连回环地址，其他请求被导向本机关闭的端口。需要限制直接出站连接时，由用例启用进程沙箱。
+
+一次运行按用例名称首次出现的顺序执行，每个名称只执行一次。需要重复实验时，请重新运行套件，每轮会保留各自的验收记录。
 
 - `ctx.bindings`：本次加载的 `bindings`、`application_api`、`conversation` 模块。
 - `ctx.isolated`：`home`、`state`、`project`、`resources` 路径，`dir(name)` 创建附加目录。
