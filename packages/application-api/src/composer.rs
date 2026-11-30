@@ -454,7 +454,6 @@ mod tests {
                 choices: Default::default(),
             },
             default_runtime_id: "runtime".into(),
-            next_turn: next(),
             basis: NextTurnInput {
                 runtime_id: "runtime".into(),
                 runtime_type: None,
