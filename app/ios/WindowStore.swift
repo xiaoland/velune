@@ -122,7 +122,9 @@ final class DeviceStore: ObservableObject {
             ProblemStore.shared.record("原恢复点已保留。此次打开的窗口可继续使用，但不会保存新的恢复点。\(error.localizedDescription)",
                                        source: "恢复窗口", context: route.id)
         }
-        peer = saved.peer; selected = saved.selected; composers = saved.composers; drafts = saved.drafts
+        // Load the initial device without invoking its window-save observer.
+        _peer = Published(wrappedValue: saved.peer)
+        selected = saved.selected; composers = saved.composers; drafts = saved.drafts
         observation = directory.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }
         if let selected, peer != nil { _ = model(for: selected) }
     }
