@@ -162,7 +162,25 @@ enum PreviewData {
         restored.merge(withModel)
         assert(restored.selection == nil && restored.draft == draft.draft)
         assert(restored.destination.cwd == "/sample/website")
-        print("PASS iOS preview: delta retention and deletion, work/reply split, runtime model selection and Codable restoration")
+        let route = WindowRoute(peer: "preview", target: draft.target)
+        let suite = "app.velune.preview." + route.id
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let key = "workspace." + route.id
+        let encoder = JSONEncoder()
+        let selected = try! JSONSerialization.jsonObject(with: encoder.encode(draft.target))
+        let savedComposer = try! JSONSerialization.jsonObject(with: encoder.encode(draft.composerState))
+        let record = try! JSONSerialization.data(withJSONObject: [
+            "peer": "preview",
+            "selected": selected,
+            "composers": ["preview/" + draft.target.key: savedComposer],
+            "drafts": [:],
+        ])
+        defaults.set(record, forKey: key)
+        let window = DeviceStore(route: route, directory: DeviceDirectory(), defaults: defaults)
+        assert(window.currentModel?.draft == draft.draft && defaults.data(forKey: key) == record,
+               "Opening a saved window must not rewrite its draft record")
+        print("PASS iOS preview: delta retention and deletion, work/reply split, runtime model selection and window restoration")
         #endif
         return model
     }
