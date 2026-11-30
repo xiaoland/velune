@@ -14,9 +14,9 @@ svc run build-windows
 
 四个入口默认 dev：Rust dev、Swift／.NET Debug、Android debug APK。Rust dev／test 默认 `debug=1`、保留增量与断言；需要变量级原生调试时显式用 `CARGO_PROFILE_DEV_DEBUG=2`，完成后恢复默认。不要为每次任务创建自定义 profile、RUSTFLAGS 或独立 target-dir。运行性能和发布质量仍使用显式 release。
 
-对应 `build-macos-release`、`build-ios-release`、`build-android-release`、`build-windows-release` 选择优化构建。Android release 产生未签名 APK，分发签名另行处理。Mac 普通／优化开发 bundle 分别在 `target/macos-dev/Velune Dev.app`、`target/macos-dev-release/Velune Dev.app`；日常用途只由 `package-macos` 或重装入口显式生成至 `target/macos/Velune.app`。运行用途与优化 profile 独立；Windows分别是 `target/windows-dev/Velune` 和 `target/windows/Velune`。构建不会安装或退出正在使用的应用。Mac 日常重装仍通过 `svc run reinstall-macos`，明确构建 release 优化的 daily 用途后再安装、迁移和后台启动。开发启动与停止归[实例隔离](environment.md#mac-开发实例)。
+对应 `build-macos-release`、`build-ios-release`、`build-android-release`、`build-windows-release` 选择优化构建。Android release 产生未签名 APK，分发签名另行处理。Mac 普通／优化开发 bundle 分别在 `target/macos-dev/Velune Dev.app`、`target/macos-dev-release/Velune Dev.app`；日常用途只由 `package-macos` 或重装入口显式生成至 `target/macos/Velune.app`。运行用途与优化 profile 独立；Windows分别是 `target/windows-dev/Velune` 和 `target/windows/Velune`。构建不会安装或退出正在使用的应用。Mac 日常重装使用 `svc run reinstall-macos`，见[重装流程](environment.md#mac-重装)。开发启动与停止归[实例隔离](environment.md#mac-开发实例)。
 
-每个脚本也接受显式 profile；Mac 的旧 `--build-only` 参数保留为兼容的无操作标志。需要 SDK、设备或 Gradle 参数时看平台 README。直接 Xcode 与 CLI 在同工作树并行使用的边界见[iOS说明](../../app/ios/README.md#构建)。
+每个脚本也接受显式 profile。需要 SDK、设备或 Gradle 参数时看平台 README。直接 Xcode 与 CLI 在同工作树并行使用的边界见[iOS说明](../../app/ios/README.md#构建)。
 
 ### Mac 组件预览
 
@@ -67,11 +67,15 @@ Windows 已准备每用户 Velopack 安装器、GitHub 更新源和原生 feed�
 
 项目脚本对同平台的共享生成／App输出加文件锁，dev／release也不会同时覆盖它们。跨平台保留各自输出；Cargo管理共享工具和cross域中的编译锁。安装使用独立host范围资源，不把独立worktree编译串在日常安装资源之后。没有额外的项目构建守护进程或队列。
 
-`target/build-state/results/<platform>-<profile>.json`（Mac 为 `macos-<profile>-<purpose>.json`） 记录命令、输入前后身份、变化路径、产物摘要、耗时与退出码；成功时另存 `*-success.json`。输入身份覆盖相关源码／资源、编译配置和选择的环境摘要，并包含mtime／inode来识别构建期间临时修改后还原的情况。它是工作区本地来源记录，不是跨机器源码版本号，也不替代编译器的依赖判断。若输入变化，返回3、保留产物与此前成功记录；本次不得作为当前源码的通过证据，下一次请求使用现有增量缓存继续。
+`target/build-state/results/<platform>-<profile>.json` 记录命令、输入前后身份、变化路径、产物摘要、耗时与退出码。Mac 使用 `macos-<profile>-<purpose>.json`，Android 独立原生构建使用 `android-native-<profile>.json`，记录原生库和绑定清单的摘要。构建命令失败时，回执保留原退出码，产物摘要为空。只有成功才更新 `*-success.json`。
+
+输入身份覆盖相关源码／资源、编译配置和选定的环境摘要，并用 mtime 与 inode 识别构建期间改动后又还原的文件。若输入变化，返回 3，保留产物与此前成功记录。下一次请求继续使用增量缓存，重新生成当前源码的构建回执。
 
 本地 Git 工作树中的默认 `build-macos` 可以复用最近一次成功的开发包。复用前检查源码和提交、工具链、已装运行时、构建产物摘要及 App 的完整签名。命中时本次回执标为 `reused`，实际构建的 `*-success.json` 保留。校验失败、自定义签名或编译配置、CI 和 release 用途走常规构建。需要绕过复用时，用 `agent-build bash scripts/build-macos.sh --rebuild` 执行一次常规增量构建。
 
 代码 Agent 的验证分工与证据复用约束见[Agent 指引](../../AGENTS.md#构建与验收协作)。
+
+从 Git 检出构建时，产物的源码来源记录提交和工作树状态。从无 Git 的发行源码包重建时，读取 `SOURCE-ARCHIVE.json` 中的提交和源码树摘要。发布与重建共用摘要规则，`scripts/__pycache__` 和 `target` 等生成输出不计为源码改动。见[源码树摘要实现](../../scripts/build_source.py)。
 
 ## 编译与生成的边界
 

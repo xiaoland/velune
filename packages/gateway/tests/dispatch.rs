@@ -14,9 +14,10 @@ use std::{
 use velune_gateway::{
     AnalyticsOutcome, AnalyticsRecord, AnalyticsSink, CredentialMaterial, CredentialRecovery,
     CredentialResolutionError, CredentialResolver, CredentialTarget, ExecutionBackend,
-    GatewayConfig, HttpAuthorization, ModelRoute, Protocol, ProviderDefinition, ProviderModel,
-    QuotaLimit, QuotaSnapshot, QuotaSource, QuotaWindow, RequestCapabilities, RequestProfile,
-    ResolvedCredential, RoutingStrategy, Runner, SchedulingState,
+    ExecutionBackends, GatewayConfig, HttpAuthorization, ModelRoute, Protocol, ProviderDefinition,
+    ProviderModel, QuotaLimit, QuotaSnapshot, QuotaSource, QuotaWindow, RequestCapabilities,
+    RequestProfile, ResolvedCredential, RoutingStrategy, Runner, SchedulingState, SessionIdentity,
+    UnknownQuotaSource,
 };
 
 #[derive(Clone)]
@@ -24,6 +25,7 @@ struct Reply {
     status: u16,
     headers: Vec<(&'static str, String)>,
     body: String,
+    interrupted: bool,
 }
 impl Reply {
     fn json(status: u16, body: Value) -> Self {
@@ -34,6 +36,7 @@ impl Reply {
             status,
             headers: vec![("content-type", "application/json".into())],
             body: body.into(),
+            interrupted: false,
         }
     }
     fn stream(body: &str) -> Self {
@@ -41,6 +44,7 @@ impl Reply {
             status: 200,
             headers: vec![("content-type", "text/event-stream".into())],
             body: body.into(),
+            interrupted: false,
         }
     }
     fn header(mut self, name: &'static str, value: &str) -> Self {
@@ -101,7 +105,20 @@ impl Upstream {
         for (name, value) in reply.headers {
             response = response.header(name, value);
         }
-        response.body(Body::from(reply.body)).unwrap()
+        let body = if reply.interrupted {
+            use futures_util::{StreamExt, stream};
+            let first = stream::iter([Ok(reply.body)]);
+            let disconnect = stream::once(async {
+                // Give the HTTP server time to flush the head and first chunk
+                // before the upstream connection fails.
+                tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+                Err(std::io::Error::from(std::io::ErrorKind::ConnectionReset))
+            });
+            Body::from_stream(first.chain(disconnect))
+        } else {
+            Body::from(reply.body)
+        };
+        response.body(body).unwrap()
     }
 }
 
@@ -398,6 +415,26 @@ fn gateway(protocol: Api, upstream: &str) -> Runner {
         gateway_config(protocol, upstream),
         Arc::new(Keys),
         BTreeMap::new(),
+    )
+    .unwrap()
+}
+
+fn sticky_gateway(protocol: Api, upstream: &str, analytics: Arc<Collect>) -> Runner {
+    let mut config = gateway_config(protocol, upstream);
+    config.routes[0].strategy = RoutingStrategy::Rotate;
+    config.routes[0].sticky = true;
+    Runner::start_with_scheduling(
+        config,
+        Arc::new(Keys),
+        BTreeMap::new(),
+        Some(analytics),
+        SchedulingState::default(),
+        Arc::new(UnknownQuotaSource),
+        Some(SessionIdentity {
+            namespace: "dispatch-test".into(),
+            id: "session".into(),
+        }),
+        ExecutionBackends::default(),
     )
     .unwrap()
 }
@@ -948,6 +985,117 @@ async fn delivers_upstream_json_and_streams_unchanged() {
 }
 
 #[tokio::test]
+async fn sticky_routes_bind_normal_and_tool_terminals_but_skip_truncated_output() {
+    for (protocol, reasons) in [
+        (Api::Chat, ["length", "stop", "tool_calls"]),
+        (Api::Messages, ["max_tokens", "end_turn", "tool_use"]),
+    ] {
+        for (index, reason) in reasons.into_iter().enumerate() {
+            let (outcome, next) = if index == 0 {
+                (AnalyticsOutcome::Incomplete, 'b')
+            } else {
+                (AnalyticsOutcome::Completed, 'a')
+            };
+            for stream in [false, true] {
+                let reply = match (protocol, stream) {
+                    (Api::Chat, false) => Reply::json(
+                        200,
+                        json!({
+                            "choices": [{"index": 0, "finish_reason": reason}],
+                            "usage": {"completion_tokens": 7},
+                        }),
+                    ),
+                    (Api::Chat, true) => Reply::stream(&format!(
+                        "data: {}\n\ndata: [DONE]\n\n",
+                        json!({"choices": [{"index": 0, "finish_reason": reason}],
+                            "usage": {"completion_tokens": 7}})
+                    )),
+                    (Api::Messages, false) => Reply::json(
+                        200,
+                        json!({
+                            "type": "message", "stop_reason": reason,
+                            "usage": {"output_tokens": 7},
+                        }),
+                    ),
+                    (Api::Messages, true) => Reply::stream(&format!(
+                        "event: message_delta\ndata: {}\n\nevent: message_stop\ndata: {{\"type\":\"message_stop\"}}\n\n",
+                        json!({"type": "message_delta", "delta": {"stop_reason": reason},
+                            "usage": {"output_tokens": 7}})
+                    )),
+                    (Api::Responses, _) => unreachable!(),
+                };
+                let (upstream, address) = Upstream::start().await;
+                upstream.reply("a", reply.clone());
+                upstream.reply("b", reply.clone());
+                let analytics = Arc::new(Collect::default());
+                let runner = sticky_gateway(protocol, &address, analytics.clone());
+                for provider in ['a', next] {
+                    let answer = send(&runner, protocol, "velune/model/route", stream).await;
+                    assert_eq!(answer.status, 200);
+                    assert_eq!(answer.body, reply.body);
+                    let hits = upstream.hits();
+                    assert_eq!(
+                        hits.last().unwrap(),
+                        &format!("/{provider}/v1{}", protocol.path())
+                    );
+                }
+                assert_eq!(upstream.hits().len(), 2);
+                let records = analytics.records.lock().unwrap();
+                assert_eq!(records.len(), 2);
+                assert!(records.iter().all(|record| record.outcome == outcome
+                    && record.status == Some(200)
+                    && record.usage.output == Some(7)));
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn failed_conversion_preserves_native_success_without_replay_or_stickiness() {
+    let (upstream, address) = Upstream::start().await;
+    upstream.reply(
+        "a",
+        Reply::json(
+            200,
+            json!({
+                "id": "bad", "status": "completed", "output": "invalid shape",
+                "usage": {"input_tokens": 2, "output_tokens": 7},
+            }),
+        ),
+    );
+    upstream.reply("b", Reply::json(200, json!({
+        "id": "ok", "object": "response", "status": "completed", "model": "fixture",
+        "output": [{"id": "msg", "type": "message", "role": "assistant", "status": "completed",
+            "content": [{"type": "output_text", "text": "answer", "annotations": []}]}],
+        "usage": {"input_tokens": 2, "output_tokens": 7},
+    })));
+    let analytics = Arc::new(Collect::default());
+    let runner = sticky_gateway(Api::Responses, &address, analytics.clone());
+    let failed = send(&runner, Api::Chat, "velune/model/route", false).await;
+    assert_eq!(failed.status, 502);
+    assert!(failed.body.contains("invalid_upstream_json"));
+    assert_eq!(upstream.hits(), ["/a/v1/responses"]);
+    for _ in 0..2 {
+        let answer = send(&runner, Api::Chat, "velune/model/route", false).await;
+        assert_eq!(answer.status, 200);
+        assert!(answer.body.contains("answer"));
+    }
+    assert_eq!(
+        upstream.hits(),
+        ["/a/v1/responses", "/b/v1/responses", "/b/v1/responses"]
+    );
+    let records = analytics.records.lock().unwrap();
+    assert_eq!(records.len(), 3);
+    assert!(
+        records
+            .iter()
+            .all(|record| record.outcome == AnalyticsOutcome::Completed
+                && record.status == Some(200)
+                && record.usage.output == Some(7))
+    );
+}
+
+#[tokio::test]
 async fn retryable_failures_move_to_the_next_member() {
     for protocol in Api::ALL {
         for failure in [
@@ -1045,6 +1193,26 @@ async fn unreachable_member_moves_to_the_next() {
         assert_eq!(answer.status, 200);
         assert_eq!(upstream.hits().len(), 1);
     }
+}
+
+#[tokio::test]
+async fn interrupted_success_body_does_not_replay_or_cool_down_the_member() {
+    let protocol = Api::Responses;
+    let (upstream, address) = Upstream::start().await;
+    let runner = gateway(protocol, &address);
+    let mut partial = Reply::json_bytes(200, r#"{"status":"completed","#);
+    partial.interrupted = true;
+    upstream.reply("a", partial);
+    upstream.reply("b", Reply::json(200, protocol.success()));
+
+    let answer = send(&runner, protocol, "velune/model/route", false).await;
+    assert_eq!(upstream.hits(), ["/a/v1/responses"]);
+    assert_eq!(answer.status, 502);
+
+    upstream.reply("a", Reply::json(200, protocol.success()));
+    let answer = send(&runner, protocol, "velune/model/route", false).await;
+    assert_eq!(answer.status, 200);
+    assert_eq!(upstream.hits(), ["/a/v1/responses", "/a/v1/responses"]);
 }
 
 #[tokio::test]

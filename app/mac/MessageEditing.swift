@@ -373,12 +373,14 @@ enum MessageEditPresentation: String, CaseIterable, Identifiable {
         confirmationRevision = nil
         failure = nil
         submitting = true
+        let sourceID = window.conversationTabs.first { $0.editing === self }?.id
+        let opening = ForkConversationOpening.preferred
         store.editMessage(request.message.id, placement: placement, text: editor.submission,
                           attachments: editor.attachments.map(\.path), choices: choices, expectedRevision: acceptedRevision,
                           forked: { [weak self, weak window] result in
                               guard let self, !self.closed, let window,
                                     ConversationWindowModel.openWindows.contains(where: { $0 === window }) else { return }
-                              window.openFork(adopting: result, device: self.store.device)
+                              window.openFork(adopting: result, device: self.store.device, from: sourceID, opening: opening)
                           }, accepted: { [weak self] in self?.cancel() },
                           failed: { [weak self] detail, code in
                               guard let self, !self.closed else { return }

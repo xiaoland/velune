@@ -45,7 +45,9 @@ python3 scripts/migrations/codex-166.py --home <VELUNE_HOME> --binary <Codex-0.1
 
 `runtime-start-policy.py` 在既有 Codex 类型和 composer 内容迁移之后执行。它把 `composer-choices.json` schema 1 中每个实例的 `newConversation` 搬到 `generic-config.json` 的实例 `settings.newConversation`；普通配置仍为 schema 11。策略经共享核心的 typed codec 读写，与实例字段、执行位置／HOME 和 ACP launch 一次提交。`composer-choices.json` 改为 schema 2，只保留带 `runtimeType` 的 `lastChosen` 与原有历史意图；旧类型的上次选择不参与新类型默认，不清空会话目标的明确选择、正文或附件。
 
-该脚本保留为显式过渡的实现参考；启动 preflight 对 schema 1 choices 会迁移策略，使用同一 JSON 备份集一起变更普通配置与 choices。重复／孤立的实例选择、未知类型或冲突策略整批拒绝。
+启动时，`composer-choices.json` schema 1 的转换仅在含实例级选择时才依赖 `generic-config.json`。仅有会话历史意图时，启动直接备份并转换选择文件。实例级选择必须匹配普通配置中的实例。迁移把旧策略写入对应实例，所有需要改写的源文件归入同一备份集。重复或孤立的实例选择、未知类型和冲突策略会在改写前报错。
+
+如果报错指出缺少关联普通配置，退出应用后先从可用备份恢复含对应实例的 `generic-config.json`，再重试启动。遇到更早的 pre-beta 格式，按本页对应的显式过渡步骤使用完整 runner；`runtime-start-policy.py` 由 runner 按顺序执行。
 
 ## Mac 窗口恢复身份
 

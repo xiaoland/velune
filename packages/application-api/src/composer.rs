@@ -126,7 +126,7 @@ pub struct ComposerTargetBasis {
     pub input: crate::NextTurnInput,
 }
 
-/// The authority record and its execution projection, independent of an InputID.
+/// 保存端的实际记录和下一轮解析依据，独立于 InputID。
 #[derive(Debug, Clone, Serialize, Deserialize, uniffi::Record)]
 #[serde(rename_all = "camelCase")]
 pub struct PreparedComposerTarget {
@@ -136,7 +136,6 @@ pub struct PreparedComposerTarget {
     pub target: ComposerTarget,
     pub default_runtime_id: String,
     pub basis: crate::NextTurnInput,
-    pub next_turn: crate::NextTurn,
 }
 
 #[derive(Debug, Clone, PartialEq, uniffi::Record)]
