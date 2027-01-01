@@ -63,23 +63,39 @@ fn routes_reject_cycles_and_duplicate_leaves_even_with_different_paths() {
     assert!(config.validate().is_err());
 }
 
-struct Budget(f64, u64);
-impl QuotaSource for Budget {
-    fn snapshot(&self, _: &str) -> QuotaSnapshot {
+struct Budget {
+    daily_used: f64,
+    credits: u64,
+    window: QuotaWindow,
+}
+
+impl Budget {
+    // The scheduler samples its clock before asking for a cached observation.
+    fn new(daily_used: f64, credits: u64) -> Self {
         let mut w = quota_window(None);
         w.used_percent = 60.;
         w.window_ms = Some(1000000);
         w.reset_at_ms = Some(w.observed_at_ms + 700000);
+        Self {
+            daily_used,
+            credits,
+            window: w,
+        }
+    }
+}
+
+impl QuotaSource for Budget {
+    fn snapshot(&self, _: &str) -> QuotaSnapshot {
         QuotaSnapshot::Known {
             available: Some(true),
-            windows: vec![w],
+            windows: vec![self.window.clone()],
         }
     }
     fn daily(&self, _: &str, _: &QuotaWindow, now: i64) -> Option<(f64, i64)> {
-        Some((self.0, now + 60000))
+        Some((self.daily_used, now + 60000))
     }
     fn usd_cents(&self, _: &str, _: &CreditBudget) -> Option<u64> {
-        Some(self.1)
+        Some(self.credits)
     }
 }
 #[test]
@@ -100,7 +116,7 @@ fn smart_routes_block_daily_and_credit_limits_before_using_standby() {
         ..Default::default()
     });
     let health = SchedulingState::default();
-    let plan = preview_route(&config, "route", &health, &Budget(14., 100)).unwrap();
+    let plan = preview_route(&config, "route", &health, &Budget::new(14., 100)).unwrap();
     assert_eq!(plan[0].model, "c-model");
     assert_eq!(plan[0].reason, "standby");
     assert_eq!(plan[1].reason, "daily_limit");
@@ -111,10 +127,10 @@ fn smart_routes_block_daily_and_credit_limits_before_using_standby() {
     assert!(plan[1].retry_at_ms.is_some());
     assert_eq!(plan[2].reason, "credit_reserve");
     assert!(plan[1].rank.is_none());
-    let plan = preview_route(&config, "route", &health, &Budget(13., 100)).unwrap();
+    let plan = preview_route(&config, "route", &health, &Budget::new(13., 100)).unwrap();
     assert_eq!(plan[0].model, "a-model");
     config.providers[0].quota_limits[0].keep_pace = true;
-    let plan = preview_route(&config, "route", &health, &Budget(13., 101)).unwrap();
+    let plan = preview_route(&config, "route", &health, &Budget::new(13., 101)).unwrap();
     assert_eq!(plan[0].model, "b-model");
     assert_eq!(plan[2].reason, "quota_pacing");
 }
@@ -156,7 +172,7 @@ async fn daily_budget_applies_to_direct_calls_and_nested_failover() {
     let runner = Runner::start(
         config,
         RunnerLaunch {
-            quotas: Arc::new(Budget(14., 100)),
+            quotas: Arc::new(Budget::new(14., 100)),
             ..RunnerLaunch::new(Arc::new(Keys))
         },
         None,
@@ -194,8 +210,13 @@ fn route_quota_uses_outermost_matching_provider_window_without_mutating_defaults
         .quota_limits
         .insert(provider.clone(), vec![daily(10)]);
     let allowed = |config: &GatewayConfig, key, used| {
-        let plan =
-            preview_route(config, key, &SchedulingState::default(), &Budget(used, 200)).unwrap();
+        let plan = preview_route(
+            config,
+            key,
+            &SchedulingState::default(),
+            &Budget::new(used, 200),
+        )
+        .unwrap();
         plan.iter()
             .find(|item| item.model == "a-model")
             .unwrap()
@@ -243,7 +264,7 @@ async fn daily_exception_is_scoped_to_one_turn_and_one_logical_model() {
     let runner = Runner::start(
         config,
         RunnerLaunch {
-            quotas: Arc::new(Budget(14., 100)),
+            quotas: Arc::new(Budget::new(14., 100)),
             ..RunnerLaunch::new(Arc::new(Keys))
         },
         None,

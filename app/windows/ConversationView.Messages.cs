@@ -11,9 +11,9 @@ namespace Velune;
 
 public sealed partial class ConversationView
 {
-    UIElement Row(DeliveredMessage message, int from, string id, bool copies)
+    UIElement Row(DeliveredMessage message, int from, int to, string id, bool copies)
     {
-        var element = Message(message, from, message.Blocks.Length);
+        var element = Message(message, from, to);
         if (message.Role == MessageRole.User)
         {
             element.Tapped += (_, _) =>
@@ -24,11 +24,11 @@ public sealed partial class ConversationView
                 }
             };
         }
-        return copies ? WithCopy(element, CopiedText(message, from), message.Role is MessageRole.User or MessageRole.Client) : element;
+        return copies ? WithCopy(element, CopiedText(message, from, to), message.Role is MessageRole.User or MessageRole.Client) : element;
     }
 
-    static string CopiedText(DeliveredMessage message, int from) =>
-        string.Join("\n\n", message.Blocks.Skip(from).Select(block => block switch
+    static string CopiedText(DeliveredMessage message, int from, int to) =>
+        string.Join("\n\n", message.Blocks.Skip(from).Take(to - from).Select(block => block switch
         {
             DeliveredBlock.Text text => text.TextValue,
             DeliveredBlock.Notice notice => notice.TextValue,

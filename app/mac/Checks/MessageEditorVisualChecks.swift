@@ -424,8 +424,17 @@ import ObjectiveC
     precondition(edit.confirmationRevision == confirmedRevision && !edit.submitting && !closed,
                  "改选新建会话再改回，仍须重新确认才能替换后续历史")
     _ = capture(historicalEditor(edit, window: workspace, source: source), name: "sheet-conflict", width: 560)
-    appendConcurrentMessage("SECOND CONCURRENT MESSAGE")
-    wait(polling: edit.store) { edit.store.editability(of: messageID)?.revision != confirmedRevision && !edit.store.isGenerating }
+    let secondWrite = "SECOND CONCURRENT MESSAGE"
+    appendConcurrentMessage(secondWrite)
+    // A history refresh temporarily removes editability. Only send after this
+    // specific write is visible and the editor can act on its new revision.
+    wait(polling: edit.store) {
+        guard let revision = edit.store.editability(of: messageID)?.revision,
+              revision != confirmedRevision, edit.canSubmit, !edit.store.isGenerating else { return false }
+        return edit.store.transcript.rows.contains { row in
+            row.message.blocks.contains { if case .text(let text) = $0 { text == secondWrite } else { false } }
+        }
+    }
     edit.send(in: workspace)
     wait(polling: edit.store) { edit.confirmationRevision != nil || closed }
     precondition(edit.confirmationRevision != nil && edit.confirmationRevision != confirmedRevision && !edit.submitting && !closed,

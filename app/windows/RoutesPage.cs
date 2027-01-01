@@ -95,7 +95,7 @@ sealed class RoutesPage : UserControl
     }
 
     static string Summary(ModelRoute route) =>
-        string.Join(" · ", new[] { StrategyName(route.Strategy), L10n.Text("{value} 个成员", route.Members.Length), route.Sticky ? L10n.Text("会话保持") : "" }.Where(part => part.Length > 0));
+        string.Join(" · ", new[] { StrategyName(route.Strategy), L10n.Text("{value} 个成员", route.Members.Length), route.Sticky == true ? L10n.Text("会话保持") : "" }.Where(part => part.Length > 0));
 
     internal static string StrategyName(RoutingStrategy strategy) => strategy switch
     {

@@ -723,11 +723,8 @@ def run_check(args, app, output, receipt, started):
             phases.append(('reopen', ['--check-composer-ownership', '--composer-check-reopen'], 'reopen.log'))
         elif flags == ['--check-message-experience']:
             phases.append(('reopen', ['--check-message-experience', '--experience-reopen'], 'reopen.log'))
-        # Existing UI fixtures assert Simplified Chinese copy. Exercise localized menus
-        # in fresh processes so the OS negotiates the actual application bundle.
         if args.check == 'appkit-bootstrap':
-            # Select in General, then launch again in the same private home with a
-            # different OS language. Restoring the default must remove the override.
+            # Restart in the same private home to check saved language overrides and reset.
             phases += [
                 ('zh-TW', flags, 'zh-TW.log'),
                 ('en-US', [*flags, '-checkSelectLanguage', 'zh-Hant-TW'], 'en-US.log'),
@@ -754,6 +751,8 @@ def run_check(args, app, output, receipt, started):
                     phase['exitCode'] = child.wait(timeout=600 if args.list_eval else 180)
                     receipt['exitCode'] = phase['exitCode']
                 except BaseException as error:
+                    if isinstance(error, subprocess.TimeoutExpired) and os.getenv('GITHUB_ACTIONS') == 'true':
+                        subprocess.run(['/usr/bin/sample', str(child.pid), '1', '-file', str(output / f'{name}-timeout.txt')], check=False)
                     os.killpg(child.pid, signal.SIGTERM)
                     try:
                         child.wait(timeout=5)

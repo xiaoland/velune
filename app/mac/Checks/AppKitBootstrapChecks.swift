@@ -11,12 +11,17 @@ import VeluneBindings
         }
     }
 
+    func stage(_ name: String) {
+        FileHandle.standardError.write(Data("AppKit bootstrap: \(name)\n".utf8))
+    }
+
+    stage("menus")
     let main = NSApp.mainMenu!
     func allItems(in menu: NSMenu? = nil) -> [NSMenuItem] {
         (menu ?? main).items.flatMap { item in [item] + (item.submenu.map { allItems(in: $0) } ?? []) }
     }
     func updateMenus() {
-        for menu in allItems().compactMap(\.submenu) {
+        for menu in allItems().compactMap(\.submenu) where menu.delegate is ApplicationMenus {
             menu.delegate?.menuNeedsUpdate?(menu)
             menu.update()
         }
@@ -105,6 +110,7 @@ import VeluneBindings
         require(entry.isEnabled, "global auxiliary action \(kind)")
     }
 
+    stage("open workspaces")
     let windows = WorkspaceWindows.shared
     invoke(command(.newWindow))
     let first = windows.controllers[0]
@@ -137,6 +143,7 @@ import VeluneBindings
                               isARepeat: false, keyCode: UInt16(kVK_ANSI_2))!
     require(main.performKeyEquivalent(with: key) && first.model.focusedPane.selectedID == first.model.focusedPane.tabs[1].id,
             "numbered tab binding did not work through the native menu")
+    stage("outline and toolbar")
     let outline = command(.showOutline)
     let nativeToolbar = first.shell.toolbar.toolbar
     let outlineID = ConversationToolbar.Item.outline.identifier
@@ -172,6 +179,7 @@ import VeluneBindings
     invoke(left)
     require(!first.model.tools.isOpen(.left) && second.model.tools.isOpen(.left), "left area routed to wrong workspace")
 
+    stage("menu tracking")
     let view = left.menu!
     view.delegate?.menuNeedsUpdate?(view)
     view.update()
@@ -201,6 +209,7 @@ import VeluneBindings
     windows.setKeyWindowForCheck(second.window)
     tool.close()
 
+    stage("protected editor")
     let store = first.model.application
     store.start()
     guard let conversation = store.conversations.first(where: { $0.id != second.model.focused.store.loadedConversationID }) else {
@@ -254,6 +263,7 @@ import VeluneBindings
     require(first.window?.title == title && second.window?.title != title
             && windows.commandTarget === second.model, "background title or command target did not update independently")
 
+    stage("settings")
     let auxiliary = AuxiliaryWindows.shared
     let selection = UUID()
     let settings = auxiliary.showSettings(tab: .runtimes, peer: "wave-0-peer")!
@@ -303,6 +313,7 @@ import VeluneBindings
     require(libraryPage != nil && auxiliary.controllerForCheck(.resourceLibrary) === library,
             "从代理进入时应复用同一个资源库窗口")
     for kind in AuxiliaryWindows.Kind.allCases {
+        stage("auxiliary \(kind)")
         let controller = auxiliary.show(kind)!
         guard let window = controller.window else { require(false, "missing auxiliary window \(kind)"); return }
         let size = window.contentMinSize
@@ -367,6 +378,7 @@ import VeluneBindings
             }
         }
     }
+    stage("close and relaunch")
     first.window?.close()
     windows.setKeyWindowForCheck(second.window)
     second.window?.close()

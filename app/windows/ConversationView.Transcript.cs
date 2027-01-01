@@ -186,12 +186,9 @@ public sealed partial class ConversationView
             var messages = Messages();
             var turns = snapshot.TranscriptTurns.ToDictionary(turn => turn.Id);
             var turnOfUser = snapshot.TranscriptTurns.ToDictionary(turn => turn.UserMessageId);
-            var replies = snapshot.TranscriptTurns
-                .Where(turn => turn.ReplyStartBlock > 0 && turn.LastMessageId != null)
-                .ToDictionary(turn => turn.LastMessageId!, turn => (int)turn.ReplyStartBlock);
-            var whole = snapshot.TranscriptTurns
-                .Where(turn => turn.ReplyStartBlock == 0 && turn.LastMessageId != null)
-                .Select(turn => turn.LastMessageId!).ToHashSet();
+            var segments = snapshot.TranscriptTurns.SelectMany(turn => turn.Segments).ToDictionary(segment => segment.Id);
+            var replies = segments.Values.Select(segment => segment.Reply).OfType<TranscriptBlockRange>()
+                .ToDictionary(reply => reply.Id);
             var read = ConversationRead.Reference(snapshot.Conversation, markingRead: true);
             var latestMessage = read.DisplayedActivityUnixMs is not null ? snapshot.MessageIds.LastOrDefault() : null;
             foreach (var item in snapshot.TranscriptItems)
@@ -199,29 +196,32 @@ public sealed partial class ConversationView
                 switch (item)
                 {
                     case TranscriptItem.Message entry when messages.TryGetValue(entry.MessageId, out var message):
-                        var from = entry.Id.StartsWith("reply:", StringComparison.Ordinal) && replies.TryGetValue(message.Id, out var start) ? start : 0;
+                        var copies = replies.TryGetValue(entry.Id, out var reply);
+                        var from = (int)(reply?.Start ?? 0);
+                        var to = reply == null ? message.Blocks.Length : Math.Min((int)reply.End, message.Blocks.Length);
                         var user = message.Role == MessageRole.User;
-                        var copies = user || from > 0 || whole.Contains(message.Id);
-                        Add(entry.Id, Version(message, from) + "/" + copies, () => Row(message, from, entry.Id, copies), !outlineFolded || user);
+                        Add(entry.Id, Version(message, from) + "/" + to + "/" + copies,
+                            () => Row(message, from, to, entry.Id, user || copies), !outlineFolded || user);
                         rowMessages[rows[entry.Id].Element] = message;
                         if ((!outlineFolded || user) && message.Id == latestMessage)
                         {
                             renderedRead = (read, rows[entry.Id].Element, null, message.Id);
                         }
-                        if (user && turnOfUser.TryGetValue(message.Id, out var turn) && turn.WorkMessageIds.Length == 0
+                        if (user && turnOfUser.TryGetValue(message.Id, out var turn) && turn.Segments.All(part => part.WorkSteps.Length == 0)
                             && (turn.Settings != null || turn.Usage != null || turn.DurationMs != null))
                         {
                             Add("turn:" + turn.Id, TurnVersion(turn), () => TurnRow(turn), !outlineFolded);
                         }
                         break;
-                    case TranscriptItem.Work work when turns.TryGetValue(work.TurnId, out var worked):
-                        shown.Add("work:" + worked.Id);
-                        if (!workRows.TryGetValue(worked.Id, out var workRow))
+                    case TranscriptItem.Work work when turns.TryGetValue(work.TurnId, out var worked)
+                        && segments.TryGetValue(work.SegmentId, out var segment):
+                        shown.Add("work:" + segment.Id);
+                        if (!workRows.TryGetValue(segment.Id, out var workRow))
                         {
                             workRow = new WorkRow(this);
-                            workRows[worked.Id] = workRow;
+                            workRows[segment.Id] = workRow;
                         }
-                        workRow.Update(worked, messages, transcriptChanged);
+                        workRow.Update(worked, segment, messages, transcriptChanged);
                         if (!outlineFolded)
                         {
                             wanted.Add(workRow.Element);
@@ -252,6 +252,7 @@ public sealed partial class ConversationView
         foreach (var gone in workRows.Keys.Where(id => !shown.Contains("work:" + id)).ToList())
         {
             workRows.Remove(gone);
+            unfolded.Remove(gone);
         }
         var anchor = !following && !transcriptChanged && items.Count > 0 && wanted.IndexOf(items[0]) > 0
             ? ReadHistoryAnchor() : null;
@@ -326,14 +327,15 @@ public sealed partial class ConversationView
 
     string Status()
     {
-        var turn = Model.Snapshot?.TranscriptTurns.LastOrDefault(turn => turn.IsRunning);
-        if (turn == null)
+        var segment = Model.Snapshot?.TranscriptTurns.LastOrDefault(turn => turn.IsRunning)?
+            .Segments.LastOrDefault(part => part.IsRunning);
+        if (segment == null)
         {
             return L10n.Text("正在运行");
         }
         var messages = Messages();
-        var ids = turn.WorkMessageIds.ToList();
-        if (turn.LastMessageId is { } last && !ids.Contains(last))
+        var ids = segment.WorkMessageIds.ToList();
+        if (segment.Reply?.MessageId is { } last && !ids.Contains(last))
         {
             ids.Add(last);
         }
@@ -405,7 +407,7 @@ public sealed partial class ConversationView
         readonly StackPanel members = new() { Spacing = 8 };
         readonly Dictionary<string, (string Version, UIElement Element)> rendered = [];
         readonly TurnInfo info;
-        TranscriptTurn turn = null!;
+        TranscriptSegment segment = null!;
         Dictionary<string, DeliveredMessage> messages = [];
         bool applying;
 
@@ -426,7 +428,7 @@ public sealed partial class ConversationView
             {
                 if (!applying)
                 {
-                    view.unfolded[turn.Id] = (turn.IsRunning, true);
+                    view.unfolded[segment.Id] = (segment.IsRunning, true);
                     view.DispatcherQueue.TryEnqueue(DispatcherQueuePriority.Low, view.RenderTranscript);
                 }
                 Fill();
@@ -435,7 +437,7 @@ public sealed partial class ConversationView
             {
                 if (!applying)
                 {
-                    view.unfolded[turn.Id] = (turn.IsRunning, false);
+                    view.unfolded[segment.Id] = (segment.IsRunning, false);
                     view.DispatcherQueue.TryEnqueue(DispatcherQueuePriority.Low, view.RenderTranscript);
                 }
             };
@@ -449,28 +451,46 @@ public sealed partial class ConversationView
 
         public void Toggle() => expander.IsExpanded = !expander.IsExpanded;
 
-        public FrameworkElement? ReadRow(string id)
+        IEnumerable<TranscriptBlockRange> Ranges()
         {
-            if (!turn.WorkMessageIds.Contains(id)) return null;
-            if (!expander.IsExpanded) return label;
-            return rendered.TryGetValue(id, out var row) ? row.Element as FrameworkElement : null;
+            foreach (var step in segment.WorkSteps)
+            {
+                switch (step)
+                {
+                    case TranscriptWorkStep.Blocks blocks:
+                        yield return blocks.Range;
+                        break;
+                    case TranscriptWorkStep.ToolGroup tools:
+                        foreach (var call in tools.Group.Calls) yield return call;
+                        break;
+                }
+            }
         }
 
-        public void Update(TranscriptTurn turn, Dictionary<string, DeliveredMessage> messages, bool transcriptChanged)
+        public FrameworkElement? ReadRow(string id)
         {
-            this.turn = turn;
+            if (!segment.WorkMessageIds.Contains(id)) return null;
+            if (!expander.IsExpanded) return label;
+            var range = Ranges().LastOrDefault(part => part.MessageId == id);
+            return range != null && rendered.TryGetValue(range.Id, out var row) ? row.Element as FrameworkElement : null;
+        }
+
+        public void Update(TranscriptTurn turn, TranscriptSegment segment, Dictionary<string, DeliveredMessage> messages, bool transcriptChanged)
+        {
+            this.segment = segment;
             this.messages = messages;
             if (transcriptChanged)
             {
                 rendered.Clear();
                 members.Children.Clear();
             }
-            label.Text = turn.DurationMs is { } ms ? L10n.Text("用时 {value}", Duration(ms)) : L10n.Text("工作过程");
+            label.Text = segment.ShowsTurnDetails && turn.DurationMs is { } ms ? L10n.Text("用时 {value}", Duration(ms)) : L10n.Text("工作过程");
             Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(expander, label.Text);
-            progress.IsActive = turn.IsRunning;
-            progress.Visibility = Visible(turn.IsRunning);
-            info.Update(turn);
-            var open = view.unfolded.TryGetValue(turn.Id, out var choice) && choice.Running == turn.IsRunning ? choice.Expanded : turn.IsRunning;
+            progress.IsActive = segment.IsRunning;
+            progress.Visibility = Visible(segment.IsRunning);
+            if (segment.ShowsTurnDetails) info.Update(turn);
+            else info.Panel.Visibility = Visibility.Collapsed;
+            var open = view.unfolded.TryGetValue(segment.Id, out var choice) && choice.Running == segment.IsRunning ? choice.Expanded : segment.IsRunning;
             if (expander.IsExpanded != open)
             {
                 applying = true;
@@ -487,18 +507,20 @@ public sealed partial class ConversationView
         {
             var wanted = new List<UIElement>();
             var ids = new HashSet<string>();
-            foreach (var id in turn.WorkMessageIds)
+            foreach (var range in Ranges())
             {
-                if (!messages.TryGetValue(id, out var message))
+                if (!messages.TryGetValue(range.MessageId, out var message))
                 {
                     continue;
                 }
-                var to = id == turn.LastMessageId ? (int)turn.ReplyStartBlock : message.Blocks.Length;
-                var version = view.Version(message, 0) + "/" + to;
+                var id = range.Id;
+                var from = (int)range.Start;
+                var to = Math.Min((int)range.End, message.Blocks.Length);
+                var version = view.Version(message, from) + "/" + to;
                 ids.Add(id);
                 if (!rendered.TryGetValue(id, out var known) || known.Version != version)
                 {
-                    known = (version, view.Message(message, 0, to));
+                    known = (version, view.Message(message, from, to));
                     rendered[id] = known;
                 }
                 wanted.Add(known.Element);
