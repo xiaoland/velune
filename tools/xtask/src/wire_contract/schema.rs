@@ -96,16 +96,21 @@ fn wire_attribute(attr: &Attribute) -> bool {
         });
     }
     if attr.path().is_ident("cfg_attr") {
-        return !args().is_ok_and(|items| items.len() > 1 && items.iter().skip(1).all(schema_only));
+        return !args()
+            .is_ok_and(|items| items.len() > 1 && items.iter().skip(1).all(non_wire_annotation));
     }
     attr.path().is_ident("cfg")
 }
 
-fn schema_only(item: &syn::Meta) -> bool {
+fn non_wire_annotation(item: &syn::Meta) -> bool {
     let syn::Meta::List(list) = item else {
         return false;
     };
     list.path.is_ident("schemars")
+        || (list.path.is_ident("uniffi")
+            && list
+                .parse_args::<syn::Ident>()
+                .is_ok_and(|arg| arg == "default"))
         || (list.path.is_ident("derive")
             && list
                 .parse_args_with(syn::Path::parse_mod_style)
@@ -241,6 +246,7 @@ mod tests {
             struct Example {
                 #[serde(alias = "number")]
                 #[cfg_attr(feature = "server", schemars(rename = "number"))]
+                #[cfg_attr(not(target_os = "windows"), uniffi(default))]
                 count: u32,
             }
         });

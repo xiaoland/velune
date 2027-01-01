@@ -142,7 +142,10 @@ fn restart_shutdown_saves_owner_work_after_releasing_a_derived_view() {
         .find(|problem| problem.operation_id.as_ref() == Some(&operation_id))
         .unwrap();
     assert_eq!(problem.detail, detail);
-    assert_eq!(problem.shutdown_work_ids, [fixture.conversation_id.clone()]);
+    assert_eq!(
+        problem.shutdown_work_ids,
+        std::slice::from_ref(&fixture.conversation_id)
+    );
 
     let view = fixture.app.with_client_view("window".into()).unwrap();
     view.snapshot("codex".into(), fixture.conversation_id.clone())

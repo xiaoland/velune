@@ -14,7 +14,7 @@ struct Host {
 impl Host {
     fn new(root: &TempRoot, name: &str) -> Self {
         let app = VeluneApplication::open(BindingOptions {
-            home_directory: root.dir(&format!("{name}-app")).display().to_string(),
+            home_directory: root.dir(format!("{name}-app")).display().to_string(),
             resources_directory: root.display().to_string(),
         })
         .unwrap();
@@ -170,7 +170,7 @@ fn environment_discovery_matches_a_peers_direct_path_over_ssh_even_with_an_offli
     std::os::unix::fs::symlink(root.join("other-app"), home.join(".velune")).unwrap();
     let ssh = root.executable(
         "ssh",
-        &format!(
+        format!(
             r#"#!/bin/sh
 while [ "$#" -gt 1 ]; do shift; done
 HOME='{}' exec /bin/sh -c "$1"

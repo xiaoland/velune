@@ -48,6 +48,7 @@ impl Diagnostics {
             velune_telemetry::ClientTelemetry::open(home, identity, true, None)?,
         ))
     }
+    #[cfg(any(feature = "local-runtime", feature = "remote"))]
     pub(crate) fn run<T>(
         &self,
         operation: &'static str,

@@ -415,19 +415,20 @@ import ObjectiveC
                  "CAS失败重读后应直接提供二次确认，并保留编辑副本")
     let confirmedRevision = edit.confirmationRevision
     edit.choosePlacement(.fork)
+    // A fork only depends on history before the edited message, so later messages need no confirmation there.
     precondition(edit.confirmationRevision == nil && edit.target.submitTitle == "新建并发送")
-    edit.send(in: workspace)
-    precondition(edit.confirmationRevision == confirmedRevision && !edit.submitting && !closed)
     edit.choosePlacement(.inPlace)
     precondition(edit.confirmationRevision == nil && edit.target.submitTitle == "替换并发送")
     edit.send(in: workspace)
+    wait(polling: edit.store) { edit.confirmationRevision == confirmedRevision || closed }
     precondition(edit.confirmationRevision == confirmedRevision && !edit.submitting && !closed,
-                 "确认新建会话不能授权替换原会话的后续历史")
+                 "改选新建会话再改回，仍须重新确认才能替换后续历史")
     _ = capture(historicalEditor(edit, window: workspace, source: source), name: "sheet-conflict", width: 560)
     appendConcurrentMessage("SECOND CONCURRENT MESSAGE")
     wait(polling: edit.store) { edit.store.editability(of: messageID)?.revision != confirmedRevision && !edit.store.isGenerating }
     edit.send(in: workspace)
-    precondition(edit.confirmationRevision != confirmedRevision && !edit.submitting && !closed,
+    wait(polling: edit.store) { edit.confirmationRevision != nil || closed }
+    precondition(edit.confirmationRevision != nil && edit.confirmationRevision != confirmedRevision && !edit.submitting && !closed,
                  "再次变化必须再次确认，不能无条件覆盖")
     unchanged()
     let fresh = edit

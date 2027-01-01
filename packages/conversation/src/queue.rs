@@ -24,8 +24,10 @@ pub struct QueuedMessage {
     #[serde(default)]
     #[uniffi(default = false)]
     pub delivery_locked: bool,
+    // The C# generator cannot emit default values for nested records.
+    // C# reads them from the wire and supplies them explicitly on construction.
     #[serde(default)]
-    #[uniffi(default)]
+    #[cfg_attr(not(target_os = "windows"), uniffi(default))]
     pub actions: QueuedMessageActions,
 }
 
@@ -33,22 +35,22 @@ pub struct QueuedMessage {
 #[serde(rename_all = "camelCase")]
 pub struct QueuedMessageActions {
     #[serde(default)]
-    #[uniffi(default)]
+    #[cfg_attr(not(target_os = "windows"), uniffi(default))]
     pub edit: QueuedMessageActionReview,
     #[serde(default)]
-    #[uniffi(default)]
+    #[cfg_attr(not(target_os = "windows"), uniffi(default))]
     pub withdraw: QueuedMessageActionReview,
     #[serde(default)]
-    #[uniffi(default)]
+    #[cfg_attr(not(target_os = "windows"), uniffi(default))]
     pub remove: QueuedMessageActionReview,
     #[serde(default)]
-    #[uniffi(default)]
+    #[cfg_attr(not(target_os = "windows"), uniffi(default))]
     pub steer: QueuedMessageActionReview,
     #[serde(default)]
-    #[uniffi(default)]
+    #[cfg_attr(not(target_os = "windows"), uniffi(default))]
     pub retry_unknown: QueuedMessageActionReview,
     #[serde(default)]
-    #[uniffi(default)]
+    #[cfg_attr(not(target_os = "windows"), uniffi(default))]
     pub discard_unknown: QueuedMessageActionReview,
     #[serde(default)]
     #[uniffi(default = [])]
