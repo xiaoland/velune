@@ -7,20 +7,23 @@
 
 <h1 align="center">Velune</h1>
 
-<p align="center"><strong>把 Coding Agents 放进同一个原生工作区。</strong></p>
+<p align="center"><strong>在同一个原生工作区使用 Codex、Claude Code、Pi 和 ACP Agent。</strong></p>
 
 <p align="center"><a href="README.md">English</a> · 简体中文</p>
 
 <p align="center">
+  <a href="https://velune-run.pages.dev/zh/">官网</a> ·
+  <a href="https://velune-run.pages.dev/zh/get-started/">开始使用</a> ·
+  <a href="https://velune-run.pages.dev/zh/mobile/">移动端配对</a> ·
   <a href="https://github.com/xiaoland/velune/releases">预览版下载</a> ·
   <a href="docs/index.md">文档</a> ·
   <a href="https://github.com/xiaoland/velune/discussions">讨论</a> ·
   <a href="https://github.com/xiaoland/velune/issues">问题反馈</a>
 </p>
 
-Velune 连接你安装的 Codex、Claude Code、Pi 和 ACP Agent，集中浏览会话、切换运行时继续工作、选择提供商与模型，并让多个 Agent 协作。桌面端负责执行，手机可以远程控制同一个工作区。
+**Velune 是一款开源的编程 Agent 桌面工作区。** 用标签页或分屏同时跟进多个项目，找出等待你答复的会话。离开电脑后，可以用手机或 iPad 继续同一段对话。
 
-Harness 执行代码、调用工具并保存原生历史。Velune 提供围绕它们的工作区、路由和协调能力。运行时需要自行安装，账户与 API 凭据也由使用者配置。
+电脑负责运行 Agent 并保存原生会话历史。请单独安装需要的 Agent，使用自己的账户或 API 提供商。公开 Alpha 提供 **macOS 和 Android** 安装包。[查看各平台的获取方式](#平台)
 
 ![Velune macOS 分屏会话与共享输入区](assets/screenshots/macos-split-workspace.png)
 
@@ -33,7 +36,7 @@ Harness 执行代码、调用工具并保存原生历史。Velune 提供围绕�
 
 </details>
 
-## 一个工作区，多个运行时
+## 在 Velune 里可以做什么
 
 - **集中管理会话。** 查看不同运行时的消息、工作过程与状态，按项目或运行时整理，在 Tab、分屏和独立窗口间工作。
 - **携带上下文接续。** 把支持的上下文交给另一运行时，在新原生会话中继续。原生工具操作与审批留在原会话，无法可靠迁移的内容会明确报错。
@@ -61,14 +64,14 @@ Harness 执行代码、调用工具并保存原生历史。Velune 提供围绕�
 ### 桌面端
 
 1. 从 [Releases](https://github.com/xiaoland/velune/releases) 获取已发布的对应平台构建。尚无适用资产时，按[开发说明](docs/development.md)从源码构建。
-2. 安装所需的 Harness，在 Velune 中添加运行时。
+2. 安装 Codex、Claude Code、Pi 或支持 Agent Client Protocol（ACP）的 Agent。在 Velune 的“设置 → Agent 运行时”中导入。
 3. 打开已有会话或新建会话，选择原生模型连接，或配置自己的提供商。
 
 首次配置见[添加运行时](docs/usage.md#添加运行时)，适配器兼容版本与执行契约可从该节进入技术参考。
 
 ### 手机与 iPad
 
-安装 Android 构建，保持桌面完整端运行，再从设备页面配对并由桌面批准。手机端控制桌面会话，本机不运行 Coding Agent。具体操作见[移动端配对与连接设置](docs/usage.md#手机与-ipad-连接桌面)。
+保持电脑上的 Velune 运行。在“设置 → 设备”中生成邀请，用移动端扫码。核对两端的核对码，一致后在电脑上批准连接。具体操作见[移动端配对与连接设置](docs/usage.md#手机与-ipad-连接桌面)。
 
 iPad 可以在 Mac 应用的“设置 → 设备 → 安装到 iPad…”中，使用自己的 Apple 签名团队一键构建、签名和安装。首次准备 Xcode、Rust 工具链及对应版本的 Velune 源码，选择签名团队和已连接的 iPad，并在 iPad 上信任此 Mac、开启开发者模式。详见 [iPad 安装步骤](docs/usage.md#从-mac-应用安装到-ipad)。
 

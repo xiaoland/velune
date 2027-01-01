@@ -7,24 +7,27 @@
 
 <h1 align="center">Velune</h1>
 
-<p align="center"><strong>A native workspace for your coding agents.</strong></p>
+<p align="center"><strong>A native workspace for Codex, Claude Code, Pi and ACP agents.</strong></p>
 
 <p align="center">English · <a href="README.zh-CN.md">简体中文</a></p>
 
 <p align="center">
+  <a href="https://velune-run.pages.dev/">Website</a> ·
+  <a href="https://velune-run.pages.dev/get-started/">Get started</a> ·
+  <a href="https://velune-run.pages.dev/mobile/">Mobile pairing</a> ·
   <a href="https://github.com/xiaoland/velune/releases">Preview downloads</a> ·
   <a href="docs/index.md">Documentation</a> ·
   <a href="https://github.com/xiaoland/velune/discussions">Discussions</a> ·
   <a href="https://github.com/xiaoland/velune/issues">Report an issue</a>
 </p>
 
-Bring Codex, Claude Code, Pi and ACP agents into one place. Browse their sessions, continue work across runtimes, choose providers and models, and control your desktop workspace from your phone.
+**Velune is an open-source desktop workspace for coding agents.** Follow multiple projects in tabs or split views, see which sessions need a reply, and continue the same conversations from your phone or iPad.
 
-Your installed harnesses execute tools and own their native histories. Velune provides the workspace, routing and coordination around them. Install your preferred harnesses separately and connect your own accounts or API providers.
+Your computer runs the agents and keeps their native session history. Install your preferred agents separately and use your own accounts or API providers. The public alpha includes **macOS and Android** downloads. [Check platform support](#platforms)
 
 ![Velune on macOS with two conversations and a shared composer](assets/screenshots/macos-split-workspace.png)
 
-*Velune’s macOS workspace with sample conversations. The interface is primarily in Chinese.*
+*Velune on macOS with sample conversations in Chinese.*
 
 <details>
 <summary>Single-session view</summary>
@@ -33,7 +36,7 @@ Your installed harnesses execute tools and own their native histories. Velune pr
 
 </details>
 
-## One workspace, several runtimes
+## What you can do in Velune
 
 - **Keep your sessions together.** Browse and organize conversations across agents, with execution status, unread markers, tabs, split views and separate windows.
 - **Continue with another runtime.** Carry supported context into a new native session. Tool execution and approvals stay with the original session, and unsupported context produces an explicit error.
@@ -42,7 +45,7 @@ Your installed harnesses execute tools and own their native histories. Velune pr
 - **Manage shared resources.** Organize instructions, skills, MCP services and sub-agent definitions through each runtime's supported capabilities.
 - **Take control from your phone.** Connect a mobile client to a desktop host. That host keeps running the agents and holding their native histories.
 
-Installation and first-use instructions are in the [user guide](docs/usage.md). Most documentation is currently in Chinese.
+See the [setup guide](https://velune-run.pages.dev/get-started/) or [pair a mobile device](https://velune-run.pages.dev/mobile/). The detailed [user manual](docs/usage.md) is in Chinese.
 
 ## Platforms
 
@@ -63,14 +66,14 @@ Feature coverage differs by platform. See [platform availability and installatio
 ### On your desktop
 
 1. Download a build for your operating system from [Releases](https://github.com/xiaoland/velune/releases), when available. For source builds, follow the [development guide](docs/development.md).
-2. Install a supported harness, then add its runtime in Velune.
+2. Install Codex, Claude Code, Pi or an agent that supports the Agent Client Protocol (ACP). In Velune, open Settings → Agent Runtimes and import it.
 3. Open an existing session or create a new one. Use the runtime's native model connection or configure a provider in Velune.
 
 Follow the [runtime setup steps](docs/usage.md#添加运行时) to get started. Adapter versions and execution contracts are covered in the linked technical reference.
 
 ### On your phone or iPad
 
-Install the Android APK, keep a desktop host running, and pair with it from the device page. The host approves access and continues running your agents. See [mobile pairing and connection settings](docs/usage.md#手机与-ipad-连接桌面).
+Keep Velune running on the desktop. Under **Settings → Devices**, create an invitation. Scan it with your mobile client, compare the codes on both screens and approve the connection on the desktop. See [mobile pairing and connection settings](docs/usage.md#手机与-ipad-连接桌面).
 
 For iPad, the Mac app's **Settings → Devices → Install on iPad…** builds, signs and installs with your own Apple signing team in one action after setup. Prepare Xcode, the Rust toolchain and the matching Velune source version, then select your team and connected iPad. Device trust and Developer Mode must be enabled. [iPad installation](docs/usage.md#从-mac-应用安装到-ipad)
 
