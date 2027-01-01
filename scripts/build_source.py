@@ -1,13 +1,15 @@
-"""Source archive identity shared by release and rebuild tools."""
 
 import hashlib
+import json
 import os
+import re
+import subprocess
 from pathlib import Path
 
-
 SOURCE_OUTPUT_PATHS = (
-    ".git", "target", ".build", ".swiftpm", "DerivedData", "dist",
+    ".git", "target", "target-legacy", "build-output", ".build", ".swiftpm", "DerivedData", "dist",
     "app/android/.gradle", "app/android/build", "app/android/.kotlin", "app/android/app/build",
+    "app/android/bindings/build",
     "app/windows/bin", "app/windows/obj",
     "app/ios/xcuserdata", "app/ios/Velune.xcodeproj/xcuserdata",
     "app/ios/Velune.xcodeproj/project.xcworkspace/xcuserdata",
@@ -19,29 +21,73 @@ def ignored_source_path(relative):
     return any(relative == path or relative.startswith(path + "/") for path in SOURCE_OUTPUT_PATHS)
 
 
+def source_tree_entries(directory, prefix=""):
+    with os.scandir(directory) as entries:
+        for entry in entries:
+            relative = prefix + entry.name
+            if relative == "SOURCE-ARCHIVE.json" or ignored_source_path(relative):
+                continue
+            yield relative, entry
+            if entry.is_dir(follow_symlinks=False):
+                yield from source_tree_entries(entry.path, relative + "/")
+
+
 def source_tree_digest(root: Path) -> str:
     value = hashlib.sha256()
-    root = Path(root)
-    paths = []
-    for directory, folders, files in os.walk(root, topdown=True, followlinks=False):
-        base = Path(directory)
-        relative_base = base.relative_to(root).as_posix()
-        prefix = "" if relative_base == "." else relative_base + "/"
-        links = [name for name in folders if (base / name).is_symlink()]
-        folders[:] = [name for name in folders if not ignored_source_path(prefix + name) and name not in links]
-        paths.extend(base / name for name in links + folders + files)
-    for path in sorted(paths, key=lambda item: item.relative_to(root).as_posix()):
-        relative = path.relative_to(root).as_posix()
-        if relative == "SOURCE-ARCHIVE.json" or ignored_source_path(relative):
-            continue
+    # The archive format orders full POSIX paths, not siblings in each directory.
+    for relative, entry in sorted(source_tree_entries(root)):
         value.update(relative.encode() + b"\0")
-        if path.is_symlink():
-            value.update(b"L" + os.readlink(path).encode())
-        elif path.is_file():
+        if entry.is_symlink():
+            value.update(b"L" + os.readlink(entry.path).encode())
+        elif entry.is_file():
             value.update(b"F")
-            with path.open("rb") as source:
+            with open(entry.path, "rb") as source:
                 for block in iter(lambda: source.read(1024 * 1024), b""):
                     value.update(block)
-        elif path.is_dir():
+        elif entry.is_dir():
             value.update(b"D")
     return value.hexdigest()
+
+
+def digest(path):
+    value = hashlib.sha256()
+    with Path(path).open("rb") as source:
+        for part in iter(lambda: source.read(1024 * 1024), b""):
+            value.update(part)
+    return value.hexdigest()
+
+
+def is_git_checkout(root):
+    result = subprocess.run(
+        ["git", "rev-parse", "--show-toplevel"], cwd=root,
+        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+    )
+    return result.returncode == 0 and Path(result.stdout.strip()).resolve() == root.resolve()
+
+
+def source_provenance(root):
+    if is_git_checkout(root):
+        return {
+            "source_commit": subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip(),
+            "dirty": bool(subprocess.check_output(["git", "status", "--porcelain"], cwd=root, text=True)),
+            "source_tag": None,
+        }
+    try:
+        metadata = json.loads((root / "SOURCE-ARCHIVE.json").read_text())
+        commit = metadata["source_commit"]
+        expected_tree = metadata["source_tree_sha256"]
+    except (OSError, KeyError, TypeError, json.JSONDecodeError) as error:
+        raise ValueError("source provenance requires a Git checkout or a complete SOURCE-ARCHIVE.json") from error
+    if not isinstance(commit, str) or not re.fullmatch(r"[0-9a-f]{40}", commit):
+        raise ValueError("SOURCE-ARCHIVE.json contains an invalid source_commit")
+    if not isinstance(expected_tree, str) or not re.fullmatch(r"[0-9a-f]{64}", expected_tree):
+        raise ValueError("SOURCE-ARCHIVE.json contains an invalid source_tree_sha256")
+    dirty = metadata.get("dirty", False)
+    if not isinstance(dirty, bool):
+        raise ValueError("SOURCE-ARCHIVE.json contains an invalid dirty flag")
+    return {"source_commit": commit, "dirty": source_tree_digest(root) != expected_tree or dirty,
+            "source_tag": metadata.get("source_tag")}
+
+
+def snapshot_identity(snapshot):
+    return hashlib.sha256(json.dumps(snapshot, sort_keys=True).encode()).hexdigest()

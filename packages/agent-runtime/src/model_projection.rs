@@ -1,7 +1,3 @@
-//! Pi-only model projection metadata.
-//!
-//! These fields describe how Pi presents a routed model. They are adapter
-//! metadata, not generic AI provider execution capabilities.
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -20,7 +16,6 @@ pub struct ResponsesCompat {
     pub supports_max_output_tokens: bool,
 }
 
-/// Pi's source model choice of the OpenAI output-limit field.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum CompletionsMaxTokensField {
@@ -38,10 +33,8 @@ pub struct PiModelProjection {
     pub responses_compat: Option<ResponsesCompat>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub completions_max_tokens_field: Option<CompletionsMaxTokensField>,
-    /// Effective Pi 1.0.2 compatibility, materialized before replacing its URL/provider.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub completions_compat: Option<serde_json::Value>,
-    /// Native Anthropic Messages adapter capabilities retained from the source.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub messages_compat: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

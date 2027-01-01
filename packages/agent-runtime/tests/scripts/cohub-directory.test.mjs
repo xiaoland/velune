@@ -1,0 +1,63 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { listSpacesAndSessions } from "../../resources/cohub_history.mjs";
+
+test("historical Space references keep their groups without an account-wide runtime fanout", async () => {
+  const calls = [];
+  const sessions = Array.from({ length: 501 }, (_, i) => ({
+    id: `s${i}`, spaceId: `old-${i}`, space: { name: `Old ${i}` },
+  }));
+  const client = {
+    spaces: {
+      async list({ cursor }) {
+        return cursor
+          ? { items: [{ id: "offline" }] }
+          : { items: [{ id: "link" }], pageInfo: { hasMore: true, nextCursor: "next" } };
+      },
+      async getDefault() { return { space: { id: "default" } }; },
+    },
+    space(id) {
+      return { async getRuntime() {
+        calls.push(id);
+        if (id === "offline") throw Object.assign(new Error("private"), { status: 403 });
+        return id === "link" ? { kind: "local", runtimeId: "machine", online: true } : null;
+      } };
+    },
+    user: {
+      async listSessions({ cursor, limit }) {
+        const offset = cursor ?? 0;
+        const nextCursor = offset + limit;
+        return {
+          sessions: sessions.slice(offset, nextCursor), forks: [],
+          pageInfo: { hasMore: nextCursor < sessions.length, nextCursor },
+        };
+      },
+    },
+  };
+  for (const archived of [false, true]) {
+    calls.length = 0;
+    const page = await listSpacesAndSessions({ runtimeId: "account", archived }, client);
+    assert.deepEqual(calls.sort(), ["default", "link", "offline"]);
+    assert.equal(page.conversations.length, sessions.length);
+    assert.equal(page.projects.length, sessions.length + 3);
+    assert.equal(page.assignments["account:old-500/s500"], "old-500");
+    const projects = new Map(page.projects.map((p) => [p.id, p.kind]));
+    assert.equal(projects.get("old-500").runtime, null);
+    assert.equal(projects.get("default").runtime.kind, "cloud");
+    assert.equal(projects.get("link").runtime.runtimeId, "machine");
+    assert.equal(projects.get("offline").runtime.reason, "accessDenied");
+  }
+});
+
+test("a failed account session request does not retry an auth failure as a legacy fork request", async () => {
+  let calls = 0;
+  const client = {
+    spaces: { list: async () => ({ items: [] }), getDefault: async () => null },
+    user: { async listSessions() {
+      calls++;
+      throw Object.assign(new Error("denied"), { status: 401 });
+    } },
+  };
+  await assert.rejects(listSpacesAndSessions({ runtimeId: "account" }, client));
+  assert.equal(calls, 1);
+});

@@ -31,6 +31,8 @@ jobs:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
           set -euo pipefail
+          python3 -B scripts/check-client-i18n.py
+          python3 -B scripts/check-client-judgments.py
           python3 -B scripts/check-native-pr-inputs.py
           python3 -B scripts/native-pr-inputs.py "$BASE_SHA" >> "$GITHUB_OUTPUT"
 
@@ -51,7 +53,15 @@ jobs:
         with:
           persist-credentials: false
       - name: Check Xcode
-        run: xcodebuild -version
+        id: xcode
+        run: |
+          xcodebuild -version
+          echo "build=$(xcodebuild -version | awk '/Build version/ {print $3}')" >> "$GITHUB_OUTPUT"
+      - name: Reuse Clang compilation results
+        uses: actions/cache@v4
+        with:
+          path: build-output/${{ matrix.platform }}-compilation-cache.noindex
+          key: clang-v1-${{ matrix.platform }}-${{ runner.arch }}-${{ steps.xcode.outputs.build }}-${{ hashFiles('Package.resolved', 'app/ios/Velune.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved') }}
       - uses: actions/setup-go@v5
         if: matrix.platform == 'macos'
         with:
@@ -60,45 +70,66 @@ jobs:
       - uses: actions/setup-node@v4
         if: matrix.platform == 'macos'
         with:
-          node-version: '22.18.0'
+          node-version: '24.22.1'
           cache: npm
           cache-dependency-path: packages/agent-runtime/runtime-support/package-lock.json
       - name: Build Mac with generated Swift bindings
         if: matrix.platform == 'macos'
+        env:
+          VELUNE_CODESIGN_IDENTITY: '-'
         run: |
           set -euo pipefail
-          bash scripts/install-runtime-support.sh
-          bash scripts/install-xurl.sh
           bash scripts/build-macos.sh --profile dev --build-only
       - name: Build iOS with generated remote-only Swift bindings
         if: matrix.platform == 'ios'
         run: |
           set -euo pipefail
           rustup target add aarch64-apple-ios-sim
-          bash scripts/build-ios.sh iphonesimulator --profile dev -onlyUsePackageVersionsFromResolvedFile
+          bash scripts/build-ios.sh iphonesimulator --profile dev -onlyUsePackageVersionsFromResolvedFile -showBuildTimingSummary COMPILER_INDEX_STORE_ENABLE=NO INDEX_ENABLE_DATA_STORE=NO
       - name: Prove isolated Mac acceptance against the built artifact
         if: matrix.platform == 'macos'
+        env:
+          VELUNE_CODESIGN_IDENTITY: '-'
         run: |
           set -euo pipefail
           out="$RUNNER_TEMP/velune-native-acceptance"
-          mkdir -p "$out/editor" "$out/workspace"
+          mkdir -p "$out"
           python3 scripts/build-support.py verify-macos-build > "$out/build.json"
           app=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["app"])' "$out/build.json")
-          python3 scripts/check-macos-composer.py editor --app "$app" --output "$out/editor"
-          python3 scripts/check-macos-composer.py experience --app "$app" --output "$out/workspace"
+          checks=(editor experience appkit-bootstrap wave4-settings fork-tree sidebar-toolbar)
+          for check in "${checks[@]}"; do
+            python3 scripts/check-macos-composer.py "$check" --app "$app" --output "$out/$check"
+          done
+          grep -F 'PASS AppKit bootstrap' "$out/appkit-bootstrap/native.log"
+          grep -F 'PASS wave4 settings' "$out/wave4-settings/native.log"
+          grep -F 'PASS fork tree' "$out/fork-tree/native.log"
           grep -F 'PASS offscreen native editor' "$out/editor/native.log"
-          grep -F 'PASS actual window lifecycle' "$out/workspace/native.log"
-          grep -F 'PASS new process' "$out/workspace/reopen.log"
-          python3 - "$out" <<'PY'
+          grep -F 'PASS actual window lifecycle' "$out/experience/native.log"
+          grep -F 'PASS new process' "$out/experience/reopen.log"
+          python3 - "$out" "${checks[@]}" <<'PY'
           import json, sys
           from pathlib import Path
           root = Path(sys.argv[1])
           doctor = json.loads((root / 'build.json').read_text())
-          for scenario in ('editor', 'workspace'):
+          for scenario in sys.argv[2:]:
               receipt = json.loads((root / scenario / 'receipt.json').read_text())
-              assert receipt['exitCode'] == 0
+              assert receipt['check'] == scenario and receipt['exitCode'] == 0
               assert all(receipt[key] == doctor[key] for key in ('executableSHA256', 'bindingsSHA256'))
           PY
+      - name: Encode light and dark workspace journeys
+        if: matrix.platform == 'macos'
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/velune-native-acceptance/sidebar-toolbar"
+          python3 -m venv "$RUNNER_TEMP/apng"
+          py="$RUNNER_TEMP/apng/bin/python"
+          "$py" -m pip install Pillow==12.3.0
+          for tone in light dark; do
+            "$py" scripts/workspace-apng.py "$out/workspace-$tone.apng" \
+              "$out/sidebar-solo-$tone-1060.png" "$out/sidebar-hidden-$tone.png" \
+              "$out/sidebar-shown-$tone.png" "$out/sidebar-with-inspector-$tone.png" \
+              "$out/sidebar-with-inspector-and-split-$tone.png"
+          done
       - uses: actions/upload-artifact@v4
         if: ${{ !cancelled() && matrix.platform == 'macos' }}
         with:
@@ -158,7 +189,7 @@ jobs:
           cache-dependency-path: packages/ai-provider/relaykit-bridge/go.sum
       - uses: actions/setup-node@v4
         with:
-          node-version: '22.18.0'
+          node-version: '24.22.1'
           cache: npm
           cache-dependency-path: packages/agent-runtime/runtime-support/package-lock.json
       - name: Install the RelayKit C compiler
@@ -183,9 +214,30 @@ jobs:
           .\scripts\install-xurl.ps1
           .\scripts\build-windows.ps1 -Profile dev
 
+  cohub-sdk:
+    name: Check bundled Cohub SDK
+    needs: changes
+    if: contains(needs.changes.outputs.apple, 'macos') || needs.changes.outputs.windows == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.22.1'
+          cache: npm
+          cache-dependency-path: packages/agent-runtime/runtime-support/package-lock.json
+      - name: Check the runtime-support staging tree
+        run: |
+          set -euo pipefail
+          export VELUNE_COHUB_NODE24="$(node -p 'process.execPath')"
+          bash scripts/install-runtime-support.sh
+
   result:
     name: native consumers
-    needs: [changes, apple, android, windows]
+    needs: [changes, apple, android, windows, cohub-sdk]
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -197,6 +249,7 @@ jobs:
       ANDROID_RESULT: ${{ needs.android.result }}
       WINDOWS_INPUTS: ${{ needs.changes.outputs.windows }}
       WINDOWS_RESULT: ${{ needs.windows.result }}
+      COHUB_SDK_RESULT: ${{ needs.cohub-sdk.result }}
     steps:
       - name: Require the selected builds
         run: |
@@ -216,3 +269,6 @@ jobs:
           check Apple "$apple_selected" "$APPLE_RESULT"
           check Android "$ANDROID_INPUTS" "$ANDROID_RESULT"
           check Windows "$WINDOWS_INPUTS" "$WINDOWS_RESULT"
+          cohub_selected=false
+          [[ "$APPLE_INPUTS" == *macos* || "$WINDOWS_INPUTS" == true ]] && cohub_selected=true
+          check Cohub "$cohub_selected" "$COHUB_SDK_RESULT"

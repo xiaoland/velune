@@ -1,0 +1,157 @@
+package app.velune.android
+
+import app.velune.bindings.application.FailureClass
+import app.velune.bindings.conversation.EditPlacement
+import app.velune.bindings.conversation.InputAccess
+import app.velune.bindings.conversation.MessageRole
+import app.velune.bindings.BindingException
+import app.velune.bindings.EditedTargetOutcome
+import app.velune.bindings.conversation.TurnSettings
+import app.velune.bindings.conversation.resolveMessageIdentity
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.withTimeoutOrNull
+
+internal suspend fun ConversationModel.reviewHistoryEdit(messageId: String, refresh: Boolean): HistoryEditReview {
+    val before = snapshot
+    var reviewed = if (refresh && before != null) {
+        val result = io(NativeOperation.CONVERSATION_READ) {
+            it.openConversation(before.conversation.runtimeId, before.conversation.id)
+        }
+        val latest = checkNotNull(result.snapshot) { L10n.text("设备没有返回最新历史") }
+        apply(result, before)
+        latest
+    } else {
+        checkNotNull(before) { L10n.text("暂时无法读取会话，请重试") }
+    }
+    if (reviewed.actions.inputAccess == InputAccess.CHECKING_CONTROL) {
+        val id = reviewed.conversation.id
+        requestTranscriptRefresh()
+        val settled = withTimeoutOrNull(30_000L) {
+            mutableState.first { state ->
+                val current = snapshot
+                state.transcript.disconnected || state.transcript.accessBlock != null ||
+                    current?.conversation?.id == id && current.actions.inputAccess != InputAccess.CHECKING_CONTROL
+            }
+        }
+        val current = snapshot
+        check(settled != null && current?.conversation?.id == id &&
+            current.actions.inputAccess != InputAccess.CHECKING_CONTROL) {
+            settled?.transcript?.accessBlock?.label ?: L10n.text("暂未确认会话控制权，请重试")
+        }
+        reviewed = current
+    }
+    val id = resolveMessageIdentity(
+        resolveMessageIdentity(messageId, before?.messageIdentityConfirmations.orEmpty()),
+        reviewed.messageIdentityConfirmations,
+    )
+    val followUp = reviewed.followUp
+    val turn = reviewed.transcriptTurns.firstOrNull { it.userMessageId == id }
+        ?: reviewed.transcriptTurns.firstOrNull { it.segments.any { segment -> id in segment.workMessageIds } }
+    val message = if (reviewed === snapshot) transcript.message(id)
+        else reviewed.messages.firstOrNull { it.id == id }
+    return HistoryEditReview(
+        message, followUp.editable.firstOrNull { it.messageId == id },
+        followUp.editUnavailableReason, followUp.editInPlaceUnavailableReason, reviewed.contextRuntimeId, turn?.settings,
+    )
+}
+
+private suspend fun ConversationModel.historyEditOptions(runtime: String, settings: TurnSettings?): HistoryEditOptions =
+    historyEditor.options(checkNotNull(snapshot) { L10n.text("原会话尚未就绪，请重试") }, runtime, settings)
+
+internal fun ConversationModel.historyEditActions(open: (ConversationTarget.Existing) -> Unit) = HistoryEditActions(
+    review = ::reviewHistoryEdit,
+    executionOptions = ::historyEditOptions,
+    refreshCatalog = { options ->
+        historyEditor.refreshCatalog(checkNotNull(snapshot), options)
+    },
+    readAttachment = { review, index ->
+        val current = checkNotNull(snapshot) { L10n.text("原会话尚未就绪，请重试") }
+        historyEditor.readAttachment(current, review, index)
+    },
+    submit = { submission, done -> editMessage(submission, done, open) },
+)
+
+private fun ConversationModel.editMessage(
+    submission: HistoryEditSubmission,
+    done: (HistoryEditResult) -> Unit,
+    open: (ConversationTarget.Existing) -> Unit,
+) = act(onFailure = { done(HistoryEditResult.Failed(it)) }) {
+    val current = checkNotNull(snapshot) { L10n.text("原会话尚未就绪，请重试") }
+    val placement = submission.placement
+    val id = resolveMessageIdentity(submission.messageId, current.messageIdentityConfirmations)
+    val latest = current.followUp.editable.firstOrNull { it.messageId == id }
+    if (latest == null || placement == EditPlacement.IN_PLACE && !latest.inPlace) {
+        done(HistoryEditResult.HistoryChanged)
+        return@act
+    }
+    val (edited, target) = try {
+        historyEditor.edit(current, submission)
+    } catch (error: CancellationException) {
+        throw error
+    } catch (error: Exception) {
+        when {
+            error.historyEditFailureCode() == "edit_history_changed" -> done(HistoryEditResult.HistoryChanged)
+            (error as? BindingException.Diagnostic)?.failureClass == FailureClass.OUTCOME_UNKNOWN -> done(HistoryEditResult.Unconfirmed)
+            else -> throw error
+        }
+        return@act
+    }
+    val result = edited.result
+    onListChanged()
+    this.submission.continuationFailure(result)?.let { detail ->
+        if (result.snapshot != null && placement != EditPlacement.FORK) apply(result, current)
+        if (result.continuation?.dispatch is app.velune.bindings.application.ContinuationDispatch.Unknown) {
+            done(HistoryEditResult.Unconfirmed)
+        } else {
+            done(HistoryEditResult.Failed(detail))
+        }
+        return@act
+    }
+    val sync = edited.target
+    when (val outcome = sync?.outcome) {
+        is EditedTargetOutcome.Saved -> if (placement == EditPlacement.IN_PLACE) {
+            outcome.update.state?.let { composer.acceptEditedTarget(it) }
+        }
+        is EditedTargetOutcome.Pending -> {
+            hub.pendingEditedTargets[peer to sync.conversationId] = target
+            val message = L10n.text("编辑已发送，执行配置暂未同步")
+            hub.problems.record("history_edit_target", ProblemLocation(peer, sync.conversationId), IllegalStateException(L10n.text("{0}：{1}", message, outcome.detail)))
+        }
+        null -> Unit
+    }
+    if (placement == EditPlacement.FORK) {
+        done(HistoryEditResult.Applied())
+        result.snapshot?.let { created ->
+            open(ConversationTarget.Existing(created.conversation.runtimeId, created.conversation.id, created.conversation.title.localizedText))
+        }
+    } else {
+        apply(result, current)
+        val replacement = result.submittedMessageId ?: result.snapshot?.messageIds?.lastOrNull { id ->
+            transcript.message(id)?.role == MessageRole.USER
+        }
+        done(HistoryEditResult.Applied(replacement))
+    }
+}
+
+internal fun ConversationModel.forkConversation(
+    userMessageId: String,
+    onForked: (ConversationTarget.Existing) -> Unit,
+    complete: (Boolean) -> Unit = {},
+) = act {
+    var forked = false
+    try {
+        val current = snapshot ?: return@act
+        val result = io(NativeOperation.CONVERSATION_WRITE) {
+            it.forkConversation(current.conversation.runtimeId, current.conversation.id, userMessageId)
+        }
+        result.snapshot?.let { created ->
+            forked = true
+            onListChanged()
+            onForked(ConversationTarget.Existing(created.conversation.runtimeId, created.conversation.id, created.conversation.title.localizedText))
+        }
+    } finally {
+        complete(forked)
+    }
+}

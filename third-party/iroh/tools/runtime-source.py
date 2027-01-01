@@ -105,6 +105,7 @@ def main():
                 sections = [s for s in sections if not re.match(r'\[\[(?:example|test|bench)\]\]', s) and not ('dev-dependencies' in s.split('\n')[0]) and not s.startswith(('[dependencies.axum]', '[dependencies.simple-dns]'))]
                 content = ''.join(sections)
                 content = re.sub(r'(?m)^test-utils = \[\n.*?\n\]\n', '', content, flags=re.S)
+                content = content.replace('crate-type = [\n    "lib",\n    "cdylib",\n]\n', 'crate-type = ["lib"]\n')
                 content = content.replace('path = "src/lib.rs"', 'path = "src/lib.rs"\ndoctest = false')
             destination = target / relative
             destination.parent.mkdir(parents=True, exist_ok=True)

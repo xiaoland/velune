@@ -1,6 +1,3 @@
-//! The native HAPI v1 client contract over the existing application owner.
-//! The HTTPS frontend must route this router at its origin, without a path prefix.
-
 mod projection;
 
 use std::collections::VecDeque;
@@ -24,7 +21,7 @@ use serde_json::{Value, json};
 use sha2::Sha256;
 use subtle::ConstantTimeEq;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
-use velune_application_api::{Failure, FailureKind};
+use velune_application_api::{Failure, FailureClass};
 
 use super::session_control::SessionControl;
 use projection::{Changes, History, MessageQuery};
@@ -233,35 +230,31 @@ impl IntoResponse for ApiError {
 
 impl From<Failure> for ApiError {
     fn from(failure: Failure) -> Self {
-        // Application errors can carry local paths or backend details. Only
-        // expose the action's public category here.
-        if failure.code == "conversation_not_shared" {
-            return Self::new(
+        match (failure.class(), failure.code.as_str()) {
+            (FailureClass::NotFound, _) => Self::new(
                 StatusCode::NOT_FOUND,
                 "Session not found",
                 "session_not_found",
-            );
-        }
-        match failure.kind {
-            FailureKind::Invalid => Self::new(
+            ),
+            (_, "stale_interaction") => Self::new(
+                StatusCode::NOT_FOUND,
+                "Permission request already resolved",
+                "stale_interaction",
+            ),
+            (FailureClass::RejectedInput, _) => Self::new(
                 StatusCode::BAD_REQUEST,
                 "Invalid request",
                 "invalid_request",
             ),
-            FailureKind::Unsupported => Self::new(
+            (FailureClass::Unsupported, _) => Self::new(
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "Action unavailable",
                 "unsupported",
             ),
-            FailureKind::Conflict | FailureKind::OutstandingWork => Self::new(
+            (FailureClass::Stale | FailureClass::Busy, _) => Self::new(
                 StatusCode::CONFLICT,
                 "Conversation state changed",
                 "conflict",
-            ),
-            FailureKind::StaleInteraction => Self::new(
-                StatusCode::NOT_FOUND,
-                "Permission request already resolved",
-                "stale_interaction",
             ),
             _ => Self::new(
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -292,18 +285,6 @@ fn unsupported() -> ApiError {
     )
 }
 
-fn session_error(error: Failure) -> ApiError {
-    if error.kind == FailureKind::Invalid {
-        ApiError::new(
-            StatusCode::NOT_FOUND,
-            "Session not found",
-            "session_not_found",
-        )
-    } else {
-        error.into()
-    }
-}
-
 fn ok() -> Json<Value> {
     Json(json!({"ok": true}))
 }
@@ -332,7 +313,7 @@ async fn list(State(hub): State<Arc<Hub>>, Query(query): Query<ListQuery>) -> Ap
 }
 
 async fn detail(State(hub): State<Arc<Hub>>, Path(id): Path<String>) -> ApiResult {
-    let snapshot = hub.control.detail(&id).await.map_err(session_error)?;
+    let snapshot = hub.control.detail(&id).await?;
     let projected = hub.history.project(&id, snapshot);
     Ok(Json(json!({"session": projected.session})))
 }
@@ -345,7 +326,7 @@ async fn messages(
     if !query.valid() {
         return Err(invalid_request());
     }
-    let snapshot = hub.control.detail(&id).await.map_err(session_error)?;
+    let snapshot = hub.control.detail(&id).await?;
     Ok(Json(hub.history.project(&id, snapshot).page(query)))
 }
 
@@ -388,8 +369,6 @@ async fn send(
     {
         return Err(unsupported());
     }
-    // Complete the projection receipt even when the HTTP client disconnects
-    // after the application has admitted the turn.
     tokio::spawn(async move {
         let message_id = hub
             .control
@@ -424,7 +403,7 @@ async fn queued_state(
     if body.local_ids.len() > MAX_LOCAL_IDS || body.local_ids.iter().any(|id| !valid_local_id(id)) {
         return Err(invalid_request());
     }
-    let snapshot = hub.control.detail(&id).await.map_err(session_error)?;
+    let snapshot = hub.control.detail(&id).await?;
     let projected = hub.history.project(&id, snapshot);
     Ok(Json(projected.queued_state(&body.local_ids)))
 }
@@ -537,7 +516,7 @@ async fn events(
     }
     let (subscription, period) = match query.session_id {
         Some(id) => {
-            hub.control.detail(&id).await.map_err(session_error)?;
+            hub.control.detail(&id).await?;
             (
                 Subscription::Session(id, Changes::default()),
                 Duration::from_millis(500),
@@ -550,8 +529,6 @@ async fn events(
         "type": "connection-changed",
         "data": {"status": "connected", "subscriptionId": subscription_id, "resume": "gap"}
     }));
-    // Each connection starts with a REST resync. There is no replay promise
-    // for the disposable poll projection.
     let mut interval = tokio::time::interval(period);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let feed = Feed {

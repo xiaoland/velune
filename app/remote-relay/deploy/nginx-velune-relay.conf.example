@@ -1,0 +1,39 @@
+# Include in the nginx http context, for example /etc/nginx/conf.d/velune-relay.conf.
+map $http_upgrade $velune_relay_connection {
+    default upgrade;
+    ''      close;
+}
+
+server {
+    listen 443 ssl;
+    server_name relay.example.com;
+    ssl_certificate /etc/letsencrypt/live/relay.example.com/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/relay.example.com/privkey.pem;
+
+    # Keep the public host for MCP host validation. Forward OAuth Authorization
+    # and the iroh WebSocket subprotocol with nginx's normal header forwarding.
+    proxy_http_version 1.1;
+    proxy_set_header Host $host;
+
+    location = /mcp {
+        proxy_pass http://127.0.0.1:3341;
+        proxy_buffering off;
+        proxy_read_timeout 3600s;
+    }
+
+    location = /.well-known/oauth-protected-resource/mcp {
+        proxy_pass http://127.0.0.1:3341;
+    }
+
+    location = /healthz {
+        proxy_pass http://127.0.0.1:3341;
+    }
+
+    location / {
+        proxy_pass http://127.0.0.1:3340;
+        proxy_set_header Host $host;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection $velune_relay_connection;
+        proxy_read_timeout 3600s;
+    }
+}

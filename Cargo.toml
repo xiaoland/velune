@@ -3,22 +3,24 @@ members = [
     "packages/ai", "packages/ai-provider", "packages/conversation",
     "packages/agent-runtime", "packages/gateway", "packages/application",
     "packages/bindings", "packages/telemetry", "packages/application-api", "packages/remote",
-    "packages/test-support",
-    "tools/bindgen",
+    "packages/test-support", "packages/process", "packages/mcp", "packages/markdown",
+    "tools/bindgen", "tools/xtask", "app/remote-relay",
 ]
-exclude = ["third-party/iroh-mdns-address-lookup", "third-party/iroh"]
+exclude = ["third-party/iroh-mdns-address-lookup", "third-party/iroh", "third-party/iroh-relay"]
 resolver = "3"
 
 [patch.crates-io]
 iroh = { path = "third-party/iroh" }
-
-# Development and test builds (test inherits dev) keep line-level backtraces
-# without full type/variable debug information. Full debugging is an explicit
-# CARGO_PROFILE_DEV_DEBUG=2 invocation, not another permanent profile.
+iroh-relay = { path = "third-party/iroh-relay" }
 [profile.dev]
 debug = 1
 
-# Mesh acceptance exercises real Ed25519 verification at every hop under the
-# normal request deadline. Keep the curve arithmetic at production speed.
+# Every remote request verifies an Ed25519 signature. At opt-level 0 the
+# curve arithmetic keeps the iPad's cores busy and hot while it idles.
+[profile.dev.package.curve25519-dalek]
+opt-level = 3
+[profile.dev.package.ed25519-dalek]
+opt-level = 3
+
 [profile.test.package.curve25519-dalek]
 opt-level = 3

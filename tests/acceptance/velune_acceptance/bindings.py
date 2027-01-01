@@ -1,4 +1,3 @@
-"""Load the generated Python bindings beside the exact library they belong to."""
 from __future__ import annotations
 
 import ast
@@ -26,9 +25,6 @@ def digest(path: Path) -> str:
 
 
 def _repair(code: str, filename: str) -> str:
-    # UniFFI 0.32.2 can put a default before required arguments in generated
-    # Command subclasses. Only exported methods are used, so make them
-    # keyword-only rather than editing the generator output on disk.
     while True:
         try:
             ast.parse(code, filename=filename)
@@ -45,8 +41,6 @@ def _repair(code: str, filename: str) -> str:
 
 
 def load(directory: Path, scratch: Path, package_name: str) -> types.SimpleNamespace:
-    """Import the modules under a private package name so two builds can be
-    loaded by different runs without sharing module state."""
     scratch.mkdir(mode=0o700)
     for source in sorted(directory.glob("velune_*.py")):
         (scratch / source.name).write_text(_repair(source.read_text(), str(source)))

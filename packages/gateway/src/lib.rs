@@ -1,20 +1,16 @@
-//! Local AI gateway: explicit model routing and native protocol ingress.
-//!
-//! Callers supply configuration, ingress aliases and a
-//! asynchronous credential resolver. The gateway owns neither application persistence
-//! nor execution-runtime configuration.
 pub mod analytics;
 pub mod config;
 pub mod runtime;
 pub mod scheduling;
 pub use analytics::{
-    AnalyticsOutcome, AnalyticsRecord, AnalyticsSink, SharedAnalyticsSink, TokenUsage,
+    AnalyticsContext, AnalyticsOutcome, AnalyticsRecord, AnalyticsSink, SharedAnalyticsSink,
+    TokenUsage,
 };
 pub use config::*;
 pub use runtime::{
     CredentialMaterial, CredentialRecovery, CredentialResolutionError, CredentialResolver,
     CredentialTarget, ExecutionBackends, GatewayError, HttpAuthorization, RequestCapabilities,
-    RequestProfile, ResolvedCredential, Runner,
+    RequestProfile, ResolvedCredential, Runner, RunnerLaunch, RunnerObservation,
 };
 pub use scheduling::{
     QuotaSnapshot, QuotaSource, QuotaWindow, SchedulingState, SessionIdentity, UnknownQuotaSource,

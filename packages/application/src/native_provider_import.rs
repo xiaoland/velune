@@ -1,7 +1,3 @@
-//! Provider import from a local Codex or Claude Code runtime instance. The
-//! agent runtime reads what the harness configures; this maps it into the
-//! gateway: an API becomes an HTTP provider (a literal key is copied, as Pi
-//! import does for keys), and Claude Code's login is referenced, not copied.
 use crate::Error;
 use crate::config::RuntimeKind;
 use crate::config::{
@@ -15,7 +11,6 @@ use crate::provider_authentication::{
 use sha2::{Digest, Sha256};
 use velune_agent_runtime::provider_inventory::{self, Access, Inventory, KeySource};
 
-/// Runtime types whose configuration the agent runtime can read for import.
 pub(crate) const TYPES: [RuntimeKind; 2] = [RuntimeKind::Codex166, RuntimeKind::ClaudeCode];
 
 fn inventory(runtime: &RuntimeInstance) -> Result<Inventory, Error> {
@@ -29,15 +24,19 @@ fn inventory(runtime: &RuntimeInstance) -> Result<Inventory, Error> {
         .get("agentDir")
         .map(std::path::Path::new)
         .filter(|path| path.is_absolute())
-        .ok_or_else(|| Error::invalid("请先为所选运行时配置绝对路径的运行时目录"))?;
+        .ok_or_else(|| Error::invalid("请先为所选代理设置配置目录的绝对路径"))?;
     match runtime.type_id {
         RuntimeKind::Codex166 => provider_inventory::codex(directory),
         RuntimeKind::ClaudeCode => provider_inventory::claude_code(directory),
-        RuntimeKind::Pi | RuntimeKind::DeepSeek | RuntimeKind::Acp => {
-            return Err(Error::invalid("所选 Agent 运行时不支持提供商导入"));
+        RuntimeKind::Pi
+        | RuntimeKind::DeepSeek
+        | RuntimeKind::Acp
+        | RuntimeKind::Devin
+        | RuntimeKind::Cohub => {
+            return Err(Error::invalid("所选代理不支持提供商导入"));
         }
     }
-    .map_err(|error| Error::Invalid(error.0))
+    .map_err(|error| Error::invalid_message(error.0))
 }
 fn digest(prefix: &str, parts: &[&str]) -> String {
     let digest = Sha256::digest(parts.join("\0").as_bytes());
@@ -166,7 +165,7 @@ pub(crate) fn apply(
         return Err(Error::invalid("provider import source or target changed"));
     }
     if selections.is_empty() {
-        return Err(Error::invalid("provider import selections"));
+        return Err(Error::invalid("请至少选择一个要导入的提供商"));
     }
     let mut chosen = Vec::new();
     for selection in selections {
@@ -175,18 +174,16 @@ pub(crate) fn apply(
             .providers
             .iter()
             .find(|p| provider_id(runtime, &p.source_provider_id) == selected_id)
-            .ok_or_else(|| Error::invalid("provider import selection provider"))?;
+            .ok_or_else(|| Error::invalid("找不到选定的导入来源提供商"))?;
         if chosen
             .iter()
             .any(|(id, _, _): &(String, _, _)| id == selected_id)
         {
-            return Err(Error::invalid(
-                "provider import duplicate provider selection",
-            ));
+            return Err(Error::invalid("导入列表中有重复的提供商"));
         }
         let keys = &selection.candidate_keys;
         if keys.is_empty() {
-            return Err(Error::invalid("provider import selection models"));
+            return Err(Error::invalid("请为要导入的提供商至少选择一个模型"));
         }
         let mut models = Vec::new();
         for key in keys {
@@ -194,9 +191,9 @@ pub(crate) fn apply(
                 .models
                 .iter()
                 .find(|model| candidate_key(selected_id, model) == *key)
-                .ok_or_else(|| Error::invalid("provider import selection model"))?;
+                .ok_or_else(|| Error::invalid("找不到选定的导入模型"))?;
             if models.contains(model) {
-                return Err(Error::invalid("provider import selection model"));
+                return Err(Error::invalid("找不到选定的导入模型"));
             }
             models.push(model.clone());
         }
@@ -256,7 +253,9 @@ pub(crate) fn apply(
                     generation,
                 },
                 models,
+                budget: existing.and_then(|p| p.budget.clone()),
                 quota_limits,
+                enabled: true,
             },
             Access::ClaudeLogin => {
                 let binary = cli_binary(runtime).ok_or_else(|| {
@@ -289,7 +288,9 @@ pub(crate) fn apply(
                         generation,
                     },
                     models,
+                    budget: existing.and_then(|p| p.budget.clone()),
                     quota_limits,
+                    enabled: true,
                 }
             }
         };
@@ -303,6 +304,6 @@ pub(crate) fn apply(
         imported.push(id);
     }
     gateway.prune_routes();
-    gateway.validate().map_err(Error::invalid)?;
+    gateway.validate().map_err(|error| Error::invalid(error))?;
     Ok(crate::provider_import::Applied { imported, skipped })
 }

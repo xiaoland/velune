@@ -6,8 +6,6 @@ pub enum Transport {
     Https,
     Http,
 }
-/// Structured endpoint avoids accepting embedded credentials, arbitrary schemes, query or fragment.
-/// Http is explicit (e.g. a local fixture); production destination policy belongs to the app.
 #[derive(Clone)]
 pub struct HttpEndpoint {
     transport: Transport,
@@ -55,7 +53,6 @@ impl HttpEndpoint {
             base_path,
         })
     }
-    /// An `http` or `https` URL without credentials, query or fragment.
     pub fn parse(value: &str) -> Result<Self, InvalidContract> {
         let url = reqwest::Url::parse(value).map_err(|_| InvalidContract("provider endpoint"))?;
         let transport = match url.scheme() {
@@ -76,7 +73,6 @@ impl HttpEndpoint {
         let port = url
             .port_or_known_default()
             .ok_or(InvalidContract("provider endpoint port"))?;
-        // URL syntax brackets IPv6 hosts; the structured constructor stores the address.
         Self::new(transport, host.trim_matches(['[', ']']), port, url.path())
     }
     pub fn transport(&self) -> Transport {
@@ -96,7 +92,6 @@ impl HttpEndpoint {
             Transport::Https => "https",
             Transport::Http => "http",
         };
-        // A validated DNS name or IPv4 address cannot contain a colon.
         let host = if self.host.contains(':') {
             format!("[{}]", self.host)
         } else {
@@ -116,18 +111,14 @@ impl fmt::Debug for HttpEndpoint {
         f.write_str("HttpEndpoint([redacted])")
     }
 }
-/// Where one provider's HTTP requests go and how they are shaped. Private
-/// fields keep a running target from changing in place.
 #[derive(Debug, Clone)]
 pub struct HttpTarget {
     protocol: Protocol,
-    /// Gemini and OpenAI base paths include their version; Messages appends `/v1/messages`.
     endpoint: HttpEndpoint,
     request_profile: RequestProfile,
     codex_client_version: Option<String>,
 }
 
-/// Request behavior selected independently of the authentication source.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum RequestProfile {
@@ -155,18 +146,14 @@ pub enum CredentialMaterial {
         authorization: HttpAuthorization,
         account_id: Option<String>,
     },
-    /// A local CLI's own login; `None` is the user's default login.
     LocalSession {
         config_dir: Option<String>,
-        /// Persisted account identity and credential generation, for local cache isolation.
         cache_scope: Option<String>,
     },
-    /// An execution target using its own official Antigravity CLI login.
-    AntigravityCli {
-        launch: std::sync::Arc<dyn crate::antigravity::Launch>,
+    AcpCli {
+        launch: std::sync::Arc<dyn crate::acp_cli::Launch>,
     },
 }
-/// A stable opaque identity for refresh recovery, not a vendor or a token.
 #[derive(Clone, PartialEq, Eq)]
 pub enum CredentialRecovery {
     None,
@@ -176,7 +163,6 @@ pub enum CredentialRecovery {
 pub struct RequestCapabilities {
     pub explicit_output_cap: Option<bool>,
 }
-/// Short-lived material supplied per dispatch; no Debug implementation exposes secrets.
 #[derive(Clone)]
 pub struct ResolvedCredential {
     pub material: CredentialMaterial,
@@ -222,7 +208,6 @@ impl HttpTarget {
     }
 }
 
-/// Codex expects the stable three-part version core in its HTTP headers.
 pub fn valid_codex_client_version(version: &str) -> bool {
     fn valid_part(part: &str) -> bool {
         (part == "0" || !part.starts_with('0'))
@@ -239,7 +224,6 @@ pub fn valid_codex_client_version(version: &str) -> bool {
 }
 
 impl RequestProfile {
-    /// A Codex target must carry its effective version. Other profiles have none.
     pub fn check_codex_client_version(self, version: Option<&str>) -> Result<(), InvalidContract> {
         match (self, version) {
             (Self::CodexResponses, Some(value)) if valid_codex_client_version(value) => Ok(()),
@@ -253,8 +237,6 @@ impl RequestProfile {
         }
     }
 
-    /// A profile bound to one service accepts only that service's official
-    /// destination for the protocol; its credentials go nowhere else.
     pub fn check_destination(
         self,
         protocol: Protocol,

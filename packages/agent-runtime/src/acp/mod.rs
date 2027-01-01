@@ -1,9 +1,13 @@
-//! Generic ACP v1 over stdio. Agent launch, authentication and provider ownership stay external.
 pub use crate::native::{Error, Result};
 use crate::{
     conversation::*,
     execution::ExecutionTarget,
-    native::rpc::{CONTROL_TIMEOUT, RpcClient, observe_request},
+    native::rpc::{
+        CONTROL_TIMEOUT, RpcClient,
+        dependencies::{Dependencies, DependencyOwner, Setting},
+        observe_request,
+    },
+    send_plan::{LiveChanges, RelaunchCause, SendHold, SendPlan, SendSettings},
 };
 use agent_client_protocol_schema::v1 as wire;
 use serde::{Deserialize, Serialize};
@@ -13,17 +17,26 @@ use std::{
     path::{Path, PathBuf},
     time::Instant,
 };
+mod requests;
+mod timeouts;
+use timeouts::{CANCEL_GRACE, request_timeout};
+mod sessions;
+mod settings;
+mod steering;
+
 mod auto_compaction;
 mod config;
+mod prompt;
+pub(crate) use prompt::{FORCE_END_NOTICE, PromptConfirmation, cancel_prompt};
+pub use prompt::{PromptOutcome, PromptReceipt};
 mod projection;
 pub use config::{ConfigChoice, ConfigOption, ConfigValue};
-/// Arguments and environment belong to the execution target. Environment values may be secrets.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Config {
     pub binary: PathBuf,
-    pub args: Vec<String>,
-    pub environment: BTreeMap<String, String>,
+    pub adapter: crate::acp_adapter::Adapter,
     pub execution: ExecutionTarget,
+    pub environment_settings: crate::execution::RuntimeEnvironmentSettings,
     pub os_home: Option<PathBuf>,
     pub mcp_servers: Vec<crate::mcp::Server>,
 }
@@ -68,29 +81,33 @@ struct Elicitation {
 pub struct Client {
     config: Config,
     rpc: RpcClient,
+    dependencies: Option<Dependencies<Self>>,
     capabilities: Capabilities,
-    /// Whether the Agent accepts image blocks in a prompt.
+    extensions: crate::acp_adapter::Extensions,
     prompt_image: bool,
     agent_info: Option<AgentInfo>,
     auth_methods: Vec<AuthMethod>,
     options: Vec<ConfigOption>,
+    config_unconfirmed: bool,
+    cancel_grace: std::time::Duration,
+    cancel_deadline: Option<Instant>,
     auto_compaction: Option<auto_compaction::Applied>,
     snapshot: Option<ConversationSnapshot>,
     native_id: Option<String>,
     prompt_id: Option<u64>,
+    steering: Option<steering::Steering>,
+    prompt_confirmation: Option<PromptConfirmation>,
     permissions: BTreeMap<String, Permission>,
     elicitations: BTreeMap<String, Elicitation>,
     epoch: String,
     sequence: u64,
     message_sequence: u64,
     pending_user_echo: Option<String>,
-    failed: bool,
     establishing: bool,
     initial_updates: crate::transport::DeferredRecords,
     stream: Option<projection::Stream>,
     mcp_servers: Vec<Value>,
-    _mcp: crate::mcp::Prepared,
-    // These typed fields live for the client, not merely until the next poll.
+    mcp: Option<crate::mcp::Prepared>,
     _initialization_data: Option<crate::creation::Retained<()>>,
     _conversation_data: Option<crate::creation::DataRetention>,
     _session_data: Option<crate::creation::Retained<()>>,
@@ -100,59 +117,88 @@ pub struct Client {
     _initial_update_data: std::collections::VecDeque<crate::creation::DataRetention>,
 }
 
+impl DependencyOwner for Client {
+    fn dependencies(&mut self) -> &mut Option<Dependencies<Self>> {
+        &mut self.dependencies
+    }
+
+    fn rpc(&mut self) -> &mut RpcClient {
+        &mut self.rpc
+    }
+}
+
 impl Client {
-    /// Negotiate ACP v1 directly; no assumptions about a CLI's name or version command.
     pub fn connect(config: Config) -> Result<Self> {
+        Self::connect_with_resources(config, Default::default())
+    }
+    pub fn connect_with_resources(
+        config: Config,
+        resources: crate::native::SessionResources,
+    ) -> Result<Self> {
         config.execution.validate()?;
-        if !config.binary.is_absolute() {
+        if config.execution.validate_path(&config.binary).is_err() {
             return Err(Error::new("ACP 可执行文件必须为目标机器上的绝对路径"));
         }
-        if config.args.iter().any(|arg| arg.contains('\0'))
-            || config.environment.iter().any(|(key, value)| {
+        let (args, environment) = config
+            .adapter
+            .launch(&config.execution, config.os_home.as_deref());
+        if args.iter().any(|arg| arg.contains('\0'))
+            || environment.iter().any(|(key, value)| {
                 key.is_empty() || key.contains(['=', '\0']) || value.contains('\0')
             })
         {
             return Err(Error::new("ACP 启动参数或环境变量无效"));
         }
-        if config.os_home.is_some() && config.environment.contains_key("HOME") {
+        if config.os_home.is_some() && environment.contains_key("HOME") {
             return Err(Error::new(
                 "ACP HOME 已由运行时执行配置指定，不能在环境变量中重复指定",
             ));
         }
-        let mcp = crate::mcp::Prepared::new(
+        let mut mcp = crate::mcp::Prepared::new(
             &config.mcp_servers,
             &config.execution,
             config.os_home.as_deref(),
         )?;
-        let mut command = crate::process_tree::command(&config.binary);
-        command.args(&config.args).envs(&config.environment);
-        let rpc = RpcClient::spawn_at(command, &config.execution, config.os_home.as_deref())?;
+        let mut command = velune_process::command(&config.binary);
+        command.args(args).envs(environment);
+        let rpc = RpcClient::spawn_with_settings(
+            resources.launch(&config.execution, command),
+            &config.execution,
+            config.os_home.as_deref(),
+            &config.environment_settings,
+        )?;
         let mut bytes = [0; 8];
         getrandom::fill(&mut bytes).map_err(|error| Error::new(error.to_string()))?;
         let mut client = Self {
             config,
             rpc,
+            dependencies: None,
             capabilities: Capabilities::default(),
+            extensions: Default::default(),
             prompt_image: false,
             agent_info: None,
             auth_methods: Vec::new(),
             options: Vec::new(),
+            config_unconfirmed: false,
+            cancel_grace: CANCEL_GRACE,
+            cancel_deadline: None,
             auto_compaction: None,
             snapshot: None,
             native_id: None,
             prompt_id: None,
+            steering: None,
+            prompt_confirmation: None,
             permissions: BTreeMap::new(),
             elicitations: BTreeMap::new(),
             epoch: format!("{:x}", u64::from_le_bytes(bytes)),
             sequence: 0,
             message_sequence: 0,
             pending_user_echo: None,
-            failed: false,
             establishing: false,
             initial_updates: Default::default(),
             stream: None,
             mcp_servers: Vec::new(),
-            _mcp: mcp,
+            mcp: None,
             _initialization_data: None,
             _conversation_data: None,
             _session_data: None,
@@ -177,6 +223,7 @@ impl Client {
             ));
         }
         let capabilities = &response.agent_capabilities;
+        client.extensions = client.config.adapter.negotiate(capabilities.meta.as_ref());
         let sessions = &capabilities.session_capabilities;
         client.capabilities = Capabilities {
             mcp_http: capabilities.mcp_capabilities.http,
@@ -187,7 +234,8 @@ impl Client {
             delete_session: sessions.delete.is_some(),
         };
         client.prompt_image = capabilities.prompt_capabilities.image;
-        client.mcp_servers = client._mcp.acp_servers(client.capabilities.mcp_http)?;
+        client.mcp_servers = mcp.acp_servers(client.capabilities.mcp_http)?;
+        client.mcp = Some(mcp);
         client.agent_info = response.agent_info.map(|info| AgentInfo {
             name: info.name,
             title: info.title,
@@ -259,295 +307,128 @@ impl Client {
         ))
     }
     pub fn turn_running(&self) -> bool {
-        self.prompt_id.is_some()
+        self.prompt_id.is_some() || self.steering_deadline().is_some()
     }
-
-    pub fn create(
-        &mut self,
-        cwd: &Path,
-        runtime_id: &str,
-    ) -> Result<crate::creation::Retained<ConversationSnapshot>> {
-        self.prepare_session(cwd)?;
-        self.establishing = true;
-        let result = self.request::<wire::NewSessionResponse>(
-            "session/new",
-            &json!({"cwd":cwd,"mcpServers":self.mcp_servers}),
-        );
-        self.establishing = false;
-        let outcome = result.and_then(|response| {
-            let (response, ownership) = response.into_parts();
-            self._session_data = Some(crate::creation::Retained::from_parts((), ownership));
-            let id = response.session_id.to_string();
-            if id.is_empty() {
-                return Err(Error::new("ACP 会话身份为空"));
-            }
-            self.replace_snapshot(&id, cwd, runtime_id);
-            self.options = config::project(response.config_options.unwrap_or_default())?;
-            for record in self.initial_updates.drain() {
-                let ownership = self
-                    ._initial_update_data
-                    .pop_front()
-                    .expect("each initial ACP update retains its data charge");
-                self.handle(crate::creation::Retained::from_parts(record, ownership))?;
-            }
-            self.owned_snapshot()
-        });
-        if outcome.is_err() {
-            self.discard_unconfirmed_session();
-        }
-        outcome
-    }
-
-    /// `session/load` replays authoritative history. Resume alone is not a history-reading capability.
-    pub fn load(
-        &mut self,
-        native_id: &str,
-        cwd: &Path,
-        runtime_id: &str,
-    ) -> Result<crate::creation::Retained<ConversationSnapshot>> {
-        if !self.capabilities.load_session {
-            return Err(unsupported("session/load"));
-        }
-        if native_id.is_empty() {
-            return Err(Error::new("ACP 会话身份为空"));
-        }
-        self.prepare_session(cwd)?;
-        self.replace_snapshot(native_id, cwd, runtime_id);
-        let response = self.request::<wire::LoadSessionResponse>(
-            "session/load",
-            &json!({"sessionId":native_id,"cwd":cwd,"mcpServers":self.mcp_servers}),
-        );
-        let outcome = response.and_then(|response| {
-            let (response, ownership) = response.into_parts();
-            self._session_data = Some(crate::creation::Retained::from_parts((), ownership));
-            self.options = config::project(response.config_options.unwrap_or_default())?;
-            self.complete_messages();
-            self.owned_snapshot()
-        });
-        if outcome.is_err() {
-            self.discard_unconfirmed_session();
-        }
-        outcome
-    }
-
-    /// Restore agent context without transcript replay. Use `load` when history is needed.
-    pub fn resume(
-        &mut self,
-        native_id: &str,
-        cwd: &Path,
-        runtime_id: &str,
-    ) -> Result<crate::creation::Retained<ConversationSnapshot>> {
-        if !self.capabilities.resume_session {
-            return Err(unsupported("session/resume"));
-        }
-        if native_id.is_empty() {
-            return Err(Error::new("ACP 会话身份为空"));
-        }
-        self.prepare_session(cwd)?;
-        self.replace_snapshot(native_id, cwd, runtime_id);
-        let response = self.request::<wire::ResumeSessionResponse>(
-            "session/resume",
-            &json!({"sessionId":native_id,"cwd":cwd,"mcpServers":self.mcp_servers}),
-        );
-        let outcome = response.and_then(|response| {
-            let (response, ownership) = response.into_parts();
-            self._session_data = Some(crate::creation::Retained::from_parts((), ownership));
-            self.options = config::project(response.config_options.unwrap_or_default())?;
-            self.notice("Agent 已恢复原生上下文；session/resume 不回放会话历史。");
-            self.owned_snapshot()
-        });
-        if outcome.is_err() {
-            self.discard_unconfirmed_session();
-        }
-        outcome
-    }
-
-    pub fn close_session(&mut self) -> Result<()> {
-        self.ensure_idle()?;
-        if !self.capabilities.close_session {
-            return Err(unsupported("session/close"));
-        }
-        self.restore_auto_compaction()?;
-        let id = self.session_id()?.to_owned();
-        self.request::<wire::CloseSessionResponse>("session/close", &json!({"sessionId":id}))?;
-        self.clear_session();
-        Ok(())
-    }
-
-    pub fn list_sessions(
-        &mut self,
-        cwd: Option<&Path>,
-        runtime_id: &str,
-    ) -> Result<crate::creation::Retained<Vec<ConversationSummary>>> {
-        self.ensure_idle()?;
-        if !self.capabilities.list_sessions {
-            return Err(unsupported("session/list"));
-        }
-        if cwd.is_some_and(|cwd| !cwd.is_absolute()) {
-            return Err(Error::new("ACP 会话筛选目录必须为绝对路径"));
-        }
-        let mut cursor = None::<String>;
-        let mut cursors = std::collections::BTreeSet::new();
-        let mut ids = std::collections::BTreeSet::new();
-        let mut result: Option<crate::creation::Retained<Vec<ConversationSummary>>> = None;
-        loop {
-            let mut params = json!({});
-            if let Some(cwd) = cwd {
-                params["cwd"] = json!(cwd);
-            }
-            if let Some(cursor) = &cursor {
-                params["cursor"] = json!(cursor);
-            }
-            let response: crate::creation::Retained<wire::ListSessionsResponse> =
-                self.request("session/list", &params)?;
-            let page = response.try_map(|response| {
-                let mut page = Vec::new();
-                for value in response.sessions {
-                    let id = value.session_id.to_string();
-                    if id.is_empty() || !value.cwd.is_absolute() {
-                        return Err(Error::new("ACP 返回的会话身份或目录无效"));
-                    }
-                    let cwd = value.cwd.to_string_lossy().into_owned();
-                    if !ids.insert(id.clone()) {
-                        return Err(Error::new("ACP 会话目录返回重复身份"));
-                    }
-                    page.push(ConversationSummary {
-                        native_read_state: None,
-                        id: format!("{runtime_id}:{id}"),
-                        runtime_id: runtime_id.into(),
-                        cwd: Some(cwd),
-                        title: conversation_title(value.title.as_deref(), None),
-                        created_at_unix_ms: None,
-                        updated_at_unix_ms: value.updated_at.as_deref().and_then(timestamp),
-                        can_rename: false,
-                        can_delete: self.capabilities.delete_session,
-                        parent_conversation_id: None,
-                    });
-                }
-                Ok((page, response.next_cursor))
-            })?;
-            let (page, next) = page.split_map(|value| value);
-            result = Some(match result.take() {
-                Some(previous) => previous.zip(page).map(|(mut all, page)| {
-                    all.extend(page);
-                    all
-                }),
-                None => page,
-            });
-            let Some(next) = next.as_ref().clone() else {
-                break;
-            };
-            if !cursors.insert(next.clone()) {
-                return Err(Error::new("ACP 会话目录分页游标重复"));
-            }
-            cursor = Some(next);
-        }
-        Ok(result.expect("session list always receives a first page"))
-    }
-
-    pub fn delete_session(&mut self, native_id: &str) -> Result<()> {
-        self.ensure_idle()?;
-        if !self.capabilities.delete_session {
-            return Err(unsupported("session/delete"));
-        }
-        if native_id.is_empty() {
-            return Err(Error::new("ACP 会话身份为空"));
-        }
-        self.request::<wire::DeleteSessionResponse>(
-            "session/delete",
-            &json!({"sessionId":native_id}),
-        )?;
-        if self.native_id.as_deref() == Some(native_id) {
-            self.clear_session();
-        }
-        Ok(())
-    }
-
-    /// Reasoning is a session configuration option of its own in ACP.
-    pub fn models(&self) -> Result<Vec<crate::native::ModelOption>> {
-        Ok(self
-            .options
-            .iter()
-            .find(|option| option.category.as_deref() == Some("model"))
-            .into_iter()
-            .flat_map(|option| &option.choices)
-            .map(|choice| crate::native::ModelOption {
-                model: crate::native::RuntimeModel {
-                    provider_id: None,
-                    id: choice.value.clone(),
-                    name: choice.name.clone(),
-                },
-                reasoning_efforts: Vec::new(),
-            })
-            .collect())
-    }
-
-    /// Composer convenience for the first model selector in the agent's preferred order.
-    pub fn select_model(&mut self, value: &str) -> Result<()> {
-        let id = self
-            .options
-            .iter()
-            .find(|option| option.category.as_deref() == Some("model"))
-            .map(|option| option.id.clone())
-            .ok_or_else(|| unsupported("模型选择"))?;
-        self.set_config_option(&id, ConfigValue::Select(value.into()))
-    }
-
-    pub fn set_config_option(&mut self, config_id: &str, value: ConfigValue) -> Result<()> {
-        self.ensure_idle()?;
-        let switches_model = self
-            .options
-            .iter()
-            .find(|option| option.category.as_deref() == Some("model"))
-            .is_some_and(|option| {
-                option.id == config_id && option.value != value && option.accepts(&value)
-            });
-        if switches_model {
-            self.restore_auto_compaction()?;
-        }
-        self.write_config_option(config_id, value)
-    }
-
-    fn write_config_option(&mut self, config_id: &str, value: ConfigValue) -> Result<()> {
-        let id = self.session_id()?.to_owned();
-        let option = self
-            .options
-            .iter()
-            .find(|option| option.id == config_id)
-            .ok_or_else(|| Error::new("ACP 会话未公布此配置项"))?;
-        let mut params = json!({"sessionId":id,"configId":config_id});
-        if !option.accepts(&value) {
-            return Err(Error::new("ACP 配置值不属于当前公布的选项或类型"));
-        }
-        match value {
-            ConfigValue::Select(value) => params["value"] = json!(value),
-            ConfigValue::Boolean(value) => {
-                params["type"] = json!("boolean");
-                params["value"] = json!(value);
-            }
-        }
-        let response: crate::creation::Retained<wire::SetSessionConfigOptionResponse> =
-            self.request("session/set_config_option", &params)?;
-        let (response, ownership) = response.into_parts();
-        self._options_data = Some(crate::creation::Retained::from_parts((), ownership));
-        self.options = match config::project(response.config_options) {
-            Ok(options) => options,
-            Err(error) => {
-                self.fail();
-                return Err(error);
-            }
-        };
-        Ok(())
+    pub fn connection_closed(&self) -> bool {
+        self.rpc.is_closed()
     }
 
     pub fn send(&mut self, text: &str, images: &[crate::TurnImage]) -> Result<()> {
+        self.write_prompt(text, images)
+    }
+
+    pub fn send_planned(&mut self, input: &crate::TurnInput, plan: SendPlan) -> Result<()> {
         self.ensure_idle()?;
+        self.validate_prompt(&input.text, &input.images)?;
+        let SendPlan::Write {
+            live_changes:
+                LiveChanges::Acp {
+                    model,
+                    auto_compaction,
+                },
+        } = plan
+        else {
+            return Err(Error::new("ACP 会话尚未准备发送"));
+        };
+        let effort = input.effort.clone();
+        let mode = input.permission_mode.clone();
+        let input = input.clone();
+        let mut chain = Dependencies::new(move |client: &mut Self, result| {
+            let sent = result.and_then(|()| {
+                if crate::LiveConversation::has_pending_requests(client) {
+                    return Err(Error::with_code("请先处理当前运行时请求", "send_held"));
+                }
+                client.write_prompt(&input.text, &input.images)
+            });
+            if let Err(error) = sent {
+                if client.prompt_confirmation.is_some() {
+                    PromptConfirmation::reject(&mut client.prompt_confirmation, &error);
+                } else {
+                    client.notice(&error.to_string());
+                }
+            }
+            Ok(())
+        });
+        if let Some(model) = model {
+            if let Some(id) = self.model_change(&model)? {
+                Self::write_config(&mut chain, id, ConfigValue::Select(model));
+            }
+        } else if self.config_unconfirmed {
+            return Err(Error::new("ACP 会话配置尚未确认，请先选择会话配置或模型"));
+        }
+        if let Some(effort) = effort {
+            // Only the answer to the model change describes the new model's choices.
+            chain.then(move |client| {
+                let option = client
+                    .config
+                    .adapter
+                    .effort(&client.options)
+                    .ok_or_else(|| unsupported("推理强度"))?;
+                let desired = ConfigValue::Select(effort);
+                if option.value == desired {
+                    return Ok(None);
+                }
+                client
+                    .config_setting(option.id.clone(), desired, |_| Ok(()))
+                    .map(Some)
+            });
+        }
+        if let Some(mode) = mode {
+            chain.then(move |client| {
+                let option = client
+                    .config
+                    .adapter
+                    .permission(&client.options)
+                    .ok_or_else(|| unsupported("权限模式"))?;
+                let desired = ConfigValue::Select(mode);
+                if option.value == desired {
+                    return Ok(None);
+                }
+                client
+                    .config_setting(option.id.clone(), desired, |_| Ok(()))
+                    .map(Some)
+            });
+        }
+        let desired = match auto_compaction {
+            Some(AutoCompactionSetting::Acp { option_id, value }) => Some((option_id, value)),
+            _ => None,
+        };
+        Self::write_auto_compaction(&mut chain, desired);
+        chain.start(self)
+    }
+
+    pub fn send_with_confirmation(
+        &mut self,
+        input: &crate::TurnInput,
+        plan: SendPlan,
+    ) -> Result<PromptReceipt> {
+        self.ensure_idle()?;
+        let receipt = PromptConfirmation::start(&mut self.prompt_confirmation);
+        self.send_planned(input, plan).inspect_err(|_| {
+            self.prompt_confirmation = None;
+        })?;
+        Ok(receipt)
+    }
+
+    fn validate_prompt(&self, text: &str, images: &[crate::TurnImage]) -> Result<()> {
         if text.trim().is_empty() && images.is_empty() {
             return Err(Error::new("消息内容为空"));
         }
         if !images.is_empty() && !self.prompt_image {
             return Err(Error::with_code("此 ACP Agent 不接受图片", "unsupported"));
         }
+        Ok(())
+    }
+
+    fn write_prompt(&mut self, text: &str, images: &[crate::TurnImage]) -> Result<()> {
+        self.ensure_idle()?;
+        self.validate_prompt(text, images)?;
+        let request = self.enqueue_prompt(text, images)?;
+        self.project_prompt(text, images, request);
+        Ok(())
+    }
+
+    fn enqueue_prompt(&mut self, text: &str, images: &[crate::TurnImage]) -> Result<u64> {
         let id = self.session_id()?.to_owned();
         let prompt = (!text.is_empty())
             .then(|| json!({"type":"text","text":text}))
@@ -556,18 +437,11 @@ impl Client {
                 json!({"type":"image","mimeType":image.kind.media_type(),"data":image.base64()})
             }))
             .collect::<Vec<_>>();
-        let result = self
-            .rpc
-            .begin("session/prompt", &json!({"sessionId":id,"prompt":prompt}));
-        let request = match result {
-            Ok(id) => id,
-            Err(error) => {
-                self.fail();
-                return Err(error);
-            }
-        };
-        self.project_prompt(text, images, request);
-        Ok(())
+        self.rpc.enqueue_request(
+            "session/prompt",
+            &json!({"sessionId":id,"prompt":prompt}),
+            Instant::now() + CONTROL_TIMEOUT,
+        )
     }
 
     fn project_prompt(&mut self, text: &str, images: &[crate::TurnImage], request: u64) {
@@ -575,47 +449,58 @@ impl Client {
             snapshot.executions.begin(ExecutionKind::UserTurn, false);
         }
         self.prompt_id = Some(request);
+        let message_id = self.project_input(text, images);
+        PromptConfirmation::dispatched(&mut self.prompt_confirmation, &message_id);
+        self.state(RunState::Running, false, true);
+    }
+
+    fn project_input(&mut self, text: &str, images: &[crate::TurnImage]) -> String {
+        self.complete_stream();
         self.stream = None;
         let message_id = self.next_message_id();
         self.pending_user_echo = Some(message_id.clone());
         self.message(Message {
-            turn_settings: None,
+            turn_settings: self.confirmed_turn_settings(),
             turn_usage: None,
             branch_point: None,
-            id: message_id,
+            agent_source: None,
+            phase: None,
+            delivery: Default::default(),
+            id: message_id.clone(),
             role: MessageRole::User,
             completed: true,
             timestamp_unix_ms: None,
             blocks: (!text.is_empty())
                 .then(|| MessageBlock::Text { text: text.into() })
                 .into_iter()
-                .chain(images.iter().map(|image| MessageBlock::Image {
-                    media_type: Some(image.kind.media_type().into()),
-                    source: crate::conversation::ImageSource::Path {
-                        path: image.path.to_string_lossy().into_owned(),
-                    },
-                }))
+                .chain(images.iter().map(crate::TurnImage::message_block))
                 .collect(),
         });
-        self.state(RunState::Running, false, true);
+        message_id
     }
 
     pub fn cancel(&mut self) -> Result<()> {
         if !self.turn_running() {
             return Ok(());
         }
+        if self
+            .snapshot
+            .as_ref()
+            .is_some_and(|snapshot| snapshot.run_state == RunState::Stopping)
+        {
+            self.shutdown()?;
+            self.notice_closed(FORCE_END_NOTICE);
+            return Ok(());
+        }
         let id = self.session_id()?.to_owned();
-        let result = self.cancel_permissions().and_then(|()| {
-            self.rpc.notify_with_class(
-                "session/cancel",
-                &json!({"sessionId":id}),
-                crate::transport::WriteClass::ProtocolReplyCancel,
-            )
-        });
-        if let Err(error) = result {
+        if let Err(error) = self
+            .cancel_permissions()
+            .and_then(|()| cancel_prompt(&mut self.rpc, &id))
+        {
             self.fail();
             return Err(error);
         }
+        self.cancel_deadline = Some(Instant::now() + self.cancel_grace);
         self.state(RunState::Stopping, false, true);
         Ok(())
     }
@@ -666,13 +551,64 @@ impl Client {
         self._interaction_data.remove(interaction_id);
     }
 
+    pub fn withdraw_unwritten_input(&mut self) {
+        Dependencies::abort(self, Error::new("原 ACP 连接关闭前，输入尚未写出"));
+    }
+
+    pub(crate) fn has_pending_metadata(&self) -> bool {
+        self.dependencies.is_some() || self.rpc.has_pending_writes()
+    }
+
+    pub(crate) fn register_waker(&self, waker: &std::task::Waker) {
+        self.rpc.readiness.register(waker);
+    }
+
+    pub(crate) fn next_poll_deadline(&self) -> Option<Instant> {
+        if self.connection_closed() {
+            return None;
+        }
+        self.dependencies
+            .as_ref()
+            .and_then(Dependencies::next_deadline)
+            .into_iter()
+            .chain(self.rpc.next_write_deadline())
+            .chain(self.cancel_deadline)
+            .chain(self.steering_deadline())
+            .min()
+    }
+
     pub fn poll(&mut self) -> Result<()> {
-        if self.failed {
+        if self.connection_closed() {
             return Ok(());
+        }
+        if self
+            .cancel_deadline
+            .is_some_and(|deadline| Instant::now() >= deadline)
+        {
+            self.cancel_deadline = None;
+            if self.turn_running()
+                && self
+                    .snapshot
+                    .as_ref()
+                    .is_some_and(|snapshot| snapshot.run_state == RunState::Stopping)
+            {
+                // The agent never answered `session/cancel`: end the turn
+                // ourselves rather than leave it stopping forever.
+                self.shutdown()?;
+                self.notice_closed(FORCE_END_NOTICE);
+                return Ok(());
+            }
         }
         let outcome = self.rpc.poll().and_then(|records| {
             for record in records {
-                self.handle(record)?;
+                if let Some(record) = Dependencies::route(self, record) {
+                    self.handle(record)?;
+                }
+            }
+            self.expire_steering();
+            if self.dependencies.is_some() {
+                self.rpc.check_failure()?;
+                Dependencies::advance(self)?;
             }
             Ok(())
         });
@@ -682,472 +618,35 @@ impl Client {
         outcome
     }
 
-    pub fn set_conversation(
-        &mut self,
-        conversation: crate::creation::Retained<ConversationSummary>,
-    ) {
-        let (conversation, data) = conversation.into_parts();
-        if let Some(snapshot) = &mut self.snapshot {
-            snapshot.conversation = conversation;
-            self._conversation_data = Some(data);
-        }
-    }
-
-    /// Gracefully close an idle session when supported, then always release its process.
-    /// A busy or failed connection is aborted; Drop never performs a protocol request.
-    pub fn shutdown(&mut self) -> Result<()> {
-        let outcome = if !self.failed && !self.turn_running() {
-            self.restore_auto_compaction().and_then(|()| {
-                if let Some(id) = self
-                    .native_id
-                    .clone()
-                    .filter(|_| self.capabilities.close_session)
-                {
-                    self.request::<wire::CloseSessionResponse>(
-                        "session/close",
-                        &json!({"sessionId":id}),
-                    )
-                    .map(|_| ())
-                } else {
-                    Ok(())
-                }
-            })
-        } else {
-            Ok(())
-        };
-        if outcome.is_ok() && !self.failed && !self.turn_running() {
-            self.rpc.finish();
-        } else {
-            self.rpc.shutdown();
-        }
-        self.failed = true;
-        self.prompt_id = None;
-        self.permissions.clear();
-        self.elicitations.clear();
-        self.finish(if outcome.is_ok() {
-            RunState::Idle
-        } else {
-            RunState::Failed
-        });
-        outcome
-    }
-
-    fn request<T: serde::de::DeserializeOwned>(
-        &mut self,
-        method: &str,
-        params: &Value,
-    ) -> Result<crate::creation::Retained<T>> {
-        observe_request(method, || self.request_response(method, params))
-    }
-
-    fn request_response<T: serde::de::DeserializeOwned>(
-        &mut self,
-        method: &str,
-        params: &Value,
-    ) -> Result<crate::creation::Retained<T>> {
-        let deadline = Instant::now() + CONTROL_TIMEOUT;
-        let id = match self.rpc.begin_until(method, params, deadline) {
-            Ok(id) => id,
-            Err(error) => {
-                self.fail();
-                return Err(error);
-            }
-        };
-        loop {
-            let record = match self.rpc.receive(method, deadline) {
-                Ok(record) => record,
-                Err(error) => {
-                    self.fail();
-                    return Err(error);
-                }
-            };
-            if record["jsonrpc"] != "2.0" {
-                self.fail();
-                return Err(Error::new("ACP 返回的 JSON-RPC 版本无效"));
-            }
-            if record.get("method").is_none() && record["id"].as_u64() == Some(id) {
-                if let Some(error) = record.get("error") {
-                    let error = match rpc_error(error) {
-                        Ok(error) => error,
-                        Err(error) => {
-                            self.fail();
-                            error
-                        }
-                    };
-                    return Err(error);
-                }
-                let outcome = record.try_map(|mut record| {
-                    record
-                        .get_mut("result")
-                        .filter(|value| value.is_object())
-                        .map(Value::take)
-                        .ok_or_else(|| Error::new("ACP 响应缺少对象结果"))
-                        .and_then(|value| {
-                            serde_json::from_value(value).map_err(|error| {
-                                Error::new(format!("ACP {method} 响应无效：{error}"))
-                            })
-                        })
-                });
-                if outcome.is_err() {
-                    self.fail();
-                }
-                return outcome;
-            }
-            if let Err(error) = self.handle(record) {
-                self.fail();
-                return Err(error);
-            }
-        }
-    }
-
-    fn handle(&mut self, record: crate::creation::Retained<Value>) -> Result<()> {
-        if record["method"] == "session/update" && self.establishing {
-            let (value, ownership) = record.into_parts();
-            self.initial_updates.push(value).map_err(|error| {
-                Error::with_code(
-                    format!("ACP initial update buffer full: {error}"),
-                    "transport",
-                )
-            })?;
-            self._initial_update_data.push_back(ownership);
-            return Ok(());
-        }
-        // Only records that become projected content retain an origin charge.
-        // Ordinary ACKs, unsupported requests and unrelated notifications drop
-        // their receive owner immediately after handling.
-        let projects_content = record["method"] == "session/update"
-            && record["params"]["sessionId"].as_str() == self.native_id.as_deref()
-            && self.native_id.is_some();
-        let prompt_error = self.prompt_id.is_some()
-            && record["id"].as_u64() == self.prompt_id
-            && record.get("error").is_some();
-        let request_id = record.get("id").cloned();
-        let (value, ownership) = record.into_parts();
-        let result = self.handle_value(value);
-        if (projects_content || prompt_error) && self.snapshot.is_some() {
-            self._snapshot_data
-                .push(crate::creation::Retained::from_parts((), ownership));
-        } else if let Some(rpc_id) = request_id {
-            let key = self
-                .permissions
-                .iter()
-                .find(|(_, entry)| entry.rpc_id == rpc_id)
-                .map(|(id, _)| id.clone())
-                .or_else(|| {
-                    self.elicitations
-                        .iter()
-                        .find(|(_, entry)| entry.rpc_id == rpc_id)
-                        .map(|(id, _)| id.clone())
-                });
-            if let Some(key) = key {
-                self._interaction_data
-                    .insert(key, crate::creation::Retained::from_parts((), ownership));
-            }
-        }
-        self._interaction_data.retain(|id, _| {
-            self.permissions.contains_key(id)
-                || self.elicitations.contains_key(id)
-                || self.snapshot.as_ref().is_some_and(|snapshot| {
-                    snapshot
-                        .pending_interactions
-                        .iter()
-                        .any(|entry| entry.id == *id)
-                })
-        });
-        result
-    }
-
-    fn handle_value(&mut self, record: Value) -> Result<()> {
-        if record["jsonrpc"] != "2.0" {
-            return Err(Error::new("ACP 返回的 JSON-RPC 版本无效"));
-        }
-        if let Some(method) = record["method"].as_str() {
-            let params = &record["params"];
-            if method == "session/update" {
-                if params["sessionId"].as_str() == self.native_id.as_deref()
-                    && self.native_id.is_some()
-                {
-                    self.update(&params["update"])?;
-                }
-            } else if method == "session/request_permission" {
-                let id = record
-                    .get("id")
-                    .ok_or_else(|| Error::new("ACP 权限请求缺少身份"))?;
-                self.ensure_agent_request_id_available(id)?;
-                if !self.turn_running()
-                    || self
-                        .snapshot
-                        .as_ref()
-                        .is_some_and(|snapshot| snapshot.run_state == RunState::Stopping)
-                    || params["sessionId"].as_str() != self.native_id.as_deref()
-                {
-                    self.rpc
-                        .respond(id, &json!({"outcome":{"outcome":"cancelled"}}))?;
-                } else {
-                    self.permission(id, params)?;
-                }
-            } else if method == "elicitation/create" {
-                let id = record
-                    .get("id")
-                    .ok_or_else(|| Error::new("ACP 提问缺少身份"))?;
-                self.elicitation(id, params)?;
-            } else if method == "$/cancel_request" {
-                let expired: Vec<_> = self
-                    .permissions
-                    .iter()
-                    .filter(|(_, permission)| permission.rpc_id == params["requestId"])
-                    .map(|(id, _)| id.clone())
-                    .chain(
-                        self.elicitations
-                            .iter()
-                            .filter(|(_, elicitation)| elicitation.rpc_id == params["requestId"])
-                            .map(|(id, _)| id.clone()),
-                    )
-                    .collect();
-                for id in expired {
-                    self.reply(&id, RuntimeInteractionReply::Cancel)?;
-                }
-            } else if let Some(id) = record.get("id") {
-                self.rpc.reject(id, "Unsupported client capability")?;
-            }
-            return Ok(());
-        }
-        if self.prompt_id.is_some() && record["id"].as_u64() == self.prompt_id {
-            self.prompt_id = None;
-            self.cancel_permissions()?;
-            if let Some(error) = record.get("error") {
-                self.notice(&rpc_error(error)?.to_string());
-                self.finish(RunState::Failed);
-            } else {
-                let response: wire::PromptResponse =
-                    serde_json::from_value(record["result"].clone())
-                        .map_err(|error| Error::new(format!("ACP prompt 响应无效：{error}")))?;
-                match response.stop_reason {
-                    wire::StopReason::EndTurn => {}
-                    wire::StopReason::Cancelled => self.notice("本轮已取消。"),
-                    wire::StopReason::MaxTokens => self.notice("Agent 达到本轮输出上限。"),
-                    wire::StopReason::MaxTurnRequests => {
-                        self.notice("Agent 达到本轮请求次数上限。")
-                    }
-                    wire::StopReason::Refusal => {
-                        self.notice("Agent 拒绝本轮请求；本轮内容不会进入其下一轮上下文。")
-                    }
-                    _ => return Err(Error::new("ACP prompt 响应缺少可识别的结束原因")),
-                }
-                if let Some(snapshot) = &mut self.snapshot {
-                    snapshot
-                        .executions
-                        .finish(prompt_outcome(&response.stop_reason));
-                }
-                self.finish(RunState::Idle);
-            }
-        }
-        Ok(())
-    }
-
-    fn cancel_permissions(&mut self) -> Result<()> {
-        for permission in std::mem::take(&mut self.permissions).into_values() {
-            self.rpc.respond(
-                &permission.rpc_id,
-                &json!({"outcome":{"outcome":"cancelled"}}),
-            )?;
-        }
-        for elicitation in std::mem::take(&mut self.elicitations).into_values() {
-            self.rpc
-                .respond(&elicitation.rpc_id, &json!({"action":"cancel"}))?;
-        }
-        if let Some(snapshot) = &mut self.snapshot {
-            snapshot.pending_interactions.clear();
-            snapshot.revision += 1;
-        }
-        Ok(())
-    }
-
-    fn interaction_capacity(&self) -> Result<()> {
-        if self.permissions.len() + self.elicitations.len() >= 32 {
-            return Err(Error::with_code(
-                "ACP interaction capacity full",
-                "transport",
-            ));
-        }
-        Ok(())
-    }
-
-    fn ensure_agent_request_id_available(&self, rpc_id: &Value) -> Result<()> {
-        if self
-            .permissions
-            .values()
-            .any(|pending| pending.rpc_id == *rpc_id)
-            || self
-                .elicitations
-                .values()
-                .any(|pending| pending.rpc_id == *rpc_id)
-        {
-            return Err(Error::new("ACP Agent 请求身份重复"));
-        }
-        Ok(())
-    }
-
-    fn elicitation(&mut self, rpc_id: &Value, params: &Value) -> Result<()> {
-        self.interaction_capacity()?;
-        self.ensure_agent_request_id_available(rpc_id)?;
-        let parsed = serde_json::from_value::<wire::CreateElicitationRequest>(params.clone());
-        let valid_scope = parsed.as_ref().is_ok_and(|request| match request.scope() {
-            wire::ElicitationScope::Session(scope) => {
-                self.native_id.as_deref() == Some(scope.session_id.0.as_ref())
-                    && self
-                        .snapshot
-                        .as_ref()
-                        .is_some_and(|snapshot| snapshot.run_state != RunState::Stopping)
-            }
-            _ => false,
-        });
-        // Auth/configuration forms have no conversation surface yet. Explicitly decline
-        // their unsupported scope rather than blocking the synchronous control request.
-        if !valid_scope {
-            return self
-                .rpc
-                .reject(rpc_id, "Unsupported or inactive elicitation scope");
-        }
-        let questions = match crate::elicitation::questions(params) {
-            Ok(questions) => questions,
-            Err(error) => return self.rpc.reject(rpc_id, &error.to_string()),
-        };
-        let id = self.next_id("elicitation");
-        self.elicitations.insert(
-            id.clone(),
-            Elicitation {
-                rpc_id: rpc_id.clone(),
-                params: params.clone(),
-            },
-        );
-        let snapshot = self
-            .snapshot
-            .as_mut()
-            .expect("validated elicitation session");
-        snapshot.pending_interactions.push(RuntimeInteraction {
-            id,
-            kind: InteractionKind::UserInput { questions },
-        });
-        snapshot.revision += 1;
-        Ok(())
-    }
-
-    fn permission(&mut self, rpc_id: &Value, params: &Value) -> Result<()> {
-        self.interaction_capacity()?;
-        self.ensure_agent_request_id_available(rpc_id)?;
-        let _: wire::RequestId = serde_json::from_value(rpc_id.clone())
-            .map_err(|error| Error::new(format!("ACP 请求身份无效：{error}")))?;
-        let params: wire::RequestPermissionRequest = serde_json::from_value(params.clone())
-            .map_err(|error| Error::new(format!("ACP 权限请求无效：{error}")))?;
-        let mut seen = std::collections::BTreeSet::new();
-        let options = params
-            .options
-            .into_iter()
-            .map(|option| {
-                let option = project_permission_option(option);
-                if !seen.insert(option.id.clone()) {
-                    return Err(Error::new("ACP 权限选项身份重复"));
-                }
-                Ok(option)
-            })
-            .collect::<Result<Vec<_>>>()?;
-        if options.is_empty() {
-            return Err(Error::new("ACP 权限请求没有选项"));
-        }
-        let id = self.next_id("permission");
-        self.permissions.insert(
-            id.clone(),
-            Permission {
-                rpc_id: rpc_id.clone(),
-                options: options.iter().map(|option| option.id.clone()).collect(),
-            },
-        );
-        let snapshot = self
-            .snapshot
-            .as_mut()
-            .expect("permission belongs to active prompt");
-        snapshot.pending_interactions.push(RuntimeInteraction {
-            id,
-            kind: InteractionKind::Approval {
-                title: "运行时请求权限".into(),
-                detail: params
-                    .tool_call
-                    .fields
-                    .title
-                    .unwrap_or_else(|| "请决定是否允许工具操作".into()),
-                options,
-            },
-        });
-        snapshot.revision += 1;
-        Ok(())
-    }
-
-    fn ensure_idle(&self) -> Result<()> {
-        if self.failed {
-            return Err(Error::new("ACP 连接已关闭，请重新连接"));
-        }
-        if self.turn_running() {
-            return Err(Error::new("ACP 会话仍在执行"));
-        }
-        Ok(())
-    }
-    fn session_id(&self) -> Result<&str> {
-        self.native_id
-            .as_deref()
-            .ok_or_else(|| Error::new("尚未创建或加载 ACP 会话"))
-    }
-    fn prepare_session(&mut self, cwd: &Path) -> Result<()> {
-        self.ensure_idle()?;
-        if !cwd.is_absolute() || !self.config.execution.is_directory(cwd)? {
-            return Err(Error::new("ACP 工作目录必须是目标机器上的已有绝对目录"));
-        }
-        if self.native_id.is_some() {
-            if !self.capabilities.close_session {
-                return Err(Error::new(
-                    "此 ACP Agent 不支持关闭会话，请为新会话创建连接",
-                ));
-            }
-            return self.close_session();
-        }
-        self.clear_session();
-        Ok(())
-    }
-    fn clear_session(&mut self) {
-        self.native_id = None;
-        self.snapshot = None;
-        self.options.clear();
-        self.auto_compaction = None;
-        self.stream = None;
-        self.initial_updates.drain();
-        self.permissions.clear();
-        self.elicitations.clear();
-        self.pending_user_echo = None;
-        self._conversation_data = None;
-        self._session_data = None;
-        self._options_data = None;
-        self._snapshot_data.clear();
-        self._interaction_data.clear();
-        self._initial_update_data.clear();
-    }
-    fn discard_unconfirmed_session(&mut self) {
-        // Opening can receive history before the peer confirms the identity and its options.
-        self.clear_session();
-        self.fail();
-    }
-
     fn fail(&mut self) {
         self.rpc.shutdown();
-        self.failed = true;
+        self.end_connection(RunState::Failed);
+        self.notice_closed("ACP 控制连接已终止。");
+    }
+    fn notice_closed(&mut self, reason: &str) {
+        let recovery = if self.capabilities.resume_session || self.capabilities.load_session {
+            "发送新消息时将恢复原会话。"
+        } else {
+            "此 ACP Agent 不支持重新加载会话，已收到的消息仍可查看。"
+        };
+        self.notice(&format!("{reason}{recovery}"));
+    }
+    fn end_connection(&mut self, state: RunState) {
+        Dependencies::abort(self, Error::new("ACP 连接已关闭"));
+        self.mcp = None;
         self.prompt_id = None;
-        self.finish(RunState::Failed);
-        self.notice("ACP 控制连接已终止；已有消息仍保留，请重新连接。");
+        self.prompt_confirmation = None;
+        self.finish(state);
     }
     fn finish(&mut self, state: RunState) {
+        // A disconnect may leave the insert unconfirmed even though the
+        // original prompt has already returned its terminal outcome.
+        let state = match self.retire_steering() {
+            Some(end) => end.finish(self.snapshot.as_mut()),
+            None => state,
+        };
         if let Some(snapshot) = &mut self.snapshot {
-            snapshot
-                .executions
-                .finish((state == RunState::Failed).then_some(TurnOutcome::Failed));
+            snapshot.executions.finish(None);
         }
         self.permissions.clear();
         self.elicitations.clear();
@@ -1157,7 +656,13 @@ impl Client {
         self.complete_messages();
         self.stream = None;
         self.pending_user_echo = None;
-        self.state(state, !self.failed, false);
+        self.state(
+            state,
+            !self.connection_closed()
+                || self.capabilities.resume_session
+                || self.capabilities.load_session,
+            false,
+        );
     }
 }
 
@@ -1191,25 +696,38 @@ fn rpc_error(error: &Value) -> Result<Error> {
         wire::ErrorCode::AuthRequired => "authentication_required",
         _ => "rpc",
     };
-    Ok(Error::with_code(
+    let failure = Error::with_code(
         format!("ACP 请求失败（{}）：{error}", i32::from(error.code)),
         category,
-    ))
+    );
+    Ok(if error.code == wire::ErrorCode::AuthRequired {
+        failure.with_user_message(&error.message)
+    } else {
+        failure
+    })
 }
+fn meta_created_unix_ms(meta: Option<&wire::Meta>) -> Option<i64> {
+    meta.and_then(|meta| meta.get("cognition.ai/createdAt"))
+        .and_then(|value| {
+            value.as_str().and_then(timestamp).or_else(|| {
+                value.as_i64().map(|at| {
+                    if at < 1_000_000_000_000 {
+                        at.saturating_mul(1000)
+                    } else {
+                        at
+                    }
+                })
+            })
+        })
+}
+
 fn timestamp(value: &str) -> Option<i64> {
     time::OffsetDateTime::parse(value, &time::format_description::well_known::Rfc3339)
         .ok()
         .and_then(|time| i64::try_from(time.unix_timestamp_nanos() / 1_000_000).ok())
 }
 
-/// Explicit stop reasons; limits and refusals ended the request without proving success.
-pub(crate) fn prompt_outcome(reason: &wire::StopReason) -> Option<TurnOutcome> {
-    match reason {
-        wire::StopReason::EndTurn => Some(TurnOutcome::Completed),
-        wire::StopReason::Cancelled => Some(TurnOutcome::Cancelled),
-        _ => None,
-    }
-}
-
+#[cfg(test)]
+mod resilience_tests;
 #[cfg(test)]
 mod tests;

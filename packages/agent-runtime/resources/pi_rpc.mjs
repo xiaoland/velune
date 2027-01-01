@@ -1,15 +1,12 @@
-// Fixed Pi SDK assembly: source PI_HOME owns its settings, credentials and sessions;
-// Velune appends its current gateway provider catalog for this execution.
 import { readFileSync } from "node:fs";
 import { dirname, isAbsolute, join } from "node:path";
 import { createRequire } from "node:module";
 import { pathToFileURL } from "node:url";
 import { resolvePiSdk } from "./pi_sdk.mjs";
+import { attachBackgroundNotificationCancellation } from "./pi_background_work.mjs";
 const args = process.argv.slice(2);
 const value = (key) => { const index = args.indexOf(key); return index < 0 ? undefined : args[index + 1]; };
 const fail = (message) => { throw new Error(message); };
-// Resolve the optional integration from the extension which Pi actually loaded,
-// not the app's dependency tree or an unrelated global npm installation.
 async function childExtensionRegistration(resourceLoader) {
   for (const loaded of resourceLoader.getExtensions().extensions) {
     if (typeof loaded.resolvedPath !== "string" || !isAbsolute(loaded.resolvedPath)) continue;
@@ -24,7 +21,7 @@ async function childExtensionRegistration(resourceLoader) {
           const require = createRequire(join(directory, "package.json"));
           const api = await import(pathToFileURL(require.resolve("pi-subagents/required-child-extensions")).href);
           if (typeof api.registerRequiredChildExtensions === "function") return api.registerRequiredChildExtensions;
-        } catch { /* Older optional plugins do not expose this public API. */ }
+        } catch {   }
         return undefined;
       }
       const parent = dirname(directory);
@@ -33,52 +30,82 @@ async function childExtensionRegistration(resourceLoader) {
     }
   }
 }
-// Pi's clear_queue result only lists queued user text. Observe the native
-// queues that clearQueue actually removes, within the same synchronous call.
-function attachBackgroundNotificationCancellationReceipt(session) {
-  const { agent } = session;
-  const clearQueue = session.clearQueue.bind(session);
-  session.clearQueue = () => {
-    const cancelled = new Set();
-    const collect = () => {
-      const { steeringMode, followUpMode } = agent;
-      try {
-        agent.steeringMode = agent.followUpMode = "all";
-        for (const message of agent.peekQueuedMessages()) {
-          const id = message.details?.id;
-          if (message.role === "custom" && message.customType === "background-task-notification"
-              && typeof id === "string" && id.length > 0) cancelled.add(id);
-        }
-      } finally {
-        agent.steeringMode = steeringMode;
-        agent.followUpMode = followUpMode;
-      }
-    };
-    // Pi 1.0–1.4 clears steering then follow-up. Its peek gives steering
-    // priority, so inspect again when only the follow-up queue remains.
-    const clearSteeringQueue = agent.clearSteeringQueue;
-    agent.clearSteeringQueue = function () {
-      collect();
-      clearSteeringQueue.call(this);
-      collect();
-    };
-    try {
-      const cleared = clearQueue();
-      return {...cleared, cancelledBackgroundNotificationIds:[...cancelled]};
-    } finally {
-      agent.clearSteeringQueue = clearSteeringQueue;
+// Pi omits failed attempts from model context. Record only facts the remaining
+// journal can't express, as custom entries (never custom *messages*).
+function observeRecovery(session, isAborting) {
+  const manager = session.sessionManager;
+  let lastMessage;
+  session.subscribe(event => {
+    if (event.type === "message_end" && ["user", "assistant", "toolResult"].includes(event.message.role)) {
+      lastMessage = event.message;
     }
+    const retry = event.type === "auto_retry_start";
+    const recovery = event.type === "compaction_end" && event.willRetry && event.result;
+    const message = lastMessage;
+    if (event.type === "agent_settled") {
+      // Pi 1.0.x omits aborted. Normalize before the RPC subscriber runs.
+      if (event.aborted === undefined && isAborting()) event.aborted = true;
+      lastMessage = undefined;
+    } else if (!retry && !recovery) return;
+    if (!message || message.stopReason === "aborted" ||
+        (!event.aborted && !["error", "length"].includes(message.stopReason))) return;
+
+    const branch = manager.getBranch();
+    const tail = branch.findLast(entry => entry.type === "message");
+    if (tail?.message !== message) return;
+    try {
+      // Pi announces backoff *before* writing the edit that hides the attempt.
+      // Steers queued during backoff are consumed by the same retry.
+      if (retry) {
+        manager.appendCustomEntry("velune.execution-retry", {entryId:tail.id});
+        return;
+      }
+      const edit = branch.findLast(entry => entry.type === "context_edit" && entry.targetId === tail.id);
+      if (!event.aborted && edit?.replacement !== null) return;
+      if (recovery) {
+        const compaction = branch.findLast(entry => entry.type === "compaction");
+        if (compaction) manager.appendCustomEntry("velune.execution-retry", {
+          entryId:tail.id, compactionId:compaction.id,
+        });
+      } else {
+        manager.appendCustomEntry("velune.execution-settled", {
+          entryId:tail.id, reason:event.aborted ? "aborted" : message.stopReason,
+        });
+      }
+    } catch (error) {
+      // A journal error must not swallow the native event for later subscribers.
+      process.stderr.write(`Pi 无法记录重试结果：${error.message}\n`);
+    }
+  });
+}
+
+// RPC emits each dialog synchronously, but does not report when an
+// extension withdraws it via AbortSignal. Pair only signal-bound requests
+// with a scope, leaving request IDs and the actual responses to Pi.
+function observeDialogSignals(session) {
+  const bind = session.bindExtensions.bind(session);
+  session.bindExtensions = bindings => {
+    const ui = bindings.uiContext;
+    if (!ui || bindings.mode !== "rpc") return bind(bindings);
+    const wrapped = {...ui};
+    for (const method of ["input", "select", "confirm"]) {
+      wrapped[method] = (title, body, options) => {
+        const signal = options?.signal;
+        if (!signal || signal.aborted) return ui[method](title, body, options);
+        const scope = crypto.randomUUID();
+        ui.setStatus("velune.dialog-scope", scope);
+        return ui[method](title, body, options).finally(() => ui.setStatus("velune.dialog-end", scope));
+      };
+    }
+    return bind({...bindings, uiContext:wrapped});
   };
 }
+
 async function main() {
   const cli = value("--cli");
   if (!cli || !isAbsolute(cli)) fail("Pi CLI 必须是绝对路径");
   const installation = resolvePiSdk({binary:cli,runtimeTypeId:value("--runtime-type")});
-  // pi-subagents cannot infer Pi's host from this Node SDK entrypoint. Its
-  // public override also keeps detached runners on the selected installation.
   process.env.PI_SUBAGENTS_PI_CODING_AGENT_PACKAGE_ROOT = installation.packageDirectory;
-  // Extensions need Pi's own entry converter to build display history. Bind it
-  // to this validated installation rather than resolving another global SDK.
   process.env.VELUNE_PI_SDK_PACKAGE_ROOT = installation.packageDirectory;
   if (args.includes("--validate")) return;
   const required = (key) => { const path = value(key); if (!path || !isAbsolute(path)) fail("Pi SDK 装配路径无效"); return path; };
@@ -101,6 +128,14 @@ async function main() {
   };
   const injectedMcp = JSON.parse(process.env.VELUNE_MCP_SERVERS ?? "{}");
   delete process.env.VELUNE_MCP_SERVERS;
+  const manifestPath = value("--session-resources");
+  const library = manifestPath ? JSON.parse(readFileSync(manifestPath, "utf8")) : undefined;
+  const sessionPrompts = library?.prompts?.map(name => join(dirname(manifestPath), "prompts", name + ".md")) ?? [];
+  const sessionSkills = library?.skills.map(name => join(dirname(manifestPath), "skills", name)) ?? [];
+  for (const [name, server] of Object.entries(library?.servers ?? {})) {
+    if (name === "velune_local" || Object.hasOwn(injectedMcp, name)) fail("会话 MCP 与内置服务重名");
+    Object.defineProperty(injectedMcp, name, {value:server, enumerable:true});
+  }
   const mcpNames = Object.keys(injectedMcp);
   const { resolveProjectTrusted } = await installation.importModule("dist/core/project-trust.js");
   const { createProjectTrustContext } = await installation.importModule("dist/cli/project-trust.js");
@@ -113,7 +148,6 @@ async function main() {
     modelRuntime.registerProvider(providerId, provider);
   }
   const sessionPath = value("--session"), sessionDir = value("--session-dir");
-  // A side chat runs on an in-memory copy of the session that is never saved.
   const sessionManager = args.includes("--side")
     ? sdk.SessionManager.inMemory(process.cwd(), undefined, sessionPath ? sdk.parseSessionEntries(readFileSync(sessionPath, "utf8")) : undefined)
     : sessionPath ? sdk.SessionManager.open(sessionPath, sessionDir) : sdk.SessionManager.create(process.cwd(), sessionDir);
@@ -134,8 +168,6 @@ async function main() {
             extensions:[{id:"velune.virtual-model",path:extension}]});
           ctx.ui.setStatus("velune.child-capabilities", JSON.stringify({requiredExtensions:"supported"}));
         } catch (error) {
-          // Another host owns its registration, or this plugin is incompatible.
-          // Do not dispose its policy or prevent ordinary Pi from starting.
           ctx.ui.setStatus("velune.child-capabilities", JSON.stringify({requiredExtensions:"unavailable",
             detail:error instanceof Error ? error.message : "Required child extension registration failed"}));
         }
@@ -148,13 +180,15 @@ async function main() {
     const projectTrusted = shouldResolve ? false : (cached ?? (!hasProjectResources || trustStore.get(cwd) === true));
     const settingsManager = sdk.SettingsManager.create(cwd,agentDir,{projectTrusted});
     if (compactionReserves.size) {
-      // Resolve through the current model on each check. Pi reloads its merged
-      // settings on trust changes and writes, so a one-time settings merge would be lost.
       const reserveFor = settingsManager.getCompactionReserveTokens.bind(settingsManager);
       settingsManager.getCompactionReserveTokens = model => configuredReserve(model) ?? reserveFor(model);
     }
     const services = await sdk.createAgentSessionServices({cwd,agentDir,settingsManager,modelRuntime,
-      resourceLoaderOptions:{additionalExtensionPaths:[extension],extensionFactories:[childExtensionHost,...(mcpNames.length ? [
+      resourceLoaderOptions:{
+        additionalPromptTemplatePaths:sessionPrompts,
+        additionalSkillPaths:sessionSkills,
+        appendSystemPromptOverride:library?.instructions.length ? base => [...base, ...library.instructions] : undefined,
+        additionalExtensionPaths:[extension],extensionFactories:[childExtensionHost,...(mcpNames.length ? [
         sdk.createMcpExtension(),
         pi => {
           for (const [name, config] of Object.entries(injectedMcp)) pi.registerMcpServer(name,{...config,exposure:"direct"});
@@ -172,7 +206,9 @@ async function main() {
     if (provider && modelId && !model) fail("所选运行时模型未注册");
     validateReserve(model);
     const result = await sdk.createAgentSessionFromServices({services,sessionManager,model,thinkingLevel:"off",sessionStartEvent});
-    attachBackgroundNotificationCancellationReceipt(result.session);
+    const isAborting = attachBackgroundNotificationCancellation(result.session);
+    observeRecovery(result.session, isAborting);
+    observeDialogSignals(result.session);
     if (result.session.model !== model) validateReserve(result.session.model);
     if (compactionReserves.size) {
       const setModel = result.session.setModel.bind(result.session);

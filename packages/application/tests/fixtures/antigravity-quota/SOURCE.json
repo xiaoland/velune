@@ -1,0 +1,6 @@
+{
+  "upstream": "https://github.com/magpie-community/plugins/blob/90bd010d57dc576ccadf1f4eabd1ac67fce5743d/packages/agy-cli/test/usage.mjs",
+  "native_version": "1.5.9",
+  "usage.json": {"original": "LIVE_REPORT", "synthetic_fields": ["reset times", "other ratios"]},
+  "models.json": {"original": "LIVE_MODEL_ROWS", "synthetic_fields": ["session identity"]}
+}

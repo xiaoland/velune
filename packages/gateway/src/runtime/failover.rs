@@ -1,4 +1,3 @@
-//! Whether a failed attempt ends the request or leaves the next candidate open.
 use serde_json::Value;
 use std::time::{Duration, SystemTime};
 use velune_ai::{
@@ -6,9 +5,6 @@ use velune_ai::{
     http::{Header, ResponseMeta},
 };
 
-/// How an attempt ended. Anything delivered, including a cancelled delivery,
-/// settles the request; a failure before delivery is held back so the
-/// request may continue with the next candidate.
 pub(super) enum AttemptEnd {
     Completed,
     Settled,
@@ -23,9 +19,7 @@ pub(super) struct PendingFailure {
     pub(super) authentication: bool,
 }
 pub(super) enum NextCandidate {
-    /// Replay is forbidden, independently of any provider health observation.
     Stop { cooldown: Option<Duration> },
-    /// This target could not serve the request; another one may.
     Allowed { cooldown: Option<Duration> },
 }
 impl NextCandidate {
@@ -48,14 +42,9 @@ impl PendingFailure {
     }
 }
 
-/// A 429 keeps the provider at the back of routes for its Retry-After, or a minute.
 const DEFAULT_COOLDOWN: Duration = Duration::from_secs(60);
 const MAX_COOLDOWN: Duration = Duration::from_secs(24 * 60 * 60);
 
-/// Whether a failure before delivery leaves the other candidates open.
-/// HTTP 403 can be specific to this route member. Ordinary request errors
-/// and authentication failures stop. Rate limits and availability failures
-/// may also incur a cooldown.
 pub(super) fn next_candidate(
     rate_limited: bool,
     cancelled: bool,
@@ -78,9 +67,6 @@ pub(super) fn next_candidate(
             ),
         },
         Some(403) => NextCandidate::Allowed { cooldown: None },
-        // No response: the connection failed or timed out before headers.
-        // HTTP generation may be retried before downstream delivery. Execution
-        // backends with side effects apply their stricter submitted gate later.
         None if transport_failure => NextCandidate::Allowed {
             cooldown: Some(Duration::from_secs(5)),
         },

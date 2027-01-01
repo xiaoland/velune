@@ -22,6 +22,7 @@ fn config(root: &Path, provider: &str, binary: PathBuf) -> HistoryConfig {
             RuntimeKind::ClaudeCode
         },
         execution: ExecutionTarget::Local,
+        environment_settings: Default::default(),
         os_home: Some(root.into()),
         binary,
         node_binary: root.join("unused-node"),
@@ -35,7 +36,9 @@ fn claude_owned_copy_cleanup_preserves_an_external_change() {
     let root = root();
     let config = config(&root, "claude-code", root.join("unused-cli"));
     for changed in [false, true] {
-        let (_, _, token) = import_claude_conversation_owned(
+        let OwnedImport {
+            ownership: token, ..
+        } = import_claude_conversation_owned(
             &config.execution,
             &config.home,
             &root,
@@ -83,16 +86,19 @@ fn codex_owned_materialization_and_failed_materialization_leave_no_list_orphan()
         } else {
             "openai"
         };
-        let (ImportedConversation::Codex { thread_id }, _, mut token) =
-            import_codex_conversation_owned(
-                &config.execution,
-                &config.home,
-                &root,
-                &context,
-                "0.166.0",
-                saved,
-            )
-            .unwrap()
+        let OwnedImport {
+            conversation: ImportedConversation::Codex { thread_id },
+            ownership: mut token,
+            ..
+        } = import_codex_conversation_owned(
+            &config.execution,
+            &config.home,
+            &root,
+            &context,
+            "0.166.0",
+            saved,
+        )
+        .unwrap()
         else {
             panic!()
         };
@@ -109,7 +115,7 @@ fn codex_owned_materialization_and_failed_materialization_leave_no_list_orphan()
         let path = token.source_path().to_owned();
         cleanup_owned_import(&config, &token).unwrap();
         assert!(!path.exists());
-        let listed = history::list(&config, "synthetic").unwrap();
+        let listed = history::list_codex(&config, "synthetic").unwrap();
         assert!(
             !listed
                 .iter()
@@ -130,13 +136,13 @@ fn codex_native_to_managed_import_preserves_inter_agent_context_and_source_bytes
         {"role":"assistant","content":[{"type":"tool_call","id":"tool","name":"read","arguments":{}}]},
         {"role":"user","content":[{"type":"tool_result","id":"tool","content":[{"type":"text","text":"Synthetic result"}],"is_error":false}]}
     ]})).unwrap();
-    let (
-        ImportedConversation::Codex {
+    let OwnedImport {
+        conversation: ImportedConversation::Codex {
             thread_id: source_id,
         },
-        _,
-        source,
-    ) = import_codex_conversation_owned(
+        ownership: source,
+        ..
+    } = import_codex_conversation_owned(
         &config.execution,
         &config.home,
         &root,
@@ -171,13 +177,13 @@ fn codex_native_to_managed_import_preserves_inter_agent_context_and_source_bytes
     assert!(
         matches!(&exported.messages.last().unwrap().content[0], Block::Text {text} if text.contains("/root/worker") && text.contains("/root"))
     );
-    let (
-        ImportedConversation::Codex {
+    let OwnedImport {
+        conversation: ImportedConversation::Codex {
             thread_id: target_id,
         },
-        _,
-        mut target,
-    ) = import_codex_conversation_owned(
+        ownership: mut target,
+        ..
+    } = import_codex_conversation_owned(
         &config.execution,
         &config.home,
         &root,
@@ -199,8 +205,6 @@ fn codex_native_to_managed_import_preserves_inter_agent_context_and_source_bytes
                 && record["payload"]["model_provider"] == "velune")
     );
     let reexported = history::export_context(&config, &target_id).unwrap();
-    // Import remaps native item/tool identities. Ordered role/content and pairing
-    // remain equivalent, including the attributed communication body.
     assert_eq!(reexported.messages.len(), exported.messages.len());
     for (before, after) in exported.messages.iter().zip(&reexported.messages) {
         assert_eq!(before.role, after.role);
@@ -237,8 +241,6 @@ fn codex_native_to_managed_import_preserves_inter_agent_context_and_source_bytes
     }
     assert_eq!(std::fs::read(source.source_path()).unwrap(), original);
     cleanup_owned_import(&config, &target).unwrap();
-    // The source token predates the appended native records, so cleanup must
-    // reject it instead of removing changed history.
     let error = cleanup_owned_import(&config, &source)
         .unwrap_err()
         .to_string();

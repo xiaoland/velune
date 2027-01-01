@@ -1,0 +1,7 @@
+http_bind_addr = "127.0.0.1:3340"
+enable_metrics = false
+enable_quic_addr_discovery = false
+
+[access]
+# Set to the exact contents of /etc/velune-relay/relay-token.
+shared_token = ["REPLACE_WITH_RELAY_ACCESS_TOKEN"]

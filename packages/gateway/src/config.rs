@@ -1,11 +1,10 @@
-//! Gateway configuration and routing invariants.
-//!
-//! These types contain ordinary configuration only. Credential references are
-//! opaque handles; resolving them and constructing an HTTP client belongs to
-//! the platform composition root.
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
-pub use velune_ai::Protocol;
+pub use velune_ai::{
+    CreditBudget, ModelRate, ModelRoute, Protocol, ProviderBudget, QuotaLimit, RoutePreference,
+    RoutingStrategy,
+};
+
 use velune_ai_provider::config::HttpEndpoint;
 pub use velune_ai_provider::config::RequestProfile;
 
@@ -23,6 +22,14 @@ fn is_route_owned_request_field(key: &str) -> bool {
         || GEMINI_STATE_FIELDS.contains(&key)
 }
 
+fn enabled_by_default() -> bool {
+    true
+}
+
+fn is_enabled(value: &bool) -> bool {
+    *value
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ProviderModel {
@@ -33,8 +40,6 @@ pub struct ProviderModel {
     pub context_window: Option<u32>,
     pub max_output_tokens: Option<u32>,
     pub reasoning_levels: Option<Vec<String>>,
-    /// Extra fields merged into every upstream request body for this model.
-    /// Routing identity, transport mode, and continuation state belong to the request.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub request_parameters: BTreeMap<String, String>,
 }
@@ -44,12 +49,12 @@ pub struct ProviderModel {
 pub enum ExecutionBackend {
     Http,
     ClaudeCli { binary: String },
-    AntigravityCli,
+    AcpCli,
 }
 
 impl ExecutionBackend {
     pub(crate) fn is_cli(&self) -> bool {
-        matches!(self, Self::ClaudeCli { .. } | Self::AntigravityCli)
+        matches!(self, Self::ClaudeCli { .. } | Self::AcpCli)
     }
 }
 
@@ -64,42 +69,13 @@ pub struct ProviderDefinition {
     pub endpoint: String,
     pub credential_ref: Option<String>,
     pub models: Vec<ProviderModel>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub budget: Option<velune_ai::ProviderBudget>,
     pub quota_limits: Vec<QuotaLimit>,
-    /// Effective client version resolved by the caller for Codex Responses.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub codex_client_version: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct QuotaLimit {
-    pub window_id: String,
-    pub max_used_percent: u8,
-}
-
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub enum RoutingStrategy {
-    Smart,
-    Order,
-    Rotate,
-    Weight,
-}
-
-/// Provider models selected by one routing strategy and optional session binding.
-/// Fail-over happens before delivery; directly selected models never fail over.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct ModelRoute {
-    pub record_key: String,
-    pub name: String,
-    /// Provider model record keys, in priority order.
-    pub members: Vec<String>,
-    pub strategy: RoutingStrategy,
-    /// Keep an eligible successful member for the caller's explicit session.
-    pub sticky: bool,
-    /// Positive weights keyed by member record key; empty for other strategies.
-    pub weights: BTreeMap<String, u32>,
+    #[serde(default = "enabled_by_default", skip_serializing_if = "is_enabled")]
+    pub enabled: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -144,14 +120,12 @@ impl GatewayConfig {
                         "Claude CLI requires a binary, Messages, native profile and no HTTP endpoint",
                     );
                 }
-                ExecutionBackend::AntigravityCli
+                ExecutionBackend::AcpCli
                     if !provider.endpoint.is_empty()
                         || provider.protocol != Protocol::Messages
                         || provider.request_profile != RequestProfile::Native =>
                 {
-                    return Err(
-                        "Antigravity CLI requires Messages, native profile and no HTTP endpoint",
-                    );
+                    return Err("ACP CLI requires Messages, native profile and no HTTP endpoint");
                 }
                 _ => {}
             }
@@ -166,13 +140,50 @@ impl GatewayConfig {
                     .check_destination(provider.protocol, &endpoint)
                     .map_err(|error| error.0)?;
             }
-            let mut windows = BTreeSet::new();
-            if provider.quota_limits.iter().any(|limit| {
-                limit.window_id.is_empty()
-                    || limit.max_used_percent > 100
-                    || !windows.insert(&limit.window_id)
-            }) {
-                return Err("invalid provider quota limits");
+            validate_quota_limits(&provider.quota_limits)?;
+            if let Some(budget) = &provider.budget {
+                if budget
+                    .rates
+                    .iter()
+                    .any(|r| r.input_cents_per_million == 0 && r.output_cents_per_million == 0)
+                {
+                    return Err("零单价模型请显式标记为免费");
+                }
+                let mut ids = BTreeSet::new();
+                for id in budget
+                    .free_models
+                    .iter()
+                    .chain(budget.rates.iter().map(|r| &r.model_id))
+                {
+                    if !ids.insert(id)
+                        || !provider.models.iter().any(|m| &m.provider_model_id == id)
+                    {
+                        return Err("预算中有重复或不存在的模型");
+                    }
+                }
+                if let Some(credits) = &budget.credits {
+                    if credits.balance_cents.is_some() != credits.as_of_ms.is_some()
+                        || credits
+                            .as_of_ms
+                            .is_some_and(|t| t <= 0 || t > crate::analytics::now_ms())
+                    {
+                        return Err("请同时提供余额和有效的核对时间");
+                    }
+                    if credits
+                        .expires_at_ms
+                        .is_some_and(|end| credits.as_of_ms.is_none_or(|start| end <= start))
+                    {
+                        return Err("到期时间必须晚于手动余额的核对时间");
+                    }
+                    if credits.balance_cents.is_some()
+                        && provider
+                            .models
+                            .iter()
+                            .any(|m| !ids.contains(&m.provider_model_id))
+                    {
+                        return Err("估算余额需要为每个计费模型填写价格");
+                    }
+                }
             }
             for binding in &provider.models {
                 if binding.record_key.is_empty()
@@ -220,8 +231,19 @@ impl GatewayConfig {
             }
         }
         for route in &self.routes {
-            if route.record_key.is_empty() || !models.insert(&route.record_key) {
+            if !ModelRoute::valid_id(&route.record_key) || !models.insert(&route.record_key) {
                 return Err("model route identity is invalid");
+            }
+        }
+        let by_key: BTreeMap<_, _> = self.routes.iter().map(|r| (&r.record_key, r)).collect();
+        for route in &self.routes {
+            if route.strategy != RoutingStrategy::Smart && route.preference.is_some() {
+                return Err("仅智能路由可指定偏好");
+            }
+            if route.standby.iter().collect::<BTreeSet<_>>().len() != route.standby.len()
+                || route.standby.iter().any(|k| !route.members.contains(k))
+            {
+                return Err("后备成员无效");
             }
             if route.name.trim().is_empty() || route.members.is_empty() {
                 return Err("model route needs a name and members");
@@ -240,13 +262,38 @@ impl GatewayConfig {
             }
             let mut members = BTreeSet::new();
             for key in &route.members {
-                self.providers
-                    .iter()
-                    .find(|p| p.models.iter().any(|m| &m.record_key == key))
-                    .ok_or("model route member is not a provider model")?;
+                if !models.contains(key) {
+                    return Err("model route member is not a provider model");
+                }
                 if !members.insert(key) {
                     return Err("model route member is duplicated");
                 }
+            }
+        }
+        for route in &self.routes {
+            let mut pending = vec![(&route.record_key, 0)];
+            let mut visited = BTreeSet::new();
+            while let Some((key, depth)) = pending.pop() {
+                if !visited.insert(key) {
+                    return Err("路由存在循环引用或重复目标");
+                }
+                if let Some(child) = by_key.get(key) {
+                    if depth >= 16 {
+                        return Err("路由嵌套最多 16 层");
+                    }
+                    pending.extend(child.members.iter().map(|m| (m, depth + 1)));
+                }
+            }
+            for (id, limits) in &route.quota_limits {
+                if !self.providers.iter().any(|p| {
+                    &p.id == id && p.models.iter().any(|m| visited.contains(&m.record_key))
+                }) {
+                    return Err("路由的限额必须属于成员提供商");
+                }
+                if limits.is_empty() {
+                    return Err("请指定要覆盖的额度窗口，或移除此提供商的覆盖");
+                }
+                validate_quota_limits(limits)?;
             }
         }
         Ok(())
@@ -257,6 +304,19 @@ impl GatewayConfig {
             .flat_map(|p| &p.models)
             .find(|m| m.record_key == key)
     }
+}
+
+fn validate_quota_limits(limits: &[QuotaLimit]) -> Result<(), &'static str> {
+    let mut windows = BTreeSet::new();
+    if limits.iter().any(|limit| {
+        limit.window_id.trim().is_empty()
+            || limit.max_used_percent > 100
+            || limit.daily_percent.is_some_and(|d| d == 0 || d > 100)
+            || !windows.insert(&limit.window_id)
+    }) {
+        return Err("invalid provider quota limits");
+    }
+    Ok(())
 }
 
 fn validate_limits(context: Option<u32>, output: Option<u32>) -> Result<(), &'static str> {

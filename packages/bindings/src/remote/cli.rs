@@ -1,4 +1,3 @@
-//! Same-user pairing control for the service already owned by the native application.
 use super::*;
 #[cfg(feature = "external-control")]
 use super::{control_ingress::Protocol, session_control::SessionGrant};
@@ -55,11 +54,10 @@ impl LocalControl {
             let inode = fs::symlink_metadata(&path)?.ino();
             Ok((listener, path, inode))
         };
-        let (listener, path, inode) = setup().map_err(|error| BindingError::Io {
-            detail: error.to_string(),
-        })?;
+        let (listener, path, inode) = setup()
+            .map_err(|error| BindingError::new(FailureClass::Io, "io_failed", error.to_string()))?;
         let _context = owner.runtime.enter();
-        let listener = UnixListener::from_std(listener).map_err(|_| BindingError::Unavailable)?;
+        let listener = UnixListener::from_std(listener).map_err(|_| BindingError::unavailable())?;
         let live_owner = Arc::downgrade(owner);
         let task = owner.runtime.spawn(async move {
             let mut requests = JoinSet::new();
@@ -128,9 +126,19 @@ enum Command {
 async fn execute(owner: &ServiceOwner, command: Command) -> Result<Value, RemoteError> {
     let service = &owner.service;
     let value = match command {
-        Command::Status => json!(service.read_state()?),
+        Command::Status => {
+            let state = service.read_state()?;
+            let mut value = json!(state);
+            // `hosts_sessions` is derived and skipped by serde so it never
+            // reaches disk; the status report still shows it.
+            if let Some(contacts) = value["contacts"].as_array_mut() {
+                for (json, contact) in contacts.iter_mut().zip(&state.contacts) {
+                    json["hosts_sessions"] = json!(contact.hosts_sessions);
+                }
+            }
+            value
+        }
         Command::Invite => {
-            // Match the explicit "add controlling device" action in the native app.
             service.set_control_ingress(true)?;
             let offer = service.create_invitation(Duration::from_secs(300))?;
             let url = offer.encode_url()?;

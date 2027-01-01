@@ -90,7 +90,9 @@ fn summary_provenance_projects_one_stable_maintenance_event() {
     let reopened: crate::config::ConversationSegmentReference =
         serde_json::from_slice(&disk).unwrap();
     for index in [1, 3] {
-        let shown = super::super::continuation::display_segment(&reopened, &[], index).unwrap();
+        let shown = super::super::continuation::verify_segment(&reopened, &[])
+            .unwrap()
+            .display(index);
         let [message] = shown.as_slice() else {
             panic!("one maintenance event")
         };

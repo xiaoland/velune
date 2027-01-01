@@ -7,18 +7,15 @@ using Windows.UI.Core;
 
 namespace Velune;
 
-// This PC's general settings: how usage reads, how much of the conversation
-// list loads, how a conversation shows and opens linked ones, and the
-// shortcuts, which are this app's own. Each change saves at once.
 sealed class GeneralPage : UserControl
 {
     static readonly (StatusLineItem Item, string Name)[] statusItems =
     [
-        (StatusLineItem.ContextUsage, "上下文用量"),
-        (StatusLineItem.SessionTokens, "本会话累计 token"),
-        (StatusLineItem.WorkingDirectory, "工作目录与分支"),
-        (StatusLineItem.RateLimits, "账户额度"),
-        (StatusLineItem.SessionCost, "费用估算"),
+        (StatusLineItem.ContextUsage, L10n.Text("上下文用量")),
+        (StatusLineItem.SessionTokens, L10n.Text("本会话累计 token")),
+        (StatusLineItem.WorkingDirectory, L10n.Text("工作目录与分支")),
+        (StatusLineItem.RateLimits, L10n.Text("账户额度")),
+        (StatusLineItem.SessionCost, L10n.Text("费用估算")),
     ];
 
     readonly Core core;
@@ -29,24 +26,22 @@ sealed class GeneralPage : UserControl
     readonly ProgressBar updateProgress = new() { Minimum = 0, Maximum = 100, Visibility = Visibility.Collapsed };
     readonly Button updateButton = new();
     bool updateAction;
-    readonly ComboBox usage = new() { Items = { "占用", "剩余" }, MinWidth = 120 };
-    readonly ComboBox contextUsage = new() { Items = { "占用", "剩余" }, MinWidth = 120 };
+    readonly ComboBox usage = new() { Items = { L10n.Text("占用"), L10n.Text("剩余") }, MinWidth = 120 };
+    readonly ComboBox contextUsage = new() { Items = { L10n.Text("占用"), L10n.Text("剩余") }, MinWidth = 120 };
     readonly NumberBox page = new() { Minimum = 1, Maximum = 500, SpinButtonPlacementMode = NumberBoxSpinButtonPlacementMode.Compact, MinWidth = 120 };
     readonly NumberBox total = new() { Minimum = 1, Maximum = 5000, SpinButtonPlacementMode = NumberBoxSpinButtonPlacementMode.Compact, MinWidth = 120 };
-    readonly ComboBox outline = new() { Items = { "弹出面板", "就地折叠" }, MinWidth = 120 };
+    readonly ComboBox outline = new() { Items = { L10n.Text("弹出面板"), L10n.Text("就地折叠") }, MinWidth = 120 };
     static readonly (LinkedConversationOpening Opening, string Name)[] openings =
     [
-        (LinkedConversationOpening.CurrentTab, "当前标签页"),
-        (LinkedConversationOpening.NewTab, "新标签页"),
-        (LinkedConversationOpening.Sheet, "浮层"),
-        (LinkedConversationOpening.NewWindow, "新窗口"),
+        (LinkedConversationOpening.CurrentTab, L10n.Text("当前标签页")),
+        (LinkedConversationOpening.NewTab, L10n.Text("新标签页")),
+        (LinkedConversationOpening.Sheet, L10n.Text("浮层")),
+        (LinkedConversationOpening.NewWindow, L10n.Text("新窗口")),
     ];
     readonly ComboBox linked = new() { MinWidth = 120 };
     readonly Commands commands;
-    // The command whose shortcut is being recorded, with its row's parts.
     (Command Command, Button Button, TextBlock Error, Action Show)? recording;
     readonly List<(StatusLineItem Item, CheckBox Box)> status = [];
-    // Set while the page shows what the device keeps, which is no change.
     bool showing;
 
     internal GeneralPage(Core core, Commands commands, SettingsWindow window, Updates updates, Func<Task> installUpdate)
@@ -57,18 +52,19 @@ sealed class GeneralPage : UserControl
         this.updates = updates;
         this.installUpdate = installUpdate;
         var panel = new StackPanel { Spacing = 4, Padding = new Thickness(24, 12, 24, 20), MaxWidth = 760, HorizontalAlignment = HorizontalAlignment.Left };
-        panel.Children.Add(Ui.Text("通用", "SubtitleTextBlockStyle"));
+        panel.Children.Add(Ui.Text(L10n.Text("通用"), "SubtitleTextBlockStyle"));
+        panel.Children.Add(LanguageCard(core.Home));
 
-        panel.Children.Add(Ui.Heading("用量"));
-        panel.Children.Add(Ui.Card(Ui.Text("额度"), usage));
-        panel.Children.Add(Ui.Card(Ui.Text("上下文"), contextUsage));
+        panel.Children.Add(Ui.Heading(L10n.Text("用量")));
+        panel.Children.Add(Ui.Card(Ui.Text(L10n.Text("额度")), usage));
+        panel.Children.Add(Ui.Card(Ui.Text(L10n.Text("上下文")), contextUsage));
 
-        panel.Children.Add(Ui.Heading("会话列表"));
-        panel.Children.Add(Ui.Card(Ui.TwoLines("每次加载", "每个分组一次读取的会话数，组内用“加载更多”继续。", true), page));
-        panel.Children.Add(Ui.Card(Ui.TwoLines("总数上限", "整个列表先读取的会话数，其余在展开分组时读取。", true), total));
+        panel.Children.Add(Ui.Heading(L10n.Text("会话列表")));
+        panel.Children.Add(Ui.Card(Ui.TwoLines(L10n.Text("每次加载"), L10n.Text("每个分组一次读取的会话数，组内用“加载更多”继续。"), true), page));
+        panel.Children.Add(Ui.Card(Ui.TwoLines(L10n.Text("总数上限"), L10n.Text("整个列表先读取的会话数，其余在展开分组时读取。"), true), total));
 
-        panel.Children.Add(Ui.Heading("会话"));
-        panel.Children.Add(Ui.Card(Ui.TwoLines("大纲按钮", "弹出面板列出用户消息；就地折叠把消息列表收起为只剩用户消息。", true), outline));
+        panel.Children.Add(Ui.Heading(L10n.Text("会话")));
+        panel.Children.Add(Ui.Card(Ui.TwoLines(L10n.Text("大纲按钮"), L10n.Text("弹出面板列出用户消息；就地折叠把消息列表收起为只剩用户消息。"), true), outline));
         var boxes = new StackPanel { Spacing = 0 };
         foreach (var (item, name) in statusItems)
         {
@@ -77,21 +73,21 @@ sealed class GeneralPage : UserControl
             boxes.Children.Add(box);
             status.Add((item, box));
         }
-        panel.Children.Add(Ui.Card(Ui.TwoLines("状态栏", "输入区操作行右侧常驻显示的项；只显示运行时记录中已有的项。点按状态栏可查看全部。", true), boxes));
+        panel.Children.Add(Ui.Card(Ui.TwoLines(L10n.Text("状态栏"), L10n.Text("输入区操作行右侧常驻显示的项；只显示代理记录中已有的项。点按状态栏可查看全部。"), true), boxes));
         foreach (var (_, name) in openings)
         {
             linked.Items.Add(name);
         }
-        panel.Children.Add(Ui.Card(Ui.TwoLines("关联会话", "从转录中的协作者、子 Agent 或“打开父会话”打开会话的方式。浮层可再转到标签页或新窗口。", true), linked));
+        panel.Children.Add(Ui.Card(Ui.TwoLines(L10n.Text("关联会话"), L10n.Text("从转录中的协作者、子代理或“打开父会话”打开会话的方式。浮层可再转到标签页或新窗口。"), true), linked));
 
-        panel.Children.Add(Ui.Heading("输入区"));
-        var sendMode = new ComboBox { MinWidth = 260, Items = { "Enter 发送，Shift+Enter 换行", "Ctrl+Enter 发送，Enter 换行" } };
+        panel.Children.Add(Ui.Heading(L10n.Text("输入区")));
+        var sendMode = new ComboBox { MinWidth = 260, Items = { L10n.Text("Enter 发送，Shift+Enter 换行"), L10n.Text("Ctrl+Enter 发送，Enter 换行") } };
         sendMode.SelectedIndex = commands.SendMode == SendMode.CtrlEnter ? 1 : 0;
         sendMode.SelectionChanged += (_, _) => commands.SetSendMode(sendMode.SelectedIndex == 1 ? SendMode.CtrlEnter : SendMode.Enter);
-        panel.Children.Add(Ui.Card(Ui.TwoLines("发送方式", "运行中按发送键加入发送队列；插入本轮用 Ctrl+Enter，Ctrl+Enter 发送时用 Ctrl+Shift+Enter。", true), sendMode));
+        panel.Children.Add(Ui.Card(Ui.TwoLines(L10n.Text("发送方式"), L10n.Text("运行中按发送键加入发送队列；插入本轮用 Ctrl+Enter，Ctrl+Enter 发送时用 Ctrl+Shift+Enter。"), true), sendMode));
 
-        panel.Children.Add(Ui.Heading("快捷键"));
-        panel.Children.Add(Ui.Muted("点按快捷键后按下新的组合即可更改，Backspace 移除，Esc 取消。输入框的发送、换行与插入本轮见上方“发送方式”。全局命令在其他应用中也有效，默认不设。"));
+        panel.Children.Add(Ui.Heading(L10n.Text("快捷键")));
+        panel.Children.Add(Ui.Muted(L10n.Text("点按快捷键后按下新的组合即可更改，Backspace 移除，Esc 取消。输入框的发送、换行与插入本轮见上方“发送方式”。全局命令在其他应用中也有效，默认不设。")));
         panel.Children.Add(Shortcuts());
 
         var version = typeof(App).Assembly
@@ -99,15 +95,15 @@ sealed class GeneralPage : UserControl
             .OfType<System.Reflection.AssemblyInformationalVersionAttribute>()
             .FirstOrDefault()?.InformationalVersion ?? "development";
         var releaseTag = $"v{version.Split('+')[0]}";
-        panel.Children.Add(Ui.Heading("关于"));
-        panel.Children.Add(Ui.Card(Ui.TwoLines("Velune", $"版本 {version}", true)));
+        panel.Children.Add(Ui.Heading(L10n.Text("关于")));
+        panel.Children.Add(Ui.Card(Ui.TwoLines("Velune", L10n.Text("版本 {value}", version), true)));
         var updatePanel = new StackPanel { Spacing = 8 };
         updatePanel.Children.Add(updateStatus);
         updatePanel.Children.Add(updateProgress);
         updatePanel.Children.Add(updateButton);
         updatePanel.Children.Add(new HyperlinkButton
         {
-            Content = "在 GitHub Releases 查看版本与下载安装器",
+            Content = L10n.Text("在 GitHub Releases 查看版本与下载安装器"),
             NavigateUri = new Uri(Updates.ReleasesUrl),
             HorizontalAlignment = HorizontalAlignment.Left,
         });
@@ -117,33 +113,33 @@ sealed class GeneralPage : UserControl
         Unloaded += (_, _) => updates.Changed -= ShowUpdate;
         ShowUpdate();
         var relayKitCredit = new StackPanel { Spacing = 6 };
-        relayKitCredit.Children.Add(Ui.Text("Velune includes the New API RelayKit module for protocol conversion."));
+        relayKitCredit.Children.Add(Ui.Text(L10n.Text("Velune 使用 New API RelayKit 进行协议转换。")));
         relayKitCredit.Children.Add(Ui.Text("Frontend design and development by New API contributors."));
         relayKitCredit.Children.Add(new HyperlinkButton
         {
-            Content = "New API project",
+            Content = L10n.Text("New API 项目"),
             NavigateUri = new Uri("https://github.com/QuantumNous/new-api"),
             HorizontalAlignment = HorizontalAlignment.Left,
         });
         relayKitCredit.Children.Add(new HyperlinkButton
         {
-            Content = "Corresponding Velune source archive",
+            Content = L10n.Text("对应版本的 Velune 源码归档"),
             NavigateUri = new Uri($"https://github.com/xiaoland/velune/releases/download/{releaseTag}/velune-{releaseTag}-source.tar.gz"),
             HorizontalAlignment = HorizontalAlignment.Left,
         });
         panel.Children.Add(Ui.Card(relayKitCredit));
         var legalActions = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
-        var thirdParty = new Button { Content = "Third-party notices…" };
-        thirdParty.Click += (_, _) => ShowLegalDocument("Open-source notices", "THIRD_PARTY_NOTICES.md", markdown: true);
+        var thirdParty = new Button { Content = L10n.Text("第三方声明…") };
+        thirdParty.Click += (_, _) => ShowLegalDocument(L10n.Text("开源声明"), "THIRD_PARTY_NOTICES.md", markdown: true);
         legalActions.Children.Add(thirdParty);
-        var projectLicense = new Button { Content = "AGPL-3.0 license…" };
+        var projectLicense = new Button { Content = L10n.Text("AGPL-3.0 许可证…") };
         projectLicense.Click += (_, _) => ShowLegalDocument("GNU AGPL-3.0-only", "LICENSE", markdown: false);
         legalActions.Children.Add(projectLicense);
-        var relayKitLicense = new Button { Content = "RelayKit license and notice…" };
-        relayKitLicense.Click += (_, _) => ShowLegalDocument("New API RelayKit license", Path.Combine("RelayKit", "new-api-LICENSE.txt"), markdown: false);
+        var relayKitLicense = new Button { Content = L10n.Text("RelayKit 许可证与声明…") };
+        relayKitLicense.Click += (_, _) => ShowLegalDocument(L10n.Text("New API RelayKit 许可证"), Path.Combine("RelayKit", "new-api-LICENSE.txt"), markdown: false);
         legalActions.Children.Add(relayKitLicense);
-        var relayKitNotice = new Button { Content = "RelayKit upstream notice…" };
-        relayKitNotice.Click += (_, _) => ShowLegalDocument("New API RelayKit notice", Path.Combine("RelayKit", "new-api-NOTICE.txt"), markdown: false);
+        var relayKitNotice = new Button { Content = L10n.Text("RelayKit 上游声明…") };
+        relayKitNotice.Click += (_, _) => ShowLegalDocument(L10n.Text("New API RelayKit 声明"), Path.Combine("RelayKit", "new-api-NOTICE.txt"), markdown: false);
         legalActions.Children.Add(relayKitNotice);
         panel.Children.Add(legalActions);
 
@@ -164,30 +160,75 @@ sealed class GeneralPage : UserControl
         Load();
     }
 
+    static Border LanguageCard(string home)
+    {
+        (string? Tag, string Name)[] choices =
+        [
+            (null, L10n.Text("跟随系统")),
+            (LanguagePreference.Simplified, "简体中文"),
+            (LanguagePreference.Traditional, "繁體中文（台灣）"),
+            (LanguagePreference.English, "English"),
+        ];
+        var title = L10n.Text("界面语言");
+        var picker = new ComboBox { MinWidth = 156, ItemsSource = choices.Select(choice => choice.Name).ToArray() };
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(picker, title);
+        var label = Ui.TwoLines(title, "");
+        var notice = Ui.Muted(L10n.Text("下次启动 Velune 时生效。"));
+        var error = Ui.Error();
+        label.Children.Add(notice);
+        label.Children.Add(error);
+
+        void Refresh()
+        {
+            picker.SelectedIndex = Array.FindIndex(choices, choice => choice.Tag == LanguagePreference.Selected);
+            notice.Visibility = L10n.RestartNeeded ? Visibility.Visible : Visibility.Collapsed;
+        }
+
+        Refresh();
+        picker.SelectionChanged += (_, _) =>
+        {
+            if (picker.SelectedIndex < 0) return;
+            var language = choices[picker.SelectedIndex].Tag;
+            if (language == LanguagePreference.Selected) return;
+            try
+            {
+                LanguagePreference.Save(home, language);
+                Ui.Show(error, "");
+            }
+            catch (Exception failure) when (failure is IOException or UnauthorizedAccessException)
+            {
+                Ui.Show(error, L10n.Text("无法保存界面语言，请重试。"));
+                Problems.Report(L10n.Text("保存通用设置"), failure);
+            }
+            Refresh();
+        };
+        return Ui.Card(label, picker);
+    }
+
     void ShowUpdate()
     {
         updateStatus.Text = updates.State switch
         {
-            UpdateState.Unavailable => "此实例使用开发目录、便携包或隔离数据目录。请下载安装器以启用应用内更新。",
-            UpdateState.Idle => "当前没有可用的新版本。应用每 12 小时检查一次，也可手动检查。",
-            UpdateState.Checking => "正在检查新版本…",
-            UpdateState.Available => $"发现新版本 {updates.Version}。下载期间可以继续工作。",
-            UpdateState.Downloading => $"正在下载 {updates.Version}，已完成 {updates.Progress}%。可以继续工作。",
-            UpdateState.Ready => $"{updates.Version} 已下载。由你选择退出并更新的时机。",
-            UpdateState.Failed => "更新失败：" + updates.Failure + "。可以重试或从 GitHub Releases 下载安装器。",
-            _ => "正在保存并退出，更新后会重新打开 Velune…",
+            UpdateState.Unavailable => L10n.Text("此实例使用开发目录、便携包或隔离数据目录。请下载安装器以启用应用内更新。"),
+            UpdateState.Idle => L10n.Text("当前没有可用的新版本。应用每 12 小时检查一次，也可手动检查。"),
+            UpdateState.Checking => L10n.Text("正在检查新版本…"),
+            UpdateState.Available => L10n.Text("发现新版本 {value}。下载期间可以继续工作。", updates.Version),
+            UpdateState.Downloading => L10n.Text("正在下载 {0}，已完成 {1}%。可以继续工作。", updates.Version, updates.Progress),
+            UpdateState.Ready => L10n.Text("{value} 已下载。由你选择退出并更新的时机。", updates.Version),
+            UpdateState.Failed => L10n.Text("更新失败：{value}。可以重试或从 GitHub Releases 下载安装器。", updates.Failure),
+            _ => L10n.Text("正在保存并退出，更新后会重新打开 Velune…"),
         };
         updateProgress.Visibility = updates.State is UpdateState.Checking or UpdateState.Downloading ? Visibility.Visible : Visibility.Collapsed;
         updateProgress.IsIndeterminate = updates.State == UpdateState.Checking;
         updateProgress.Value = updates.Progress;
         updateButton.Content = updates.State switch
         {
-            UpdateState.Available => "下载更新",
-            UpdateState.Ready => "退出并更新…",
-            UpdateState.Failed when updates.CanApply => "重试退出并更新…",
-            UpdateState.Failed when updates.CanRetryDownload => "重试下载",
-            UpdateState.Failed => "重试检查",
-            _ => "检查更新",
+            UpdateState.Available => L10n.Text("下载更新"),
+            UpdateState.Ready => L10n.Text("退出并更新…"),
+            UpdateState.Failed when updates.CanApply => L10n.Text("重试退出并更新…"),
+            UpdateState.Failed when updates.CanRetryDownload => L10n.Text("重试下载"),
+            UpdateState.Failed => L10n.Text("重试检查"),
+            _ => L10n.Text("检查更新"),
         };
         updateButton.Visibility = updates.State == UpdateState.Unavailable ? Visibility.Collapsed : Visibility.Visible;
         updateButton.IsEnabled = !updateAction && updates.State is (UpdateState.Idle or UpdateState.Available or UpdateState.Ready or UpdateState.Failed);
@@ -207,7 +248,7 @@ sealed class GeneralPage : UserControl
         catch (Exception failure)
         {
             updates.Fail(failure);
-            Problems.Report("安装更新", failure);
+            Problems.Report(L10n.Text("安装更新"), failure);
         }
         finally
         {
@@ -235,13 +276,13 @@ sealed class GeneralPage : UserControl
             {
                 Title = title,
                 Content = new ScrollViewer { Content = content, MaxHeight = 560, MaxWidth = 860 },
-                CloseButtonText = "关闭",
+                CloseButtonText = L10n.Text("关闭"),
                 DefaultButton = ContentDialogButton.None,
             });
         }
         catch (Exception problem)
         {
-            Problems.Report("读取开源许可", problem);
+            Problems.Report(L10n.Text("读取开源许可"), problem);
         }
     }
 
@@ -266,12 +307,10 @@ sealed class GeneralPage : UserControl
         catch (Exception problem)
         {
             showing = false;
-            Problems.Report("读取通用设置", problem);
+            Problems.Report(L10n.Text("读取通用设置"), problem);
         }
     }
 
-    // Shortcuts lists the commands with their shortcuts, each changed by
-    // pressing the new one.
     Border Shortcuts()
     {
         var rows = new StackPanel { Spacing = 6 };
@@ -288,19 +327,19 @@ sealed class GeneralPage : UserControl
             label.Children.Add(error);
             row.Children.Add(label);
             var button = new Button { MinWidth = 160, HorizontalContentAlignment = HorizontalAlignment.Center };
-            Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(button, name + "的快捷键");
+            Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(button, L10n.Text("{value}的快捷键", name));
             Grid.SetColumn(button, 1);
             row.Children.Add(button);
-            var reset = new HyperlinkButton { Content = "恢复默认" };
+            var reset = new HyperlinkButton { Content = L10n.Text("恢复默认") };
             Grid.SetColumn(reset, 2);
             row.Children.Add(reset);
             void Show()
             {
-                button.Content = commands.Shortcut(command) is { Length: > 0 } keys ? keys : "无";
+                button.Content = commands.Shortcut(command) is { Length: > 0 } keys ? keys : L10n.Text("无");
                 reset.Visibility = commands.IsChanged(command) ? Visibility.Visible : Visibility.Collapsed;
                 if (Commands.IsGlobal(command))
                 {
-                    Ui.Show(error, commands.GlobalFailed.Contains(command) ? "已被系统或其他应用占用，没有生效。" : "");
+                    Ui.Show(error, commands.GlobalFailed.Contains(command) ? L10n.Text("已被系统或其他应用占用，没有生效。") : "");
                 }
             }
             button.Click += (_, _) =>
@@ -310,7 +349,7 @@ sealed class GeneralPage : UserControl
                 if (!again)
                 {
                     recording = (command, button, error, Show);
-                    button.Content = "按下新的快捷键…";
+                    button.Content = L10n.Text("按下新的快捷键…");
                 }
             };
             button.PreviewKeyDown += (_, e) => Record(command, e);
@@ -331,7 +370,7 @@ sealed class GeneralPage : UserControl
             shows.Add(Show);
             rows.Children.Add(row);
         }
-        var all = new Button { Content = "全部恢复默认", Margin = new Thickness(0, 8, 0, 0) };
+        var all = new Button { Content = L10n.Text("全部恢复默认"), Margin = new Thickness(0, 8, 0, 0) };
         all.Click += (_, _) =>
         {
             StopRecording();
@@ -354,7 +393,6 @@ sealed class GeneralPage : UserControl
         }
     }
 
-    // Record takes the keys pressed while a shortcut is recorded.
     void Record(Command command, KeyRoutedEventArgs e)
     {
         if (recording is not var (recorded, _, error, show) || recorded != command)
@@ -397,7 +435,6 @@ sealed class GeneralPage : UserControl
         }
     }
 
-    // SaveStatus keeps the chosen items in the status line's own order.
     void SaveStatus()
     {
         var items = status.Where(entry => entry.Box.IsChecked == true).Select(entry => entry.Item).ToArray();
@@ -426,7 +463,7 @@ sealed class GeneralPage : UserControl
         }
         catch (Exception problem)
         {
-            Problems.Report("保存通用设置", problem);
+            Problems.Report(L10n.Text("保存通用设置"), problem);
             Load();
         }
     }

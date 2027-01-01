@@ -1,4 +1,3 @@
-//! Known format conversion for the shared input catalog.
 use super::{CURRENT_SCHEMA, Stored, decode_stored, validate_state};
 use crate::{
     Error,
@@ -96,6 +95,7 @@ pub(crate) fn prepare_migration(home: &Path, changes: &mut Vec<Change>) -> Resul
         state,
         attachments,
         unseeded_targets,
+        drafts: Default::default(),
     };
     validate_state(&migrated)?;
     migrated.state.revision = migrated
@@ -178,12 +178,12 @@ fn read_v1(value: Value) -> Result<(ComposerInputState, Vec<ComposerAttachment>)
             bindings,
             targets,
             creations,
+            drafts: Vec::new(),
         },
         legacy.attachments,
     ))
 }
 
-/// Early shared drafts must be imported before a new catalog can be created.
 pub(super) fn guard_missing_catalog(home: &Path) -> Result<(), Error> {
     let has_drafts = home.join("composer-drafts.json").try_exists()?;
     let import_checkpoint = home
@@ -193,11 +193,10 @@ pub(super) fn guard_missing_catalog(home: &Path) -> Result<(), Error> {
         .map(|bytes| serde_json::from_slice::<Value>(&bytes))
         .transpose()?
         .is_some_and(|value| {
-            value["schemaVersion"].as_u64() == Some(1)
-                || value
-                    .pointer("/choices/conversations")
-                    .and_then(Value::as_array)
-                    .is_some_and(|conversations| !conversations.is_empty())
+            value
+                .pointer("/choices/conversations")
+                .and_then(Value::as_array)
+                .is_some_and(|conversations| !conversations.is_empty())
         });
     if has_drafts || import_checkpoint || legacy_choices {
         return Err(Error::invalid(

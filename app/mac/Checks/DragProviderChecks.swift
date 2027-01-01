@@ -3,8 +3,6 @@ import AppKit
 import Foundation
 import UniformTypeIdentifiers
 
-/// The callback can finish on an ItemProvider worker while the caller blocks
-/// the main thread. Protect its result without sending work back to main.
 private final class DragProviderLoadResult: @unchecked Sendable {
     let completed = DispatchSemaphore(value: 0)
     private let lock = NSLock()
@@ -19,8 +17,6 @@ private final class DragProviderLoadResult: @unchecked Sendable {
     func value() -> (Data?, Error?) { lock.withLock { (data, error) } }
 }
 
-/// Reproduces termination's synchronous demand for a promised drag payload.
-/// Uses no scene, pasteboard, runtime, global input or main-loop pumping.
 @MainActor func dragProviderChecks() -> Never {
     precondition(Thread.isMainThread && NSApp.activationPolicy() == .prohibited)
     func note(_ text: String) { FileHandle.standardError.write(Data((text + "\n").utf8)) }
@@ -30,8 +26,6 @@ private final class DragProviderLoadResult: @unchecked Sendable {
         _ = provider.loadDataRepresentation(forTypeIdentifier: type.identifier) { data, error in
             result.finish(data, error: error)
         }
-        // Do not pump main: a provider that schedules completion there must
-        // fail this bound, just as it deadlocks SwiftUI's synchronous demand.
         precondition(result.completed.wait(timeout: .now() + 2) == .success,
                      "拖放数据等待主线程才能完成：\(type.identifier)")
         let (data, error) = result.value()

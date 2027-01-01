@@ -1,11 +1,5 @@
-//! Resource files on this machine. Every step opens the next path component
-//! relative to an already open directory and never follows a link, so a link
-//! swapped in along the path cannot redirect a read or a write. cap-std gives
-//! these directory-relative operations on Unix and Windows alike; what the
-//! platforms do differently (permission bits, write access, directory sync)
-//! is in `platform` at the end.
 use super::*;
-use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt};
+use cap_fs_ext::{DirExt, FollowSymlinks, MetadataExt, OpenOptionsFollowExt};
 use cap_std::{
     ambient_authority,
     fs::{Dir, Metadata, OpenOptions},
@@ -106,7 +100,6 @@ fn external_parent(root: &Path, create: bool) -> Result<(Option<Dir>, OsString)>
             Err(error) => return Err(io_error(error)),
         }
     };
-    // Links are resolved only outside the caller's resource root.
     let mut dir = Dir::open_ambient_dir(&canonical, ambient_authority()).map_err(io_error)?;
     for child in pending.iter().rev() {
         let Some(next) = directory(&dir, child, create)? else {
@@ -187,6 +180,7 @@ fn inspect_at(
     let mut node = NodeInfo {
         path: path.into(),
         node: Node::Other,
+        identity: None,
         revision: None,
         state: EntryState::Missing,
         access: Access::Writable,
@@ -230,6 +224,7 @@ fn inspect_at(
         let mode = platform::mode(&info);
         let mut hash = digest(Node::File, mode);
         hash.update(&bytes);
+        node.identity = (info.ino() != 0).then(|| (info.dev(), info.ino()));
         node.size = bytes.len() as u64;
         node.executable = platform::executable(mode);
         (hash, Some(bytes), mode)
@@ -362,8 +357,6 @@ pub(super) fn write(
     let file = parent.open_with(&temporary, &options).map_err(io_error)?;
     let outcome = (|| {
         {
-            // Closed before it is published: Windows does not rename or link
-            // a file that is still open here.
             let mut file = file.into_std();
             file.write_all(bytes).map_err(io_error)?;
             platform::set_executable(&file, current, executable).map_err(io_error)?;
@@ -373,9 +366,7 @@ pub(super) fn write(
             &metadata(&parent, &temporary)?
                 .ok_or_else(|| Error::new(ErrorCode::Conflict, "临时资源文件已消失"))?,
         );
-        // This optimistic check does not exclude concurrent external edits.
         check(&inspect_at(Some(&parent), &name, path)?.0, expected)?;
-        // A new file is linked, which fails if the name appeared meanwhile.
         let published = if matches!(expected, ExpectedRevision::Missing) {
             parent.hard_link(&temporary, &parent, &name)
         } else {
@@ -394,6 +385,7 @@ pub(super) fn write(
         Ok(NodeInfo {
             path: path.into(),
             node: Node::File,
+            identity: None,
             revision: Some(hex(&hash.finalize())),
             state: EntryState::Present,
             access: Access::Writable,
@@ -456,7 +448,6 @@ mod platform {
         parent.create_dir_with(name, DirBuilder::new().mode(0o700))
     }
 
-    /// A FIFO swapped in for a file must not block the read.
     pub fn nonblocking(options: &mut OpenOptions) {
         options.custom_flags(libc::O_NONBLOCK);
     }
@@ -465,8 +456,6 @@ mod platform {
         options.mode(0o600);
     }
 
-    /// The new file keeps the replaced one's permissions, or is private; an
-    /// explicit flag sets or clears the owner's execute bit.
     pub fn set_executable(
         file: &std::fs::File,
         current: Option<u32>,
@@ -481,7 +470,6 @@ mod platform {
         file.set_permissions(std::fs::Permissions::from_mode(mode))
     }
 
-    /// Asked as the effective user, as the open itself would be.
     pub fn can_write(parent: &Dir, name: Option<&OsStr>) -> Result<bool> {
         let check = |name: &OsStr, mode| -> Result<bool> {
             let name =
@@ -515,8 +503,6 @@ mod platform {
     }
 
     pub fn prepare_dir_sync(dir: &Dir) -> io::Result<impl FnOnce() -> io::Result<()>> {
-        // The cap-std anchor may be O_PATH. Open the same directory for sync
-        // before publishing changes, without resolving its pathname again.
         let handle = dir.open(".")?;
         Ok(move || handle.sync_all())
     }
@@ -529,8 +515,6 @@ mod platform {
 
     use super::{Result, metadata};
 
-    /// Windows has no permission bits; the read-only attribute stands in for
-    /// the write bits, so a revision still changes when it is set.
     pub fn mode(info: &Metadata) -> u32 {
         match (info.is_dir(), info.permissions().readonly()) {
             (true, _) => 0o755,
@@ -539,7 +523,6 @@ mod platform {
         }
     }
 
-    /// Windows decides what runs by file type, not by a bit on the file.
     pub fn executable(_: u32) -> bool {
         false
     }
@@ -560,10 +543,6 @@ mod platform {
         Ok(())
     }
 
-    /// Access lists decide the real answer, and asking them means opening the
-    /// file for writing, which fails while a harness has it open. The
-    /// read-only attribute is the visible part; a denied write still fails
-    /// with its own error.
     pub fn can_write(parent: &Dir, name: Option<&OsStr>) -> Result<bool> {
         Ok(match name {
             Some(name) => metadata(parent, name)?.is_none_or(|info| !info.permissions().readonly()),
@@ -571,16 +550,11 @@ mod platform {
         })
     }
 
-    /// NTFS journals directory changes; a directory handle cannot be flushed
-    /// without write access to it.
     pub fn prepare_dir_sync(_: &Dir) -> io::Result<impl FnOnce() -> io::Result<()>> {
         Ok(|| Ok(()))
     }
 }
 
-/// The file semantics both platforms must share, run on each of them: these
-/// keep a native config from being overwritten unseen or reached through a
-/// link, and no type states them.
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -620,7 +594,6 @@ mod tests {
         assert_eq!(stale.unwrap_err().code(), ErrorCode::Conflict);
         assert_ne!(first.revision, second.revision);
         assert_eq!(read(&root, path).unwrap().1, b"two");
-        // No temporary file is left beside the published one.
         let names: Vec<_> = list(&root, "skills/a", false)
             .unwrap()
             .into_iter()
@@ -678,11 +651,9 @@ mod tests {
         std::os::unix::fs::symlink(target, link).unwrap();
     }
 
-    /// A junction, as an unprivileged user can make one.
     #[cfg(windows)]
     fn link_directory(target: &Path, link: &Path) {
-        #[allow(clippy::disallowed_methods)] // a test, not the GUI host
-        let status = std::process::Command::new("cmd")
+        let status = velune_process::command("cmd")
             .args(["/C", "mklink", "/J"])
             .arg(link)
             .arg(target)

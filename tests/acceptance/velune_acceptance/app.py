@@ -1,4 +1,3 @@
-"""Helpers for driving one opened application through the Python bindings."""
 from __future__ import annotations
 
 import time
@@ -21,8 +20,6 @@ def describe(snapshot) -> dict | None:
 
 
 class Driver:
-    """Owns an application handle for one conversation and reopens it on
-    restart, so cases read like the user's sequence of actions."""
 
     def __init__(self, bindings, options, runtime_id: str, timeout: float):
         self.bindings = bindings
@@ -50,21 +47,18 @@ class Driver:
         self.app.open_conversation(self.runtime_id, self.key)
 
     def close_when_idle(self) -> None:
-        # The automatic title turn can still hold the owner briefly after
-        # the conversation itself has published Idle.
         deadline = time.monotonic() + self.timeout
         while True:
             try:
                 self.app.shutdown()
                 return
             except self.bindings.bindings.BindingError as error:
-                if getattr(error, "detail", "") != "runtime is busy" or time.monotonic() >= deadline:
+                if getattr(error, "code", "") != "busy" or time.monotonic() >= deadline:
                     raise
                 self.read()
                 time.sleep(0.05)
 
     def abandon(self) -> None:
-        """Best-effort cleanup after a failure; keeps the original error."""
         error = self.bindings.bindings.BindingError
         if self.key is not None:
             try:

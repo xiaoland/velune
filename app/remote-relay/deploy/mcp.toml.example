@@ -1,0 +1,25 @@
+listen = "127.0.0.1:3341"
+resource = "https://relay.example.com/mcp"
+issuer = "https://auth.example.com"
+introspection_url = "https://auth.example.com/oauth2/introspection"
+introspection_client_id = "REPLACE_WITH_INTROSPECTION_CLIENT_ID"
+introspection_secret_file = "/etc/velune-relay/oauth-introspection-secret"
+allowed_subject = "REPLACE_WITH_ALLOWED_SUBJECT"
+required_scope = "velune"
+state_dir = "/var/lib/velune-relay"
+relay_url = "https://relay.example.com/"
+relay_token_file = "/etc/velune-relay/relay-token"
+
+[[devices]]
+alias = "my-mac"
+device_id = "REPLACE_WITH_64_HEX_DEVICE_ID"
+
+# Optional signed event delivery. Leave omitted for clients that pull the inbox.
+# [event_webhooks.my-delegation]
+# url = "https://receiver.example.com/events"
+# secret_file = "/etc/velune-relay/event-webhook-secret"
+
+# Optional OTLP/gRPC export. Omit for local logs only. Keep the JSON profile
+# (endpoint, headers, sampleRatio) private. Non-loopback endpoints require HTTPS.
+# [telemetry]
+# profile_file = "/etc/velune-relay/telemetry.json"

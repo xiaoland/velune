@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-"""Package one already-built Velune release artifact and its provenance."""
 
 from __future__ import annotations
 
@@ -7,22 +6,20 @@ import argparse
 import hashlib
 import json
 import os
-from pathlib import Path
 import plistlib
 import re
 import shutil
 import subprocess
 import sys
 import tarfile
-import tempfile
 import xml.etree.ElementTree as ET
 import zipfile
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
-from release_assets import artifact_name, sha256  # noqa: E402
-from version import read_build_number, read_version  # noqa: E402
+from release_assets import artifact_name, sha256
+from version import read_build_number, read_version
 
 
 def digest(path: Path, algorithm: str) -> str:
@@ -175,7 +172,6 @@ def unique_package_member(package: zipfile.ZipFile, basename: str) -> zipfile.Zi
 
 
 def validate_velopack_package(package_path: Path, publish_dir: Path, version: str) -> list[dict[str, str]]:
-    """Bind the Velopack payload and nuspec identity to the already-validated publish tree."""
     with zipfile.ZipFile(package_path) as package:
         nuspecs = [
             member for member in package.infolist()
@@ -329,7 +325,7 @@ def package(args: argparse.Namespace) -> Path:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description='Package one already-built Velune release artifact and its provenance.')
     parser.add_argument("kind", choices=("macos", "windows", "android", "source"))
     parser.add_argument("--input", required=True)
     parser.add_argument("--output-dir", required=True)

@@ -1,5 +1,3 @@
-//! Borrowed Pi wire envelopes. Count escaped JSON/base64 before allocating,
-//! then serialize into a fixed slice: no Vec growth or full-image scratch.
 use super::*;
 use serde::ser::{SerializeMap, SerializeSeq};
 use std::{
@@ -11,7 +9,7 @@ pub(super) fn encode(operation: &PiOperation, id: &str, available: usize) -> Res
     let mut count = Count {
         used: 1,
         limit: available,
-    }; // JSONL newline
+    };
     if available == 0 {
         return Err(full());
     }
@@ -26,7 +24,6 @@ pub(super) fn encode(operation: &PiOperation, id: &str, available: usize) -> Res
     let length = count.used;
     let mut bytes = Vec::new();
     bytes.try_reserve_exact(length).map_err(|_| full())?;
-    // Charge the allocation actually obtained, including allocator overcapacity.
     if bytes.capacity() > available {
         return Err(full());
     }
@@ -176,8 +173,6 @@ impl Serialize for ImageData<'_> {
         if self.preflight {
             let length = base64::encoded_len(self.bytes.len(), true)
                 .ok_or_else(|| serde::ser::Error::custom("Pi base64 length overflow"))?;
-            // Base64 has no JSON escapes. Counting equivalent ASCII avoids
-            // encoding any image until the complete aggregate frame fits.
             serializer.collect_str(&AsciiLength(length))
         } else {
             serializer.collect_str(&base64::display::Base64Display::new(

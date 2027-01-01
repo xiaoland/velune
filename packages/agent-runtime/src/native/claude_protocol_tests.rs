@@ -1,4 +1,3 @@
-//! Actual Claude send/steer/reply/poll entry points with a synthetic stream-json child.
 use super::*;
 use std::{
     os::unix::fs::PermissionsExt,
@@ -18,7 +17,7 @@ impl Fixture {
         fixture.session.send(&input).unwrap();
         fixture
     }
-    fn connect(mode: &str) -> Self {
+    pub(super) fn connect(mode: &str) -> Self {
         let root = TempRoot::new("claude-protocol");
         std::fs::write(root.join("mode"), mode).unwrap();
         let binary = root.join("claude");
@@ -44,6 +43,8 @@ for line in sys.stdin:
  if request.get('type')=='control_request':
   subtype=request['request']['subtype']
   if subtype=='initialize':
+   if os.path.exists(os.path.join(root,'missing')):
+    emit({'type':'result','subtype':'error_during_execution','is_error':True,'errors':['No conversation found with session ID: gone']});sys.exit(0)
    if mode=='refresh' and 'hooks' not in request['request']: continue
    old=os.path.join(root,'old-response')
    if os.path.exists(old): emit(json.load(open(old)))
@@ -72,6 +73,7 @@ for line in sys.stdin:
         std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
         let mut session = NativeSession::connect(NativeConfig {
             execution: crate::execution::ExecutionTarget::Local,
+            environment_settings: Default::default(),
             os_home: Some(root.to_path_buf()),
             kind: NativeKind::ClaudeCode,
             binary,
@@ -83,6 +85,7 @@ for line in sys.stdin:
             auto_compaction: None,
             mcp_servers: vec![],
             session_agents: vec![],
+            session_resources: Default::default(),
         })
         .unwrap();
         session.replace_snapshot("parent", Some(root.path()), "runtime", vec![]);
@@ -122,8 +125,6 @@ for line in sys.stdin:
             .unwrap();
     }
     fn requests(&self) -> Vec<Value> {
-        // The child can still be appending a multi-megabyte JSON record.
-        // Read a complete snapshot and keep malformed completed records fatal.
         let file = std::fs::File::open(self.root.join("requests.jsonl")).unwrap();
         file.lock_shared().unwrap();
         std::io::read_to_string(file)
@@ -149,7 +150,6 @@ fn claude_steer_updates_permission_without_answering_an_existing_tool_prompt() {
     fixture.session.steer(&steer).unwrap();
     steer.text = "steered again".into();
     fixture.session.steer(&steer).unwrap();
-    // The test-only stdout fence proves the child consumed the user frame.
     fixture
         .session
         .rpc
@@ -608,3 +608,151 @@ fn claude_portable_side_context_is_loaded_without_persistence_and_used_for_quest
         }]
     );
 }
+
+#[test]
+fn claude_resume_of_a_missing_session_reports_the_native_reason() {
+    let mut f = Fixture::connect("ordinary");
+    std::fs::write(f.root.join("missing"), "").unwrap();
+    let error = f.session.claude_initialize().unwrap_err();
+    assert!(
+        error.to_string().contains("No conversation found"),
+        "{error}"
+    );
+    assert_eq!(error.code, "session_not_found");
+}
+
+#[test]
+fn claude_control_rejection_keeps_the_native_error_text() {
+    let mut f = Fixture::connect("reject");
+    let error = f
+        .session
+        .rpc
+        .claude_control(json!({"subtype":"get_settings"}))
+        .unwrap_err();
+    assert!(error.to_string().contains("synthetic rejection"), "{error}");
+}
+
+#[test]
+fn claude_elicitation_is_declined_not_reported_as_an_error() {
+    let mut f = Fixture::new("ordinary");
+    f.poll_until(|session| session.has_pending_requests());
+    f.emit(json!({"type":"control_request","request_id":"elicit","request":{"subtype":"elicitation","message":"pick"}}));
+    f.fence();
+    f.fence();
+    let replies: Vec<_> = f
+        .requests()
+        .into_iter()
+        .filter(|r| r["type"] == "control_response")
+        .collect();
+    assert_eq!(
+        replies,
+        vec![json!({"type":"control_response","response":{
+            "subtype":"success","request_id":"elicit","response":{"action":"decline"}
+        }})]
+    );
+}
+
+#[test]
+fn claude_malformed_user_question_is_answered_without_failing_the_connection() {
+    let mut f = Fixture::new("ordinary");
+    f.poll_until(|session| session.has_pending_requests());
+    let requests = [
+        ("bad-question", json!({})),
+        (
+            "duplicate-label",
+            json!({"questions":[{"question":"Choose","options":[{"label":"x"},{"label":"x"}]}]}),
+        ),
+        (
+            "missing-label",
+            json!({"questions":[{"question":"Choose","options":[{"label":"x"},{}]}]}),
+        ),
+        (
+            "duplicate-text",
+            json!({"questions":[{"question":"Same"},{"question":"Same"}]}),
+        ),
+    ];
+    for (id, input) in &requests {
+        f.emit(json!({"type":"control_request","request_id":id,"request":{
+            "subtype":"can_use_tool","tool_name":"AskUserQuestion","input":input}}));
+    }
+    f.fence();
+    f.fence();
+    assert!(!f.session.failed);
+    assert!(f.session.turn_running());
+    let replies = f.requests();
+    for (id, _) in requests {
+        let reply = replies
+            .iter()
+            .find(|r| r["type"] == "control_response" && r["response"]["request_id"] == id)
+            .expect("malformed question gets a reply");
+        assert_eq!(reply["response"]["subtype"], "error");
+    }
+}
+
+#[test]
+fn claude_api_retry_is_visible_as_a_notice() {
+    let mut f = Fixture::new("ordinary");
+    f.poll_until(|session| session.has_pending_requests());
+    f.emit(
+        json!({"type":"system","subtype":"api_retry","attempt":3,"max_retries":10,
+        "retry_delay_ms":4000,"error_status":401,"error":"authentication_failed"}),
+    );
+    f.fence();
+    f.fence();
+    let notices: Vec<_> = f
+        .session
+        .snapshot()
+        .unwrap()
+        .messages
+        .iter()
+        .flat_map(|m| m.blocks.iter())
+        .filter_map(|b| match b {
+            MessageBlock::Notice { text } => Some(text.clone()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        notices
+            .iter()
+            .any(|t| t.contains("3/10") && t.contains("401")),
+        "{notices:?}"
+    );
+}
+
+#[test]
+fn claude_interrupt_that_never_ends_the_turn_is_closed_out() {
+    let mut f = Fixture::new("ordinary");
+    f.poll_until(|session| session.has_pending_requests());
+    f.session.cancel().unwrap();
+    assert_eq!(f.session.snapshot().unwrap().run_state, RunState::Stopping);
+    assert!(!f.session.failed);
+    f.session.claude.cancel.deadline = Some(Instant::now() + Duration::from_millis(50));
+    f.poll_until(|session| session.failed);
+}
+
+#[test]
+fn claude_interrupt_that_ends_the_turn_in_time_does_not_fail_the_connection() {
+    let mut f = Fixture::new("ordinary");
+    f.poll_until(|session| session.has_pending_requests());
+    f.session.cancel().unwrap();
+    f.session.claude.cancel.deadline = Some(Instant::now() + Duration::from_millis(50));
+    f.emit(json!({"type":"result","subtype":"error_during_execution","is_error":true,"errors":["aborted"]}));
+    f.emit(json!({"type":"system","subtype":"session_state_changed","state":"idle"}));
+    f.poll_until(|session| !session.turn_running());
+    std::thread::sleep(Duration::from_millis(80));
+    f.session.poll().unwrap();
+    assert!(!f.session.failed);
+}
+
+#[test]
+fn claude_is_launched_to_echo_the_user_frames_it_reads() {
+    let f = Fixture::connect("ordinary");
+    let argv: Vec<String> =
+        serde_json::from_str(&std::fs::read_to_string(f.root.join("argv.json")).unwrap()).unwrap();
+    assert!(
+        argv.iter().any(|arg| arg == "--replay-user-messages"),
+        "{argv:?}"
+    );
+}
+
+mod transcript;

@@ -1,14 +1,13 @@
 #!/usr/bin/env python3
-"""Exercise Pi SDK discovery for validated legacy and current sub-agent layouts."""
 import argparse
 import json
 import os
-from pathlib import Path
 import shutil
 import subprocess
 import tempfile
+from pathlib import Path
 
-parser = argparse.ArgumentParser(description=__doc__)
+parser = argparse.ArgumentParser(description='Exercise Pi SDK discovery for validated legacy and current sub-agent layouts.')
 parser.add_argument('--pi', default=shutil.which('pi'), help='Configured Pi 1.x CLI installation')
 args = parser.parse_args()
 if not args.pi:
@@ -68,7 +67,7 @@ with tempfile.TemporaryDirectory(prefix='velune-pi-child-history-') as directory
         linked_file.symlink_to(modern)
         symlink_cases = [linked_run / 'run-0' / 'session.jsonl', linked_workspace / 'parent.jsonl', linked_file]
     except OSError:
-        pass  # Windows may not permit creating symlinks.
+        pass
     wanted = [parent, child, ordinary, mismatch, modern, modern_second, nested, modern_mismatch, stray, wrong_run, wrong_name, overflow_slot, padded_slot, negative_slot, *symlink_cases]
     result = subprocess.run(['node', str(helper), '--agent-dir', str(root), '--cli', args.pi,
                              '--runtime-type', 'pi-1.0'],
@@ -85,8 +84,6 @@ with tempfile.TemporaryDirectory(prefix='velune-pi-child-history-') as directory
         for rejected in [mismatch, modern_mismatch, stray, wrong_run, wrong_name, overflow_slot, padded_slot, negative_slot, *symlink_cases]:
             assert str(rejected) not in rows, f'unverified nested source was admitted: {rejected}'
 
-    # Test the direct read with the same synthetic archive and selector
-    # metadata. Instrument the real helper to count directory enumeration.
     probe = root / 'count-directory-reads.mjs'
     probe.write_text("""
 import fs from 'node:fs/promises';
@@ -113,8 +110,15 @@ process.on('exit', () => console.error('fixture-directory-reads=' + count));
         assert result.returncode != 0, f'unverified direct source was admitted: {path}'
         assert 'Pi session is not in the configured history source' in result.stderr, result.stderr
 
-    summary_fields = ('path', 'parentPath', 'cwd', 'name', 'createdUnixMs', 'modifiedUnixMs', 'firstMessage')
+    summary_fields = ('path', 'sessionId', 'forkParentPath', 'parentPath', 'cwd', 'name', 'createdUnixMs', 'modifiedUnixMs', 'firstMessage')
     indexed = {row['path']: row for row in listing['sessions']}
+    selection = {'pi-session:modern': str(modern), 'pi-session:nested': str(nested)}
+    selected = subprocess.run(helper_command, env=env, text=True, capture_output=True, check=True,
+                              input=json.dumps(dict(want=list(selection), paths=selection)))
+    assert 'fixture-directory-reads=0' in selected.stderr
+    assert {row['path']: row for row in json.loads(selected.stdout)['sessions']} == {
+        str(path): indexed[str(path)] for path in (modern, nested)
+    }
     for valid in [parent, child, ordinary, modern, modern_second, nested]:
         inspected = read(valid)
         assert inspected.returncode == 0, inspected.stderr
@@ -137,9 +141,6 @@ process.on('exit', () => console.error('fixture-directory-reads=' + count));
     assert json.loads(result.stdout)['summary']['path'] == str(custom_session)
     rejects_source(parent, '--session-dir', str(custom))
 
-    # Cold inspection must recover child metadata from persisted native
-    # entries even when compaction has removed the launch from effective model
-    # context. Use a distinct current-format parent and exact child header.
     parent = sessions / 'subagent-parent.jsonl'
     run_id = '41234567-89ab-4cde-8fab-0123456789ab'
     child = parent.with_suffix('') / run_id / 'run-0' / 'session.jsonl'
@@ -174,8 +175,6 @@ process.on('exit', () => console.error('fixture-directory-reads=' + count));
                                      sessionLabel='Session file', sessionValue=str(child))])),
         dict(type='session_info', id='parent-name', parentId='notify', timestamp='2026-11-11T00:00:05Z',
              name='Synthetic parent native name'),
-        # Self-retaining compaction hides all preceding entries from current
-        # context while the append-only entry list retains them for inspection.
         dict(type='compaction', id='compact', parentId='parent-name', timestamp='2026-11-11T00:00:06Z',
              summary='Earlier activity was summarized.', firstKeptEntryId='compact', tokensBefore=1),
         dict(type='message', id='current-user', parentId='compact', timestamp='2026-11-11T00:00:07Z',

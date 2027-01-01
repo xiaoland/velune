@@ -1,10 +1,4 @@
 #!/usr/bin/env python3
-"""Read-only macOS resource snapshots, without addresses, arguments or packets.
-
-Counters are observations, not causal attribution. Commands are not atomic;
-nettop totals reset with process identity. An extension's native flows need not
-belong to the client that triggered them. Absence cannot exclude a cause.
-"""
 import argparse
 import collections
 import csv
@@ -12,16 +6,15 @@ import ctypes
 import datetime
 import json
 import os
-from pathlib import Path
 import platform
 import re
 import struct
 import subprocess
 import time
+from pathlib import Path
 
 
 def command(*args, binary=False):
-    """Never retain command output on failure: it could contain private data."""
     try:
         result = subprocess.run(args, capture_output=True, text=not binary, timeout=8,
                                 env={**os.environ, "LC_ALL": "C"})
@@ -39,7 +32,6 @@ def utc_now():
 
 
 class ProcBSDInfo(ctypes.Structure):
-    # Darwin proc_bsdinfo / PROC_PIDTBSDINFO=3. No arguments or environment read.
     _fields_ = [(name, ctypes.c_uint32) for name in (
         "flags", "status", "xstatus", "pid", "ppid", "uid", "gid", "ruid",
         "rgid", "svuid", "svgid", "reserved")] + [
@@ -81,8 +73,6 @@ class ProcessReader:
             self.last_seen_pids.add(pid)
             identity = self.identity(pid)
             if identity is None:
-                # libproc denies many other-user/system processes. ps exposes
-                # their start time, with explicitly weaker seconds precision.
                 try:
                     start = datetime.datetime.strptime(" ".join(fields[2:7]), "%a %b %d %H:%M:%S %Y")
                     identity = {"pid": pid, "ppid": int(fields[1]),
@@ -125,17 +115,10 @@ def is_extension(process):
 
 
 class LineageTracker:
-    """Keep a child's identity after reparenting; never transfer across PID reuse.
-
-    Only currently observed identities persist. A child born and reparented
-    between samples cannot be recovered retrospectively from a parent PID.
-    """
     def __init__(self, retained=None):
         self.retained = retained or {}
 
     def update(self, processes, seen_pids=None):
-        # A failed inventory is not evidence of exit. Retain uncertain identities
-        # until a successful ps shows absence or a different identity at that PID.
         if seen_pids is None:
             retained = dict(self.retained)
         else:
@@ -173,7 +156,6 @@ def parse_sockets(text, protocol):
         fields = line.split()
         if not fields or fields[0] not in (protocol + "4", protocol + "6", protocol + "46"):
             continue
-        # Address fields are transient and never returned or logged.
         pid_column = 10 if protocol == "tcp" else 9
         try:
             pid = int(fields[pid_column])
@@ -215,7 +197,6 @@ def parse_traffic(text):
 
 
 def parse_mbufs(text):
-    """Keep numeric resource lines, never arbitrary raw command output."""
     counters = {}
     for line in text.splitlines():
         line = line.strip()
@@ -250,9 +231,8 @@ def parse_interfaces(text):
             continue
         link = re.fullmatch(r"<Link#(\d+)>", fields[2])
         if not link:
-            continue  # Only Link rows; never duplicate IPv4/IPv6 address rows.
+            continue
         try:
-            # Tunnel rows have no MAC address column. Numeric tail is stable.
             values = [int(value) for value in fields[-8:]]
             if len(fields) not in (11, 12) or min(values) < 0:
                 raise ValueError()
@@ -286,13 +266,6 @@ def parse_socket_buffer(data, position):
 
 
 def parse_kernel_controls(data, statistics, xnu_version):
-    """Private ABI: accept only the exact checked XNU revision and TLV layout.
-
-    Source: apple-oss-distributions/xnu tag xnu-11417.101.15, bsd/kern/
-    kern_control.c:kctl_pcblist, bsd/sys/{kern_control.h,socketvar.h}.
-    Pointer/cookie fields are skipped and never retained. last_pid is the last
-    socket user, not proof that the process caused all queued allocations.
-    """
     if xnu_version != KCTL_XNU:
         raise ValueError("unsupported_xnu_kernel_control_abi")
     if len(statistics) != 112:
@@ -359,13 +332,6 @@ def kernel_control_snapshot(version=None):
 
 
 def parse_internet_socket_buffers(data, protocol, version):
-    """Aggregate sb_mbcnt by last_pid, discarding inpcb addresses and pointers.
-
-    Exact XNU source: bsd/netinet/in_pcblist.c:get_pcblist_n and
-    bsd/netinet/in_pcb.h:xinpgen. The TCP-only tcpcb TLV is validated then
-    discarded. Payload queue bytes and queued mbuf allocation are distinct.
-    The PID denotes last socket use; it can survive a process or FD transfer.
-    """
     if version != KCTL_XNU or protocol not in ("tcp", "udp"):
         raise ValueError("unsupported_internet_socket_abi")
     if len(data) < 24 or struct.unpack_from("<I", data)[0] != 24:
@@ -389,8 +355,6 @@ def parse_internet_socket_buffers(data, protocol, version):
             rounded = (length + 7) & ~7
             if length != expected_length or position + rounded > len(data):
                 raise ValueError("unsupported_internet_socket_tlv_length")
-            # get_pcblist_n emits a length-only, otherwise zero sockbuf when
-            # inp_socket is NULL. Accept precisely that documented null shape.
             known_null_buffer = (expected_kind in (2, 4) and null_socket and kind == 0
                                  and not any(data[position + 8:position + length]))
             if kind != expected_kind and not known_null_buffer:
@@ -406,7 +370,7 @@ def parse_internet_socket_buffers(data, protocol, version):
         total += 1
         if null_socket:
             null_sockets += 1
-            continue  # There is no live socket whose owner can be inferred.
+            continue
         counts = by_pid[row["last_pid"]]
         counts["sockets"] += 1
         for direction in ("recv", "send"):
@@ -414,8 +378,6 @@ def parse_internet_socket_buffers(data, protocol, version):
     if position != len(data) or (total and footer is None) or (not total and advertised and footer is None):
         raise ValueError("missing_internet_socket_footer")
     changed = footer is not None and data[:24] != footer
-    # Source deliberately skips dead/racy PCBs, so advertised count is not a
-    # promise that every PCB produces a record, even with stable generations.
     return {"status": "partial" if changed else "observed", "xnu_abi": KCTL_XNU,
             "generation_changed_during_read": changed,
             "error": "internet_sockets_changed_during_read" if changed else None,
@@ -511,7 +473,6 @@ def snapshot(tracker=None, include_traffic=True, boot_id=None, reader=None):
         coverage[protocol + "_socket_buffers"] = buffers["status"]
         if buffers["status"] != "observed":
             errors.append({"error": buffers["error"], "protocol": protocol})
-    # Network owners, watched idle processes, and their ancestors.
     selected = set(sockets) | {pid for pid, p in processes.items()
                                if p["relation"]["role"] != "other" or p.get("network_extension")}
     selected.update(row["last_pid"] for row in kernel_controls.get("sockets", []) if row["last_pid"] > 0)
@@ -524,7 +485,6 @@ def snapshot(tracker=None, include_traffic=True, boot_id=None, reader=None):
             pid = processes[pid]["ppid"]
             if pid in processes:
                 selected.add(pid)
-    # Validate again after counters: PID reuse must not inherit old ownership.
     current_processes, _ = reader.processes(boot_id)
     output, unstable = [], 0
     for pid in sorted(selected):
@@ -549,7 +509,6 @@ def snapshot(tracker=None, include_traffic=True, boot_id=None, reader=None):
         errors.append({"error": "socket_owner_identity_unavailable_or_changed", "count": unstable})
     validated = {row["pid"]: row["identity"] for row in output if row.get("identity")}
     for row in kernel_controls.get("sockets", []):
-        # Kernel last_pid itself has no process start time and can be stale.
         row["current_process_at_last_pid_identity"] = validated.get(row["last_pid"])
     for buffers in internet_buffers.values():
         for row in buffers.get("by_last_pid", []):
@@ -565,7 +524,7 @@ def snapshot(tracker=None, include_traffic=True, boot_id=None, reader=None):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description="Read-only macOS resource snapshots, without addresses, arguments or packets.\n\nCounters are observations, not causal attribution. Commands are not atomic;\nnettop totals reset with process identity. An extension's native flows need not\nbelong to the client that triggered them. Absence cannot exclude a cause.\n")
     parser.add_argument("--output", type=Path)
     parser.add_argument("--count", type=int, default=1)
     parser.add_argument("--interval", type=float, default=10)

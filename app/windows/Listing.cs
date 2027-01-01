@@ -1,24 +1,29 @@
 namespace Velune;
 
-// What a device's composer chooses among, from its latest listing.
 sealed record Configuration(
-    // The enabled runtime instances.
     IReadOnlyList<RuntimeInstance> Runtimes,
     IReadOnlyList<RuntimeTypeDescriptor> Types,
-    // The execution device's complete directory choices for each runtime.
-    Dictionary<string, WorkingDirectoryProject[]> WorkingDirectoryProjects)
+    Dictionary<string, WorkingDirectoryProject[]> DirectoryProjects,
+    HarnessCatalog Catalog)
 {
-    public static readonly Configuration Empty = new([], [], []);
+    public static readonly Configuration Empty = new([], [], [], HarnessCatalog.Empty);
 
-    // The gateways the runtimes reach Velune's models through.
+    public IReadOnlyDictionary<string, HarnessExecutableHealth>? ExecutableHealth { get; init; }
+
     public IReadOnlyList<GatewaySummary> Gateways { get; init; } = [];
 
-    // How the device's settings say conversations show.
     public OutlinePresentation Outline { get; init; } = OutlinePresentation.Popover;
     public LinkedConversationOpening LinkedOpening { get; init; } = LinkedConversationOpening.CurrentTab;
     public UsageDisplay Usage { get; init; } = UsageDisplay.Used;
     public UsageDisplay ContextUsage { get; init; } = UsageDisplay.Used;
     public IReadOnlyList<StatusLineItem> StatusLine { get; init; } = new[] { StatusLineItem.ContextUsage };
+
+    public bool SameRuntimes(IReadOnlyList<RuntimeInstance> runtimes) =>
+        Runtimes.Count == runtimes.Count && Runtimes.Zip(runtimes, (left, right) =>
+            left.Id == right.Id && left.Name == right.Name && left.TypeId == right.TypeId &&
+            left.GatewayId == right.GatewayId && left.Enabled == right.Enabled &&
+            left.Settings.Count == right.Settings.Count &&
+            left.Settings.All(pair => right.Settings.TryGetValue(pair.Key, out var value) && value == pair.Value)).All(same => same);
 
     public RuntimeInstance? Runtime(string id) => Runtimes.FirstOrDefault(runtime => runtime.Id == id);
 
@@ -29,38 +34,49 @@ sealed record Configuration(
         Runtime(runtimeId) is { } runtime ? Gateways.FirstOrDefault(gateway => gateway.Id == runtime.GatewayId)?.Providers ?? [] : [];
 }
 
-// A device's conversation list as last read.
 sealed class Listing
 {
     public static readonly Listing Loading = new() { Loaded = false };
 
-    // The shown conversations: not archived and not a sub-agent's.
     public List<ListedConversation> Conversations { get; private init; } = [];
-    // The list's groups in order, and how the device's list is browsed.
     public ConversationGroup[] Groups { get; set; } = [];
     public ConversationBrowserPreferences? Preferences { get; set; }
-    // Every project of the listed conversations, for moving and editing.
     public ConversationProject[] Projects { get; private init; } = [];
-    // The list shows archived conversations instead of the others.
     public bool ShowsArchived { get; private init; }
     public Configuration Configuration { get; private init; } = Configuration.Empty;
-    // The running or waiting conversations by ID.
     public Dictionary<string, ActiveConversation> Active { get; private init; } = [];
     public bool Loaded { get; private init; } = true;
-    // ReadFailed tells the list could not be read; 问题 tells why.
     public bool ReadFailed { get; private init; }
+    public HistoryFailure[] HistoryFailures { get; private init; } = [];
 
-    public static Listing From(ConfigurationSnapshot list, ActiveConversation[] active)
+    public static HarnessCatalog ReadCatalog(VeluneApplication app, Device device)
     {
-        var projects = list.WorkingDirectoryProjects;
+        var key = Problems.Key("harness-catalog", device);
+        try
+        {
+            var catalog = HarnessCatalog.Read(app);
+            Problems.Recovered(key);
+            return catalog;
+        }
+        catch (BindingException failure)
+        {
+            Problems.Failing(key, L10n.Text("读取代理与运行环境"), failure, device);
+            return HarnessCatalog.Empty;
+        }
+    }
+
+    public static Listing From(ConfigurationSnapshot list, ActiveConversation[] active, HarnessCatalog catalog)
+    {
         return new Listing
         {
             Conversations = [.. list.Conversations.Where(listed => listed.Archived == list.ShowsArchived && listed.Conversation.ParentConversationId == null)],
             Projects = list.ConversationProjects,
             ShowsArchived = list.ShowsArchived,
+            HistoryFailures = list.HistoryFailures,
             Groups = list.ConversationGroups,
             Preferences = list.ConversationBrowserPreferences,
-            Configuration = new Configuration(list.RuntimeInstances.Where(runtime => runtime.Enabled).ToArray(), list.RuntimeTypes, projects)
+            Configuration = new Configuration(catalog.Instances().Where(runtime => runtime.Enabled).ToArray(),
+                catalog.Types, list.WorkingDirectoryProjects, catalog)
             {
                 Outline = list.OutlinePresentation,
                 LinkedOpening = list.LinkedConversationOpening,
@@ -68,12 +84,12 @@ sealed class Listing
                 ContextUsage = list.ContextUsageDisplay,
                 StatusLine = list.StatusLine,
                 Gateways = list.Gateways,
+                ExecutableHealth = list.HarnessExecutableHealth,
             },
             Active = active.ToDictionary(conversation => conversation.ConversationId),
         };
     }
 
-    // A failed read keeps what was shown, with the failure.
     public Listing Failed() => new()
     {
         Conversations = Conversations,
@@ -84,25 +100,34 @@ sealed class Listing
         Configuration = Configuration,
         Active = Active,
         ReadFailed = true,
+        HistoryFailures = HistoryFailures,
     };
 
-    // GroupID names a group of the list, as the key of its section.
     public static string GroupID(ConversationGroupKey? key) => key switch
     {
         ConversationGroupKey.Pinned => "pinned",
         ConversationGroupKey.Runtime runtime => "runtime:" + runtime.RuntimeId,
         ConversationGroupKey.Project project => "project:" + project.Path,
+        ConversationGroupKey.Status status => "status:" + status.StatusValue,
         _ => "all",
     };
 
     public string GroupTitle(ConversationGroup group) => group.Key switch
     {
-        ConversationGroupKey.Pinned => "置顶",
-        ConversationGroupKey.Runtime runtime => Configuration.Runtime(runtime.RuntimeId)?.Name ?? "Agent 运行时",
+        ConversationGroupKey.Pinned => L10n.Text("置顶"),
+        ConversationGroupKey.Runtime runtime => Configuration.Runtime(runtime.RuntimeId)?.Name ?? L10n.Text("代理"),
         ConversationGroupKey.Project when group.Name != null => group.Name,
         ConversationGroupKey.Project { Path: { } path } => LastPart(path),
-        ConversationGroupKey.Project => "无项目",
-        _ => "会话",
+        ConversationGroupKey.Project => L10n.Text("无项目"),
+        ConversationGroupKey.Status status => status.StatusValue switch
+        {
+            ConversationStatusGroup.Attention => L10n.Text("需处理"),
+            ConversationStatusGroup.Running => L10n.Text("进行中"),
+            ConversationStatusGroup.Review => L10n.Text("待验收"),
+            ConversationStatusGroup.Idle => L10n.Text("已读"),
+            _ => L10n.Text("会话"),
+        },
+        _ => L10n.Text("会话"),
     };
 
     public static string LastPart(string path)

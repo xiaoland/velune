@@ -1,6 +1,4 @@
-//! Resolve explicit next-turn intent into source-labelled quota observations.
-//! This use case never changes provider admission, alerts, history or credentials.
-use super::*;
+use super::{runtime_address::RuntimeAddress, *};
 use crate::{
     ComposerQuotaContext, ComposerQuotaEntry, ModelSelection, QuotaFreshness, QuotaObservation,
     QuotaOrigin, QuotaWindowObservation, config::ProviderQuotaSource,
@@ -8,14 +6,62 @@ use crate::{
 };
 
 impl CoreRuntime {
+    pub(super) fn native_quota_source(
+        &self,
+        runtime: &RuntimeInstance,
+    ) -> Result<crate::native_quota_source::Capture, (crate::QuotaFreshness, String)> {
+        use crate::native_quota_source::{Capture, ClaudeLogin};
+        if !Capture::supported(runtime.type_id)
+            || !self.runtime_availability_for(runtime).execution_enabled
+        {
+            return Err((QuotaFreshness::Unsupported, "此运行时不提供登录额度".into()));
+        }
+        if runtime.type_id == RuntimeKind::Devin {
+            let resolved = self
+                .resolve_runtime_execution(runtime)
+                .map_err(|error| (QuotaFreshness::Unknown, error.to_string()))?;
+            let (target, home) = self
+                .runtime_location_from(runtime, &resolved)
+                .map_err(|error| (QuotaFreshness::Unknown, error.to_string()))?;
+            return Ok(Capture::Devin {
+                target,
+                home,
+                settings: resolved.environment_settings,
+            });
+        }
+        let execution = self
+            .execution_context(runtime)
+            .map_err(|error| (QuotaFreshness::Unknown, error.to_string()))?;
+        let resolved = self
+            .checked_runtime(runtime)
+            .map_err(|error| (QuotaFreshness::Unknown, error.to_string()))?;
+        let binary = setting_path_optional(&resolved, "binary")
+            .filter(|path| execution.target.validate_path(path).is_ok())
+            .ok_or_else(|| (QuotaFreshness::Unknown, "请先配置运行时入口".into()))?;
+        Ok(Capture::Claude(ClaudeLogin {
+            binary,
+            target: execution.target,
+            home: execution.os_home,
+            directory: execution.agent_dir,
+            settings: execution.environment_settings,
+        }))
+    }
+
     pub(crate) fn composer_quota(
         &self,
         context: ComposerQuotaContext,
         refresh: bool,
     ) -> Result<Vec<ComposerQuotaEntry>, RuntimeError> {
-        let runtime = self.runtime_instance(&context.runtime_id)?;
-        if !runtime.enabled {
+        let address = self.resolve_runtime_address(&context.runtime_id);
+        if matches!(&address, RuntimeAddress::Configured(instance) if !instance.instance().enabled)
+        {
             return Ok(Vec::new());
+        }
+        let target = address.require_available()?;
+        let runtime = self.project_runtime_target(&target);
+        let runtime = &*runtime;
+        if refresh {
+            self.refresh_remote_same_account(runtime);
         }
         let entries = match &context.selection {
             Some(ModelSelection::Managed { model_record_key }) => {
@@ -23,10 +69,9 @@ impl CoreRuntime {
                     .gateways
                     .iter()
                     .find(|g| g.id == runtime.gateway_id)
-                    .ok_or_else(|| RuntimeError::invalid("运行时的网关不存在"))?;
-                let mut sources: Vec<(&crate::config::ProviderDefinition, Vec<String>)> =
-                    Vec::new();
-                for key in gateway.members(model_record_key) {
+                    .ok_or_else(|| RuntimeError::not_found("网关", &runtime.gateway_id))?;
+                let mut sources: Vec<QuotaGroup<'_>> = Vec::new();
+                for (key, path) in gateway.member_paths(model_record_key) {
                     let resolved = gateway
                         .resolve_dispatch(&key)
                         .map_err(|_| RuntimeError::invalid("所选模型已不存在"))?;
@@ -47,18 +92,47 @@ impl CoreRuntime {
                         continue;
                     }
                     let model = &resolved.model().provider_model_id;
-                    if let Some((_, models)) = sources.iter_mut().find(|(p, _)| p.id == provider.id)
-                    {
-                        if !models.contains(model) {
-                            models.push(model.clone());
+                    let resolved = velune_ai::ModelRoute::effective_limits_with_source(
+                        path.iter().copied(),
+                        &provider.id,
+                        &provider.quota_limits,
+                    );
+                    let routes = resolved
+                        .iter()
+                        .filter_map(|(rule, owner)| {
+                            let route = gateway.route((*owner)?)?;
+                            Some((rule.window_id.clone(), route.name.clone()))
+                        })
+                        .collect::<BTreeMap<_, _>>();
+                    let limits = resolved
+                        .into_iter()
+                        .map(|(rule, _)| rule.clone())
+                        .collect::<Vec<_>>();
+                    if let Some(group) = sources.iter_mut().find(|g| {
+                        g.provider.id == provider.id && g.limits == limits && g.routes == routes
+                    }) {
+                        if !group.models.contains(model) {
+                            group.models.push(model.clone());
                         }
                     } else {
-                        sources.push((provider, vec![model.clone()]));
+                        sources.push(QuotaGroup {
+                            provider,
+                            models: vec![model.clone()],
+                            limits,
+                            routes,
+                        });
                     }
                 }
+                let source = self.subscription_quota.source(&gateway.id);
                 let mut credit_accounts = std::collections::BTreeSet::new();
                 let mut entries = Vec::with_capacity(sources.len());
-                for (provider, models) in sources {
+                for group in &sources {
+                    let QuotaGroup {
+                        provider,
+                        models,
+                        limits,
+                        routes,
+                    } = group;
                     let credits = self
                         .provider_account
                         .query_credits(&gateway.id, &provider.id, refresh)?
@@ -81,7 +155,18 @@ impl CoreRuntime {
                         .subscription_quota
                         .query(&gateway.id, &provider.id, refresh)?
                         .observation;
-                    observation.windows = scoped_windows(observation.windows, &models);
+                    observation.windows = scoped_windows(observation.windows, models);
+                    for w in &mut observation.windows {
+                        if let Some(limit) = limits.iter().find(|v| v.window_id == w.id) {
+                            w.policy = Some(observe_policy(
+                                source.as_ref(),
+                                &provider.id,
+                                w,
+                                limit.daily_percent.is_some(),
+                                routes.get(&w.id).cloned(),
+                            ));
+                        }
+                    }
                     if quota_source == ProviderQuotaSource::AntigravityCliUsage {
                         observation.freshness = scoped_antigravity_freshness(
                             &observation.windows,
@@ -90,10 +175,19 @@ impl CoreRuntime {
                     }
                     entries.push(ComposerQuotaEntry {
                         id: format!("provider:{}:{}", gateway.id, provider.id),
-                        name: provider.name.clone(),
+                        name: if sources
+                            .iter()
+                            .filter(|g| g.provider.id == provider.id)
+                            .count()
+                            > 1
+                        {
+                            format!("{} ({})", provider.name, models.join(", "))
+                        } else {
+                            provider.name.clone()
+                        },
                         origin: QuotaOrigin::Provider,
                         observation,
-                        limits: provider.quota_limits.clone(),
+                        limits: limits.clone(),
                         credits,
                     });
                 }
@@ -102,9 +196,20 @@ impl CoreRuntime {
             _ if crate::native_quota_source::Capture::supported(runtime.type_id) => {
                 let quota = self.runtime_quota.query(
                     &runtime.id,
-                    crate::native_quota_source::Capture::from_runtime(runtime),
+                    self.native_quota_source(runtime),
                     refresh,
                 )?;
+                if runtime.type_id == RuntimeKind::Devin
+                    && quota.observation.windows.is_empty()
+                    && quota.observation.problem.is_some()
+                    && let Some(recorded) = context
+                        .conversation_id
+                        .as_deref()
+                        .and_then(|id| self.delivery.quota_record(id))
+                        .and_then(|snapshot| recorded_quota(snapshot, runtime))
+                {
+                    return Ok(vec![recorded]);
+                }
                 vec![ComposerQuotaEntry {
                     id: format!("runtime:{}", runtime.id),
                     name: runtime.name.clone(),
@@ -123,6 +228,39 @@ impl CoreRuntime {
                 .collect(),
         };
         Ok(entries)
+    }
+}
+
+struct QuotaGroup<'a> {
+    provider: &'a crate::config::ProviderDefinition,
+    models: Vec<String>,
+    limits: Vec<velune_ai::QuotaLimit>,
+    routes: BTreeMap<String, String>,
+}
+
+pub(super) fn observe_policy(
+    source: &dyn velune_gateway::QuotaSource,
+    provider: &str,
+    w: &QuotaWindowObservation,
+    track_daily: bool,
+    route_name: Option<String>,
+) -> crate::QuotaPolicyObservation {
+    let daily = track_daily.then_some(()).and_then(|_| {
+        let window = velune_gateway::QuotaWindow {
+            id: w.id.clone(),
+            model_ids: w.model_ids.clone(),
+            used_percent: w.used_percent,
+            reset_at_ms: w.reset_at_ms,
+            window_ms: w.window_ms,
+            observed_at_ms: w.observed_at_ms?,
+            expires_at_ms: w.expires_at_ms?,
+        };
+        source.daily(provider, &window, unix_ms_now())
+    });
+    crate::QuotaPolicyObservation {
+        route_name,
+        daily_used_percent: daily.map(|v| v.0),
+        daily_reset_at_ms: daily.map(|v| v.1),
     }
 }
 
@@ -156,7 +294,6 @@ fn scoped_antigravity_freshness(windows: &[QuotaWindowObservation], now: i64) ->
     }
 }
 
-/// Recorded limits are a historical source, never a fallback account identity.
 fn recorded_quota(
     snapshot: &crate::conversation::ConversationSnapshot,
     runtime: &RuntimeInstance,
@@ -173,6 +310,7 @@ fn recorded_quota(
         .iter()
         .enumerate()
         .map(|(index, limit)| QuotaWindowObservation {
+            policy: None,
             id: limit.window_minutes.map_or_else(
                 || format!("record:{index}"),
                 |minutes| format!("window:{}", minutes.saturating_mul(60)),
@@ -206,7 +344,6 @@ fn recorded_quota(
     })
 }
 
-/// A recorded limit remains attached to the context and turn that reported it.
 fn recorded_turn<'a>(
     context_runtime_id: &str,
     runtime_id: &str,
@@ -284,9 +421,16 @@ mod tests {
         TranscriptTurn {
             id: "turn".into(),
             user_message_id: "user".into(),
-            work_message_ids: vec![],
-            last_message_id: None,
-            reply_start_block: 0,
+            segments: vec![velune_conversation::TranscriptSegment {
+                is_running: false,
+                shows_turn_details: true,
+                id: "segment".into(),
+                work_message_ids: vec![],
+                work_steps: Vec::new(),
+                work_status: Vec::new(),
+                live: None,
+                reply: None,
+            }],
             duration_ms: None,
             is_running: false,
             can_fork: false,

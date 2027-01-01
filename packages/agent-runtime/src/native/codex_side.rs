@@ -1,9 +1,5 @@
-//! Codex side chats, as Codex's own `/side` makes them: an ephemeral fork of
-//! the thread whose earlier history is reference only.
-//!
-//! The two texts below are Codex 0.159.3's own, unchanged, from
-//! `codex-rs/tui/src/app/side.rs` (openai/codex, tag rust-v0.159.3),
-//! Copyright OpenAI, licensed under the Apache License 2.0.
+// Copyright OpenAI, licensed under the Apache License 2.0.
+// Prompts from openai/codex rust-v0.159.3, codex-rs/tui/src/app/side.rs.
 use super::*;
 
 const SIDE_BOUNDARY_PROMPT: &str = r#"Side conversation boundary.
@@ -37,9 +33,6 @@ You may perform non-mutating inspection, including reading or searching files an
 Do not modify files, source, git state, permissions, configuration, or any other workspace state unless the user explicitly requests that mutation in this side conversation. Do not request escalated permissions or broader sandbox access unless the user explicitly requests a mutation that requires it. If the user explicitly requests a mutation, keep it minimal, local to the request, and avoid disrupting the main thread."#;
 
 impl NativeSession {
-    /// Fork `parent` into an ephemeral thread of this app-server, with the
-    /// side chat's instructions after the configured ones and its boundary
-    /// after the inherited history. Codex refuses a thread not yet saved.
     pub(super) fn codex_open_side(
         &mut self,
         parent: &str,
@@ -88,6 +81,9 @@ impl NativeSession {
             .map(PathBuf::from)
             .or_else(|| cwd.map(Path::to_path_buf));
         self.replace_snapshot(&id, resolved_cwd.as_deref(), runtime_id, Vec::new());
+        if let Some(snapshot) = &mut self.snapshot {
+            snapshot.conversation.created_at_unix_ms = Some(crate::creation::unix_ms_now());
+        }
         let (identity, selection) = result.into_parts().1.split();
         self.data.insert(DataOwner::Identity, identity);
         self.data.merge_owner(DataOwner::Selection, selection);

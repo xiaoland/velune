@@ -1,4 +1,3 @@
-"""One bounded native-resource operation; paths and contents arrive only on stdin."""
 import hashlib
 import json
 import os
@@ -72,7 +71,6 @@ def external_parent(root, create):
     parent, name = os.path.split(root)
     if not name:
         return os.open(root, DIRECTORY), "."
-    # Only ancestors outside the caller's root may resolve symbolic links.
     parent = os.path.realpath(parent)
     pending = []
     while not os.path.exists(parent):
@@ -184,6 +182,8 @@ def inspect_at(parent, name, path, include_bytes=False):
     content = None
     if node["node"] == "file":
         info, content = file_bytes(parent, name)
+        if info.st_ino:
+            node["identity"] = [info.st_dev, info.st_ino]
         digest = digest_start("file", info.st_mode)
         digest.update(content)
         node.update(size=len(content), executable=bool(info.st_mode & 0o111))
@@ -290,7 +290,6 @@ def operation(request):
                 os.fchmod(file.fileno(), mode)
                 os.fsync(file.fileno())
                 mode = stat.S_IMODE(os.fstat(file.fileno()).st_mode)
-            # Optimistic revision check, not a lock shared with external editors.
             current, _ = inspect_at(parent, name, path)
             expected_revision(current, request["expected"])
             if request["expected"]["kind"] == "missing":

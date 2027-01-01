@@ -5,7 +5,6 @@ let developmentChecks = Context.environment["VELUNE_MAC_BUILD_PURPOSE"] == "deve
 let macSwiftSettings: [SwiftSetting] = [.unsafeFlags(["-parse-as-library", "-warnings-as-errors"])]
     + (developmentChecks ? [.define("VELUNE_DEV_CHECKS")] : [])
 
-// The Mac unit consumes generated UniFFI Swift and the embedded Rust library.
 let package = Package(
     name: "VeluneMac",
     platforms: [.macOS("15.0")],
@@ -18,11 +17,36 @@ let package = Package(
         .package(url: "https://github.com/apple/swift-nio-transport-services.git", exact: "1.28.0")
     ],
     targets: [
-        .systemLibrary(name: "VeluneBindingsFFI", path: "target/swift-ffi"),
-        .target(name: "VeluneBindings", dependencies: ["VeluneBindingsFFI"], path: "target/swift-bindings", swiftSettings: [.unsafeFlags(["-warnings-as-errors"])]),
-        // The workspace layout model: Foundation only, built and checked on any platform.
+        .systemLibrary(name: "VeluneBindingsFFI", path: "build-output/swift-ffi"),
+        .target(name: "VeluneBindings", dependencies: ["VeluneBindingsFFI"], path: "build-output/swift-bindings", swiftSettings: [.unsafeFlags(["-warnings-as-errors"])]),
         .target(name: "VeluneWorkspaceModel", path: "app/mac/WorkspaceModel", swiftSettings: [.unsafeFlags(["-warnings-as-errors"])]),
         .executableTarget(name: "velune-workspace-checks", dependencies: ["VeluneWorkspaceModel"], path: "app/mac/WorkspaceModelChecks", swiftSettings: [.unsafeFlags(["-warnings-as-errors"])]),
-        .executableTarget(name: "VeluneMac", dependencies: ["VeluneBindings", "VeluneWorkspaceModel", .product(name: "Markdown", package: "swift-markdown"), .product(name: "OpenTelemetryProtocolExporter", package: "opentelemetry-swift"), .product(name: "OpenTelemetryApi", package: "opentelemetry-swift-core"), .product(name: "OpenTelemetrySdk", package: "opentelemetry-swift-core"), .product(name: "GRPC", package: "grpc-swift"), .product(name: "NIO", package: "swift-nio"), .product(name: "NIOTransportServices", package: "swift-nio-transport-services")], path: "app/mac", exclude: ["README.md", "Assets", "Licenses", "WorkspaceModel", "WorkspaceModelChecks"], swiftSettings: macSwiftSettings)
+        .target(
+            name: "VeluneTranscriptModel",
+            dependencies: ["VeluneBindings"],
+            path: "app/mac/TranscriptModel",
+            swiftSettings: [.unsafeFlags(["-warnings-as-errors"])]
+        ),
+        .target(
+            name: "VeluneTranscriptRendering",
+            dependencies: ["VeluneBindings", .product(name: "Markdown", package: "swift-markdown")],
+            path: "app/mac/TranscriptRendering",
+            swiftSettings: [.unsafeFlags(["-warnings-as-errors"])]
+        ),
+        .executableTarget(
+            name: "VeluneMac",
+            dependencies: [
+                "VeluneBindings", "VeluneWorkspaceModel", "VeluneTranscriptModel", "VeluneTranscriptRendering",
+                .product(name: "OpenTelemetryProtocolExporter", package: "opentelemetry-swift"),
+                .product(name: "OpenTelemetryApi", package: "opentelemetry-swift-core"),
+                .product(name: "OpenTelemetrySdk", package: "opentelemetry-swift-core"),
+                .product(name: "GRPC", package: "grpc-swift"),
+                .product(name: "NIO", package: "swift-nio"),
+                .product(name: "NIOTransportServices", package: "swift-nio-transport-services")
+            ],
+            path: "app/mac",
+            exclude: ["Assets", "Licenses", "TranscriptModel", "TranscriptRendering", "WorkspaceModel", "WorkspaceModelChecks"],
+            swiftSettings: macSwiftSettings
+        )
     ]
 )

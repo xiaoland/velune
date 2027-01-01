@@ -1,4 +1,3 @@
-//! Small bounded observations shared by native background-task adapters.
 use crate::conversation::*;
 use std::{
     collections::VecDeque,
@@ -26,6 +25,7 @@ pub(crate) fn status(value: &str) -> BackgroundTaskStatus {
 #[derive(Default)]
 pub(crate) struct Reads {
     next: u64,
+    pub(crate) revision: u64,
     entries: VecDeque<(BackgroundTaskOutput, Instant)>,
 }
 impl Reads {
@@ -51,19 +51,33 @@ impl Reads {
         self.entries.push_back((output.clone(), Instant::now()));
         output
     }
-    pub(crate) fn read(&mut self, task: &str, request: &str) -> Option<BackgroundTaskOutput> {
-        let (value, started) = self
-            .entries
-            .iter_mut()
-            .find(|(entry, _)| entry.task_id == task && entry.request_id == request)?;
-        if value.status == BackgroundTaskOutputStatus::Checking
-            && started.elapsed() > Duration::from_secs(10)
-        {
-            value.status = BackgroundTaskOutputStatus::Failed;
-            value.issue = Some("任务输出读取超时，可以重试；任务未被中断。".into());
-        }
-        Some(value.clone())
+    pub(crate) fn deadline(&self) -> Option<Instant> {
+        self.entries
+            .iter()
+            .filter(|(entry, _)| entry.status == BackgroundTaskOutputStatus::Checking)
+            .map(|(_, started)| *started + Duration::from_secs(10))
+            .min()
     }
+
+    pub(crate) fn expire(&mut self) {
+        for (value, started) in &mut self.entries {
+            if value.status == BackgroundTaskOutputStatus::Checking
+                && started.elapsed() >= Duration::from_secs(10)
+            {
+                value.status = BackgroundTaskOutputStatus::Failed;
+                value.issue = Some("任务输出读取超时，可以重试；任务未被中断。".into());
+                self.revision = self.revision.wrapping_add(1);
+            }
+        }
+    }
+
+    pub(crate) fn read(&mut self, task: &str, request: &str) -> Option<BackgroundTaskOutput> {
+        self.expire();
+        self.entries.iter().find_map(|(entry, _)| {
+            (entry.task_id == task && entry.request_id == request).then(|| entry.clone())
+        })
+    }
+
     pub(crate) fn finish(
         &mut self,
         request: &str,
@@ -88,6 +102,7 @@ impl Reads {
             BackgroundTaskOutputStatus::Ready
         };
         output.issue = issue.map(|issue| text(&issue, 512).0);
+        self.revision = self.revision.wrapping_add(1);
     }
 }
 

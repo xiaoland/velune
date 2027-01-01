@@ -1,12 +1,12 @@
-//! Exercise restart recovery through the native provider and its stream-json child.
 #![cfg(unix)]
 
 use serde_json::{Value, json};
 use std::{fs, os::unix::fs::PermissionsExt, path::PathBuf, sync::Arc};
 use velune_ai::{
-    NativeCompletion, NativeErrorKind, NativeProvider, NativeRequest, Payload, ProviderModelId,
+    NativeCompletion, NativeErrorKind, NativeEvent, NativeOutput, NativeProvider, NativeRequest,
+    NativeSink, Payload, ProviderModelId,
 };
-use velune_ai_provider::claude_code::{ClaudeCode, ClaudeCodeConfig, ClaudeCodePool};
+use velune_ai_provider::claude_code::{ClaudeCode, ClaudeCodeConfig, ClaudeCodePool, Continuation};
 
 struct Fixture(PathBuf);
 
@@ -38,6 +38,24 @@ impl Fixture {
         account: &str,
         messages: &[Value],
     ) -> NativeCompletion {
+        self.send_request(
+            pool,
+            account,
+            json!({"model": "claude-test", "messages": messages}),
+            false,
+            Box::new(|_| Box::pin(async { Ok(()) })),
+        )
+        .await
+    }
+
+    async fn send_request(
+        &self,
+        pool: Arc<ClaudeCodePool>,
+        account: &str,
+        body: Value,
+        stream: bool,
+        sink: NativeSink,
+    ) -> NativeCompletion {
         let provider = ClaudeCode::new(
             pool,
             ClaudeCodeConfig {
@@ -53,11 +71,11 @@ impl Fixture {
             .send(
                 NativeRequest {
                     model: ProviderModelId::new("claude-test").unwrap(),
-                    body: Payload::new(json!({"model": "claude-test", "messages": messages})),
+                    body: Payload::new(body),
                     headers: vec![],
-                    stream: false,
+                    stream,
                 },
-                Box::new(|_| Box::pin(async { Ok(()) })),
+                sink,
             )
             .await
     }
@@ -209,8 +227,6 @@ async fn rejected_private_resume_falls_back_once_with_complete_caller_history() 
             .map(|event| event["event"].as_str().unwrap())
             .collect();
         if mode == "exit" {
-            // This receipt proves an attempted resume exited before reading;
-            // it does not claim the parent had written no bytes into stdin.
             assert_eq!(stages, ["launch", "reject_exit"]);
         } else {
             assert_eq!(stages, ["launch", "first_frame", "reject_initialize"]);
@@ -239,4 +255,116 @@ async fn rejected_private_resume_falls_back_once_with_complete_caller_history() 
             ])
         );
     }
+}
+
+#[tokio::test]
+async fn caller_tools_resume_the_issuing_process_and_cancelled_streams_stay_invalidated() {
+    let fixture = Fixture::new();
+    let pool = fixture.pool();
+    let session = "gateway/session";
+    let input = user("call with correction");
+    let request = |messages: &[Value]| {
+        json!({
+            "model": "claude-test",
+            "messages": messages,
+            "tools": [{"name": "fixture_tool", "input_schema": {"type": "object"}}],
+        })
+    };
+    let completion = fixture
+        .send_request(
+            pool.clone(),
+            "a",
+            request(std::slice::from_ref(&input)),
+            false,
+            Box::new(|_| Box::pin(async { Ok(()) })),
+        )
+        .await
+        .unwrap();
+    let NativeOutput::Json(response) = completion.output else {
+        panic!("expected JSON tool use");
+    };
+    let response: Value = serde_json::from_slice(response.body.get()).unwrap();
+    assert_eq!(response["stop_reason"], "tool_use");
+    assert_eq!(response["content"][0]["input"], json!({"value": 7}));
+    assert_eq!(
+        pool.continuation(session),
+        Continuation::Pinned {
+            binding: "a".into(),
+            model: None
+        }
+    );
+
+    let completion = fixture
+        .send_request(
+            pool.clone(),
+            "a",
+            request(&[
+                input.clone(),
+                json!({"role": "assistant", "content": response["content"]}),
+                json!({"role": "user", "content": [{
+                    "type": "tool_result", "tool_use_id": response["content"][0]["id"],
+                    "content": "from caller",
+                }]}),
+                user("use the new format"),
+            ]),
+            false,
+            Box::new(|_| Box::pin(async { Ok(()) })),
+        )
+        .await
+        .unwrap();
+    let NativeOutput::Json(response) = completion.output else {
+        panic!("expected JSON answer");
+    };
+    let response: Value = serde_json::from_slice(response.body.get()).unwrap();
+    assert_eq!(response["stop_reason"], "end_turn");
+    assert_eq!(fixture.calls().len(), 1);
+    assert_eq!(
+        fixture.records("corrections.jsonl"),
+        [json!({"role":"user","content":[{"type":"text","text":"use the new format"}]})]
+    );
+    assert_eq!(
+        fixture.records("tool-results.jsonl"),
+        [json!({
+            "isError": false, "content": [{"type": "text", "text": "from caller"}],
+        })]
+    );
+    assert_eq!(pool.continuation(session), Continuation::None);
+
+    let cancel = pool.clone();
+    let failure = fixture
+        .send_request(
+            pool.clone(),
+            "b",
+            request(&[input]),
+            true,
+            Box::new(move |event| {
+                if matches!(event, NativeEvent::Headers(_)) {
+                    cancel.cancel_session(session);
+                }
+                Box::pin(async { Ok(()) })
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(failure.kind, NativeErrorKind::Cancelled);
+    assert_eq!(pool.continuation(session), Continuation::Invalidated);
+    assert!(pool.begin_user_turn(session).is_ok());
+}
+
+#[tokio::test]
+async fn subscription_models_initialize_selected_account_without_a_turn() {
+    let fixture = Fixture::new();
+    let config = ClaudeCodeConfig {
+        executable: fixture.0.join("claude"),
+        config_dir: Some(fixture.0.clone()),
+        session: None,
+        binding: String::new(),
+        cache_scope: None,
+    };
+    let models = velune_ai_provider::claude_code::probe_models(&config)
+        .await
+        .unwrap();
+    assert_eq!(models, [("test-1".into(), "Test".into())]);
+    assert!(fixture.0.join("attempts.jsonl").exists());
+    assert!(!fixture.0.join("fixture.jsonl").exists());
 }

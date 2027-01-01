@@ -1,6 +1,5 @@
 use crate::config::Protocol;
 use serde::{Deserialize, Serialize};
-/// The persisted coordinates of a runtime's own provider login.
 pub(crate) use velune_agent_runtime::authentication::Source as AuthenticationSource;
 pub use velune_application_api::authentication::*;
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -26,8 +25,6 @@ pub(crate) enum AuthenticationMaterial {
         account_label: Option<String>,
         identity: Option<String>,
     },
-    /// `config_dir` is resolved from `login` when linked or inspected; `None`
-    /// is the user's default login, run without `CLAUDE_CONFIG_DIR`.
     ClaudeCliLinked {
         login: LinkedClaudeLogin,
         config_dir: Option<String>,
@@ -35,8 +32,8 @@ pub(crate) enum AuthenticationMaterial {
         account_label: Option<String>,
         identity: Option<String>,
     },
-    /// Only the execution target is bound. The CLI owns the login.
     AntigravityCli,
+    DevinCli,
     RuntimeProvider {
         source: AuthenticationSource,
         method: AuthenticationMethod,
@@ -74,6 +71,7 @@ impl ProviderAuthentication {
                 ProviderAuthenticationSource::ClaudeCli
             }
             AuthenticationMaterial::AntigravityCli => ProviderAuthenticationSource::AntigravityCli,
+            AuthenticationMaterial::DevinCli => ProviderAuthenticationSource::DevinCli,
         }
     }
     pub(crate) fn description(&self) -> ProviderAuthenticationDescription {
@@ -134,6 +132,14 @@ impl ProviderAuthentication {
                     id: "inspect".into(),
                     label: "检查登录状态".into(),
                 }],
+            ),
+            AuthenticationMaterial::DevinCli => (
+                AuthenticationMethod::OAuth,
+                true,
+                Some(AuthenticationProvenance {
+                    display_name: "登录由 Devin CLI 管理".into(),
+                }),
+                Vec::new(),
             ),
             AuthenticationMaterial::AntigravityCli => (
                 AuthenticationMethod::OAuth,

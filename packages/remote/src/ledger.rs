@@ -1,5 +1,6 @@
 use crate::{RemoteError, RequestId, RequestStatus, Result};
 use std::collections::{BTreeSet, HashMap, VecDeque};
+use tokio::sync::watch;
 
 const MAX_NAMESPACES: usize = 4096;
 const SEQUENCE_WINDOW: u64 = 256;
@@ -11,6 +12,7 @@ type Key = (String, RequestId);
 struct Record {
     fingerprint: [u8; 32],
     result: Option<Vec<u8>>,
+    completion: Option<watch::Sender<()>>,
 }
 #[derive(Default)]
 struct Namespace {
@@ -40,7 +42,6 @@ pub(crate) struct Ledger {
     running: usize,
 }
 impl Ledger {
-    /// Returns true exactly once for an accepted request. Old/evicted sequences never run again.
     pub fn accept(&mut self, peer: &str, id: &RequestId, fingerprint: [u8; 32]) -> Result<bool> {
         let key = (peer.to_owned(), id.clone());
         if let Some(record) = self.records.get(&key) {
@@ -72,6 +73,7 @@ impl Ledger {
             Record {
                 fingerprint,
                 result: None,
+                completion: None,
             },
         );
         self.running += 1;
@@ -94,6 +96,19 @@ impl Ledger {
             Ok(RequestStatus::Unknown)
         }
     }
+    pub fn observe_running(&mut self, peer: &str, id: &RequestId) -> Option<watch::Receiver<()>> {
+        let record = self.records.get_mut(&(peer.to_owned(), id.clone()))?;
+        if record.result.is_some() {
+            return None;
+        }
+        Some(
+            record
+                .completion
+                .get_or_insert_with(|| watch::channel(()).0)
+                .subscribe(),
+        )
+    }
+
     pub fn complete(&mut self, peer: String, id: RequestId, status: RequestStatus) {
         let key = (peer, id);
         let bytes = match crate::wire::encode(&status, crate::MAX_FRAME_BYTES - 1024) {
@@ -110,6 +125,9 @@ impl Ledger {
             self.running = self.running.saturating_sub(1);
             self.completed_bytes += bytes.len();
             record.result = Some(bytes);
+            if let Some(completion) = record.completion.take() {
+                completion.send_replace(());
+            }
             self.completed.push_back(key);
         }
         while self.completed_bytes > MAX_CACHE_BYTES || self.completed.len() > MAX_CACHE_RESULTS {

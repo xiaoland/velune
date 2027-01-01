@@ -1,5 +1,3 @@
-// Opt-in official-SDK integration check. It opens only sessions created below
-// this private temporary root; no installed user's session is inspected.
 import assert from 'node:assert/strict';
 import {mkdtemp, readFile, writeFile, readdir, rm, mkdir} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
@@ -49,8 +47,6 @@ try {
     const saved = JSON.parse(inspected.stdout);
     assert.deepEqual(saved.retainedReplyIds, truncate ? [] : [firstReply,secondReply].map(id => `pi:${manager.getSessionId()}:${id}:0`));
   }
-  // Branch-local edits written after the selected boundary must survive a
-  // later rewind when their targets survive. Future targets must not follow.
   {
     const manager = SessionManager.create(root, sessions);
     const user = text => ({role:'user',content:text,timestamp:Date.now()});
@@ -75,8 +71,6 @@ try {
       assert.deepEqual(await readFile(JSON.parse(result.stdout).backupPath),original);
     };
     await run(second,false);
-    // Editing a later message must export the current effective prefix,
-    // including edits and deletions appended after the historical boundary.
     const exported = spawnSync(process.execPath,[helper,'--agent-dir',root,'--session-dir',sessions,'--cli',cli,'--runtime-type','pi-1.0','--export-context',file,'--before-message-id',`pi:${manager.getSessionId()}:${third}:0`],{encoding:'utf8'});
     assert.equal(exported.status,0,exported.stderr);
     assert.deepEqual(JSON.parse(exported.stdout).messages.map(message=>message.content.map(block=>block.text).join('')),['first edited','first reply edited','second reply']);
@@ -94,9 +88,6 @@ try {
     assert.equal(inspected.status,0,inspected.stderr);
     assert.deepEqual(JSON.parse(inspected.stdout).messages.map(message=>message.id),projected.map(entry=>`pi:${manager.getSessionId()}:${entry.id}:0`));
   }
-  // Reject unknown/corrupt sources before SDK.open can migrate or skip lines.
-  // Known old formats may migrate only after an exact fsynced original backup,
-  // and require an explicit reload rather than deleting against stale IDs.
   for (const mode of ['future','malformed','version1','version2']) {
     const manager = SessionManager.create(root,sessions);
     const first = manager.appendMessage({role:'user',content:'preserve original',timestamp:Date.now()});

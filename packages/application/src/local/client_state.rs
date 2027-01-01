@@ -1,4 +1,3 @@
-//! Presentation state belongs to a client view; execution sessions remain shared.
 use super::*;
 
 #[derive(Clone)]
@@ -16,6 +15,8 @@ pub(crate) struct ClientState {
     runtime: Option<String>,
     listed: organization::ListedProjection,
     archived: BTreeMap<String, browsing::HistoryArchive>,
+    archive_refresh_required: bool,
+    read_generation: u64,
 }
 impl CoreRuntime {
     pub(crate) fn retain_private_runtime_settings(&self, runtime: &mut RuntimeInstance) {
@@ -45,10 +46,13 @@ impl CoreRuntime {
             runtime: None,
             listed: Default::default(),
             archived: BTreeMap::new(),
+            archive_refresh_required: false,
+            read_generation: self.native_read_generation,
         }
     }
     pub(crate) fn enter_client_state(&mut self, state: &mut ClientState, isolated: bool) {
         self.local_presentation_commit.borrow_mut().take();
+        self.device_usage_display_in_view = Some(self.usage_display);
         self.client_baseline = isolated.then(|| Box::new(self.client_state()));
         self.swap_view_fields(state);
         let current = self.session.key;
@@ -61,8 +65,6 @@ impl CoreRuntime {
         state.session = current;
         self.swap_view_fields(state);
         if let Some(committed) = self.local_presentation_commit.borrow_mut().take() {
-            // Use the committed values even if response construction later failed or changed a view.
-            // Existing views keep their choices; failed or isolated saves cannot change defaults.
             self.conversation_browser_preferences = committed.preferences;
             self.conversation_browser_limits = committed.limits;
             self.outline_presentation = committed.outline;
@@ -72,6 +74,7 @@ impl CoreRuntime {
             self.status_line = committed.status;
         }
         self.client_baseline = None;
+        self.device_usage_display_in_view = None;
     }
     fn swap_view_fields(&mut self, state: &mut ClientState) {
         std::mem::swap(&mut self.browser_window, &mut state.window);
@@ -91,17 +94,41 @@ impl CoreRuntime {
             &mut state.context_usage_display,
         );
         std::mem::swap(&mut self.status_line, &mut state.status);
-        std::mem::swap(&mut self.composer_choices, &mut state.choices);
+        if self.client_baseline.is_some() {
+            std::mem::swap(&mut self.composer_choices, &mut state.choices);
+        }
         std::mem::swap(&mut self.next_turn_runtime_id, &mut state.runtime);
         std::mem::swap(self.last_listed.get_mut(), &mut state.listed);
         std::mem::swap(self.archived_listing.get_mut(), &mut state.archived);
+        std::mem::swap(
+            self.archive_refresh_required.get_mut(),
+            &mut state.archive_refresh_required,
+        );
+        std::mem::swap(&mut self.view_read_generation, &mut state.read_generation);
+        if self.view_read_generation != self.native_read_generation {
+            *self.last_listed.get_mut() = Default::default();
+            if !self.archived_listing.get_mut().is_empty() {
+                self.archived_listing.get_mut().clear();
+                self.archive_refresh_required.set(true);
+            }
+            self.view_read_generation = self.native_read_generation;
+        }
     }
+    #[cfg(test)]
     pub(crate) fn advance(&mut self) -> Result<(), RuntimeError> {
+        if self.restart_shutdown.is_some() {
+            return self.drain_sessions();
+        }
+        self.advance_detached_turns();
+        self.advance_cohub_observations();
         let result = self.drain_sessions();
-        self.serve_collaboration();
+        self.finish_mcp_controls();
+        self.serve_direct_collaboration();
         self.sync_due_resources();
         self.retire_gateway_configurations();
         self.advance_scheduled_tasks();
+        self.deliver_mcp_wakes();
+        self.advance_restart_resume();
         self.trim_sessions();
         result
     }

@@ -1,13 +1,12 @@
-//! Private ledger assertions for the public cold facade; never contacts an agent.
 use super::*;
 use crate::history::{self, HistoryConfig};
-use crate::process::command;
 use std::{
     fs,
     os::unix::fs::PermissionsExt,
     path::PathBuf,
     sync::atomic::{AtomicUsize, Ordering},
 };
+use velune_process::command;
 
 struct ColdFixture {
     directory: PathBuf,
@@ -31,6 +30,7 @@ impl ColdFixture {
         let config = HistoryConfig {
             kind: crate::version::RuntimeKind::Codex166,
             execution: crate::execution::ExecutionTarget::Local,
+            environment_settings: Default::default(),
             os_home: Some(directory.clone()),
             binary,
             node_binary: PathBuf::new(),
@@ -65,8 +65,6 @@ fn ledger_after_io<T>(value: &Retained<T>) -> Arc<ReadLedger> {
         !value.retention.0.is_empty(),
         "RPC results may not use an empty guard"
     );
-    // A short-lived reader can still be unwinding after the child exits.
-    // A data guard must never be what keeps its IO anchor alive.
     let io_alive = || {
         value
             .retention

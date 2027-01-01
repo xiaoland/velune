@@ -1,9 +1,9 @@
-//! Edit a single native declaration without exposing the shared provider/auth configuration.
 use super::{
     layout::{Format, Layout},
     *,
 };
 use serde_json::{Map, Value};
+use std::path::Path;
 
 enum NativeDocument {
     Json(Value),
@@ -61,7 +61,6 @@ fn source(config: &Config, layout: &Layout) -> Result<Source> {
 }
 
 fn invalid() -> Error {
-    // Parser diagnostics can quote source lines containing env values or authorization headers.
     Error::new(
         ErrorCode::Invalid,
         "原生 MCP 配置语法或目标 section 无效；未修改文件",
@@ -76,12 +75,18 @@ fn key_valid(key: &ResourceKey) -> Result<()> {
     }
 }
 
-fn selected_entry(layout: &Layout, key: ResourceKey, source: &Source, value: &Value) -> Entry {
+fn selected_entry(
+    config: &Config,
+    layout: &Layout,
+    key: ResourceKey,
+    source: &Source,
+    value: &Value,
+) -> Entry {
     Entry {
         key,
-        absolute_path: layout
-            .root
-            .join(&layout.prefix)
+        absolute_path: config
+            .execution
+            .join_path(&layout.root, Path::new(&layout.prefix))
             .to_string_lossy()
             .into_owned(),
         node: Node::File,
@@ -111,9 +116,9 @@ pub(super) fn catalog(config: &Config, layout: &Layout, scope: ResourceScope) ->
                         scope,
                         path: String::new(),
                     },
-                    absolute_path: layout
-                        .root
-                        .join(&layout.prefix)
+                    absolute_path: config
+                        .execution
+                        .join_path(&layout.root, Path::new(&layout.prefix))
                         .to_string_lossy()
                         .into_owned(),
                     node: node.node,
@@ -135,6 +140,7 @@ pub(super) fn catalog(config: &Config, layout: &Layout, scope: ResourceScope) ->
         .iter()
         .map(|(name, value)| {
             selected_entry(
+                config,
                 layout,
                 ResourceKey {
                     kind: ResourceKind::McpServers,
@@ -160,7 +166,7 @@ pub(super) fn read(config: &Config, layout: &Layout, key: &ResourceKey) -> Resul
         .get(&key.path)
         .ok_or_else(|| Error::new(ErrorCode::Missing, "原生 MCP 服务声明不存在"))?;
     Ok(Document {
-        entry: selected_entry(layout, key.clone(), &source, value),
+        entry: selected_entry(config, layout, key.clone(), &source, value),
         bytes: serde_json::to_vec_pretty(value).map_err(|_| invalid())?,
         executable: false,
     })
@@ -190,7 +196,7 @@ pub(super) fn write(
     mutate(&mut source.document, &key.path, Some(&value))?;
     source.node = save(config, layout, &source)?;
     Ok(Document {
-        entry: selected_entry(layout, key.clone(), &source, &value),
+        entry: selected_entry(config, layout, key.clone(), &source, &value),
         bytes: serde_json::to_vec_pretty(&value).map_err(|_| invalid())?,
         executable: false,
     })

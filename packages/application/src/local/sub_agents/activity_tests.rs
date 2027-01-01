@@ -104,7 +104,10 @@ while True:
         updated_at_unix_ms: None,
         created_at_unix_ms: None,
         parent_conversation_id,
+        fork_parent_id: None,
+        initiator: None,
         native_read_state: None,
+        native_activity: None,
         can_rename: false,
         can_delete: false,
     };
@@ -130,7 +133,7 @@ while True:
     }];
     core.session.active_state = ActiveState::Pi(Box::new(parent));
     core.focus_new();
-    let child = PiProjection::new(summary(child_id.clone(), Some(parent_id)))
+    let child = PiProjection::new(summary(child_id.clone(), Some(parent_id.clone())))
         .snapshot
         .unwrap();
     core.session.set_history(child);
@@ -141,7 +144,23 @@ while True:
         Some(BackgroundState::Running),
     );
     assert!(!core.parked[0].turn_running());
-    // The first delivery has only the native Idle history and the owner's live work.
+    let activity = core.conversation_activity(0);
+    let child_activity = activity
+        .sessions
+        .iter()
+        .find(|item| item.conversation_id == child_id)
+        .expect("child work activity");
+    assert!(child_activity.running);
+    assert!(
+        !child_activity.blocks_idle_submission,
+        "background work is running but must not block the parent's composer"
+    );
+    let parent_activity = activity
+        .sessions
+        .iter()
+        .find(|item| item.conversation_id == parent_id)
+        .expect("parent aggregate activity");
+    assert!(parent_activity.running && parent_activity.background_running);
     let first = core.snapshot_result().unwrap().snapshot.unwrap();
     assert_child_view(&first, RunState::Elsewhere);
 
@@ -163,6 +182,20 @@ while True:
             && task.state == BackgroundState::Running
     }));
     assert_eq!(core.native_snapshot().unwrap().run_state, RunState::Idle);
+    let finished_activity = core.conversation_activity(0);
+    assert!(
+        !finished_activity
+            .sessions
+            .iter()
+            .any(|item| item.conversation_id == child_id && item.running),
+        "finished child work must not remain in the merged activity facts"
+    );
+    let parent_activity = finished_activity
+        .sessions
+        .iter()
+        .find(|item| item.conversation_id == parent_id)
+        .expect("sibling work keeps the parent active");
+    assert!(parent_activity.running && parent_activity.background_running);
     assert!(!root.join("child.jsonl").exists());
 
     core.parked[0].pi().unwrap().shutdown().unwrap();

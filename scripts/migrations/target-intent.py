@@ -1,15 +1,10 @@
 #!/usr/bin/env python3
-"""显式移出未手选目标中由旧客户端固化的默认值，保留真实选择与输入。
-
-数据结构仍为 schema 2。只处理 choiceEdited=false 的已知目标记录，
-启动新版前执行，默认预览。原文件在任何写入前完整私有备份。
-"""
 import argparse
 import copy
 import json
 import os
-from pathlib import Path
 import tempfile
+from pathlib import Path
 
 
 def unique_object(pairs):
@@ -136,7 +131,7 @@ def atomic(path, data):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description='显式移出未手选目标中由旧客户端固化的默认值，保留真实选择与输入。\n\n数据结构仍为 schema 2。只处理 choiceEdited=false 的已知目标记录，\n启动新版前执行，默认预览。原文件在任何写入前完整私有备份。\n')
     parser.add_argument("--home", type=Path, required=True)
     parser.add_argument("--apply", action="store_true")
     args = parser.parse_args()

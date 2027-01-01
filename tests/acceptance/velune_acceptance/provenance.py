@@ -1,4 +1,3 @@
-"""Describe the actual acceptance inputs, separately from the runner checkout."""
 from __future__ import annotations
 
 import hashlib
@@ -14,7 +13,6 @@ def file_identity(path: Path) -> dict:
 
 
 def directory_identity(path: Path) -> dict:
-    """Hash paths and content, including dependencies reached through symlinks."""
     digest = hashlib.sha256()
     count = 0
     visited = set()
@@ -23,8 +21,6 @@ def directory_identity(path: Path) -> dict:
         relative = base.relative_to(path).as_posix()
         resolved = base.resolve()
         if resolved in visited:
-            # A repeated directory may be a package alias or a cycle. Its
-            # target is already part of the input; record the alias and stop.
             digest.update(json.dumps([relative, "directory-link", str(resolved)]).encode() + b"\n")
             folders[:] = []
             continue
@@ -41,9 +37,6 @@ def generation_receipt(directory: Path, library: Path, modules: dict) -> dict | 
     path = directory / ".velune-bindings.json"
     if not path.is_file():
         return None
-    # Check the pair described by build-support.py's existing receipt. Its
-    # generator/config may belong to another revision, so do not compare it
-    # with the runner checkout when accepting --bindings from an older build.
     receipt = json.loads(path.read_text())
     files = receipt.get("files", {}) if isinstance(receipt, dict) else {}
     if (not isinstance(files, dict) or not files

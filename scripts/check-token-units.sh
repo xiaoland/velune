@@ -3,7 +3,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
-swiftc app/mac/TokenCount.swift scripts/check-token-units.swift -o "$work/swift-check"
+swiftc -DVELUNE_STANDALONE_SCRIPT app/mac/L10n.swift app/mac/TokenCount.swift scripts/check-token-units.swift -o "$work/swift-check"
 "$work/swift-check"
 cp app/windows/TokenCount.cs scripts/check-token-units.cs "$work/"
 sdk_major=$(dotnet --version | cut -d. -f1)

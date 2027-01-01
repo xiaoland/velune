@@ -1,4 +1,3 @@
-# Generated into the same Swift module as velune-bindings; see packages/bindings/uniffi.toml.
 [bindings.swift]
 module_name = "VeluneRemote"
 ffi_module_name = "VeluneBindingsFFI"

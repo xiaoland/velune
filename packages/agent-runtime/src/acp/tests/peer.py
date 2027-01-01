@@ -1,5 +1,5 @@
-"""Local ACP v1 peer for the generic client and model configuration checks."""
 import json
+import os
 from pathlib import Path
 import sys
 import time
@@ -10,6 +10,9 @@ session = "synthetic"
 pending = None
 count = 0
 seen = set()
+if mode == "governance":
+    keys = ("HTTPS_PROXY", "https_proxy", "NO_PROXY", "no_proxy", "TZ", "LANG", "LC_ALL", "HOME")
+    (root / "launch.json").write_text(json.dumps({key: os.environ.get(key) for key in keys}))
 live_model = "model/a"
 auto_values = {"model/a": False, "model/b": "default"}
 
@@ -43,6 +46,9 @@ def options(model="model/a"):
     choices = [{"value": "model/a", "name": "A"}, {"value": "model/b", "name": "B"}]
     result = [{"id": "opaque/model-id", "name": "Model", "category": "model",
                "type": "select", "currentValue": model, "options": choices}]
+    if mode == "model-id-only":
+        result = [{"id": "model", "name": "Model", "type": "select",
+                   "currentValue": model, "options": choices}]
     if mode == "model-auto-compaction":
         if model == "model/a":
             result.append({"id": "auto_compact_enabled", "name": "Automatically compact",
@@ -72,6 +78,8 @@ for line in sys.stdin:
             chunk("ignored", "unknown")
             chunk(" second")
         result = {"sessionId": session, "configOptions": options()}
+        if mode == "history":
+            result["_meta"] = {"cognition.ai/createdAt": "2026-01-02T03:04:05Z"}
         if mode == "reject-open":
             result["configOptions"] += options()
         if mode == "idle-form":
@@ -86,8 +94,27 @@ for line in sys.stdin:
         chunk("authoritative replay", params["sessionId"])
         live_model = "model/b"
         result = {"configOptions": options(live_model)}
+        if mode == "history":
+            result["_meta"] = {"cognition.ai/createdAt": 1706933106}
+            # This peer forgets the restored level when the client writes its model again.
+            result["configOptions"].append({
+                "id": "thought_level", "name": "Depth", "type": "select", "currentValue": "deep",
+                "options": [{"value": "brief", "name": "Brief"}, {"value": "deep", "name": "Deep"}],
+            })
     elif method == "session/resume":
         result = {"configOptions": options()}
+    elif method == "session/list":
+        entries = []
+        if mode == "history":
+            entries = [
+                {"sessionId": "listed-rfc", "cwd": str(root), "title": "RFC",
+                 "_meta": {"cognition.ai/createdAt": "2026-01-02T03:04:05Z"}},
+                {"sessionId": "listed-seconds", "cwd": str(root), "title": "Seconds",
+                 "_meta": {"cognition.ai/createdAt": 1706933106}},
+                {"sessionId": "listed-ms", "cwd": str(root), "title": "Milliseconds",
+                 "_meta": {"cognition.ai/createdAt": 1706933106000}},
+            ]
+        result = {"sessions": entries}
     elif method == "session/close":
         result = {}
     elif method == "session/set_config_option":
@@ -107,7 +134,7 @@ for line in sys.stdin:
                 print(config, file=output)
             result = {"configOptions": options(live_model)}
         else:
-            assert config == "opaque/model-id"
+            assert config == ("model" if mode == "model-id-only" else "opaque/model-id")
             if mode == "reject":
                 emit(id=rpc_id, error={"code": -32603, "message": "synthetic rejected", "data": {"native": "kept"}})
                 continue
@@ -124,6 +151,22 @@ for line in sys.stdin:
         elif mode == "prompt-error":
             chunk("output before error")
             emit(id=rpc_id, error={"code": -32603, "message": "after execution", "data": {"toolRan": True}})
+        elif mode == "bad-update":
+            emit(method="session/update", params={"sessionId": session, "update": {
+                "sessionUpdate": "tool_call", "toolCallId": "t"}})
+            chunk("after bad update")
+            emit(id=rpc_id, result={"stopReason": "end_turn"})
+        elif mode == "unknown-stop":
+            chunk("finished work")
+            emit(id=rpc_id, result={"stopReason": "vendor_specific"})
+        elif mode == "empty-permission":
+            emit(id="e", method="session/request_permission", params={
+                "sessionId": session, "toolCall": {"toolCallId": "t", "title": "No options"}, "options": []})
+        elif mode == "capacity":
+            for index in range(33):
+                permission(f"c{index}")
+        elif mode == "cancel-silent":
+            pass
         elif mode == "disconnect":
             form()
             while not (root / "disconnect-now").exists():
@@ -172,6 +215,13 @@ for line in sys.stdin:
             else:
                 assert rpc_id == "q" and result["action"] == "accept" and result["content"] == {"value": "answer"}, request
             chunk(rpc_id + " delivered")
+        elif mode == "empty-permission":
+            assert rpc_id == "e" and result == {"outcome": {"outcome": "cancelled"}}, request
+            chunk("empty options cancelled")
+            emit(id=pending, result={"stopReason": "end_turn"})
+        elif mode == "capacity":
+            assert rpc_id == "c32" and result == {"outcome": {"outcome": "cancelled"}}, request
+            chunk("capacity cancelled")
         elif mode == "form":
             assert rpc_id == "q"
             if count == 1:

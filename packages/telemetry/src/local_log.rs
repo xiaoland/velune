@@ -1,5 +1,9 @@
-//! Bounded workers serialize one directory journal; tracing callers never perform file IO.
+mod files;
+use files::{JournalStart, LogFiles};
+pub(crate) use files::{lock_directory, ordered_logs, read_log};
+
 use std::{
+    borrow::Cow,
     fs::{File, OpenOptions},
     io::{self, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
@@ -8,7 +12,7 @@ use std::{
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         mpsc,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 const QUEUE_RECORDS: usize = 512;
@@ -22,10 +26,8 @@ const RECEIPT_TIMEOUT: Duration = Duration::from_secs(2);
 #[derive(Clone, Default, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LocalLogHealth {
-    /// Includes in-progress formatters and the in-flight disk write, not only the channel.
     pub queued_records: u64,
     pub queued_bytes: u64,
-    /// Rejected or unconfirmed records; a failed write may have written a prefix.
     pub dropped_records: u64,
     pub failed_writes: u64,
     pub closed: bool,
@@ -92,22 +94,49 @@ impl Drop for Reservation {
         self.health.records.fetch_sub(1, Ordering::Relaxed);
     }
 }
+/// Once an append has begun, the caller must never automatically replay it.
+#[derive(Debug, thiserror::Error)]
+pub enum JournalError {
+    #[error("journal queue full")]
+    Busy,
+    #[error("journal record not written")]
+    NotWritten(#[from] io::Error),
+    #[error("journal persistence not confirmed")]
+    Unconfirmed(io::Error),
+}
+
+impl JournalError {
+    pub fn kind(&self) -> io::ErrorKind {
+        match self {
+            Self::Busy => io::ErrorKind::WouldBlock,
+            Self::NotWritten(e) | Self::Unconfirmed(e) => e.kind(),
+        }
+    }
+}
+
+enum Receipt {
+    Flush(mpsc::SyncSender<io::Result<()>>),
+    Durable(tokio::sync::oneshot::Sender<Result<(), JournalError>>),
+    Observe(Box<dyn FnOnce(io::ErrorKind) + Send>),
+}
 struct Job {
     bytes: Vec<u8>,
-    receipt: Option<mpsc::SyncSender<io::Result<()>>>,
+    receipt: Option<Receipt>,
     reservation: Reservation,
 }
 struct Inner {
-    sender: mpsc::SyncSender<Job>,
+    admission: Mutex<Option<mpsc::SyncSender<Job>>>,
     health: Arc<Health>,
-    admission: Mutex<()>,
 }
 #[derive(Clone)]
 pub(crate) struct LocalWriter(Arc<Inner>);
 
 impl LocalWriter {
     pub(crate) fn new(directory: PathBuf) -> io::Result<Self> {
-        let files = LogFiles::new(directory)?;
+        Self::spawn(LogFiles::new(directory)?)
+    }
+
+    fn spawn(files: LogFiles) -> io::Result<Self> {
         let health = Arc::new(Health::default());
         let worker_health = health.clone();
         let (sender, receiver) = mpsc::sync_channel::<Job>(QUEUE_RECORDS);
@@ -115,9 +144,8 @@ impl LocalWriter {
             .name("velune-local-logs".into())
             .spawn(move || own_disk(receiver, files, worker_health))?;
         Ok(Self(Arc::new(Inner {
-            sender,
             health,
-            admission: Mutex::new(()),
+            admission: Mutex::new(Some(sender)),
         })))
     }
 
@@ -164,12 +192,7 @@ impl LocalWriter {
         result
     }
 
-    fn enqueue(
-        &self,
-        bytes: Vec<u8>,
-        receipt: Option<mpsc::SyncSender<io::Result<()>>>,
-    ) -> io::Result<()> {
-        // Charge capacity, not just length: a short Vec can retain a huge allocation.
+    fn enqueue(&self, bytes: Vec<u8>, receipt: Option<Receipt>) -> io::Result<()> {
         let reservation = self.reserve(bytes.capacity(), !bytes.is_empty())?;
         self.submit(Job {
             bytes,
@@ -179,15 +202,14 @@ impl LocalWriter {
     }
 
     fn submit(&self, job: Job) -> io::Result<()> {
-        // Close and admission are ordered without ever holding a lock over IO.
-        let _admission = self.0.admission.lock().unwrap_or_else(|e| e.into_inner());
-        if self.0.health.closed.load(Ordering::Acquire) {
-            return Err(io::Error::new(
-                io::ErrorKind::BrokenPipe,
-                "local diagnostics writer closed",
-            ));
-        }
-        self.0.sender.try_send(job).map_err(|error| {
+        let admission = self.0.admission.lock().unwrap_or_else(|e| e.into_inner());
+        let sender = admission
+            .as_ref()
+            .filter(|_| !self.0.health.closed.load(Ordering::Acquire))
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::BrokenPipe, "local diagnostics writer closed")
+            })?;
+        sender.try_send(job).map_err(|error| {
             io::Error::new(
                 match error {
                     mpsc::TrySendError::Full(_) => io::ErrorKind::WouldBlock,
@@ -198,12 +220,9 @@ impl LocalWriter {
         })
     }
 
-    /// Success acknowledges the disk owner's write and flush, not just enqueue.
-    /// This does not imply fsync durability.
-    /// A timed-out receipt is indeterminate and must not be automatically replayed.
     pub(crate) fn persist(&self, bytes: Vec<u8>) -> io::Result<()> {
         let (sender, receiver) = mpsc::sync_channel(1);
-        self.enqueue(bytes, Some(sender))?;
+        self.enqueue(bytes, Some(Receipt::Flush(sender)))?;
         receiver.recv_timeout(RECEIPT_TIMEOUT).map_err(|error| {
             io::Error::new(
                 match error {
@@ -218,11 +237,10 @@ impl LocalWriter {
         self.persist(Vec::new())
     }
     pub(crate) fn close(&self) {
-        let _admission = self.0.admission.lock().unwrap_or_else(|e| e.into_inner());
+        let mut admission = self.0.admission.lock().unwrap_or_else(|e| e.into_inner());
         self.0.health.closed.store(true, Ordering::Release);
+        admission.take();
     }
-    /// Wait for the existing owner to drain and close; a stalled disk does not
-    /// authorize a replacement worker or make an unconfirmed write replayable.
     pub(crate) fn shutdown(&self) -> io::Result<()> {
         self.close();
         let health = &self.0.health;
@@ -260,7 +278,6 @@ impl LocalWriter {
     }
 }
 
-/// The formatter can issue several writes; queue only complete records, never fragments.
 pub(crate) struct Record {
     writer: LocalWriter,
     bytes: Vec<u8>,
@@ -292,9 +309,6 @@ impl Write for Record {
             self.reservation.take();
         } else {
             self.bytes.reserve_exact(bytes.len());
-            // reserve_exact may still return more capacity than requested.
-            // Charge retained capacity before publishing or retaining the record;
-            // allocation itself can transiently exceed the reservation budget.
             let excess = self
                 .bytes
                 .capacity()
@@ -318,7 +332,7 @@ impl Write for Record {
 impl Drop for Record {
     fn drop(&mut self) {
         if std::thread::panicking() {
-            return; // Do not publish a formatter's unwound, potentially partial record.
+            return;
         }
         if let Some(reservation) = self.reservation.take() {
             let _ = self.writer.submit(Job {
@@ -331,8 +345,6 @@ impl Drop for Record {
 }
 
 fn own_disk(receiver: mpsc::Receiver<Job>, files: LogFiles, health: Arc<Health>) {
-    // The inner call owns all disk/queue resources. They are destroyed on return
-    // or unwind before this outer guard publishes completion.
     let mut completion = WorkerCompletion {
         health: health.clone(),
         success: false,
@@ -341,34 +353,37 @@ fn own_disk(receiver: mpsc::Receiver<Job>, files: LogFiles, health: Arc<Health>)
 }
 
 fn run_owner(receiver: mpsc::Receiver<Job>, mut files: LogFiles, health: &Health) -> bool {
-    loop {
-        let mut job = if health.closed.load(Ordering::Acquire) {
-            match receiver.try_recv() {
-                Ok(job) => job,
-                Err(_) => break,
-            }
-        } else {
-            match receiver.recv_timeout(Duration::from_millis(100)) {
-                Ok(job) => job,
-                Err(mpsc::RecvTimeoutError::Timeout) => continue,
-                Err(mpsc::RecvTimeoutError::Disconnected) => break,
-            }
-        };
-        let result = files.append(&job.bytes, job.receipt.is_some());
+    while let Ok(mut job) = receiver.recv() {
+        let result = files.append(&job.bytes, job.receipt.as_ref());
         let failed = result.is_err();
         job.reservation.saved = !failed;
         if failed {
             health.failures.fetch_add(1, Ordering::Relaxed);
-            health.closed.store(true, Ordering::Release);
+            if !files.recovers_after_failure() {
+                health.closed.store(true, Ordering::Release);
+            }
         }
         if let Some(receipt) = job.receipt.take() {
-            let _ = receipt.send(result);
+            match receipt {
+                Receipt::Observe(report) => {
+                    if let Err(error) = result {
+                        report(error.kind());
+                    }
+                }
+                Receipt::Flush(tx) => {
+                    let _ = tx.send(result.map_err(|e| io::Error::new(e.kind(), e)));
+                }
+                Receipt::Durable(tx) => {
+                    let _ = tx.send(result);
+                }
+            }
         }
-        if failed {
-            // The failed record and queued records are counted by their reservations.
-            // No receipt (including one whose caller timed out) authorizes replay.
+        if failed && !files.recovers_after_failure() {
             return false;
         }
+    }
+    if files.awaiting_reopen() {
+        return false;
     }
     if files.flush().is_err() {
         health.failures.fetch_add(1, Ordering::Relaxed);
@@ -377,481 +392,71 @@ fn run_owner(receiver: mpsc::Receiver<Job>, mut files: LogFiles, health: &Health
     true
 }
 
-// All cooperating readers and appenders use this stable inode. Never unlink it:
-// holding it covers selection, prefix retention, append/flush, and data-handle drop.
-pub(crate) fn lock_directory(directory: &Path) -> io::Result<File> {
-    let mut options = OpenOptions::new();
-    options.read(true).write(true).create(true).truncate(false);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let lock = options.open(directory.join(".velune-log.lock"))?;
-    lock.lock()?;
-    Ok(lock)
-}
-
-/// Call only while holding the directory lock, including while reading the files.
-pub(crate) fn ordered_logs(directory: &Path) -> io::Result<Vec<PathBuf>> {
-    let mut files = Vec::new();
-    for entry in std::fs::read_dir(directory)? {
-        let entry = entry?;
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-        if entry.file_type()?.is_file() && name.starts_with("velune.") && name.ends_with(".jsonl") {
-            files.push(entry.path());
-        }
-    }
-    files.sort();
-    Ok(files)
-}
-
-// Workers own only the directory, never a long-lived shard. The directory lock
-// defines one physical journal order across workers and cooperating processes.
-// Old non-cooperating writers and historical interleaving cannot be reordered;
-// existing shards keep their filename replay order until normal prefix retention.
-struct LogFiles {
-    directory: PathBuf,
-}
-impl LogFiles {
-    fn new(directory: PathBuf) -> io::Result<Self> {
-        let _lock = lock_directory(&directory)?;
-        ordered_logs(&directory)?;
-        Ok(Self { directory })
+/// A private JSONL stream independent of any export configuration.
+/// Open and shutdown perform synchronous filesystem work off the request path.
+#[derive(Clone)]
+pub struct LocalJournal(LocalWriter);
+impl LocalJournal {
+    pub fn open(directory: &Path) -> io::Result<Self> {
+        let files = LogFiles::journal(directory, JournalStart::RequireStorage)?;
+        Ok(Self(LocalWriter::spawn(files)?))
     }
 
-    fn next_path(
-        files: &[PathBuf],
-        directory: &Path,
-        now: time::OffsetDateTime,
-    ) -> io::Result<PathBuf> {
-        let last = files
-            .last()
-            .and_then(|path| path.file_name())
-            .and_then(|name| name.to_str());
-        let sequence = match last.and_then(|name| name.strip_prefix("velune.~")) {
-            Some(suffix) => suffix
-                .split('.')
-                .next()
-                .and_then(|s| s.parse::<u64>().ok())
-                .and_then(|n| n.checked_add(1))
-                .ok_or_else(|| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "local diagnostic sequence exhausted or invalid",
-                    )
-                })?,
-            None => 0,
-        };
-        // '~' sorts after known legacy date-only and date/time/random filenames.
-        // The counter, not the wall clock, orders all newly created shards.
-        let name = format!("velune.~{sequence:020}.{}.jsonl", now.date());
-        let path = directory.join(name);
-        if files.last().is_some_and(|last| path <= *last) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "cannot order local diagnostic shard after unknown filename",
-            ));
-        }
-        Ok(path)
+    /// Keep an owner even when storage is initially unavailable. Only newly
+    /// admitted records can trigger a reopen, on the disk thread.
+    pub fn recovering(directory: &Path) -> io::Result<Self> {
+        let files = LogFiles::journal(directory, JournalStart::AllowOffline)?;
+        Ok(Self(LocalWriter::spawn(files)?))
     }
 
-    fn append(&mut self, bytes: &[u8], flush: bool) -> io::Result<()> {
-        let _lock = lock_directory(&self.directory)?;
-        let files = ordered_logs(&self.directory)?;
-        if bytes.is_empty() {
-            if flush && let Some(path) = files.last() {
-                OpenOptions::new().append(true).open(path)?.flush()?;
-            }
-            return Ok(());
+    fn line(record: &serde_json::Value) -> io::Result<Vec<u8>> {
+        let mut bytes = serde_json::to_vec(record)?;
+        bytes.push(b'\n');
+        if bytes.len() > 32 * 1024 {
+            return Err(io::ErrorKind::InvalidInput.into());
         }
-        let now = time::OffsetDateTime::now_utc();
-        let mut file = match files.last() {
-            Some(path) => Some(OpenOptions::new().read(true).append(true).open(path)?),
-            None => None,
-        };
-        let length = file
-            .as_ref()
-            .map(|file| file.metadata().map(|m| m.len()))
-            .transpose()?
-            .unwrap_or(0);
-        // An interrupted tail is preserved but poisoned and terminated, so even
-        // otherwise valid JSON without its commit newline cannot become a journal
-        // event later, or swallow the next successful journal event.
-        let fence = if length != 0 {
-            let file = file.as_mut().unwrap();
-            file.seek(SeekFrom::End(-1))?;
-            let mut last = [0];
-            file.read_exact(&mut last)?;
-            if last[0] == b'\n' { 0 } else { 2 }
-        } else {
-            0
-        };
-        let current_day = files.last().is_some_and(|path| {
-            path.file_name().is_some_and(|name| {
-                name.to_string_lossy()
-                    .ends_with(&format!(".{}.jsonl", now.date()))
-                    && name.to_string_lossy().starts_with("velune.~")
-            })
-        });
-        let rotate = !current_day || length.saturating_add(fence + bytes.len() as u64) > FILE_BYTES;
-        if rotate {
-            let next = Self::next_path(&files, &self.directory, now)?;
-            // Close before pruning, including on Windows. Only remove a complete
-            // oldest prefix: a cleanup can never disappear while its source stays.
-            drop(file.take());
-            Self::retain(&files, 1, FILE_BYTES)?;
-            let mut options = OpenOptions::new();
-            options.read(true).append(true).create_new(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                options.mode(0o600);
-            }
-            file = Some(options.open(&next)?);
-        } else {
-            Self::retain(&files, 0, fence + bytes.len() as u64)?;
-        }
-        let data = file.as_mut().unwrap();
-        if !rotate && fence != 0 {
-            data.write_all(b"\0\n")?;
-        }
-        data.write_all(bytes)?;
-        if flush {
-            data.flush()?;
-        }
-        drop(file); // Close the data handle before releasing the directory lock.
-        Ok(())
+        Ok(bytes)
     }
-
-    fn flush(&mut self) -> io::Result<()> {
-        self.append(&[], true)
+    pub fn try_append(&self, record: &serde_json::Value) -> io::Result<()> {
+        self.0.enqueue(Self::line(record)?, None)
     }
-
-    // Reserve either a new full shard or the pending append. Delete only the
-    // oldest prefix, never skip a shard. A reused latest handle is never pruned.
-    fn retain(files: &[PathBuf], extra_files: usize, extra_bytes: u64) -> io::Result<()> {
-        let mut sizes = Vec::with_capacity(files.len());
-        let mut total = extra_bytes;
-        for path in files {
-            let size = std::fs::metadata(path)?.len();
-            total = total.saturating_add(size);
-            sizes.push(size);
-        }
-        let mut count = files.len() + extra_files;
-        for (path, size) in files.iter().zip(sizes) {
-            if count <= RETAIN_FILES && total <= RETAIN_BYTES {
-                return Ok(());
-            }
-            std::fs::remove_file(path)?;
-            count -= 1;
-            total = total.saturating_sub(size);
-        }
-        if count <= RETAIN_FILES && total <= RETAIN_BYTES {
-            Ok(())
-        } else {
-            Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "local diagnostic append exceeds file budget",
-            ))
-        }
+    /// The callback runs on the writer thread only for a disk error after admission.
+    pub fn try_append_observed(
+        &self,
+        record: &serde_json::Value,
+        report: impl FnOnce(io::ErrorKind) + Send + 'static,
+    ) -> io::Result<()> {
+        self.0.enqueue(
+            Self::line(record)?,
+            Some(Receipt::Observe(Box::new(report))),
+        )
+    }
+    /// A timeout or lost acknowledgement must not trigger automatic replay.
+    pub async fn persist_durable(&self, record: &serde_json::Value) -> Result<(), JournalError> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.0
+            .enqueue(Self::line(record)?, Some(Receipt::Durable(tx)))
+            .map_err(|e| {
+                if e.kind() == io::ErrorKind::WouldBlock {
+                    JournalError::Busy
+                } else {
+                    JournalError::NotWritten(e)
+                }
+            })?;
+        tokio::time::timeout(RECEIPT_TIMEOUT, rx)
+            .await
+            .map_err(|_| JournalError::Unconfirmed(io::ErrorKind::TimedOut.into()))?
+            .map_err(|_| JournalError::Unconfirmed(io::ErrorKind::TimedOut.into()))?
+    }
+    pub fn health(&self) -> LocalLogHealth {
+        self.0.health()
+    }
+    pub fn shutdown(&self) -> io::Result<()> {
+        self.0.shutdown()
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn log_paths(directory: &Path) -> Vec<PathBuf> {
-        std::fs::read_dir(directory)
-            .unwrap()
-            .map(|entry| entry.unwrap().path())
-            .filter(|path| {
-                path.extension()
-                    .is_some_and(|extension| extension == "jsonl")
-            })
-            .collect()
-    }
-
-    fn pending_writer() -> (LocalWriter, mpsc::Receiver<Job>) {
-        let (sender, receiver) = mpsc::sync_channel(QUEUE_RECORDS);
-        (
-            LocalWriter(Arc::new(Inner {
-                sender,
-                health: Arc::new(Health::default()),
-                admission: Mutex::new(()),
-            })),
-            receiver,
-        )
-    }
-
-    #[test]
-    fn complete_records_and_persistence_barrier_share_one_bounded_owner() {
-        let home = tempfile::tempdir().unwrap();
-        let writer = LocalWriter::new(home.path().into()).unwrap();
-        let mut record = writer.record();
-        record.write_all(b"{\"a\":").unwrap();
-        record.write_all(b"1}\n").unwrap();
-        drop(record);
-        writer.persist(b"{\"journal\":true}\n".to_vec()).unwrap();
-        let path = log_paths(home.path()).pop().unwrap();
-        assert_eq!(
-            std::fs::read_to_string(&path).unwrap(),
-            "{\"a\":1}\n{\"journal\":true}\n"
-        );
-        assert!(writer.persist(vec![0; RECORD_BYTES + 1]).is_err());
-        assert_eq!(writer.health().dropped_records, 1);
-        writer.record().write_all(b"{\"closing\":true}\n").unwrap();
-        writer.shutdown().unwrap();
-        writer.shutdown().unwrap();
-        assert_eq!(
-            std::fs::read_to_string(path).unwrap(),
-            "{\"a\":1}\n{\"journal\":true}\n{\"closing\":true}\n"
-        );
-        assert_eq!(writer.health().queued_records, 0);
-        assert_eq!(writer.health().queued_bytes, 0);
-        assert!(writer.persist(Vec::new()).is_err());
-        assert_eq!(writer.health().dropped_records, 1);
-        assert!(writer.persist(b"late\n".to_vec()).is_err());
-        assert_eq!(writer.health().dropped_records, 2);
-    }
-
-    #[test]
-    fn producer_allocations_share_the_queue_budget_and_rejections_count_once() {
-        let (writer, receiver) = pending_writer();
-        let payload = vec![b'x'; RECORD_BYTES];
-        let mut records = Vec::new();
-        for _ in 0..QUEUE_BYTES / RECORD_BYTES {
-            let mut record = writer.record();
-            record.write_all(&payload[..1]).unwrap();
-            record.write_all(&payload[1..]).unwrap();
-            records.push(record);
-        }
-        assert_eq!(writer.health().queued_bytes, QUEUE_BYTES as u64);
-        let mut rejected = writer.record();
-        rejected.write_all(b"full").unwrap();
-        rejected.write_all(b"still full").unwrap();
-        assert!(rejected.bytes.is_empty());
-        assert_eq!(writer.health().dropped_records, 1);
-        writer.close();
-        drop(records);
-        assert_eq!(writer.health().queued_bytes, 0);
-        assert_eq!(writer.health().queued_records, 0);
-        assert_eq!(
-            writer.health().dropped_records,
-            1 + (QUEUE_BYTES / RECORD_BYTES) as u64
-        );
-        drop(receiver);
-
-        let (writer, receiver) = pending_writer();
-        let mut records = Vec::new();
-        for _ in 0..QUEUE_RECORDS {
-            let mut record = writer.record();
-            record.write_all(b"x").unwrap();
-            records.push(record);
-        }
-        writer.record().write_all(b"full").unwrap();
-        assert_eq!(writer.health().queued_records, QUEUE_RECORDS as u64);
-        assert_eq!(writer.health().dropped_records, 1);
-        drop(records);
-        drop(receiver);
-        assert_eq!(writer.health().queued_bytes, 0);
-        assert_eq!(writer.health().queued_records, 0);
-        assert_eq!(writer.health().dropped_records, 1 + QUEUE_RECORDS as u64);
-
-        let (writer, _receiver) = pending_writer();
-        let mut oversized = writer.record();
-        oversized.write_all(b"prefix").unwrap();
-        oversized.write_all(&payload).unwrap();
-        oversized.write_all(b"suffix").unwrap();
-        assert_eq!(oversized.bytes.capacity(), 0);
-        assert_eq!(writer.health().queued_bytes, 0);
-        assert_eq!(writer.health().dropped_records, 1);
-        let mut excessive_capacity = Vec::with_capacity(RECORD_BYTES + 1);
-        excessive_capacity.push(b'x');
-        assert_eq!(
-            writer.persist(excessive_capacity).unwrap_err().kind(),
-            io::ErrorKind::InvalidInput
-        );
-        assert_eq!(writer.health().dropped_records, 2);
-        assert!(
-            std::panic::catch_unwind(|| {
-                let mut record = writer.record();
-                record.write_all(b"partial").unwrap();
-                panic!("synthetic formatter unwind");
-            })
-            .is_err()
-        );
-        assert_eq!(writer.health().dropped_records, 3);
-        assert_eq!(writer.health().queued_records, 0);
-    }
-
-    #[test]
-    fn failed_and_panicking_owners_release_resources_before_completion() {
-        fn unwind_owner(receiver: mpsc::Receiver<Job>, files: LogFiles) {
-            let _receiver = receiver;
-            let _lock = lock_directory(&files.directory).unwrap();
-            panic!("synthetic owner unwind while holding the directory lock");
-        }
-        for panic in [false, true] {
-            let home = tempfile::tempdir().unwrap();
-            let directory = home.path().join("logs");
-            std::fs::create_dir(&directory).unwrap();
-            let files = LogFiles::new(directory.clone()).unwrap();
-            if !panic {
-                // A real missing directory makes the next append fail.
-                std::fs::remove_file(directory.join(".velune-log.lock")).unwrap();
-                std::fs::remove_dir(&directory).unwrap();
-            }
-            let (writer, receiver) = pending_writer();
-            let (receipt, confirmation) = mpsc::sync_channel(1);
-            writer.enqueue(b"first\n".to_vec(), Some(receipt)).unwrap();
-            writer.enqueue(b"second\n".to_vec(), None).unwrap();
-            let health = writer.0.health.clone();
-            let owner = std::thread::spawn(move || {
-                if panic {
-                    let _completion = WorkerCompletion {
-                        health,
-                        success: false,
-                    };
-                    unwind_owner(receiver, files);
-                } else {
-                    own_disk(receiver, files, health);
-                }
-            });
-            assert!(writer.shutdown().is_err());
-            assert_eq!(writer.health().queued_records, 0);
-            assert_eq!(writer.health().queued_bytes, 0);
-            assert_eq!(writer.health().dropped_records, 2);
-            assert_eq!(writer.health().failed_writes, 1);
-            assert!(writer.health().closed);
-            assert_eq!(*writer.0.health.completion.lock().unwrap(), Some(false));
-            if panic {
-                let lock = OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .open(directory.join(".velune-log.lock"))
-                    .unwrap();
-                lock.try_lock().unwrap();
-            }
-            assert!(confirmation.recv().map_or(true, |result| result.is_err()));
-            assert_eq!(owner.join().is_err(), panic);
-        }
-    }
-
-    #[test]
-    fn timed_out_persistence_is_written_once_without_replay() {
-        let home = tempfile::tempdir().unwrap();
-        let files = LogFiles::new(home.path().into()).unwrap();
-        let (writer, receiver) = pending_writer();
-        assert_eq!(
-            writer.persist(b"once\n".to_vec()).unwrap_err().kind(),
-            io::ErrorKind::TimedOut
-        );
-        assert_eq!(writer.health().queued_records, 1);
-        writer.close();
-        own_disk(receiver, files, writer.0.health.clone());
-        writer.shutdown().unwrap();
-        assert_eq!(writer.health().dropped_records, 0);
-        assert_eq!(
-            std::fs::read(log_paths(home.path()).pop().unwrap()).unwrap(),
-            b"once\n"
-        );
-    }
-
-    #[test]
-    fn rotation_and_retention_share_one_sequence_across_threads() {
-        use std::sync::Barrier;
-        let home = tempfile::tempdir().unwrap();
-        let anchor = LocalWriter::new(home.path().into()).unwrap();
-        anchor.persist(b"anchor\n".to_vec()).unwrap();
-        let original = log_paths(home.path()).pop().unwrap();
-        // More workers than shards are allowed: none owns a persistent data handle.
-        let writers: Vec<_> = (0..RETAIN_FILES + 1)
-            .map(|_| LogFiles::new(home.path().into()).unwrap())
-            .collect();
-        assert_eq!(log_paths(home.path()).len(), 1);
-        let start = Arc::new(Barrier::new(writers.len()));
-        let owners: Vec<_> = writers
-            .into_iter()
-            .map(|mut files| {
-                let start = start.clone();
-                std::thread::spawn(move || {
-                    let mut payload = vec![b't'; RECORD_BYTES];
-                    *payload.last_mut().unwrap() = b'\n';
-                    start.wait();
-                    for _ in 0..(FILE_BYTES as usize / RECORD_BYTES + 1) {
-                        files.append(&payload, false).unwrap();
-                    }
-                    files.flush().unwrap();
-                })
-            })
-            .collect();
-        for owner in owners {
-            owner.join().unwrap();
-        }
-        anchor.persist(b"still live\n".to_vec()).unwrap();
-        anchor.shutdown().unwrap();
-        let paths = log_paths(home.path());
-        assert!(!original.exists());
-        assert!(paths.len() <= RETAIN_FILES);
-        assert!(
-            paths
-                .iter()
-                .map(|path| std::fs::metadata(path).unwrap().len())
-                .sum::<u64>()
-                <= RETAIN_BYTES
-        );
-        assert!(
-            paths
-                .iter()
-                .all(|path| std::fs::metadata(path).unwrap().len() <= FILE_BYTES)
-        );
-        let mut ordered = paths;
-        ordered.sort();
-        assert!(
-            std::fs::read(ordered.last().unwrap())
-                .unwrap()
-                .ends_with(b"still live\n")
-        );
-        assert!(std::fs::read_dir(home.path()).unwrap().count() <= RETAIN_FILES + 1);
-    }
-
-    #[test]
-    fn shard_sequence_survives_clock_rollback_and_partial_tails_are_fenced() {
-        let home = tempfile::tempdir().unwrap();
-        let future = home
-            .path()
-            .join("velune.~00000000000000000009.9999-12-31.jsonl");
-        std::fs::write(&future, b"old\n").unwrap();
-        let writer = LocalWriter::new(home.path().into()).unwrap();
-        writer.persist(b"first\n".to_vec()).unwrap();
-        let mut paths = log_paths(home.path());
-        paths.sort();
-        let latest = paths.last().unwrap();
-        assert!(latest > &future);
-        assert!(
-            latest
-                .file_name()
-                .unwrap()
-                .to_string_lossy()
-                .starts_with("velune.~00000000000000000010.")
-        );
-        {
-            let _lock = lock_directory(home.path()).unwrap();
-            OpenOptions::new()
-                .append(true)
-                .open(latest)
-                .unwrap()
-                .write_all(b"{\"partial\":true}")
-                .unwrap();
-        }
-        writer.persist(b"{\"confirmed\":true}\n".to_vec()).unwrap();
-        writer.shutdown().unwrap();
-        assert_eq!(
-            std::fs::read(latest).unwrap(),
-            b"first\n{\"partial\":true}\0\n{\"confirmed\":true}\n"
-        );
-    }
-}
+mod journal_tests;
+#[cfg(test)]
+mod tests;

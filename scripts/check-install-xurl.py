@@ -1,12 +1,11 @@
 #!/usr/bin/env python3
-"""Exercise the xURL install boundary against a local Git source."""
 
 import importlib.util
-from pathlib import Path
 import os
 import subprocess
 import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 spec = importlib.util.spec_from_file_location("install_xurl", Path(__file__).with_name("install-xurl.py"))
@@ -50,8 +49,11 @@ class InstallXurlTest(unittest.TestCase):
             executable = Path(command[command.index("--root") + 1]) / EXECUTABLE
             executable.parent.mkdir(parents=True)
             executable.write_bytes(b"pinned binary")
+            executable.chmod(0o755)
         elif command[1:] == ["--version"] and Path(command[0]).name == EXECUTABLE.name:
             self.assertEqual(Path(command[0]).read_bytes(), b"pinned binary")
+        elif command[0] == "/usr/bin/lipo" and command[2:] == ["-verify_arch", "arm64"]:
+            self.assertEqual(Path(command[1]).read_bytes(), b"pinned binary")
         else:
             return self.run(command, **kwargs)
         return subprocess.CompletedProcess(command, 0)
@@ -81,6 +83,22 @@ class InstallXurlTest(unittest.TestCase):
         self.assertEqual((self.destination / EXECUTABLE).read_bytes(), b"previous binary")
         self.assertEqual((self.destination / "LICENSE").read_bytes(), b"previous license")
         self.assertEqual((self.destination / "REVISION").read_bytes(), b"previous revision")
+
+
+    def test_mac_worktrees_share_verified_copy_and_repair_corruption(self):
+        cache = self.destination.parent / "cache"
+        with patch.object(install_xurl, "SOURCE", str(self.origin)), \
+                patch.object(subprocess, "run", side_effect=self.fake_cargo):
+            install_xurl.ensure_mac_install(self.destination, cache, self.revision, "arm64")
+        other = self.destination.with_name("other")
+        with patch.object(install_xurl, "install") as install:
+            install_xurl.ensure_mac_install(other, cache, self.revision, "arm64")
+            (other / EXECUTABLE).write_bytes(b"damaged")
+            install_xurl.ensure_mac_install(other, cache, self.revision, "arm64")
+            install.assert_not_called()
+        self.assertTrue(install_xurl.valid_mac_install(other, self.revision, "arm64"))
+        self.assertFalse(install_xurl.valid_mac_install(other, self.revision, "x86_64"))
+        self.assertEqual((self.destination / EXECUTABLE).read_bytes(), b"pinned binary")
 
 
 if __name__ == "__main__":

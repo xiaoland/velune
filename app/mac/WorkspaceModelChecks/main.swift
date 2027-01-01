@@ -1,8 +1,6 @@
 import Foundation
 import VeluneWorkspaceModel
 
-// Checks of the workspace layout model: `swift run velune-workspace-checks`.
-// Exits non-zero on the first failed group, naming the failed expectations.
 
 var failures: [String] = []
 var passed = 0
@@ -19,7 +17,6 @@ func check(_ name: String, _ body: () throws -> Void) {
 
 func ids(_ count: Int) -> [UUID] { (0..<count).map { _ in UUID() } }
 
-/// Whole after every step, and every split normalized.
 func expectSound(_ layout: WorkspaceLayout, _ step: String, line: Int = #line) {
     expect(layout.isWhole, "\(step): layout whole", line: line)
     expect(layout.grid == layout.grid.normalized(), "\(step): grid normalized", line: line)
@@ -185,22 +182,19 @@ check("saving and restoring") {
     let group = UUID(), other = UUID()
     let foreign = try JSONEncoder().encode(["grid": PaneLayout.pane(group)])
     expect((try? JSONDecoder().decode(WorkspaceLayout.self, from: foreign)) == nil, "incomplete data refused")
-    // Independent format fixture: both groups are present, with distinct tabs.
-    // Each rejection below changes exactly one ownership invariant, so a
-    // different guard cannot make the negative pass for the wrong reason.
     let groups = #""\#(group)",{"tabs":["\#(t[0])"],"selected":"\#(t[0])"},"\#(other)",{"tabs":["\#(t[1])"],"selected":"\#(t[1])"}"#
     let grid = #"{"split":{"_0":{"axis":"horizontal","children":[{"pane":{"_0":"\#(group)"}},{"pane":{"_0":"\#(other)"}}],"fractions":[0.5,0.5]}}}"#
     let valid = #"{"grid":\#(grid),"groups":[\#(groups)],"focused":"\#(group)"}"#
     let restored = try JSONDecoder().decode(WorkspaceLayout.self, from: Data(valid.utf8))
     expect(restored.tabIDs == [t[0], t[1]] && restored.focused == group, "independent layout fixture is accepted")
     func rejectsOwnership(_ json: String, _ message: String) {
-        do {
-            _ = try JSONDecoder().decode(WorkspaceLayout.self, from: Data(json.utf8))
-            expect(false, message)
-        } catch DecodingError.dataCorrupted(let context) {
+        switch Result(catching: { try JSONDecoder().decode(WorkspaceLayout.self, from: Data(json.utf8)) }) {
+        case .success: expect(false, message)
+        case .failure(DecodingError.dataCorrupted(let context)):
             expect(context.codingPath.last?.stringValue == "grid" && context.debugDescription == "工作区布局不完整",
                    "\(message): must reach the layout ownership check")
-        } catch { expect(false, "\(message): unexpected decoding error \(error)") }
+        case .failure(let error): expect(false, "\(message): unexpected decoding error \(error)")
+        }
     }
     let outside = #"{"grid":{"pane":{"_0":"\#(group)"}},"groups":[\#(groups)],"focused":"\#(group)"}"#
     rejectsOwnership(outside, "a distinct group outside the grid is refused")
@@ -213,8 +207,6 @@ check("saving and restoring") {
 }
 
 check("random operations keep the layout whole") {
-    // Fixed per-sequence seeds keep failures replayable without replacing
-    // the state-machine coverage with a hand-picked operation list.
     struct SeededGenerator: RandomNumberGenerator {
         var state: UInt64
         mutating func next() -> UInt64 {

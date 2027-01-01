@@ -1,23 +1,118 @@
 #!/usr/bin/env python3
-"""Exercise release preparation with valid and invalid upload directories."""
 
 import hashlib
 import io
 import json
-from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tarfile
 import tempfile
 import unittest
+from datetime import datetime
+from pathlib import Path
 
-from release_assets import ANDROID_CERTIFICATE
+from release_assets import ANDROID_CERTIFICATE, select_remote_baseline
 
 SCRIPTS = Path(__file__).resolve().parent
 VERSION = (SCRIPTS.parent / "version.txt").read_text(encoding="utf-8").strip()
 TAG = f"v{VERSION}"
 COMMIT = "a" * 40
 BUILD_NUMBER = 37
+
+
+class ReleaseIdentityTest(unittest.TestCase):
+    def test_retry_requires_the_original_tag_and_typed_build_identity(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        scripts = root / "scripts"
+        scripts.mkdir()
+        for name in ("version.py", "release-run.py", "release_assets.py"):
+            shutil.copy(SCRIPTS / name, scripts)
+
+        def git(*args):
+            return subprocess.check_output(["git", *args], cwd=root, text=True).strip()
+
+        git("init", "-q")
+        git("config", "user.name", "Fixture")
+        git("config", "user.email", "fixture@example.invalid")
+        (root / "version.txt").write_text(VERSION)
+        git("add", "version.txt")
+        git("commit", "-qm", "release")
+        git("branch", TAG)
+        commit = git("rev-parse", "HEAD")
+        metadata = root / "release.json"
+        identity = dict(tag=TAG, source_commit=commit, version=VERSION, build_number=BUILD_NUMBER)
+
+        def invoke(command, *args, ok=False):
+            result = subprocess.run([sys.executable, scripts / "release-run.py", command, "--tag", TAG, *args],
+                                    cwd=root, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0 if ok else 2, result.stderr)
+            if ok and command == "verify":
+                self.assertEqual(json.loads(result.stdout), identity)
+            elif not ok:
+                self.assertFalse(result.stdout)
+                self.assertNotIn("Traceback", result.stderr)
+                self.assertIn("release run:", result.stderr)
+
+        write = ("write", "--output", metadata, "--commit", commit, "--run-id", "42",
+                 "--run-number", "5", "--build-number", str(BUILD_NUMBER))
+        verify = ("verify", "--metadata", metadata)
+        invoke(*write)
+        self.assertFalse(metadata.exists())
+        metadata.write_text(json.dumps(identity))
+        invoke(*verify)
+        git("branch", f"refs/tags/{TAG}")
+        invoke(*verify)
+        git("tag", "-a", TAG, "-m", "release")
+        invoke(*write, ok=True)
+        identity.update(workflow_run_id="42", workflow_run_number="5")
+        invoke(*verify, ok=True)
+        for invalid in ([], dict(identity, build_number="37"), dict(identity, build_number=True),
+                        dict(identity, build_number=2_100_000_001), dict(identity, source_commit="0" * 40)):
+            with self.subTest(invalid=invalid):
+                metadata.write_text(json.dumps(invalid))
+                invoke(*verify)
+
+
+class ReleaseBaselineTest(unittest.TestCase):
+    cutoff = datetime.fromisoformat("2026-11-28T09:00:00Z")
+
+    def release(self, tag, published, *, draft=False):
+        return {
+            "tag_name": tag, "draft": draft, "published_at": published,
+            "assets": [{
+                "name": f"Velune-{tag}-macOS-arm64.zip", "state": "uploaded",
+                "digest": "sha256:" + "c" * 64,
+            }],
+        }
+
+    def test_selects_latest_public_ancestor_available_at_candidate_time(self):
+        older = self.release("v0.1.0-alpha.1", "2026-11-21T03:00:00Z")
+        baseline = self.release("v0.1.0-alpha.2", "2026-11-28T05:00:00Z")
+        draft = self.release("v0.1.0-alpha.3", None, draft=True)
+        later = self.release("v0.1.0-alpha.4", "2026-11-28T10:00:00Z")
+        unrelated = self.release("v0.1.0-beta.1", "2026-11-28T08:00:00Z")
+        releases = [older, unrelated, later, draft, baseline]
+        tags = {release["tag_name"] for release in releases if release is not unrelated}
+        self.assertEqual(select_remote_baseline(iter(releases), tags, self.cutoff), {
+            "tag": "v0.1.0-alpha.2", "version": "0.1.0-alpha.2",
+            "artifact": "Velune-v0.1.0-alpha.2-macOS-arm64.zip", "sha256": "c" * 64,
+        })
+
+    def test_rejects_missing_asset_on_preceding_release_without_falling_back(self):
+        older = self.release("v0.1.0-alpha.1", "2026-11-21T03:00:00Z")
+        baseline = self.release("v0.1.0-alpha.2", "2026-11-28T05:00:00Z")
+        baseline["assets"].clear()
+        with self.assertRaisesRegex(ValueError, "must have one uploaded"):
+            select_remote_baseline([older, baseline], {older["tag_name"], baseline["tag_name"]}, self.cutoff)
+
+    def test_rejects_unverified_asset_and_missing_public_ancestor(self):
+        baseline = self.release("v0.1.0-alpha.2", "2026-11-28T05:00:00Z")
+        baseline["assets"][0]["digest"] = None
+        with self.assertRaisesRegex(ValueError, "lacks a valid published SHA-256"):
+            select_remote_baseline([baseline], {baseline["tag_name"]}, self.cutoff)
+        with self.assertRaisesRegex(ValueError, "no published release"):
+            select_remote_baseline([baseline], set(), self.cutoff)
 
 
 class ReleaseAssetsTest(unittest.TestCase):

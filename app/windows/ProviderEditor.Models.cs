@@ -3,8 +3,6 @@ using Microsoft.UI.Xaml.Controls;
 
 namespace Velune;
 
-// The editor's models: each one's model ID and parameters, filled by hand or
-// from a model template, which is copied and not linked.
 sealed partial class ProviderEditor
 {
     readonly List<ModelRow> models = [];
@@ -15,14 +13,14 @@ sealed partial class ProviderEditor
         var heading = new Grid();
         heading.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         heading.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-        heading.Children.Add(Ui.Heading("模型"));
-        var add = new Button { Content = "添加新模型" };
+        heading.Children.Add(Ui.Heading(L10n.Text("模型")));
+        var add = new Button { Content = L10n.Text("添加新模型") };
         add.Click += (_, _) =>
         {
             AddModel(null, true);
             Changed();
         };
-        var pick = new Button { Content = "从模板中选取…" };
+        var pick = new Button { Content = L10n.Text("从模板中选取…") };
         pick.Click += async (_, _) =>
         {
             foreach (var model in await ProviderFlows.PickModels(page))
@@ -60,25 +58,22 @@ sealed partial class ProviderEditor
         Changed();
     }
 
-    // ModelRow is one model's expander: its model ID and parameters in the
-    // header, its fields inside.
     sealed class ModelRow
     {
         readonly ProviderEditor editor;
-        // The model's record, which routes and choices name; empty until saved.
         string recordKey;
         readonly string? icon;
         public Expander Element { get; } = new() { HorizontalAlignment = HorizontalAlignment.Stretch, HorizontalContentAlignment = HorizontalAlignment.Stretch };
         readonly TextBlock title = new() { TextTrimming = TextTrimming.CharacterEllipsis };
         readonly TextBlock detail = Ui.Muted("");
-        readonly TextBox id = new() { Header = "模型 ID", PlaceholderText = "提供商 API 规定的标识" };
-        readonly TextBox nickname = new() { Header = "昵称", PlaceholderText = "留空时显示模型 ID" };
-        readonly TextBox context = Count("上下文窗口（token）");
-        readonly TextBox output = Count("最大输出（token）");
-        readonly TextBox levels = new() { Header = "支持的推理强度", PlaceholderText = "例如 low, medium, high；留空表示不声明" };
-        readonly TextBox parameters = new() { Header = "额外请求参数", PlaceholderText = "逗号分隔的 key=value，如 service_tier=priority" };
-        readonly Button compaction = new() { Content = "自动压缩…" };
-        readonly TextBlock compactionHint = Ui.Muted("保存模型后可配置自动压缩。");
+        readonly TextBox id = new() { Header = L10n.Text("模型 ID"), PlaceholderText = L10n.Text("提供商 API 规定的标识") };
+        readonly TextBox nickname = new() { Header = L10n.Text("昵称"), PlaceholderText = L10n.Text("留空时显示模型 ID") };
+        readonly TextBox context = Count(L10n.Text("上下文窗口（token）"));
+        readonly TextBox output = Count(L10n.Text("最大输出（token）"));
+        readonly TextBox levels = new() { Header = L10n.Text("支持的推理强度"), PlaceholderText = L10n.Text("例如 low, medium, high；留空表示不声明") };
+        readonly TextBox parameters = new() { Header = L10n.Text("额外请求参数"), PlaceholderText = L10n.Text("逗号分隔的 key=value，如 service_tier=priority") };
+        readonly Button compaction = new() { Content = L10n.Text("自动压缩…") };
+        readonly TextBlock compactionHint = Ui.Muted(L10n.Text("保存模型后可配置自动压缩。"));
 
         public ModelRow(ProviderEditor editor, ProviderModel? model)
         {
@@ -118,13 +113,13 @@ sealed partial class ProviderEditor
                 Grid.SetColumnSpan(parameters, 2);
             }
 
-            var asTemplate = new Button { Content = "存为模板…" };
+            var asTemplate = new Button { Content = L10n.Text("存为模板…") };
             asTemplate.Click += (_, _) =>
             {
                 Ui.Show(editor.modelsError, ValidTokens ? "" : TokenCount.InputError);
                 if (ValidTokens) editor.SaveAsTemplate(Value());
             };
-            var remove = new Button { Content = "删除模型" };
+            var remove = new Button { Content = L10n.Text("删除模型") };
             remove.Click += (_, _) => editor.RemoveModel(this);
             var actions = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, HorizontalAlignment = HorizontalAlignment.Right };
             compaction.Click += (_, _) => EditCompaction();
@@ -146,7 +141,7 @@ sealed partial class ProviderEditor
             ShowCompactionAvailability();
         }
 
-        static TextBox Count(string header) => new() { Header = header, PlaceholderText = "未知，如 272K、1M" };
+        static TextBox Count(string header) => new() { Header = header, PlaceholderText = L10n.Text("未知，如 272K、1M") };
 
         public bool ValidTokens => TokenCount.ValidLimits(context.Text, output.Text);
 
@@ -165,12 +160,10 @@ sealed partial class ProviderEditor
 
         public string ID => id.Text.Trim();
 
-        // ShowHeader keeps the model ID and its declared reasoning in sight
-        // while the row is folded.
         void ShowHeader()
         {
             var shownNickname = nickname.Text.Trim();
-            title.Text = shownNickname.Length > 0 ? shownNickname : ID.Length > 0 ? ID : "新模型";
+            title.Text = shownNickname.Length > 0 ? shownNickname : ID.Length > 0 ? ID : L10n.Text("新模型");
             var parts = new List<string>();
             if (shownNickname.Length > 0 && ID.Length > 0)
             {
@@ -178,13 +171,13 @@ sealed partial class ProviderEditor
             }
             if (Optional(context) is { } window)
             {
-                parts.Add("上下文 " + Tokens(window));
+                parts.Add(L10n.Text("上下文 {value}", Tokens(window)));
             }
             if (Optional(output) is { } most)
             {
-                parts.Add("输出 " + Tokens(most));
+                parts.Add(L10n.Text("输出 {value}", Tokens(most)));
             }
-            parts.Add(Levels() is { } declared ? "推理 " + string.Join("/", declared) : "未声明推理强度");
+            parts.Add(Levels() is { } declared ? L10n.Text("推理 {value}", string.Join("/", declared)) : L10n.Text("未声明推理强度"));
             detail.Text = string.Join(" · ", parts);
         }
 
@@ -205,7 +198,7 @@ sealed partial class ProviderEditor
                 await ModelCompactionDialog.ShowManaged(editor.page.Core, editor.page.Window, recordKey, title.Text,
                     () => Element.IsLoaded && !editor.page.Busy);
             }
-            catch (Exception problem) { Problems.Report("配置模型自动压缩", problem); }
+            catch (Exception problem) { Problems.Report(L10n.Text("配置模型自动压缩"), problem); }
             finally { if (Element.IsLoaded) ShowCompactionAvailability(); }
         }
 
@@ -215,8 +208,6 @@ sealed partial class ProviderEditor
             return declared.Length > 0 ? declared : null;
         }
 
-        // Each pair reads `key=value`; a malformed pair drops the field rather
-        // than guessing, and the core rejects empty keys at save.
         Dictionary<string, string>? Parameters()
         {
             var parts = parameters.Text.Split([',', '，'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
@@ -247,7 +238,6 @@ sealed partial class ProviderEditor
             ReasoningLevels: Levels(),
             RequestParameters: editor.UsesAntigravity ? null : Parameters());
 
-        // Keep takes the record a save gave a new model.
         public void Keep(ProviderModel[] saved)
         {
             if (recordKey.Length == 0 && saved.FirstOrDefault(model => model.ProviderModelId == ID) is { } kept)

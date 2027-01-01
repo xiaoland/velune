@@ -1,0 +1,31 @@
+# ruff 0.17。检查与格式化只覆盖 scripts/（含 scripts/migrations）。
+# 运行：python3 -B scripts/check-dev-tooling.py（或 ruff check scripts）。
+target-version = "py310"
+line-length = 120
+include = ["scripts/**/*.py"]
+extend-exclude = ["build-output", "target", "third-party"]
+
+[lint]
+select = ["E4", "E7", "E9", "F", "B", "I"]
+ignore = [
+    "E701",  # 单行 if/for 是现有脚本的写法
+    "E702",  # 同上，分号并句
+    "E731",  # lambda 赋值
+    "B905",  # zip(strict=) 逐处判断，不批量加
+]
+
+[lint.per-file-ignores]
+# 基线：需要人工判断的 ruff 项，不做自动修复。修正后删掉对应行。
+# E402：脚本先改 sys.path 再导入同目录模块；B904/B023：改动会影响异常链或闭包语义，逐处判断。
+"scripts/build-support.py" = ["E402"]
+"scripts/mock-provider.py" = ["E402"]
+"scripts/package-release.py" = ["E402"]
+"scripts/release-run.py" = ["E402"]
+"scripts/create-source-bundle.py" = ["B904"]
+"scripts/dev_services.py" = ["B904"]
+"scripts/reclaim_worktree.py" = ["B904"]
+"scripts/test_dev_telemetry.py" = ["B023"]
+
+[format]
+# 配置已就绪但未纳入检查：现有脚本约 90 个文件与 ruff format 的输出不同，整体重排会和并行改动冲突。
+quote-style = "preserve"

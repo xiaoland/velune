@@ -1,10 +1,9 @@
-//! The native Pi catalog shares one captured execution host with its helper setup.
 #![cfg(unix)]
 
 use serde_json::Value;
 use std::{collections::BTreeMap, sync::mpsc, time::Duration};
 use velune_application::{
-    ApplicationService, ClientViewId, Command, Failure, FailureKind, ModelSelection, Options,
+    ApplicationService, ClientViewId, Command, Failure, FailureClass, ModelSelection, Options,
     Response, RuntimeExecution, RuntimeHome, RuntimeTransport, config::RuntimeInstance,
     conversation::RuntimeKind,
 };
@@ -26,6 +25,9 @@ impl Fixture {
     fn read_catalog(&self) -> Result<Response, Failure> {
         self.send(Command::ReadRuntimeModels {
             runtime_id: self.runtime.id.clone(),
+            conversation_id: None,
+            project: None,
+            model_id: None,
         })
     }
 }
@@ -36,7 +38,12 @@ fn fixture() -> Fixture {
     for name in include_str!("../../agent-runtime/resource-scripts.txt").lines() {
         root.write(resources.join(name), []);
     }
-    let ssh = root.executable("ssh", include_str!("fixtures/pi-catalog-ssh.py"));
+    let bootstrap = velune_test_support::REMOTE_BOOTSTRAP.as_bytes();
+    let ssh = root.executable(
+        "ssh",
+        include_str!("fixtures/pi-catalog-ssh.py")
+            .replace("BOOTSTRAP_BYTES", &bootstrap.len().to_string()),
+    );
     let service = ApplicationService::open(Options {
         home_directory: root.dir("state"),
         resources_directory: resources,
@@ -80,7 +87,7 @@ fn fixture() -> Fixture {
 }
 
 #[test]
-fn pi_catalog_prepares_remote_home_once_per_read_and_reuses_the_installed_helpers() {
+fn pi_catalog_prepares_the_remote_home_once_and_answers_later_reads_from_the_host() {
     let fixture = fixture();
 
     for _ in 0..2 {
@@ -107,13 +114,56 @@ fn pi_catalog_prepares_remote_home_once_per_read_and_reuses_the_installed_helper
         .collect::<Vec<_>>();
     assert_eq!(
         kinds,
-        [
-            "mkdir", "mkdir", "write", "launch", "mkdir", "mkdir", "launch"
-        ]
+        ["mkdir", "mkdir", "write_resources", "launch",],
+        "the second read must not touch the remote again"
     );
     let home = operations[0]["path"].as_str().unwrap();
     assert!(home.starts_with("/synthetic/homes/"));
     assert_eq!(operations[1]["path"], format!("{home}/.pi/agent"));
+}
+
+/// Fails when a read that cannot be answered from the host's memory (here: the runtime was
+/// reconfigured, so the remembered list no longer applies) installs the helpers again.
+#[test]
+fn a_catalog_read_that_misses_reuses_the_helpers_already_installed() {
+    let fixture = fixture();
+    fixture.read_catalog().unwrap();
+    let mut runtime = fixture.runtime.clone();
+    runtime
+        .settings
+        .insert("binary".into(), "/synthetic/pi-next".into());
+    fixture
+        .send(Command::UpsertRuntimeWithExecution {
+            runtime,
+            execution: fixture.execution.clone(),
+        })
+        .unwrap();
+    fixture.read_catalog().unwrap();
+
+    let kinds = fixture
+        .root
+        .read("ssh-operations.jsonl")
+        .lines()
+        .map(|line| {
+            serde_json::from_str::<Value>(line).unwrap()["operation"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        kinds,
+        [
+            "mkdir",
+            "mkdir",
+            "write_resources",
+            "launch",
+            "mkdir",
+            "mkdir",
+            "launch"
+        ],
+        "the second prepare reuses the installed helpers"
+    );
 }
 
 #[test]
@@ -158,7 +208,7 @@ fn pending_catalog_keeps_owner_available_and_rejects_models_from_changed_runtime
         let Err(failure) = catalog.join().unwrap() else {
             panic!("discard models read from the previous executable");
         };
-        assert_eq!(failure.kind, FailureKind::Conflict);
+        assert_eq!(failure.class(), FailureClass::Stale);
         other.join().unwrap();
     });
 }

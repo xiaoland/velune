@@ -1,4 +1,3 @@
-//! What travels back to the caller: response heads, bodies and failures.
 use crate::{observation::Observation, scheduling::ScheduleUnavailable};
 use axum::{
     body::Body,
@@ -184,8 +183,6 @@ pub(super) async fn send_failure(
     });
     let mut body = body;
     if (200..300).contains(&meta.status) {
-        // An upstream HTTP success can still fail the protocol contract before
-        // commitment. Never label our replacement error body as success.
         meta = ResponseMeta {
             status: 502,
             headers: Vec::new(),

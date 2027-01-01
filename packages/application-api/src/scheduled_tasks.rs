@@ -1,4 +1,3 @@
-//! Device-owned schedules. Presentation clients never run a second scheduler.
 use crate::conversation::ModelSelection;
 use serde::{Deserialize, Serialize};
 
@@ -41,14 +40,12 @@ pub enum ScheduledTaskStatus {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, uniffi::Record)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ScheduledTask {
-    /// Empty only when creating. Updates require the current definition revision.
     #[serde(default)]
     pub id: String,
     #[serde(default)]
     pub revision: u64,
     pub name: String,
     pub prompt: String,
-    /// RFC 5545 RRULE, optionally preceded by DTSTART. Time zone is always explicit.
     pub rrule: String,
     pub time_zone: String,
     pub status: ScheduledTaskStatus,
@@ -59,7 +56,6 @@ pub struct ScheduledTask {
     #[serde(default)]
     pub notify_only_failures: bool,
     pub next_run_at_unix_ms: Option<i64>,
-    /// Import provenance is assigned by the owner, never editable by a caller.
     pub source: Option<ScheduledTaskSource>,
     pub issue: Option<String>,
 }
@@ -72,7 +68,6 @@ pub struct ScheduledTaskSource {
     pub original_model: Option<String>,
     pub original_status: String,
     pub original_metadata: String,
-    /// Explicit user attestation after pausing the old host and resolving in-flight runs.
     pub handover_confirmed: bool,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, uniffi::Enum)]
@@ -111,7 +106,6 @@ pub struct ScheduledTasksState {
     pub schedule_preview: Option<SchedulePreview>,
     pub availability: Vec<ScheduledTaskAvailability>,
 }
-/// A derived editor representation. RRULE and its time zone remain authoritative.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, uniffi::Enum)]
 #[serde(
     tag = "kind",
@@ -123,7 +117,6 @@ pub enum SchedulePattern {
         hour: u8,
         minute: u8,
     },
-    /// ISO weekdays, Monday = 1.
     Weekly {
         weekdays: Vec<u8>,
         hour: u8,
@@ -156,8 +149,10 @@ pub struct ScheduledTaskAvailability {
     rename_all = "camelCase",
     rename_all_fields = "camelCase"
 )]
-// Foreign-language value contract; the service boxes command envelopes at its queue boundary.
-#[allow(clippy::large_enum_variant)]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "The by-value task payload is shared with the generated bindings"
+)]
 pub enum ScheduledTasksOperation {
     List,
     Save {
@@ -191,7 +186,6 @@ pub enum ScheduledTasksOperation {
         fingerprint: String,
         runtime_id: String,
         time_zone: String,
-        /// Revision whose replacement the user reviewed; None for a first import.
         expected_revision: Option<u64>,
     },
     ConfirmHandover {

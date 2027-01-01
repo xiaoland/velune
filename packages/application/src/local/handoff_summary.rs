@@ -18,9 +18,6 @@ fn logical_handoff_source(
             .segments
             .last()
             .ok_or_else(|| RuntimeError::invalid("会话链接没有物理来源"))?;
-        // Canonical links can retain a runtime-qualified snapshot ID. Codex
-        // RPCs require the underlying UUID; normalize only this physical
-        // runtime's qualifier, without rewriting links or native file paths.
         let native_id = if segment.runtime_type_id == RuntimeKind::Codex166 {
             segment
                 .native_conversation_id
@@ -35,7 +32,9 @@ fn logical_handoff_source(
         let native_id = conversation_id
             .strip_prefix(&prefix)
             .filter(|id| !id.is_empty())
-            .ok_or_else(|| RuntimeError::invalid("来源会话身份无效"))?
+            .ok_or_else(|| {
+                RuntimeError::invalid_conversation_id(conversation_id, logical_runtime_id)
+            })?
             .to_owned();
         Ok((logical_runtime_id.to_owned(), native_id))
     }
@@ -59,8 +58,6 @@ struct ForkRegistryDisk {
     records: Vec<ForkRecord>,
 }
 
-/// A damaged or future registry is retained and disables only new summary
-/// work. It never blocks normal application startup or ordinary conversations.
 pub(crate) struct ForkRegistry {
     path: PathBuf,
     records: Result<Vec<ForkRecord>, String>,
@@ -113,9 +110,9 @@ impl ForkRegistry {
     }
 
     fn save(&mut self, records: Vec<ForkRecord>) -> Result<(), RuntimeError> {
-        self.records
-            .as_ref()
-            .map_err(|detail| RuntimeError::Invalid(format!("无法更新摘要副本登记：{detail}")))?;
+        self.records.as_ref().map_err(|detail| {
+            RuntimeError::invalid_message(format!("无法更新摘要副本登记：{detail}"))
+        })?;
         let disk = ForkRegistryDisk {
             schema_version: 1,
             records: records.clone(),
@@ -132,10 +129,9 @@ impl ForkRegistry {
         source_native_id: &str,
         source_home: &Path,
     ) -> Result<(), RuntimeError> {
-        let current = self
-            .records
-            .as_ref()
-            .map_err(|detail| RuntimeError::Invalid(format!("无法读取摘要副本登记：{detail}")))?;
+        let current = self.records.as_ref().map_err(|detail| {
+            RuntimeError::invalid_message(format!("无法读取摘要副本登记：{detail}"))
+        })?;
         if current.iter().any(|record| record.work_id == work_id) {
             return Err(RuntimeError::invalid("摘要作业身份重复"));
         }
@@ -166,10 +162,9 @@ impl ForkRegistry {
         temporary_thread_id: Option<&str>,
         fingerprint: Option<&str>,
     ) -> Result<(), RuntimeError> {
-        let current = self
-            .records
-            .as_ref()
-            .map_err(|detail| RuntimeError::Invalid(format!("无法读取摘要副本登记：{detail}")))?;
+        let current = self.records.as_ref().map_err(|detail| {
+            RuntimeError::invalid_message(format!("无法读取摘要副本登记：{detail}"))
+        })?;
         let index = current
             .iter()
             .position(|record| record.work_id == work_id)
@@ -193,10 +188,9 @@ impl ForkRegistry {
     }
 
     pub(crate) fn finish(&mut self, work_id: &str) -> Result<(), RuntimeError> {
-        let current = self
-            .records
-            .as_ref()
-            .map_err(|detail| RuntimeError::Invalid(format!("无法读取摘要副本登记：{detail}")))?;
+        let current = self.records.as_ref().map_err(|detail| {
+            RuntimeError::invalid_message(format!("无法读取摘要副本登记：{detail}"))
+        })?;
         if !current.iter().any(|record| record.work_id == work_id) {
             return Ok(());
         }
@@ -209,10 +203,9 @@ impl ForkRegistry {
     }
 
     pub(crate) fn recovery_plans(&self) -> Result<Vec<ForkRecoveryPlan>, RuntimeError> {
-        let records = self
-            .records
-            .as_ref()
-            .map_err(|detail| RuntimeError::Invalid(format!("无法读取摘要副本登记：{detail}")))?;
+        let records = self.records.as_ref().map_err(|detail| {
+            RuntimeError::invalid_message(format!("无法读取摘要副本登记：{detail}"))
+        })?;
         Ok(records
             .iter()
             .map(|record| ForkRecoveryPlan {
@@ -227,11 +220,8 @@ impl ForkRegistry {
     }
 }
 
-/// The owner prepares only immutable paths/configuration. All native history
-/// and model catalog reads happen on the shared HistoryWorkers.
 #[derive(Clone)]
 pub(crate) struct HandoffRequirementSource {
-    /// Runtime that owns the last physical segment in the logical chain.
     pub physical_runtime_id: String,
     pub history: HistoryConfig,
     pub native: NativeConfig,
@@ -244,7 +234,9 @@ impl CoreRuntime {
         runtime_id: &str,
         expected_home: &Path,
     ) -> Result<Option<HistoryConfig>, RuntimeError> {
-        let runtime = self.runtime_instance(runtime_id)?;
+        let runtime = self
+            .resolve_runtime_address(runtime_id)
+            .configured_instance()?;
         if runtime.type_id != RuntimeKind::Codex166 {
             return Ok(None);
         }
@@ -268,25 +260,42 @@ impl CoreRuntime {
                 .into_iter()
                 .find(|descriptor| descriptor.id == RuntimeKind::Codex166),
             providers: Vec::new(),
-            // Some(empty) is intentional: the shared resolver must not fall
-            // back to every managed model on the source gateway.
             catalog: Some(models),
+            known_efforts: None,
+            permission_options: None,
             turn_settings: vec![crate::conversation::TurnSettings {
                 runtime_id: Some(source_runtime_id.to_owned()),
                 model: Some(source_model_id.to_owned()),
                 effort: None,
                 permission_mode: None,
+                model_provider: None,
                 model_selection: Some(crate::ModelSelection::Native {
                     provider_id: Some(source_provider_id.to_owned()),
                     model_id: source_model_id.to_owned(),
                 }),
             }],
             conversation_runtime_id: Some(source_runtime_id.to_owned()),
+            same_account_model_keys: Vec::new(),
             model_record_key: None,
             kept: None,
             runtime_choices: None,
+            agent_permission: None,
             new_conversation: Default::default(),
+            routes: Vec::new(),
         }
+    }
+
+    pub(crate) fn validate_handoff_addresses(
+        &self,
+        source_runtime_id: &str,
+        conversation_id: &str,
+        target_runtime_id: Option<&str>,
+    ) -> Result<(), RuntimeError> {
+        self.conversation_source_address(source_runtime_id, conversation_id)?;
+        if let Some(target) = target_runtime_id {
+            self.resolve_runtime_address(target).require_available()?;
+        }
+        Ok(())
     }
 
     pub(crate) fn handoff_requirement_source(
@@ -295,19 +304,24 @@ impl CoreRuntime {
         conversation_id: &str,
         target_runtime_id: &str,
     ) -> Result<Option<HandoffRequirementSource>, RuntimeError> {
-        let target = self.runtime_instance(target_runtime_id)?;
-        if !target.enabled {
-            return Err(RuntimeError::invalid("目标运行时已停用"));
-        }
-        let (physical_runtime_id, native_id) =
-            logical_handoff_source(&self.conversation_links, source_runtime_id, conversation_id)?;
-        let source = self.runtime_instance(&physical_runtime_id)?;
+        let (target, _) = self
+            .resolve_runtime_address(target_runtime_id)
+            .require_available()?
+            .into_execution();
+        let target = target.instance();
+        let source = self.conversation_source_address(source_runtime_id, conversation_id)?;
+        let (physical_runtime_id, native_id) = logical_handoff_source(
+            &self.conversation_links,
+            &source.source_runtime_id,
+            conversation_id,
+        )?;
+        let source = self
+            .resolve_runtime_address(&physical_runtime_id)
+            .require_configured()?
+            .instance();
         if !source.enabled {
-            return Err(RuntimeError::invalid("当前物理来源运行时已停用"));
+            return Err(RuntimeError::invalid("历史来源代理已停用"));
         }
-        // A new Codex provider, like Pi, cannot read the source's private
-        // context. The client requests this after a typed handoff rejection
-        // when the runtime itself did not change.
         if source.type_id != RuntimeKind::Codex166
             || !matches!(target.type_id, RuntimeKind::Codex166 | RuntimeKind::Pi)
         {

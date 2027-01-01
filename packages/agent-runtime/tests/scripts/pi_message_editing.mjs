@@ -1,5 +1,3 @@
-// Opt-in native Pi tree semantics and Velune's before-mutation fallback.
-// All sessions are synthetic and held in memory; no model is invoked.
 import assert from "node:assert/strict";
 import {mkdtemp, rm} from "node:fs/promises";
 import {tmpdir} from "node:os";
@@ -24,8 +22,6 @@ const reply = text => ({role:"assistant", content:[{type:"text", text}],
   stopReason:"stop", timestamp:Date.now()});
 const text = manager => manager.buildSessionContext().messages.map(message =>
   typeof message.content === "string" ? message.content : message.content.map(block => block.text).join(""));
-// Exercise the installed SDK's actual navigateTree method, supplying only the
-// non-model host hooks that its summarize:false path needs.
 const navigate = (manager, target) => AgentSession.prototype.navigateTree.call({
   sessionManager:manager, isStreaming:false, isCompacting:false,
   _extensionRunner:{hasHandlers:() => false, emit:async () => {}},

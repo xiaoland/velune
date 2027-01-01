@@ -1,13 +1,11 @@
 #!/usr/bin/env python3
-"""Test native PR routing against committed changes, including removed inputs."""
 
-from pathlib import Path
 import runpy
 import subprocess
 import sys
 import tempfile
 import unittest
-
+from pathlib import Path
 
 SCRIPT = Path(__file__).with_name("native-pr-inputs.py").resolve()
 consumers = runpy.run_path(str(SCRIPT))["consumers"]
@@ -16,9 +14,8 @@ consumers = runpy.run_path(str(SCRIPT))["consumers"]
 class NativeInputsTests(unittest.TestCase):
     def test_docs_do_not_schedule_compilers(self):
         self.assertEqual(consumers({
-            "docs/development/platforms.md",
+            "docs/development/validation.md",
             "app/mac/AGENTS.md",
-            "app/windows/PARITY.md",
             "packages/bindings/README.md",
         }), set())
 
@@ -31,13 +28,23 @@ class NativeInputsTests(unittest.TestCase):
             "packages/agent-runtime/resources/pi_rpc.mjs": {"macos", "windows"},
             "packages/remote/src/store.rs": {"macos", "ios", "android", "windows"},
             "app/android/licenses/MIT.txt": {"macos", "ios", "android", "windows"},
+            "app/i18n/Velune-en.json": {"macos", "ios", "android", "windows"},
+            "app/mac/L10n.swift": {"macos", "ios"},
             "app/mac/RemoteNetworkSettings.swift": {"macos", "ios"},
+            "app/mac/SideChatIcon.swift": {"macos", "ios"},
             "app/mac/LibraryWindow.swift": {"macos"},
             "app/ios/Velune.xcodeproj/project.pbxproj": {"ios"},
             "app/android/gradle/wrapper/gradle-wrapper.properties": {"android"},
+            "services/cloudflare-sandbox/src/worker.ts": {"macos"},
+            "services/cloudflare-sandbox/container/http.mjs": {"macos"},
+            "services/cloudflare-sandbox/node_modules/cache.mjs": set(),
             "app/windows/packages.lock.json": {"windows"},
             "global.json": {"windows"},
             ".gitattributes": {"windows"},
+            "scripts/macos_build.py": {"macos"},
+            "scripts/macos-swbuild.py": {"macos"},
+            "scripts/build_inputs.py": {"macos", "ios", "android", "windows"},
+            "scripts/build_source.py": {"macos", "ios", "android", "windows"},
             "scripts/render-windows-icon.ps1": {"windows"},
             "scripts/install-runtime-support.sh": {"macos", "windows"},
             "scripts/install-xurl.py": {"macos", "windows"},

@@ -1,10 +1,3 @@
-"""History and delivery caches under memory pressure.
-
-A read-only fake Codex app-server serves synthetic rollout files, so no
-installed Agent or model is involved. Eight 10 MiB histories exceed the 64 MiB
-byte budgets, nine tiny ones exceed the eight-view delivery cap, and two
-40 MiB histories test observed panes. The fake server records each history read at the source.
-"""
 from __future__ import annotations
 
 import json
@@ -72,7 +65,6 @@ for line in sys.stdin:
 
 
 def write_histories(agent: Path, project: Path, count: int, message_mib: int) -> list[tuple[str, str, Path]]:
-    """Write `count` one-turn Codex rollouts and register them with the fake server."""
     sessions = agent / "sessions/2026/11/12"
     sessions.mkdir(parents=True, exist_ok=True)
     stamp = "2026-11-12T12:00:00.000Z"
@@ -137,7 +129,7 @@ def run(ctx: Context) -> None:
             time.sleep(0.05)
             try:
                 result = app.snapshot(RUNTIME, label)
-            except Exception:  # The history may still be loading.
+            except Exception:
                 pass
         assert result.snapshot is not None, f"no snapshot for {label}"
         return result.snapshot
@@ -181,7 +173,6 @@ def run(ctx: Context) -> None:
             api.RuntimeExecution(transport=api.RuntimeTransport.LOCAL(),
                 home=api.RuntimeHome.EXISTING(path=str(ctx.isolated.home)), remote_resources_directory=None))
 
-        # Eight views fit the count cap. Only the byte budget can evict a payload.
         first_native, first_id, _ = byte_rows[0]
         first = open_ready(first_id)
         assert access(first) == "checkingcontrol", f"first watch did not start pending: {access(first)}"
@@ -200,8 +191,6 @@ def run(ctx: Context) -> None:
         ctx.facts["control_after_cold_reload"] = resumed
         ctx.passed("evicted_history_reloads_and_regains_control")
 
-        # Refresh discards the retired Available observation: a held writer
-        # lock must now surface as an external controller.
         lock = agent / "thread-writer-locks" / f"{first_native}.lock"
         lock.parent.mkdir(parents=True, exist_ok=True)
         lock_holder = subprocess.Popen(
@@ -210,7 +199,7 @@ def run(ctx: Context) -> None:
             stdout=subprocess.PIPE, text=True)
         assert lock_holder.stdout.readline().strip() == "LOCKED", "writer lock helper failed"
         for _, conversation_id, _ in byte_rows[1:]:
-            open_ready(conversation_id)  # Evict the watched history again.
+            open_ready(conversation_id)
         refreshed = open_ready(first_id)
         assert access(refreshed) in {"checkingcontrol", "externalcontroller"}, \
             "refresh reused the retired editable observation"
@@ -220,7 +209,6 @@ def run(ctx: Context) -> None:
         lock_holder = None
         ctx.passed("refresh_drops_a_retired_control_observation")
 
-        # Two observed 40 MiB panes exceed the parked budget yet stay hot.
         (_, a_id, _), (_, b_id, _) = pane_rows
         assert sum(path.stat().st_size for *_, path in pane_rows) > BUDGET
         observe([a_id, b_id])
@@ -232,8 +220,6 @@ def run(ctx: Context) -> None:
         assert source_reads() == before, "observed panes re-read history while polling"
         ctx.passed("observed_panes_stay_hot_over_budget")
 
-        # Dropping a pane makes it reclaimable; showing it again reloads it
-        # exactly once while its sibling stays hot.
         observe([a_id])
         assert poll(a_id, cursors[a_id]).is_UNCHANGED(), "remaining pane lost its cursor"
         before = source_reads()
@@ -249,7 +235,6 @@ def run(ctx: Context) -> None:
         observe([])
         ctx.passed("redisplayed_pane_reloads_once")
 
-        # Count cap: nine tiny views keep only the newest eight payloads.
         for native, conversation_id, _ in count_rows:
             assert f"user-{native}" in [m.id for m in open_ready(conversation_id).messages], "small message missing"
         retained = [native for native, cid, _ in count_rows if payload_kept(cid, native)]

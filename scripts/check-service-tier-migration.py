@@ -1,14 +1,12 @@
 #!/usr/bin/env python3
-"""用合成状态验证旧按轮档位迁移；只创建并修改临时目录。"""
 import copy
 import json
 import os
-from pathlib import Path
 import subprocess
 import sys
 import tempfile
 import unittest
-
+from pathlib import Path
 
 SCRIPTS = Path(__file__).resolve().parent
 MIGRATION = SCRIPTS / "migrations/01-service-tier-model-variants.py"

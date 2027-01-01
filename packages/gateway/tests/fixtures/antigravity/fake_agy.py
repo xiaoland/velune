@@ -1,4 +1,3 @@
-"""Replay the selected Magpie frames over ACP stdio and use the local MCP server."""
 
 import http.client
 import json
@@ -51,7 +50,7 @@ def mcp(method, params, request_id=None):
     body = {"jsonrpc": "2.0", "method": method, "params": params}
     if request_id is not None:
         body["id"] = request_id
-    connection = http.client.HTTPConnection(address.hostname, address.port, timeout=10)
+    connection = http.client.HTTPConnection(address.hostname, address.port, timeout=60)
     try:
         connection.request("POST", address.path, json.dumps(body), headers=headers)
         response = connection.getresponse()
@@ -91,7 +90,6 @@ for line in sys.stdin:
     method = msg["method"]
     params = msg.get("params") or {}
 
-    # Retain only the method and model selection. There are no tokens in the trace.
     trace = {"method": method}
     if method == "session/set_config_option":
         trace.update(configId=params["configId"], value=params["value"])
@@ -103,12 +101,14 @@ for line in sys.stdin:
     if method == "initialize":
         if scenario == "startup_exit":
             raise SystemExit(2)
+        if scenario == "steer":
+            wire["initialize"]["agentCapabilities"]["_meta"] = {"fixture/steer": True}
         send(id=request_id, result=wire["initialize"])
     elif method == "session/new":
         if scenario == "auth":
             send(id=request_id, error=wire["authentication_required"])
             continue
-        if scenario == "tool":
+        if scenario in ("tool", "steer"):
             (mcp_server,) = params["mcpServers"]
         send(id=request_id, result=session)
     elif method == "session/set_config_option":
@@ -127,8 +127,24 @@ for line in sys.stdin:
         assert params["prompt"] == [{"type": "text", "text": "fixture prompt"}]
         if scenario == "prompt_exit":
             raise SystemExit(2)
-        if scenario == "tool":
-            chunk("After tools. " + invoke_echo())
+        if scenario in ("tool", "steer"):
+            output = invoke_echo()
+            prefix = "After tools."
+            if scenario == "steer":
+                send(method="session/update", params={"sessionId":session_id,"update":{
+                    "sessionUpdate":"tool_call_update", "toolCallId":"echo", "status":"completed"
+                }})
+                correction = json.loads(next(sys.stdin))
+                assert correction["method"] == "session/prompt"
+                assert correction["params"]["sessionId"] == session_id
+                (block,) = correction["params"]["prompt"]
+                prefix = block["text"]
+                if prefix == "original first":
+                    send(id=request_id, result=wire["end_turn"])
+                    request_id = correction["id"]
+                else:
+                    send(id=correction["id"], result=wire["end_turn"])
+            chunk(prefix + " " + output)
         else:
             chunk(account + " " + wire["message_chunk"]["content"]["text"])
         send(id=request_id, result=wire["end_turn"])

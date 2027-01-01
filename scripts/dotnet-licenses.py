@@ -1,16 +1,14 @@
 #!/usr/bin/env python3
-"""Collect NuGet package license texts for the Windows application bundle."""
 
 from __future__ import annotations
 
-import json
 import hashlib
-from pathlib import Path, PurePosixPath
+import json
 import re
 import shutil
 import sys
 import xml.etree.ElementTree as ET
-
+from pathlib import Path, PurePosixPath
 
 LICENSE_PREFIXES = ("license", "licence", "copying", "notice", "unlicense", "copyright")
 ROOT = Path(__file__).resolve().parents[1]

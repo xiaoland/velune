@@ -28,14 +28,12 @@ pub enum PathAddressFamily {
     Other,
 }
 
-/// The native path API does not expose candidate discovery provenance.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, uniffi::Enum)]
 #[serde(rename_all = "camelCase")]
 pub enum PathSource {
     Unknown,
 }
 
-/// Safe transport statistics, without addresses, tokens, or application data.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, uniffi::Record)]
 pub struct ConnectionPath {
     pub path_id: u64,
@@ -50,16 +48,13 @@ pub struct ConnectionPath {
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, uniffi::Record)]
 pub struct ConnectionStatus {
-    /// Process-local handle; clones and observers retain it, a fresh dial gets another handle.
     pub connection_id: u64,
-    /// Monotonic microseconds from this process's first path observation.
     pub sampled_at_micros: u64,
     pub peer_id: String,
     pub closed: bool,
     pub paths: Vec<ConnectionPath>,
 }
 
-/// A complete current snapshot plus explicit loss on this observer's event channel.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, uniffi::Record)]
 pub struct PathObservation {
     pub status: ConnectionStatus,
@@ -92,7 +87,6 @@ struct ConnectionValue {
     status: ConnectionStatus,
 }
 
-/// A generation can withdraw its native connection even when clients and observers survive it.
 pub(crate) struct ConnectionSlot {
     value: Mutex<ConnectionValue>,
     closed: tokio::sync::watch::Sender<bool>,
@@ -113,6 +107,14 @@ impl ConnectionSlot {
             .unwrap_or_else(|poison| poison.into_inner())
             .native
             .clone()
+    }
+    pub(crate) fn is_closed(&self) -> bool {
+        self.value
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .native
+            .as_ref()
+            .is_none_or(|native| native.close_reason().is_some())
     }
     pub(crate) fn status(&self) -> ConnectionStatus {
         let mut value = self
@@ -138,7 +140,6 @@ impl ConnectionSlot {
     }
 }
 
-/// Subscribes before sampling. An observer owns no native connection outside its revocable slot.
 pub struct PathObserver {
     connection: Arc<ConnectionSlot>,
     events: Option<PathEventStream>,
@@ -182,8 +183,6 @@ impl PathObserver {
         });
         self
     }
-    /// Returns the initial snapshot, then native path changes; Lagged retains its original count.
-    /// A withdrawn generation yields one final closed snapshot and releases native resources.
     pub async fn next(&mut self) -> Option<PathObservation> {
         if self.ended {
             return None;
@@ -256,7 +255,6 @@ fn snapshot_paths(connection: &ObservedConnection, native_paths: &PathList) -> C
         .map(|path| {
             let stats = path.stats();
             ConnectionPath {
-                // Pinned noq 1.3 exposes PathId as a decimal u32 through Display only.
                 path_id: path
                     .id()
                     .to_string()
@@ -294,7 +292,6 @@ fn snapshot_paths(connection: &ObservedConnection, native_paths: &PathList) -> C
     }
 }
 
-/// Explicitly private transport evidence. Never send this record to ordinary logs or UI.
 #[cfg(feature = "diagnostics")]
 #[derive(Clone, Serialize, uniffi::Record)]
 pub struct ConnectionDiagnostics {
@@ -335,7 +332,6 @@ pub(crate) fn diagnostics(connection: &ObservedConnection) -> ConnectionDiagnost
     ConnectionDiagnostics { status, paths }
 }
 
-/// Process-local transport observation clock, unrelated to wall-clock time.
 pub fn monotonic_microseconds() -> u64 {
     static ORIGIN: OnceLock<Instant> = OnceLock::new();
     u64::try_from(ORIGIN.get_or_init(Instant::now).elapsed().as_micros()).unwrap_or(u64::MAX)

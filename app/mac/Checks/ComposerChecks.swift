@@ -2,25 +2,24 @@
 import AppKit
 import VeluneBindings
 
-/// Isolated, hidden native checks. Never registers hotkeys, creates scenes or activates a window.
 @MainActor func composerOwnershipCheck() -> Never {
     NSApplication.shared.setActivationPolicy(.prohibited)
     do {
-        let device = DeviceStore(preview: true)
+        let device = DeviceStore.preview()
         let store = ConversationStore(device: device)
-        let tab = ConversationTab(store: store, start: {})
+        let tab = ConversationTab(activeStore: store)
         let first = ComposerDrafts(device: device), second = ComposerDrafts(device: device)
         precondition(tab.store.loadedConversationID == "sample-0")
         let owner = ComposerDrafts.Owner.conversation("sample-0")
         let a = first.model(for: owner, tab: tab), b = second.model(for: owner, tab: tab)
-        a.restore("SHARED LOCAL DRAFT", attachments: [])
+        a.fillIfEmpty("SHARED LOCAL DRAFT", attachments: [])
         precondition(b.submission == "SHARED LOCAL DRAFT", "同一会话的不同编辑器必须同步输入与明确选择")
-        a.clear(submitted: a.submission, attachments: [])
+        a.captureDraft().clearIfUnchanged()
         precondition(b.isEmpty, "消费输入必须在其他编辑器中原子清空")
-        a.restore("MOVED LOCAL DRAFT", attachments: [])
+        a.fillIfEmpty("MOVED LOCAL DRAFT", attachments: [])
         first.move(a, to: .shared, tab: tab)
         precondition(first.shared === a && b.id == a.id && b.submission == "MOVED LOCAL DRAFT", "移动保留同一输入身份")
-        a.clear(submitted: a.submission, attachments: [])
+        a.captureDraft().clearIfUnchanged()
         precondition(b.isEmpty, "消费后所有引用必须一同清空，不能留下独立副本")
     }
     if CommandLine.arguments.contains("--composer-check-tab-state") { composerTabStateCheck() }
@@ -29,7 +28,7 @@ import VeluneBindings
         let deadline = Date().addingTimeInterval(15)
         while !condition(), Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.02)) }
         if !condition() {
-            for window in ConversationWindowModel.openWindows {
+            for window in ConversationWindowModel.liveWindows {
                 for problem in window.application.problems {
                     FileHandle.standardError.write(Data((problem.diagnosticText + "\n").utf8))
                 }
@@ -39,8 +38,7 @@ import VeluneBindings
     }
     func note(_ value: String) { FileHandle.standardError.write(Data((value + "\n").utf8)) }
     if CommandLine.arguments.contains("--check-new-tab") {
-    // New conversation opens its own tab; only an unsent one is restored in place.
-    let device = DeviceStore(preview: true)
+    let device = DeviceStore.preview()
     let window = ConversationWindowModel(application: device, kind: .workspace)
     window.focused.store.selectConversation(id: "sample-0")
     window.tools.move(.composer, to: .docked(.bottom))
@@ -48,7 +46,7 @@ import VeluneBindings
     let baseTabs = window.tabCount
     window.openInNewTab()
     let draftInput = window.composer(for: window.focused)
-    draftInput.restore("GLOBAL NEW INPUT", attachments: [])
+    draftInput.fillIfEmpty("GLOBAL NEW INPUT", attachments: [])
     window.selectTab(source.id)
     note("step: before createConversation")
     precondition(window.createConversation() != nil, "有可用运行时的新建必须成功")
@@ -57,27 +55,29 @@ import VeluneBindings
     precondition(source.store.loadedConversationID == "sample-0", "原会话标签的内容不变")
     precondition(window.focused.store.loadedConversationID == window.focused.store.unsentContextID, "新标签承载独立未发送的新会话")
     note("step: tab state ok")
+    precondition(window.composer(for: window.focused).awaitsFocus, "用户新建会话后，输入框必须排队取得焦点，首个字符才进入正文")
+    let restored = ConversationWindowModel(application: device, kind: .workspace)
+    restored.openInNewTab(restored.application.address(of: "sample-1"))
+    precondition(!restored.composer(for: restored.focused).awaitsFocus, "恢复或打开已有会话不得抢占焦点")
     precondition(window.composer(for: window.focused).id != draftInput.id && window.composer(for: window.focused).isEmpty && draftInput.submission == "GLOBAL NEW INPUT", "新标签拥有独立空输入，原标签草稿保留")
     note("step: global input ok")
     let runtime = device.enabledRuntimeInstances.last!
     window.selectTab(source.id)
     window.createConversation(in: .runtime(runtimeId: runtime.id))
-    precondition(window.tabCount == baseTabs + 3 && window.composerContext().nextTurnRuntimeID == runtime.id, "组创建在新标签中应用显式运行时")
+    precondition(window.tabCount == baseTabs + 3 && window.composerContext().nextTurnAgentID == runtime.id, "组创建在新标签中应用显式运行时")
     note("step: group target ok")
     let tabsBeforeFailure = window.tabCount
     window.createConversation(in: .runtime(runtimeId: "missing-synthetic-runtime"))
     precondition(window.tabCount == tabsBeforeFailure, "不可用的运行时不新建标签、不改变窗口")
     note("step: invalid runtime ok")
     let reuse = ConversationWindowModel(application: device, kind: .workspace)
-    reuse.focused.store.restoreUnsentConversation(Conversation(id: ConversationStore.legacyNewConversationID, title: "新会话", updatedAtUnixMs: nil, runtimeID: runtime.id, cwd: nil, canRename: false, canDelete: false))
+    reuse.focused.store.start(.restoreDraft(Conversation(id: ConversationStore.legacyNewConversationID, title: "新会话", updatedAtUnixMs: nil, runtimeID: runtime.id, cwd: nil, canRename: false, canDelete: false)))
     let reuseTab = reuse.focused
     precondition(reuse.createConversation() === reuseTab && reuse.tabCount == 1, "未发送的新会话原地恢复，不叠加空标签")
     note("step: reuse ok")
-    // Reopen closed tab (⇧⌘T): its conversation returns; a closed unsent
-    // tab reopens as a fresh new one; deleted conversations are skipped.
     let reopen = ConversationWindowModel(application: device, kind: .workspace)
     reopen.focused.store.selectConversation(id: "sample-0")
-    reopen.openInNewTab("sample-1")
+    reopen.openInNewTab(reopen.application.address(of: "sample-1"))
     precondition(reopen.tabCount == 2)
     reopen.closeTab(reopen.focused.id)
     precondition(reopen.tabCount == 1, "关闭标签页")
@@ -88,7 +88,7 @@ import VeluneBindings
     reopen.closeTab(closedDraft.id)
     reopen.reopenClosedTab()
     precondition(reopen.focused !== closedDraft && reopen.focused.id == closedDraft.id && reopen.focused.store.loadedConversationID == closedDraft.store.unsentContextID, "关闭的未发送标签恢复原身份")
-    reopen.openInNewTab("sample-2")
+    reopen.openInNewTab(reopen.application.address(of: "sample-2"))
     reopen.closeTab(reopen.focused.id)
     device.deleteInPreview(["sample-2"])
     let tabsBeforeDead = reopen.tabCount
@@ -96,10 +96,7 @@ import VeluneBindings
     precondition(reopen.tabCount == tabsBeforeDead, "已删除会话的重开条目被跳过")
     note("step: reopen ok")
 
-    // A blank tab opened while a first send is in flight never follows that
-    // send's conversation: consuming the global new input rebinds the entry
-    // to the next empty input at once.
-    let raceHome = FileManager.default.temporaryDirectory.appendingPathComponent("velune-new-tab-\(UUID().uuidString)", isDirectory: true)
+    let raceHome = DevelopmentCheck.temporaryDirectory.appendingPathComponent("velune-new-tab-\(UUID().uuidString)", isDirectory: true)
     try! FileManager.default.createDirectory(at: raceHome, withIntermediateDirectories: true)
     let raceTransport = Transport(stateDirectory: raceHome, resourcesDirectory: Bundle.main.resourceURL!)
     try! raceTransport.prepareForLaunch()
@@ -108,28 +105,23 @@ import VeluneBindings
     _ = try! raceTransport.upsertRuntime(RuntimeInstance(id: "synthetic-runtime", name: "合成", typeId: .pi, gatewayId: "default", settings: ["binary": "/usr/bin/false", "nodeBinary": "/usr/bin/false", "agentDir": agentDirectory.path]))
     let raceDevice = DeviceStore(transport: raceTransport)
     let raceWindow = ConversationWindowModel(application: raceDevice, kind: .workspace)
-    raceWindow.focused.store.restoreUnsentConversation(Conversation(id: ConversationStore.legacyNewConversationID, title: "新会话", updatedAtUnixMs: nil, runtimeID: "synthetic-runtime", cwd: nil, canRename: false, canDelete: false))
+    raceWindow.focused.store.start(.restoreDraft(Conversation(id: ConversationStore.legacyNewConversationID, title: "新会话", updatedAtUnixMs: nil, runtimeID: "synthetic-runtime", cwd: nil, canRename: false, canDelete: false)))
     raceWindow.tools.move(.composer, to: .docked(.bottom))
     let sending = raceWindow.focused
     let sentInput = raceWindow.composer(for: sending)
-    sentInput.restore("FIRST MESSAGE IN FLIGHT", attachments: [])
+    sentInput.fillIfEmpty("FIRST MESSAGE IN FLIGHT", attachments: [])
     raceDevice.composerInputs.saveTarget(ConversationStore.legacyNewConversationID, choices: .init(runtimeId: "synthetic-runtime", runtimeOwnerId: raceDevice.composerInputs.ownerID, choices: [], choiceEdited: true))
     wait { raceDevice.composerInputs.inputID(for: ConversationStore.legacyNewConversationID) == sentInput.id }
-    // The send consumes the input; the global new entry takes the next one.
-    sentInput.clear(submitted: sentInput.submission, attachments: [])
+    sentInput.captureDraft().clearIfUnchanged()
     raceDevice.composerInputs.consumeNewConversationInput(sentInput)
     wait { !raceDevice.enabledRuntimeInstances.isEmpty }
-    // A restored background tab holds its conversation's identity before it
-    // is first shown: its title follows the list, and the already-open
-    // checks find it. (Preview stores always start on sample-0, so the
-    // seeding is exercised on the real-transport device.)
     let paneID = UUID(), frontTabID = UUID(), backTabID = UUID()
     let arrangement = SavedWindowLayout(layout: .pane(paneID), panes: [paneID: .init(tabs: [frontTabID, backTabID], selected: frontTabID)], conversations: [backTabID: "synthetic-restored-b"], focused: paneID, tools: ToolWindowLayout(), pinned: false)
     let restoredWindow = ConversationWindowModel(application: raceDevice, kind: .workspace)
-    restoredWindow.start(restoring: arrangement, seed: nil)
+    restoredWindow.start(.open(WindowSeed()), scene: arrangement)
     let background = restoredWindow.allTabs.compactMap { $0 as? ConversationTab }.first { $0.id == backTabID }!
     precondition(background.store.selectedConversationID == "synthetic-restored-b", "恢复的后台标签在首次显示前即持有会话身份")
-    precondition(restoredWindow.tab(showing: "synthetic-restored-b")?.1 === background, "恢复的后台标签被已打开检查识别，不会重复打开")
+    precondition(restoredWindow.tab(showing: restoredWindow.application.address(of: "synthetic-restored-b"))?.1 === background, "恢复的后台标签被已打开检查识别，不会重复打开")
     raceWindow.openInNewTab()
     let blank = raceWindow.focused
     precondition(blank !== sending, "新标签未选中")
@@ -137,8 +129,6 @@ import VeluneBindings
     wait { raceWindow.composer(for: blank).id != sentInput.id }
     let freshInput = raceWindow.composer(for: blank)
     precondition(freshInput.submission.isEmpty && raceDevice.composerInputs.targetChoices(for: ConversationStore.legacyNewConversationID)?.runtimeId == "synthetic-runtime", "发送期间新建的标签应取到下一份空输入并保留选择")
-    // A failure before native creation can return the consumed input while
-    // the replacement is still empty.
     let entryID = ConversationStore.legacyNewConversationID
     raceDevice.composerInputs.restoreConsumedNewConversationInput(sentInput, whileCreating: sending.store)
     precondition(raceDevice.composerInputs.inputID(for: entryID) == sentInput.id, "原生创建前失败应换回原输入")
@@ -153,8 +143,6 @@ import VeluneBindings
     raceDevice.composerInputs.poll(force: true)
     wait { raceDevice.composerInputs.state?.creations.contains(where: { $0.conversationId == "synthetic-created-race" }) == true }
     precondition(blank.store.isUnsentConversation && blank.store.loadedConversationID == ConversationStore.legacyNewConversationID, "发送期间新建的空白标签不得变成刚创建的会话")
-    // Native creation commits ownership even when its first dispatch fails.
-    // Test an empty replacement too, so content protection cannot hide it.
     let afterCreation = ComposerModel()
     raceDevice.composerInputs.bind(entryID, input: afterCreation)
     let creation = raceDevice.composerInputs.state!.creations.first { $0.conversationId == "synthetic-created-race" }!
@@ -163,7 +151,7 @@ import VeluneBindings
     raceDevice.composerInputs.restoreConsumedNewConversationInput(sentInput, whileCreating: sending.store)
     precondition(raceDevice.composerInputs.inputID(for: entryID) == afterCreation.id, "原生已创建后首发失败应留在已有会话，不得重新占用全局新建输入")
     let reusedStore = ConversationStore(device: raceDevice)
-    reusedStore.restoreUnsentConversation(Conversation(id: entryID, title: "新会话", updatedAtUnixMs: nil, runtimeID: "synthetic-runtime", cwd: nil, canRename: false, canDelete: false))
+    reusedStore.start(.restoreDraft(Conversation(id: entryID, title: "新会话", updatedAtUnixMs: nil, runtimeID: "synthetic-runtime", cwd: nil, canRename: false, canDelete: false)))
     raceDevice.composerInputs.bind(entryID, input: sentInput)
     raceDevice.composerInputs.consumeNewConversationInput(sentInput)
     precondition(raceDevice.composerInputs.inputID(for: entryID) != sentInput.id)
@@ -173,31 +161,31 @@ import VeluneBindings
     exit(0)
     }
     if !CommandLine.arguments.contains("--composer-check-sync-only"), !CommandLine.arguments.contains("--composer-check-reopen"), !CommandLine.arguments.contains("--composer-check-targets") {
-    let device = DeviceStore(preview: true)
+    let device = DeviceStore.preview()
     let window = ConversationWindowModel(application: device, kind: .workspace)
     window.focused.store.selectConversation(id: "sample-0")
     window.tools.move(.composer, to: .docked(.bottom))
     let a = window.focused
     let x = window.composer(for: a)
-    x.restore("A 的未发送输入", attachments: [])
-    window.composerContext(for: a).selectNextTurnRuntime(device.enabledRuntimeInstances.last!.id)
-    window.openInNewTab("sample-1")
+    x.fillIfEmpty("A 的未发送输入", attachments: [])
+    window.composerContext(for: a).selectNextTurnAgent(device.enabledRuntimeInstances.last!.id)
+    window.openInNewTab(window.application.address(of: "sample-1"))
     let b = window.focused
     let y = window.composer(for: b)
     precondition(y.id != x.id && y.isEmpty, "同组导航必须切换输入")
-    y.restore("B 的输入", attachments: [])
+    y.fillIfEmpty("B 的输入", attachments: [])
     window.selectTab(a.id)
     precondition(window.sharedComposer.id == x.id && window.sharedComposer.submission == "A 的未发送输入")
     window.openInNewTab()
     let n = window.composer(for: window.focused)
-    n.restore("全局新建输入", attachments: [])
+    n.fillIfEmpty("全局新建输入", attachments: [])
     window.selectTab(a.id)
     window.split(.horizontal)
     let right = window.focused, rightPane = window.focusedPaneID
     let rightInput = window.composer(for: right)
     precondition(window.isSplit && rightInput.id != x.id && rightInput.id != n.id && rightInput.isEmpty,
                  "拆分后的新Tab拥有独立空输入")
-    rightInput.restore("右组的输入", attachments: [])
+    rightInput.fillIfEmpty("右组的输入", attachments: [])
     window.selectTab(b.id)
     precondition(window.sharedComposer.id == y.id)
     window.focus(rightPane)
@@ -221,27 +209,27 @@ import VeluneBindings
     let secondDevice = DeviceStore(transport: transport)
     let first = ComposerDrafts(device: firstDevice), second = ComposerDrafts(device: secondDevice)
     let store = ConversationStore(device: firstDevice), otherStore = ConversationStore(device: secondDevice)
-    let tab = ConversationTab(store: store, start: {}), otherTab = ConversationTab(store: otherStore, start: {})
+    let tab = ConversationTab(activeStore: store), otherTab = ConversationTab(activeStore: otherStore)
     firstDevice.composerInputs.poll(force: true); secondDevice.composerInputs.poll(force: true)
     wait { firstDevice.composerInputs.state != nil && secondDevice.composerInputs.state != nil }
     if CommandLine.arguments.contains("--composer-check-targets") {
         let device = firstDevice
         let window = ConversationWindowModel(application: device, kind: .workspace)
         let unsent = Conversation(id: ConversationStore.legacyNewConversationID, title: "新会话", updatedAtUnixMs: nil, runtimeID: "synthetic-runtime", cwd: "/tmp/creation-a", canRename: false, canDelete: false)
-        window.focused.store.restoreUnsentConversation(unsent)
+        window.focused.store.start(.restoreDraft(unsent))
         window.tools.move(.composer, to: .docked(.bottom))
         let firstTab = window.focused
         let firstInput = window.composer(for: firstTab)
-        firstInput.restore("one global new input", attachments: [])
+        firstInput.fillIfEmpty("one global new input", attachments: [])
         let secondStore = ConversationStore(device: device)
-        window.insertTab(ConversationTab(store: secondStore, start: { secondStore.restoreUnsentConversation(unsent) }))
+        window.insertTab(ConversationTab(store: secondStore, start: .restoreDraft(unsent)))
         let secondTab = window.focused
         secondTab.store.setUnsentWorkingDirectory("/tmp/creation-b")
         precondition(window.composer(for: secondTab).id != firstInput.id)
         let saved = try! JSONDecoder().decode(SavedWindowLayout.self, from: JSONEncoder().encode(window.savedLayout))
-        precondition(saved.creationTargets?[firstTab.id]?.cwd == "/tmp/creation-a" && saved.creationTargets?[secondTab.id]?.cwd == "/tmp/creation-b")
+        precondition(saved.drafts?[firstTab.id]?.target.cwd == "/tmp/creation-a" && saved.drafts?[secondTab.id]?.target.cwd == "/tmp/creation-b")
         let restored = ConversationWindowModel(application: device, kind: .workspace)
-        restored.start(restoring: saved, seed: nil)
+        restored.start(.open(WindowSeed()), scene: saved)
         precondition(restored.focused.store.loadedConversationWorkingDirectory == "/tmp/creation-b")
         restored.selectTab(firstTab.id)
         let restoredInput = restored.composer(for: restored.focused)
@@ -256,18 +244,18 @@ import VeluneBindings
         let origin = ConversationWindowModel(application: firstDevice, kind: .workspace)
         let mirror = ConversationWindowModel(application: secondDevice, kind: .workspace)
         let unsent = Conversation(id: ConversationStore.legacyNewConversationID, title: "新会话", updatedAtUnixMs: nil, runtimeID: "synthetic-runtime", cwd: nil, canRename: false, canDelete: false)
-        origin.focused.store.restoreUnsentConversation(unsent); mirror.focused.store.restoreUnsentConversation(unsent)
+        origin.focused.store.start(.restoreDraft(unsent)); mirror.focused.store.start(.restoreDraft(unsent))
         origin.tools.move(.composer, to: .docked(.bottom)); mirror.tools.move(.composer, to: .docked(.bottom))
         let persistence = UUID().uuidString
-        origin.start(restoring: nil, seed: nil, persistenceID: persistence)
+        origin.start(.resumeWorkspace(id: persistence))
         origin.focused.store.setUnsentWorkingDirectory("/tmp/creation-before")
         origin.persistWorkspace(); firstDevice.windowWorkspaceJournal.flush()
         origin.focused.store.setUnsentWorkingDirectory("/tmp/creation-after")
         firstDevice.windowWorkspaceJournal.flush()
-        let savedTarget = firstDevice.windowWorkspaceJournal.restore(id: persistence, recoverLatest: false)
-        precondition(savedTarget?.creationTargets?[origin.focused.id]?.cwd == "/tmp/creation-after", "创建目标变化须独立持久化")
+        let savedTarget = firstDevice.windowWorkspaceJournal.restore(.exact(persistence))
+        precondition(savedTarget?.drafts?[origin.focused.id]?.target.cwd == "/tmp/creation-after", "创建目标变化须独立持久化")
         let work = origin.composer(for: origin.focused)
-        work.restore("first-send recovery", attachments: [])
+        work.fillIfEmpty("first-send recovery", attachments: [])
         wait { !firstDevice.composerInputs.isDirty(work.id) }
         secondDevice.composerInputs.poll(force: true)
         wait { secondDevice.composerInputs.draft(work.id)?.text == "first-send recovery" }
@@ -310,7 +298,6 @@ import VeluneBindings
     precondition(remote.id == resolved.id && remote.attachments.count == 1 && secondDevice.composerInputs.targetChoices(for: "synthetic-A") == firstDevice.composerInputs.targetChoices(for: "synthetic-A"))
     precondition(try! Data(contentsOf: remote.attachments[0]) == Data("synthetic attachment bytes".utf8))
     try! JSONEncoder().encode(first.saved).write(to: snapshot)
-    // Remove both transport cache and authoritative blob; text still hydrates.
     let metadata = firstDevice.composerInputs.state!.inputs.first { UUID(uuidString: $0.id) == resolved.id }!.content.attachments[0]
     let blob = home.appendingPathComponent("composer-attachments/" + metadata.id + "/" + metadata.name)
     try! FileManager.default.removeItem(at: blob)

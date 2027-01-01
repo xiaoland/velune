@@ -1130,6 +1130,14 @@ impl<T: ConnectionState> Connection<T> {
         self.inner.set_max_concurrent_uni_streams(count)
     }
 
+    /// Sets the maximum number of unacknowledged stream bytes on this connection.
+    ///
+    /// See [`QuicTransportConfigBuilder::send_window`](super::QuicTransportConfigBuilder::send_window).
+    #[inline]
+    pub fn set_send_window(&self, bytes: u64) {
+        self.inner.set_send_window(bytes)
+    }
+
     /// Sets the connection-level flow control receive window.
     ///
     /// See [`QuicTransportConfigBuilder::receive_window`].

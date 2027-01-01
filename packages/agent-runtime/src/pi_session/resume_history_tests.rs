@@ -3,6 +3,7 @@ use crate::conversation::{MessageBlock, MessageRole};
 
 fn projection() -> PiProjection {
     PiProjection::new(ConversationSummary {
+        initiator: None,
         native_read_state: None,
         id: "pi:/synthetic/session.jsonl".into(),
         runtime_id: "pi".into(),
@@ -10,14 +11,16 @@ fn projection() -> PiProjection {
         cwd: None,
         created_at_unix_ms: None,
         updated_at_unix_ms: None,
+        native_activity: None,
         can_rename: false,
         can_delete: false,
         parent_conversation_id: None,
+        fork_parent_id: None,
     })
 }
 
 #[test]
-fn resumed_turn_keeps_history_until_native_projection_replaces_it() {
+fn resumed_turn_keeps_native_identity_watermark_and_reports_only_new_messages() {
     let mut cold = projection();
     cold.replace_history(&json!({"messages":[
         {"id":"pi:session:original:0","role":"user","content":"earlier prompt"},
@@ -27,12 +30,10 @@ fn resumed_turn_keeps_history_until_native_projection_replaces_it() {
     let history = cold.snapshot.unwrap();
 
     for (aborted, stop_reason) in [(false, "stop"), (true, "aborted")] {
-        let mut resumed = PiProjection::from_history(&history);
+        let mut resumed =
+            PiProjection::resume(crate::projection::PiResumeContext::from_snapshot(&history));
         assert!(!resumed.history_synchronized());
-        assert_eq!(
-            resumed.snapshot.as_ref().unwrap().messages,
-            history.messages
-        );
+        assert!(resumed.snapshot.as_ref().unwrap().messages.is_empty());
 
         resumed.begin_turn();
         resumed.apply_event(&json!({"type":"agent_start"}));
@@ -49,13 +50,18 @@ fn resumed_turn_keeps_history_until_native_projection_replaces_it() {
 
         let running = resumed.snapshot.as_ref().unwrap();
         assert_eq!(running.run_state, RunState::Running);
-        assert!(running.messages.starts_with(&history.messages));
-        let [prompt, reply] = &running.messages[history.messages.len()..] else {
+        let [prompt, reply] = &running.messages[..] else {
             panic!("expected exactly one new prompt and one streaming reply");
         };
         assert_eq!(prompt.role, MessageRole::User);
         assert_eq!(reply.role, MessageRole::Assistant);
         assert_ne!(prompt.id, reply.id);
+        assert!(
+            history
+                .messages
+                .iter()
+                .all(|old| old.id != prompt.id && old.id != reply.id)
+        );
         assert_eq!(
             prompt.blocks,
             [MessageBlock::Text {
@@ -74,10 +80,10 @@ fn resumed_turn_keeps_history_until_native_projection_replaces_it() {
         resumed.apply_event(&json!({"type":"agent_settled","aborted":aborted}));
         let settled = resumed.snapshot.as_ref().unwrap();
         assert_eq!(settled.run_state, RunState::Idle);
-        assert!(settled.messages.starts_with(&history.messages));
-        assert_eq!(settled.messages.len(), history.messages.len() + 2);
+        assert_eq!(settled.messages.len(), 2);
         assert!(settled.messages.last().unwrap().completed);
 
+        resumed.reset_resume_boundary();
         resumed.replace_history(&json!({"messages":[
             {"id":"pi:session:original:0","role":"user","content":"earlier prompt"},
             {"id":"pi:session:branch:0","role":"assistant","content":"current native branch","stopReason":"stop"}
@@ -96,7 +102,9 @@ fn resumed_startup_diagnostic_remains_after_native_rewind() {
     let retained = json!({"id":"retained","role":"user","content":"earlier prompt"});
     let discarded = json!({"id":"discarded","role":"user","content":"prompt being replaced"});
     source.replace_history(&json!({"messages":[retained,discarded]}));
-    let mut resumed = PiProjection::from_history(&source.snapshot.unwrap());
+    let mut resumed = PiProjection::resume(crate::projection::PiResumeContext::from_snapshot(
+        &source.snapshot.unwrap(),
+    ));
     resumed.apply_event(&json!({
         "type":"extension_error",
         "event":"session_start",
@@ -105,6 +113,7 @@ fn resumed_startup_diagnostic_remains_after_native_rewind() {
     let diagnostic_id = resumed.snapshot.as_ref().unwrap().messages[0].id.clone();
     assert!(diagnostic_id.starts_with("pi-diagnostic-"));
     resumed.replace_history(&json!({"messages":[retained,discarded]}));
+    resumed.reset_resume_boundary();
     resumed.replace_history(&json!({"messages":[retained]}));
     let messages = &resumed.snapshot.as_ref().unwrap().messages;
     assert_eq!(messages.len(), 2);

@@ -1,0 +1,73 @@
+# cargo-deny 0.22。运行：cargo deny --locked check（或 python3 -B scripts/check-dev-tooling.py）。
+# 重复版本和 advisories 先作为基线警告列出，不在本分支升级依赖；见 docs/development/validation.md「依赖治理」。
+
+[graph]
+# 与发布目标一致，避免把 Windows 专属依赖当成 Linux 问题；不限制 features。
+targets = [
+    "aarch64-apple-darwin",
+    "aarch64-apple-ios",
+    "aarch64-linux-android",
+    "x86_64-unknown-linux-gnu",
+    "x86_64-pc-windows-msvc",
+]
+
+[advisories]
+version = 2
+# 已知漏洞公告：warn，等升级批次处理。
+yanked = "warn"
+# 基线：2026-12-24 首次接入时已存在的公告。逐条在依赖升级批次清除后删除对应行，新公告会直接失败。
+ignore = [
+    { id = "RUSTSEC-2026-0385", reason = "基线：ctutils" },
+    { id = "RUSTSEC-2026-0386", reason = "基线：tokio AsyncFd" },
+    { id = "RUSTSEC-2026-0457", reason = "基线：rmcp 3.5.1，随 rmcp 升级" },
+    { id = "RUSTSEC-2026-0459", reason = "基线：libsqlite3-sys" },
+    { id = "RUSTSEC-2026-0461", reason = "基线：rmcp 3.5.1，随 rmcp 升级" },
+    { id = "RUSTSEC-2026-0462", reason = "基线：rmcp 3.5.1，随 rmcp 升级" },
+    { id = "RUSTSEC-2026-0486", reason = "基线：rustix" },
+    { id = "RUSTSEC-2026-0543", reason = "基线：chrono 与 time 并存，随时间库统一处理" },
+    { id = "RUSTSEC-2026-0555", reason = "基线：chrono-tz，随 chrono 处理" },
+    { id = "RUSTSEC-2026-0592", reason = "基线：url" },
+    { id = "RUSTSEC-2026-0620", reason = "基线：curve25519-dalek" },
+    { id = "RUSTSEC-2026-0649", reason = "基线：serde_json" },
+    { id = "RUSTSEC-2026-0650", reason = "基线：serde_json" },
+    { id = "RUSTSEC-2026-0659", reason = "基线：serde_json" },
+]
+
+[licenses]
+version = 2
+confidence-threshold = 0.9
+unused-allowed-license = "allow"
+allow = [
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "MIT",
+    "MIT-0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Unicode-3.0",
+    "Zlib",
+    "CC0-1.0",
+    "MPL-2.0",
+    "0BSD",
+    "BSL-1.0",
+    "OpenSSL",
+    "CDLA-Permissive-2.0",
+]
+
+[licenses.private]
+# 工作区自有 crate 没有许可证字段。
+ignore = true
+
+[bans]
+# 重复版本：基线警告，不阻断。清零后改为 deny。
+multiple-versions = "warn"
+wildcards = "allow"
+allow-wildcard-paths = true
+highlight = "all"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

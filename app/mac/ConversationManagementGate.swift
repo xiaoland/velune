@@ -1,7 +1,5 @@
 import Foundation
 
-/// Admission to a native conversation mutation. Once begun, cancellation
-/// cannot promise that the runtime's rename/archive/delete did not happen.
 final class ConversationManagementGate: @unchecked Sendable {
     private enum State { case waiting, running, cancelled }
     private let lock = NSLock()

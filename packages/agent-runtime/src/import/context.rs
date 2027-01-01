@@ -1,5 +1,3 @@
-//! Effective model context, after the source adapter has applied its native
-//! compaction and branch semantics. This is distinct from display messages.
 use super::*;
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
@@ -12,12 +10,44 @@ pub struct Context {
 #[derive(Debug, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct ContextMessage {
-    /// Native display identity of this prompt; never inferred from its text.
     #[serde(default)]
     pub source_message_id: Option<String>,
+    #[serde(default)]
+    pub purpose: ContextPurpose,
     pub role: Role,
     pub content: Vec<Block>,
 }
+
+/// The role supplies model syntax. Only conversation input and steers are
+/// attributable to the user. A steer continues the current execution.
+#[derive(Debug, Default, Clone, Copy, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ContextPurpose {
+    #[default]
+    Conversation,
+    Steer,
+    Runtime,
+    Maintenance,
+}
+
+impl ContextMessage {
+    pub fn context_only(&self) -> bool {
+        matches!(
+            self.purpose,
+            ContextPurpose::Runtime | ContextPurpose::Maintenance
+        )
+    }
+
+    pub fn user_input(&self) -> bool {
+        self.role == Role::User
+            && !self.context_only()
+            && self
+                .content
+                .iter()
+                .any(|b| matches!(b, Block::Text { .. } | Block::Image { .. }))
+    }
+}
+
 #[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum Role {
@@ -73,6 +103,7 @@ impl Context {
             if !pending.is_empty() {
                 context.messages.push(ContextMessage {
                     source_message_id: None,
+                    purpose: ContextPurpose::Conversation,
                     role: Role::User,
                     content: pending.into_iter().map(|id| Block::ToolResult {
                         id,
@@ -86,9 +117,22 @@ impl Context {
         }
         let mut merged: Vec<ContextMessage> = Vec::new();
         for message in std::mem::take(&mut context.messages) {
+            if (message.source_message_id.is_some() && !message.user_input())
+                || (message.purpose == ContextPurpose::Steer && !message.user_input())
+                || (message.context_only()
+                    && (message.role != Role::User
+                        || message
+                            .content
+                            .iter()
+                            .any(|b| !matches!(b, Block::Text { .. } | Block::Image { .. }))))
+            {
+                return Err(Error::new("原生上下文的输入来源与内容不符，未交接"));
+            }
             if let Some(last) = merged.last_mut()
                 && last.role == message.role
+                && last.purpose == message.purpose
                 && last.source_message_id == message.source_message_id
+                && (message.source_message_id.is_some() || !message.user_input())
             {
                 last.content.extend(message.content);
             } else {
@@ -160,6 +204,21 @@ impl Context {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn runtime_context_has_no_user_origin_and_cannot_relabel_an_assistant_or_tool() {
+        for message in [
+            json!({"role":"assistant","purpose":"runtime","content":[{"type":"text","text":"reply"}]}),
+            json!({"role":"user","purpose":"maintenance","source_message_id":"u",
+                   "content":[{"type":"text","text":"summary"}]}),
+            json!({"role":"user","purpose":"runtime","content":[
+                {"type":"tool_result","id":"result","content":[],"is_error":false}]}),
+            json!({"role":"assistant","purpose":"steer","content":[{"type":"text","text":"draft"}]}),
+        ] {
+            let bytes = serde_json::to_vec(&json!({"messages":[message]})).unwrap();
+            assert!(Context::parse(&bytes).is_err());
+        }
+    }
 
     #[test]
     fn boundary_export_cancels_unfinished_calls_without_changing_completed_results() {

@@ -1,4 +1,3 @@
-//! Cross-protocol delivery. Native transport remains in the provider adapters.
 use crate::runtime::{WireEvent, send_json};
 use eventsource_stream::Eventsource;
 use futures_util::{StreamExt, stream};
@@ -26,8 +25,6 @@ pub(super) fn upstream_headers(mut headers: Vec<Header>, target: Protocol) -> Ve
             .iter()
             .any(|header| header.name.eq_ignore_ascii_case("anthropic-version"))
     {
-        // Only synthesized for a cross-protocol Messages request. Native
-        // Messages callers keep their explicit API version unchanged.
         headers.push(Header {
             name: "anthropic-version".into(),
             value: "2023-06-01".into(),
@@ -72,7 +69,6 @@ async fn interrupted(sender: &mpsc::Sender<WireEvent>, committed: bool, code: &'
     }
 }
 
-/// Returns whether conversion sent a successful response to the downstream channel.
 pub(super) async fn deliver(
     mut plan: PreparedTranslation,
     model: String,
@@ -80,15 +76,6 @@ pub(super) async fn deliver(
     mut receiver: mpsc::Receiver<WireEvent>,
     sender: mpsc::Sender<WireEvent>,
 ) -> bool {
-    for note in plan.notes() {
-        tracing::info!(
-            event = "gateway_translation_note",
-            code = note.code,
-            field = note.field,
-            phase = "request"
-        );
-    }
-    // Scheduling handles an attempt that failed before delivering any response.
     let Some(first) = receiver.recv().await else {
         return false;
     };
@@ -96,8 +83,6 @@ pub(super) async fn deliver(
         interrupted(&sender, false, "upstream_headers_missing").await;
         return false;
     };
-    // HTTP failures retain the upstream status and body. They are not a
-    // successful LLM output to be translated into another business protocol.
     if !(200..300).contains(&meta.status) || !streaming {
         let mut bytes = Vec::new();
         while let Some(event) = receiver.recv().await {

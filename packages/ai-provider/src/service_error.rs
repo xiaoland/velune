@@ -1,4 +1,3 @@
-//! Service-specific facts; dispatch policy remains with the consumer.
 use crate::config::RequestProfile;
 use serde_json::Value;
 #[derive(Clone, Copy)]
@@ -9,8 +8,6 @@ pub(crate) enum ServiceError {
     RateLimited,
     Overloaded,
 }
-/// Only documented message locations and prefixes are trusted. Unknown shapes
-/// retain protocol status semantics; no substring search or speculative codes.
 pub(crate) fn classify(
     profile: RequestProfile,
     status: u16,

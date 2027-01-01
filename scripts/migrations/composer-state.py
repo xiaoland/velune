@@ -1,19 +1,14 @@
 #!/usr/bin/env python3
-"""显式迁移旧 composer 文件；不读取 Harness 历史，写入前保留原数据备份。需先退出 Velune。
-
-预览为默认，--apply 写入。已迁移或没有旧格式数据时以 0 退出。
-手动运行 scripts/run-migrations.py 时会按顺序执行此脚本。
-"""
 import argparse
 import copy
 import json
 import os
-from pathlib import Path
 import shutil
 import tempfile
-from urllib.parse import unquote, urlparse
 import uuid
 import xml.etree.ElementTree as ET
+from pathlib import Path
+from urllib.parse import unquote, urlparse
 
 
 def decode_json(data):
@@ -46,8 +41,6 @@ def require_schema(value, key, allowed, label, default=None):
 
 
 def mac_workspace(window):
-    # The pre-beta journal had no envelope version. Its combined and split
-    # composer writers used workspace schemas 2 and 3 respectively.
     require_schema(window, "schemaVersion", (0, 1), "Mac 窗口恢复点", default=0)
     peers = window.get("composerWorkspaceByDevice")
     if peers is not None:
@@ -128,7 +121,6 @@ def read_versioned(path, field, default):
 
 
 def split_combined(value):
-    """Copy each bound input's execution choices to its target exactly once."""
     result = copy.deepcopy(value)
     old_inputs = {item["id"]: item for item in value["state"]["inputs"]}
     names = ("runtimeId", "runtimeOwnerId", "choices", "choiceEdited")
@@ -164,8 +156,6 @@ def atomic_json(path, value):
 
 
 def windows_caches(home, old, apply):
-    # Cache contexts are hashed. A baseline is usable only when all old
-    # bindings of this input resolve to the same migrated target revision.
     for path in sorted((home / "composer-cache").glob("*.json")):
         if path.name.endswith(".backup.json"):
             continue
@@ -232,7 +222,6 @@ def mac_workspaces(home, old, apply):
 
 
 def android_preferences(paths, old, apply):
-    """Migrate explicitly exported composer-inputs.xml while Android is stopped."""
     inputs = {item["id"]: item for item in old.get("state", {}).get("inputs", [])}
     bound = {item["inputId"] for item in old.get("state", {}).get("bindings", [])}
     for path in paths:
@@ -270,10 +259,7 @@ def android_preferences(paths, old, apply):
 
 def migrate_combined(home, target, value, apply):
     if require_schema(value, "schemaVersion", (1, 2, 3), "输入目录") >= 2:
-        # A prior interruption may have committed the catalog before caches.
         backup = home / "composer-inputs.schema1.backup.json"
-        # Older first-time imports did not preserve a combined catalog. Their
-        # cache choices are still recoverable, but their CAS baseline is unknown.
         old = read_json(backup) if backup.exists() else {
             "state": {"ownerId": value["state"]["ownerId"], "inputs": [], "bindings": []}
         }
@@ -296,7 +282,7 @@ def migrate_combined(home, target, value, apply):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description='显式迁移旧 composer 文件；不读取 Harness 历史，写入前保留原数据备份。需先退出 Velune。\n\n预览为默认，--apply 写入。已迁移或没有旧格式数据时以 0 退出。\n手动运行 scripts/run-migrations.py 时会按顺序执行此脚本。\n')
     parser.add_argument("--home", required=True, type=Path, help="需要迁移的 VELUNE_HOME")
     parser.add_argument("--android-preferences", type=Path, action="append", default=[], help="已显式导出的 Android composer-inputs.xml；应用须停止，迁移后由操作者放回")
     parser.add_argument("--apply", action="store_true", help="写入迁移结果；缺省只检查与统计")
@@ -311,8 +297,6 @@ def main():
         else:
             import fcntl
             fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        # This script can be invoked independently of the sorted runner. Refuse
-        # old tiers before re-encoding choices or creating any files/backups.
         def has_old_tier(value):
             if isinstance(value, dict):
                 return bool({"serviceTier", "ServiceTier"} & value.keys()) or any(has_old_tier(item) for item in value.values())
@@ -343,8 +327,6 @@ def main():
         if backup.exists():
             require_schema(saved, "schemaVersion", (1,), "旧输入目录备份")
         if target.exists() or backup.exists():
-            # The checkpoint precedes the catalog commit. Reuse its identities
-            # when an interrupted first import has not written the catalog yet.
             value = read_json(target) if target.exists() else saved
             migrate_combined(home, target, value, args.apply)
             source = value if value["schemaVersion"] == 1 else saved or {}
@@ -431,16 +413,12 @@ def main():
                 if input_id in records and not conversation.startswith(("side-chat:", "tab:")):
                     origins.setdefault(context(conversation), set()).add(input_id)
                     bind(context(conversation), input_id, when)
-            # A shared input is the actual work at the focused target, even when
-            # the old per-session association contains another input.
             panes = pairs(window["panes"])
             focused = next((value for key, value in panes.items() if key.lower() == window["focused"].lower()), None)
             tab_conversations = pairs(window.get("conversations", {}))
             conversation = next((value for key, value in tab_conversations.items() if focused and key.lower() == focused["selected"].lower()), None)
             shared_id = str(uuid.UUID(workspace["shared"]))
             tools = pairs(window.get("tools", {}).get("tools", {}))
-            # Absent placement metadata is not evidence that the unused shared
-            # buffer should replace an inline conversation's input.
             composer = tools.get("composer", {})
             place = composer.get("place", {})
             shared_visible = any(key in place for key in ("docked", "floating", "window"))
@@ -485,8 +463,6 @@ def main():
             destination = directory / reference["name"]
             shutil.copyfile(source, destination)
             destination.chmod(0o600)
-        # This is also the recovery input for unfinished platform-cache writes.
-        # All attachment copies must be complete before publishing it.
         atomic_json(backup, combined)
         atomic_json(target, result)
         android_preferences(args.android_preferences, combined, True)

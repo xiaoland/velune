@@ -1,6 +1,3 @@
-//! Read-only Pi provider/model import preview and transactional application.
-//! The JavaScript adapter owns SDK parsing; Rust only validates the
-//! non-secret snapshot and projects supported models into gateway config.
 use crate::config::RuntimeKind;
 use crate::config::{GatewayConfig, Protocol, ProviderDefinition, ProviderModel, RuntimeInstance};
 use crate::{
@@ -12,7 +9,6 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use velune_agent_runtime::provider_source::{Snapshot, Source};
 
-/// What an applied import changed in the target gateway.
 pub(crate) struct Applied {
     pub(crate) imported: Vec<String>,
     pub(crate) skipped: Vec<String>,
@@ -30,6 +26,7 @@ pub(crate) fn descriptor() -> crate::config::RuntimeTypeDescriptor {
         agent_info: false,
         session_options: false,
         native_account_quota: false,
+        runtime_authentication: false,
         permission_modes: Vec::new(),
         remote_resources: true,
         supported_protocols: crate::config::runtime_protocols(RuntimeKind::Pi),
@@ -39,53 +36,34 @@ pub(crate) fn descriptor() -> crate::config::RuntimeTypeDescriptor {
     }
 }
 
-/// The selected Codex or Claude Code instance, whose files the agent runtime
-/// reads directly; Pi goes through its SDK adapter instead.
-fn native_runtime<'a>(
-    runtime_id: &str,
-    runtimes: &'a [RuntimeInstance],
-) -> Option<&'a RuntimeInstance> {
-    runtimes.iter().find(|runtime| {
-        runtime.id == runtime_id && crate::native_provider_import::TYPES.contains(&runtime.type_id)
-    })
-}
-/// The import reads what the configured runtime's own settings name;
-/// callers cannot supply source paths.
-fn configured_source(
-    runtime_id: &str,
-    runtimes: &[RuntimeInstance],
-) -> Result<(Source, String), RuntimeError> {
-    let runtime = runtimes
-        .iter()
-        .find(|runtime| runtime.id == runtime_id)
-        .ok_or_else(|| RuntimeError::invalid("所选 Agent 运行时已不存在，请重新选择"))?;
+fn configured_source(runtime: &RuntimeInstance) -> Result<(Source, String), RuntimeError> {
     if runtime.execution()? != crate::RuntimeExecution::default() {
         return Err(RuntimeError::invalid(
             "提供商导入目前只支持使用既有本机 HOME 的运行时；远端与 managed HOME 可直接使用原生提供商",
         ));
     }
     if runtime.type_id != RuntimeKind::Pi {
-        return Err(RuntimeError::invalid("所选 Agent 运行时不支持提供商导入"));
+        return Err(RuntimeError::invalid("所选代理不支持提供商导入"));
     }
     let directory = runtime
         .settings
         .get("agentDir")
         .filter(|value| !value.is_empty())
-        .ok_or_else(|| RuntimeError::invalid("请先配置所选运行时的运行时目录"))?;
+        .ok_or_else(|| RuntimeError::invalid("请先设置所选代理的配置目录"))?;
     let node = runtime
         .settings
         .get("nodeBinary")
         .filter(|value| !value.is_empty())
-        .ok_or_else(|| RuntimeError::invalid("请先配置所选运行时的 Node 可执行文件"))?;
+        .ok_or_else(|| RuntimeError::invalid("请先设置所选代理使用的 Node 可执行文件"))?;
     let binary = runtime
         .settings
         .get("binary")
-        .ok_or_else(|| RuntimeError::invalid("请先配置所选运行时的入口"))?;
+        .ok_or_else(|| RuntimeError::invalid("请先设置所选代理的入口"))?;
     let binary = velune_agent_runtime::version::resolve_pi_binary(
         std::path::Path::new(binary),
         std::path::Path::new(node),
     )
-    .map_err(|error| RuntimeError::Invalid(error.to_string()))?;
+    .map_err(|error| RuntimeError::invalid_message(error.to_string()))?;
     let sdk_version = velune_agent_runtime::version::check_version(
         runtime.type_id,
         &binary,
@@ -128,7 +106,7 @@ fn combined_source_fingerprint(snapshot: &Snapshot, runtime_fingerprint: &str) -
 
 fn run_helper(source: &Source, options: &RuntimeOptions) -> Result<Snapshot, RuntimeError> {
     velune_agent_runtime::provider_source::read(source, &options.resources_directory)
-        .map_err(RuntimeError::ProviderImport)
+        .map_err(RuntimeError::from)
 }
 fn fingerprint(gateway: &impl Serialize) -> Result<String, RuntimeError> {
     let bytes = serde_json::to_vec(gateway)?;
@@ -173,15 +151,14 @@ fn protocol(value: &str) -> Option<Protocol> {
 }
 
 pub(crate) fn preview(
-    runtime_id: &str,
+    runtime: &RuntimeInstance,
     gateway: &GatewayConfig,
     options: &RuntimeOptions,
-    runtimes: &[RuntimeInstance],
 ) -> Result<ProviderImportPreview, RuntimeError> {
-    if let Some(runtime) = native_runtime(runtime_id, runtimes) {
+    if crate::native_provider_import::TYPES.contains(&runtime.type_id) {
         return crate::native_provider_import::preview(runtime, gateway);
     }
-    let (source, runtime_fingerprint) = configured_source(runtime_id, runtimes)?;
+    let (source, runtime_fingerprint) = configured_source(runtime)?;
     let snapshot = run_helper(&source, options)?;
     let source_fingerprint = combined_source_fingerprint(&snapshot, &runtime_fingerprint);
     let target_fingerprint = fingerprint(gateway)?;
@@ -280,45 +257,20 @@ pub(crate) fn preview(
         source_fingerprint,
         target_fingerprint,
         sdk_version: snapshot.sdk_version,
-        runtime_id: runtime_id.into(),
+        runtime_id: runtime.id.clone(),
         providers,
         warnings,
         source_label: "Pi models.json".into(),
     })
 }
 
-pub(crate) fn apply(
-    runtime_id: &str,
-    preview_token_value: &str,
+fn validate_import_selection(
+    source: &Source,
+    snapshot: &Snapshot,
     selections: &[ImportSelection],
-    replace: bool,
-    gateway: &mut GatewayConfig,
-    options: &RuntimeOptions,
-    runtimes: &[RuntimeInstance],
-) -> Result<Applied, RuntimeError> {
-    if let Some(runtime) = native_runtime(runtime_id, runtimes) {
-        return crate::native_provider_import::apply(
-            preview_token_value,
-            selections,
-            replace,
-            runtime,
-            gateway,
-            runtimes,
-        );
-    }
-    let (source, runtime_fingerprint) = configured_source(runtime_id, runtimes)?;
-    let snapshot = run_helper(&source, options)?;
-    let source_fingerprint = combined_source_fingerprint(&snapshot, &runtime_fingerprint);
-    let target_fingerprint = fingerprint(gateway)?;
-    if preview_token_value != preview_token(&source_fingerprint, &target_fingerprint) {
-        return Err(RuntimeError::invalid(
-            "provider import source or target changed",
-        ));
-    }
-    let mut imported = Vec::new();
-    let mut skipped = Vec::new();
+) -> Result<(), RuntimeError> {
     if selections.is_empty() {
-        return Err(RuntimeError::invalid("provider import selections"));
+        return Err(RuntimeError::invalid("请至少选择一个要导入的提供商"));
     }
     let mut candidate_models = BTreeMap::<String, (String, Vec<String>)>::new();
     for provider in &snapshot.providers {
@@ -340,11 +292,7 @@ pub(crate) fn apply(
                 provider.source_provider_id,
                 endpoint,
                 protocol_kind.id(),
-                source_identity(
-                    &source,
-                    &snapshot.models_path,
-                    snapshot.auth_path.as_deref()
-                )
+                source_identity(source, &snapshot.models_path, snapshot.auth_path.as_deref())
             ),
         );
         let ids = provider
@@ -362,7 +310,7 @@ pub(crate) fn apply(
                         model.id,
                         protocol_kind.id(),
                         source_identity(
-                            &source,
+                            source,
                             &snapshot.models_path,
                             snapshot.auth_path.as_deref()
                         )
@@ -381,17 +329,13 @@ pub(crate) fn apply(
         let provider_id = selection.provider_id.as_str();
         let candidate_keys = &selection.candidate_keys;
         if candidate_keys.is_empty() {
-            return Err(RuntimeError::invalid("provider import selection models"));
+            return Err(RuntimeError::invalid("请为要导入的提供商至少选择一个模型"));
         }
         let (canonical_id, candidates) = candidate_models
             .get(provider_id)
-            .ok_or_else(|| RuntimeError::invalid("provider import selection provider"))?;
-        // A source ID and its preview ID name the same provider. Reject repeated
-        // selections before mutation rather than silently using only the first.
+            .ok_or_else(|| RuntimeError::invalid("找不到选定的导入来源提供商"))?;
         if !selected_providers.insert(canonical_id) {
-            return Err(RuntimeError::invalid(
-                "provider import duplicate provider selection",
-            ));
+            return Err(RuntimeError::invalid("导入列表中有重复的提供商"));
         }
         let mut selected = std::collections::BTreeSet::new();
         for model_record_key in candidate_keys {
@@ -400,10 +344,44 @@ pub(crate) fn apply(
                     .iter()
                     .any(|candidate| candidate == model_record_key)
             {
-                return Err(RuntimeError::invalid("provider import selection model"));
+                return Err(RuntimeError::invalid("找不到选定的导入模型"));
             }
         }
     }
+    Ok(())
+}
+
+pub(crate) fn apply(
+    runtime: &RuntimeInstance,
+    preview_token_value: &str,
+    selections: &[ImportSelection],
+    replace: bool,
+    gateway: &mut GatewayConfig,
+    options: &RuntimeOptions,
+    runtimes: &[RuntimeInstance],
+) -> Result<Applied, RuntimeError> {
+    if crate::native_provider_import::TYPES.contains(&runtime.type_id) {
+        return crate::native_provider_import::apply(
+            preview_token_value,
+            selections,
+            replace,
+            runtime,
+            gateway,
+            runtimes,
+        );
+    }
+    let (source, runtime_fingerprint) = configured_source(runtime)?;
+    let snapshot = run_helper(&source, options)?;
+    let source_fingerprint = combined_source_fingerprint(&snapshot, &runtime_fingerprint);
+    let target_fingerprint = fingerprint(gateway)?;
+    if preview_token_value != preview_token(&source_fingerprint, &target_fingerprint) {
+        return Err(RuntimeError::invalid(
+            "provider import source or target changed",
+        ));
+    }
+    validate_import_selection(&source, &snapshot, selections)?;
+    let mut imported = Vec::new();
+    let mut skipped = Vec::new();
     for provider in snapshot.providers {
         let Some(endpoint) = provider.endpoint.clone() else {
             continue;
@@ -499,7 +477,6 @@ pub(crate) fn apply(
                 request_parameters: None,
             });
         }
-        // An explicit model selection must not create other source providers.
         if bindings.is_empty() {
             continue;
         }
@@ -584,12 +561,18 @@ pub(crate) fn apply(
             quota_source: crate::config::ProviderQuotaSource::None,
             authentication,
             models: bindings,
+            budget: gateway
+                .providers
+                .iter()
+                .find(|p| p.id == provider_id)
+                .and_then(|p| p.budget.clone()),
             quota_limits: gateway
                 .providers
                 .iter()
                 .find(|p| p.id == provider_id)
                 .map(|p| p.quota_limits.clone())
                 .unwrap_or_default(),
+            enabled: true,
         };
         if matches!(
             &provider_def.authentication.material,
@@ -606,7 +589,6 @@ pub(crate) fn apply(
             &mut provider_def.authentication.material
             && method != &AuthenticationMethod::ApiKey
         {
-            // OAuth consumes only its original auth store, not its source model catalog.
             source.settings.retain(|key, _| {
                 !key.starts_with("binding") && key != "modelsPath" && key != "credentialLocation"
             });
@@ -616,6 +598,8 @@ pub(crate) fn apply(
         imported.push(provider_id);
     }
     gateway.prune_routes();
-    gateway.validate().map_err(RuntimeError::invalid)?;
+    gateway
+        .validate()
+        .map_err(|error| RuntimeError::invalid(error))?;
     Ok(Applied { imported, skipped })
 }

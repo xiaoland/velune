@@ -1,6 +1,5 @@
-//! Task-scoped Claude stream-json observations and nonblocking control.
 use super::*;
-use std::time::Instant;
+use std::{collections::BTreeSet, time::Instant};
 
 pub(super) struct TaskRefresh {
     pub(super) request_id: String,
@@ -8,7 +7,76 @@ pub(super) struct TaskRefresh {
     pub(super) accepted: bool,
 }
 
+#[derive(Default)]
+pub(super) struct TaskNotifications {
+    background_runs: BTreeSet<String>,
+    pending: BTreeMap<String, bool>,
+}
+
+impl TaskNotifications {
+    fn background_run(task: &Value) -> Option<&str> {
+        if task["ambient"] == true || task["is_backgrounded"] == false {
+            return None;
+        }
+        task["run_id"].as_str().filter(|run| !run.is_empty())
+    }
+
+    fn started(&mut self, task: &Value) {
+        if (task["is_backgrounded"] == true || task["task_type"] == "mcp_task")
+            && let Some(run) = Self::background_run(task)
+        {
+            self.background_runs.insert(run.into());
+        }
+    }
+
+    fn replace_background(&mut self, tasks: &[Value]) {
+        self.background_runs = tasks
+            .iter()
+            .filter_map(Self::background_run)
+            .map(str::to_owned)
+            .collect();
+    }
+
+    fn terminal(&mut self, run: &str, status: &str, state: &claude::SessionState) {
+        match status {
+            "completed" | "failed" if self.background_runs.remove(run) => {
+                self.pending
+                    .insert(run.into(), *state == claude::SessionState::Running);
+            }
+            "stopped" | "killed" | "canceled" | "cancelled" => {
+                self.background_runs.remove(run);
+            }
+            _ => {}
+        }
+    }
+
+    pub(super) fn observe_state(&mut self, state: &claude::SessionState) {
+        match state {
+            claude::SessionState::Running => self.pending.values_mut().for_each(|ran| *ran = true),
+            claude::SessionState::Idle => self.pending.retain(|_, ran| !*ran),
+            _ => {}
+        }
+    }
+
+    pub(super) fn observe_result(&mut self, record: &Value) {
+        if let Some(run) = record["origin"]["runId"].as_str() {
+            self.pending.remove(run);
+        }
+    }
+
+    pub(super) fn pending(&self) -> bool {
+        !self.pending.is_empty()
+    }
+}
+
 impl NativeSession {
+    pub(super) fn claude_settle_task_inventory(&mut self) {
+        self.claude.task_inventory_settled = true;
+        self.claude.task_refresh = None;
+        self.claude.task_refresh_issue = None;
+        self.claude.task_issue = None;
+    }
+
     pub(super) fn claude_refresh_background_tasks(&mut self) {
         self.claude_expire_task_refresh();
         if self.failed
@@ -17,6 +85,7 @@ impl NativeSession {
             || self.native_id.is_none()
             || self.claude.bound_session_id != self.native_id
             || self.claude.task_refresh.is_some()
+            || self.detached_cleanup_pending()
         {
             return;
         }
@@ -27,8 +96,6 @@ impl NativeSession {
         self.claude.task_sequence = sequence;
         let request_id = format!("velune-background-refresh-{sequence}");
         let deadline = Instant::now() + rpc::CONTROL_TIMEOUT;
-        // A bare reinitialize makes the running CLI replay its live task set.
-        // Leave hooks and the existing session configuration in place.
         let request = json!({"type":"control_request","request_id":request_id,"request":{"subtype":"initialize"}});
         if self
             .rpc
@@ -110,8 +177,6 @@ impl NativeSession {
             let Some(tasks) = record["tasks"].as_array() else {
                 return;
             };
-            // The snapshot has no request ID. The CLI sends it after the
-            // matching ACK on this same ordered stream.
             if session.is_some()
                 && session == self.native_id.as_deref()
                 && self
@@ -123,20 +188,15 @@ impl NativeSession {
                 self.claude.task_refresh = None;
                 self.claude.task_refresh_issue = None;
             }
-            let mut current = std::collections::BTreeSet::new();
-            let mut background_runs = std::collections::BTreeSet::new();
+            if self.claude.background_followup_capable {
+                self.claude.task_notifications.replace_background(tasks);
+            }
+            let mut current = BTreeSet::new();
             for task in tasks {
                 if let Some(id) = self.claude_observe_task(task) {
                     current.insert(id);
-                    if let Some(run) = self.claude_track_background_followup(task) {
-                        background_runs.insert(run);
-                    }
                 }
             }
-            self.claude.background_followups.retain(|run, kind| {
-                *kind != claude::BackgroundFollowup::Running
-                    || background_runs.contains(run.as_str())
-            });
             for (id, task) in &mut self.claude.task_infos {
                 if !current.contains(id)
                     && matches!(
@@ -148,21 +208,15 @@ impl NativeSession {
                     task.can_stop = false;
                 }
             }
-            self.claude.tasks.retain(|id| {
-                self.claude
-                    .task_runs
-                    .get(id)
-                    .is_some_and(|id| current.contains(id))
-            });
             self.claude_prune_background_tasks();
             return;
         }
         if matches!(subtype, "task_started" | "task_progress") {
             if self.claude_observe_task(record).is_some()
                 && subtype == "task_started"
-                && record["is_backgrounded"] == true
+                && self.claude.background_followup_capable
             {
-                self.claude_track_background_followup(record);
+                self.claude.task_notifications.started(record);
             }
         } else if matches!(subtype, "task_notification" | "task_updated") {
             let Some(native_id) = record["task_id"].as_str() else {
@@ -174,6 +228,10 @@ impl NativeSession {
                 .or_else(|| self.claude.task_runs.get(native_id).cloned())
                 .or_else(|| self.claude_observe_task(record));
             let Some(public) = public else { return };
+            let current_run = self.claude.task_runs.get(native_id) == Some(&public);
+            if !current_run && subtype == "task_updated" {
+                return;
+            }
             self.data.retain(DataOwner::Task(public.clone()));
             if !self.claude.task_infos.contains_key(&public) {
                 self.claude.task_order.push_back(public.clone());
@@ -198,32 +256,29 @@ impl NativeSession {
             let state = record["status"]
                 .as_str()
                 .or_else(|| record["patch"]["status"].as_str());
+            if self.claude.background_followup_capable
+                && let (Some(run), Some(status)) = (record["run_id"].as_str(), state)
+            {
+                self.claude
+                    .task_notifications
+                    .terminal(run, status, &self.claude.session_state);
+            }
             if let Some(task) = self.claude.task_infos.get_mut(&public) {
                 if let Some(state) = state {
-                    // Claude can remove a task from the active set before the
-                    // prompt carrying its completion reaches the model.
-                    if self.claude.task_runs.get(native_id) == Some(&public)
-                        && let Some(run) = record["run_id"].as_str()
-                        && self.claude.background_followups.get(run)
-                            == Some(&claude::BackgroundFollowup::Running)
-                    {
-                        match state {
-                            "completed" | "failed" => {
-                                self.claude
-                                    .background_followups
-                                    .insert(run.into(), claude::BackgroundFollowup::AwaitingResult);
-                            }
-                            "stopped" | "killed" => {
-                                self.claude.background_followups.remove(run);
-                            }
-                            _ => {}
-                        }
-                    }
                     task.status = crate::background::status(state);
                 }
                 task.can_stop = self.claude.task_stop_capable
                     && task.status == BackgroundTaskStatus::Running
-                    && self.claude.task_runs.get(native_id) == Some(&public);
+                    && current_run;
+            }
+            if current_run
+                && let Some(child) = self
+                    .claude
+                    .task_infos
+                    .get(&public)
+                    .and_then(|t| t.conversation_id.clone())
+            {
+                self.claude_observe_agent_task(&child, record, false);
             }
             if let Some(summary) = record["summary"]
                 .as_str()
@@ -236,25 +291,19 @@ impl NativeSession {
                     task.can_read_output = true;
                 }
             }
+            if let Some(path) = record["output_file"]
+                .as_str()
+                .filter(|path| path.len() < 4096)
+            {
+                self.claude
+                    .task_output_files
+                    .insert(public.clone(), path.into());
+                if let Some(task) = self.claude.task_infos.get_mut(&public) {
+                    task.can_read_output = true;
+                }
+            }
         }
         self.claude_prune_background_tasks();
-    }
-
-    fn claude_track_background_followup<'a>(&mut self, task: &'a Value) -> Option<&'a str> {
-        if !self.claude.background_followup_capable
-            || !matches!(
-                task["task_type"].as_str(),
-                Some("local_bash" | "local_agent" | "local_workflow")
-            )
-        {
-            return None;
-        }
-        let run = task["run_id"].as_str()?;
-        self.claude
-            .background_followups
-            .entry(run.to_owned())
-            .or_insert(claude::BackgroundFollowup::Running);
-        Some(run)
     }
 
     fn claude_observe_task(&mut self, record: &Value) -> Option<String> {
@@ -273,32 +322,47 @@ impl NativeSession {
             },
             |run| format!("{}:{}:{native}{run}", self.epoch, native.len()),
         );
-        if record["subtype"] == "task_progress"
-            && self
-                .claude
-                .task_runs
-                .get(native)
-                .is_some_and(|current| current != &public)
+        let previous = self.claude.task_runs.get(native);
+        let new_run = previous.is_none_or(|id| id != &public);
+        if new_run
+            && previous.is_some()
+            && (record["subtype"] == "task_progress"
+                || (record["subtype"] == "task_started"
+                    && self.claude.task_infos.contains_key(&public)))
         {
             return None;
         }
-        if let Some(previous) = self
-            .claude
-            .task_runs
-            .insert(native.into(), public.clone())
-            .filter(|old| old != &public)
+        if record["subtype"] == "task_progress"
+            && self.claude.task_infos.get(&public).is_some_and(|task| {
+                matches!(
+                    task.status,
+                    BackgroundTaskStatus::Completed
+                        | BackgroundTaskStatus::Failed
+                        | BackgroundTaskStatus::Cancelled
+                )
+            })
+        {
+            return None;
+        }
+        if new_run
+            && let Some(previous) = self.claude.task_runs.insert(native.into(), public.clone())
             && let Some(task) = self.claude.task_infos.get_mut(&previous)
+            && matches!(
+                task.status,
+                BackgroundTaskStatus::Running | BackgroundTaskStatus::Stopping
+            )
         {
             task.status = BackgroundTaskStatus::Unknown;
             task.can_stop = false;
         }
         let kind = record["task_type"].as_str().unwrap_or("task");
-        let conversation_id = if kind == "local_agent" {
-            self.claude_agent_conversation(native)
-                .filter(|id| self.sub_agents.contains(id))
-        } else {
-            None
-        };
+        let conversation_id = self
+            .claude_agent_conversation(native)
+            .filter(|id| kind == "local_agent" || self.sub_agents.contains(id));
+        if let Some(child) = &conversation_id {
+            self.sub_agents.insert(child.clone());
+            self.claude_observe_agent_task(child, record, new_run);
+        }
         let title = record["description"]
             .as_str()
             .filter(|value| !value.is_empty())
@@ -332,7 +396,6 @@ impl NativeSession {
         if conversation_id.is_some() {
             entry.conversation_id = conversation_id;
         }
-        // A late progress event cannot resurrect a terminal task.
         Some(public)
     }
 
@@ -349,14 +412,16 @@ impl NativeSession {
                 retention,
             ));
         }
-        let live = !self.failed && !self.process_ended;
+        let connected = !self.failed && !self.process_ended;
+        let live = connected || (!self.failed && self.claude.task_inventory_settled);
         let tasks = self
             .claude
             .task_infos
             .values()
+            .filter(|task| task.kind != "local_agent" && task.conversation_id.is_none())
             .cloned()
             .map(|mut task| {
-                if !live
+                if !connected
                     && matches!(
                         task.status,
                         BackgroundTaskStatus::Running | BackgroundTaskStatus::Stopping
@@ -370,6 +435,7 @@ impl NativeSession {
             .collect();
         Ok(Retained::from_parts(
             BackgroundTaskList {
+                managed_elsewhere: false,
                 tasks,
                 live,
                 issue: self
@@ -403,20 +469,46 @@ impl NativeSession {
                 .map(|output| Retained::from_parts(output, retention))
                 .ok_or_else(|| Error::new("任务输出请求已失效，请重新读取"));
         }
-        // Reserve the cache copy before Reads::finish allocates any text.
         let retention = self
             .data
             .try_clone(|owner| matches!(owner, DataOwner::Task(id) if id == task))?;
-        let (value, truncated) = self
-            .claude
-            .task_outputs
-            .get(task)
-            .ok_or_else(|| Error::new("运行时尚未提供此任务的输出"))?;
+        let recorded_file = self.claude.task_output_files.get(task);
+        let file = recorded_file.and_then(|path| {
+            let session = self.native_id.as_deref()?;
+            let native_task = self
+                .claude
+                .task_runs
+                .iter()
+                .find_map(|(native, public)| (task == public).then_some(native.as_str()))?;
+            crate::history::read_claude_task_output_file(
+                &self.history_configuration(),
+                session,
+                None,
+                native_task,
+                path,
+            )
+        });
+        let (value, truncated, issue) = match (file, recorded_file) {
+            (Some((value, truncated)), _) => (value, truncated, None),
+            (None, Some(_)) => (
+                String::new(),
+                false,
+                Some("无法读取任务的输出文件。".into()),
+            ),
+            (None, None) => {
+                let (value, truncated) = self
+                    .claude
+                    .task_outputs
+                    .get(task)
+                    .cloned()
+                    .ok_or_else(|| Error::new("运行时尚未提供此任务的输出"))?;
+                (value, truncated, None)
+            }
+        };
         let output = self.claude.task_reads.begin(task);
         self.claude
             .task_reads
-            .finish(&output.request_id, task, value, *truncated, None);
-        // Reads retains exactly eight entries; evict the matching guard too.
+            .finish(&output.request_id, task, &value, truncated, issue);
         while self.claude.task_read_retention.len() >= 8 {
             self.claude.task_read_retention.pop_front();
         }
@@ -431,10 +523,33 @@ impl NativeSession {
             .map(|output| Retained::from_parts(output, result_retention))
             .ok_or_else(|| Error::new("任务输出请求已失效"))
     }
+    pub(super) fn claude_stop_background(&mut self) -> Result<()> {
+        let tasks: Vec<_> = self
+            .claude
+            .task_infos
+            .values()
+            .filter(|task| task.can_stop)
+            .map(|task| task.id.clone())
+            .collect();
+        let mut result = Ok(());
+        for task in tasks {
+            if let Err(error) = self.claude_stop_task(&task)
+                && result.is_ok()
+            {
+                result = Err(error);
+            }
+        }
+        result
+    }
+
     pub fn stop_background_task(&mut self, task: &str) -> Result<()> {
         if self.config.kind == NativeKind::Codex166 {
             return self.codex_stop_background_task(task);
         }
+        self.claude_stop_task(task)
+    }
+
+    fn claude_stop_task(&mut self, task: &str) -> Result<()> {
         let native = self.claude_stop_target(task)?;
         self.claude.task_sequence = self
             .claude
@@ -442,16 +557,20 @@ impl NativeSession {
             .checked_add(1)
             .ok_or_else(|| Error::new("Claude task sequence exhausted"))?;
         let request = format!("velune-background-stop-{}", self.claude.task_sequence);
-        self.rpc.write(&json!({"type":"control_request","request_id":request,"request":{"subtype":"stop_task","task_id":native}}))?;
+        let frame = json!({"type":"control_request","request_id":request,
+            "request":{"subtype":"stop_task","task_id":native}});
+        self.rpc.enqueue_claude_task_stop(&frame)?;
         self.claude_mark_task_stopping(request, task);
         Ok(())
     }
     pub(super) fn claude_stop_target(&self, task: &str) -> Result<String> {
-        if !self
-            .background_tasks()?
-            .tasks
-            .iter()
-            .any(|entry| entry.id == task && entry.can_stop)
+        if self.failed
+            || self.process_ended
+            || !self
+                .claude
+                .task_infos
+                .get(task)
+                .is_some_and(|entry| entry.can_stop)
         {
             return Err(Error::new("当前不能独立停止此后台任务"));
         }
@@ -486,8 +605,6 @@ impl NativeSession {
         if before != self.claude.task_stops.len() {
             self.claude.task_issue =
                 Some("运行时尚未确认停止请求，请刷新任务状态或在原生工具中核对。".into());
-            // Keep Stopping and the process lease until a full live snapshot
-            // or terminal event proves the job is no longer active.
         }
     }
     fn claude_expire_task_refresh(&mut self) {
@@ -518,6 +635,7 @@ impl NativeSession {
                 .expect("known task cache index");
             self.claude.task_infos.remove(&id);
             self.claude.task_outputs.remove(&id);
+            self.claude.task_output_files.remove(&id);
             self.claude.task_runs.retain(|_, current| current != &id);
         }
     }

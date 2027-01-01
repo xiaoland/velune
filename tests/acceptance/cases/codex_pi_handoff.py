@@ -1,12 +1,3 @@
-"""Codex to Pi handoff through a portable summary.
-
-A real Codex turn seeds the source, and an encrypted-only compaction is
-appended so the handoff must prepare a portable summary. The handoff is then
-queued, cancelled, failed and retried before it reaches a real Pi target, and
-cancelled again while the Pi SDK is still starting. All model traffic goes to
-a loopback provider whose summary and target answers are held behind file
-gates the case releases.
-"""
 from __future__ import annotations
 
 import json
@@ -35,11 +26,6 @@ TARGET_MODEL = "beta"
 
 
 class LoopbackProvider:
-    """Responses API for Codex (seed and summary), Chat Completions for Pi.
-
-    A held stage waits until `release-<stage>` or `fail-<stage>` appears in
-    `gates`, or until the client disconnects, which is how a cancelled
-    summary is observed."""
 
     def __init__(self, gates: Path):
         self.gates = gates
@@ -138,8 +124,6 @@ class LoopbackProvider:
                 action = provider.gate(stage, self.connection)
                 if action == "disconnected":
                     return
-                # An HTTP-successful empty answer is a semantic failure, not a
-                # transport error that a CLI may retry.
                 answer = "" if action == "fail" else SEED_REPLY if stage == "seed" else SUMMARY_TEXT
                 item = {"type": "message", "id": f"synthetic-{stage}-message", "status": "completed",
                         "role": "assistant", "phase": "final_answer",
@@ -214,7 +198,6 @@ def pi_config(pi_home: Path, endpoint: str) -> None:
 
 
 def encrypted_compaction() -> str:
-    """A compaction Pi cannot read, which forces a portable summary."""
     return json.dumps({"timestamp": "2026-11-12T00:00:00.000Z", "type": "compacted", "payload": {
         "message": "", "replacement_history": [
             {"type": "message", "id": "fixture-retained-user", "role": "user",
@@ -230,8 +213,6 @@ def find_rollout(codex_home: Path, state: Path, native_id: str) -> Path:
     for path in rollouts:
         if native_id in path.name:
             return path
-    # A logical draft alias can differ from the physical thread the first
-    # send created; resolve it through Velune's own association metadata.
     links_path = state / "conversation-links.json"
     if links_path.exists():
         link = next((entry for entry in json.loads(links_path.read_text()).get("links", [])
@@ -256,7 +237,6 @@ def texts(snapshot) -> list[str]:
 
 
 def maintenance(snapshot, work_id: str):
-    """The single system event that carries a handoff's preparation."""
     matches = [] if snapshot is None else [message for message in snapshot.messages
                                            if message.id == f"velune-handoff-compaction:{work_id}"]
     assert len(matches) == 1 and any(variant(block, "context_compaction") for block in matches[0].blocks), \
@@ -309,8 +289,6 @@ def run(ctx: Context) -> None:
         raise TimeoutError(label)
 
     def close_idle():
-        # A final reply can precede native metadata settlement; a cold reopen
-        # must follow an ordinary idle close, never a forced stop.
         deadline = time.monotonic() + limit
         while True:
             try:
@@ -322,7 +300,6 @@ def run(ctx: Context) -> None:
             time.sleep(0.1)
 
     def seed_source():
-        """Finish one real Codex turn, close, and make its context unportable."""
         created = app.create_conversation(SOURCE, str(workspace), native(SOURCE_MODEL)).snapshot
         assert created is not None, "Codex source conversation was not returned"
         cid = created.conversation.id
@@ -413,8 +390,6 @@ def run(ctx: Context) -> None:
         assert not targets(), "summary cancel dispatched a target request"
         ctx.passed("summary_cancel_stops_its_model_and_keeps_the_queue")
 
-        # An empty but successful answer fails preparation, with no hidden
-        # model retry and no target.
         requirements(cid)
         (gates / "fail-summary").touch()
         failed = app.retry_queued_handoff_summary(SOURCE, cid, head, summary_model, None)
@@ -447,8 +422,6 @@ def run(ctx: Context) -> None:
         assert TAIL_INPUT not in json.dumps(targets()[0]["body"]), "the tail crossed the preparation gate"
         ctx.passed("ready_preparation_dispatches_only_the_queue_head")
 
-        # The target accepted the head but its answer is held: cancelling the
-        # preparation must stop the native target and keep the tail.
         cancel_started = time.monotonic()
         accepted = app.cancel_handoff_summary(final.work_id)
         ctx.facts["accepted_cancel_seconds"] = round(time.monotonic() - cancel_started, 2)
@@ -461,8 +434,6 @@ def run(ctx: Context) -> None:
 
         (gates / "release-target").touch()
         app.send_queue(TARGET, cid, api.SendQueueOperation.RESUME())
-        # read_conversation is the durable path; snapshot() may be None after
-        # a completed handoff.
         done = wait_for(lambda: (lambda s: s if s is not None and s.context_runtime_id == TARGET
                                  and s.run_state.name == "IDLE" and TARGET_REPLY in texts(s) else None)(current()),
                         "target Pi conversation did not complete")
@@ -491,8 +462,6 @@ def run(ctx: Context) -> None:
         assert source_path.read_bytes() == source_bytes, "cold reopen changed the source"
         ctx.passed("maintenance_event_survives_a_cold_reopen")
 
-        # Cancel while the real Pi SDK process is still starting: a node
-        # wrapper holds pi_rpc.mjs before it connects.
         entered, release = gates / "target-preparation-entered", gates / "release-target-preparation"
         cid, source_path, source_bytes = seed_source()
         wrapper = ctx.isolated.root / "gated-node"
@@ -525,13 +494,11 @@ def run(ctx: Context) -> None:
                 try:
                     cancel_call_started.set()
                     outcome.append(app.cancel_handoff_summary(started.work_id))
-                except BaseException as error:  # Reported below.
+                except BaseException as error:
                     outcome.append(error)
 
             canceller = threading.Thread(target=cancel)
             canceller.start()
-            # Start the caller while the SDK is held. Its receipt, the paused queue
-            # and the model wire below distinguish cancellation from a delivered prompt.
             assert cancel_call_started.wait(timeout=5), "cancellation caller did not start"
             release.touch()
             canceller.join(timeout=30)
@@ -551,6 +518,6 @@ def run(ctx: Context) -> None:
         if app is not None:
             try:
                 app.shutdown_stopping_work()
-            except Exception:  # Already closed by close_idle().
+            except Exception:
                 pass
         provider.close()

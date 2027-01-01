@@ -4,14 +4,9 @@ using Windows.ApplicationModel.DataTransfer;
 
 namespace Velune;
 
-// Managing the conversation list: searching it, how it groups, filters and
-// sorts, organizing conversations (pin, read, project, archive), group order
-// and projects, and deleting. Organization is Velune's own record of the
-// list; renaming, deleting and Codex's archive act on the native session.
 sealed partial class ConversationList
 {
     readonly DispatcherTimer searchTimer = new() { Interval = TimeSpan.FromMilliseconds(300) };
-    // The latest search's result, while the search box has text.
     ConversationSearch? search;
 
     void AttachBrowser()
@@ -40,13 +35,11 @@ sealed partial class ConversationList
 
     bool Searching => search != null && searchBox.Text.Trim().Length > 0;
 
-    // Shown is what the list shows: the search's result while searching.
     (IReadOnlyList<ConversationGroup> Groups, IReadOnlyList<ListedConversation> Conversations) Shown() =>
         Searching
             ? (search!.Groups, search.Conversations.Where(listed => listed.Conversation.ParentConversationId == null).ToList())
             : (Listing.Groups, Listing.Conversations);
 
-    // ListChanged shows a new list of the device and searches it again.
     public void ListChanged()
     {
         Render();
@@ -56,7 +49,6 @@ sealed partial class ConversationList
         }
     }
 
-    // Search matches the device's latest list; an empty box shows the list.
     async void Search()
     {
         var text = searchBox.Text.Trim();
@@ -78,7 +70,7 @@ sealed partial class ConversationList
         }
         catch (Exception failure)
         {
-            Problems.Report("搜索会话", failure, target);
+            Problems.Report(L10n.Text("搜索会话"), failure, target);
         }
     }
 
@@ -93,13 +85,13 @@ sealed partial class ConversationList
     void SavePreferences(ConversationBrowserPreferences preferences)
     {
         Listing.Preferences = preferences;
-        Change("更改会话列表的显示", NativeOperation.ConfigurationWrite, application => application.SetConversationBrowserPreferences(preferences));
+        Change(L10n.Text("更改会话列表的显示"), NativeOperation.ConfigurationWrite, application => application.SetConversationBrowserPreferences(preferences));
     }
 
     void Organize(List<ListedConversation> chosen, ConversationOrganizationChange change)
     {
-        var references = chosen.Select(listed => new ConversationReference(listed.Conversation.RuntimeId, listed.Conversation.Id, listed.Conversation.NativeReadState)).ToArray();
-        Change("整理会话", NativeOperation.ConversationWrite, application => application.OrganizeConversations(references, change));
+        var references = chosen.Select(listed => ConversationRead.Reference(listed.Conversation, change is ConversationOrganizationChange.MarkRead)).ToArray();
+        Listings.Manage(Device, L10n.Text("整理会话"), application => ConversationManagementFeedback.From(application.OrganizeConversations(references, change)));
     }
 
     static MenuFlyoutItem MenuItem(string text, Action chosen, bool enabled = true)
@@ -118,9 +110,6 @@ sealed partial class ConversationList
 
     static MenuFlyoutItem MenuHeading(string text) => new() { Text = text, IsEnabled = false };
 
-    // FillDisplayMenu offers how the list groups, orders its groups and its
-    // conversations, what it filters to, whether it shows the archived ones,
-    // reading it again, and where the list is.
     void FillDisplayMenu()
     {
         displayMenu.Items.Clear();
@@ -129,53 +118,51 @@ sealed partial class ConversationList
             FillBrowsing(preferences);
             displayMenu.Items.Add(new MenuFlyoutSeparator());
         }
-        displayMenu.Items.Add(MenuItem("重新读取", window.Reread));
+        displayMenu.Items.Add(MenuItem(L10n.Text("重新读取"), window.Reread));
         displayMenu.Items.Add(new MenuFlyoutSeparator());
-        displayMenu.Items.Add(window.Tools.PlaceMenu(Tool.List, "布局"));
+        displayMenu.Items.Add(window.Tools.PlaceMenu(Tool.List, L10n.Text("布局")));
     }
 
     void FillBrowsing(ConversationBrowserPreferences preferences)
     {
-        displayMenu.Items.Add(MenuHeading("分组"));
-        foreach (var (grouping, name) in new[] { (ConversationBrowserGrouping.None, "不分组"), (ConversationBrowserGrouping.Runtime, "按 Agent 运行时"), (ConversationBrowserGrouping.Project, "按项目") })
+        displayMenu.Items.Add(MenuHeading(L10n.Text("分组")));
+        foreach (var (grouping, name) in new[] { (ConversationBrowserGrouping.None, L10n.Text("不分组")), (ConversationBrowserGrouping.Runtime, L10n.Text("按代理")), (ConversationBrowserGrouping.Project, L10n.Text("按项目")), (ConversationBrowserGrouping.Status, L10n.Text("状态")) })
         {
             displayMenu.Items.Add(Radio("grouping", name, preferences.Grouping == grouping, () => SavePreferences(preferences with { Grouping = grouping })));
         }
-        if (preferences.Grouping != ConversationBrowserGrouping.None)
+        if (preferences.Grouping is ConversationBrowserGrouping.Project or ConversationBrowserGrouping.Runtime)
         {
             displayMenu.Items.Add(new MenuFlyoutSeparator());
-            displayMenu.Items.Add(MenuHeading("组排序"));
-            displayMenu.Items.Add(Radio("groupSort", "最近活动", preferences.GroupSort == ConversationGroupSort.Activity,
+            displayMenu.Items.Add(MenuHeading(L10n.Text("组排序")));
+            displayMenu.Items.Add(Radio("groupSort", L10n.Text("创建时间"), preferences.GroupSort == ConversationGroupSort.Activity,
                 () => SavePreferences(preferences with { GroupSort = ConversationGroupSort.Activity })));
-            // Turning manual fixes the order the list shows now.
-            displayMenu.Items.Add(Radio("groupSort", "手动", preferences.GroupSort == ConversationGroupSort.Manual,
+            displayMenu.Items.Add(Radio("groupSort", L10n.Text("手动"), preferences.GroupSort == ConversationGroupSort.Manual,
                 () => SetManualOrder(GroupOrder())));
         }
         displayMenu.Items.Add(new MenuFlyoutSeparator());
-        displayMenu.Items.Add(MenuHeading("会话排序"));
-        displayMenu.Items.Add(Radio("sort", "更新时间", preferences.Sort == ConversationBrowserSort.Updated, () => SavePreferences(preferences with { Sort = ConversationBrowserSort.Updated })));
-        displayMenu.Items.Add(Radio("sort", "创建时间", preferences.Sort == ConversationBrowserSort.Created, () => SavePreferences(preferences with { Sort = ConversationBrowserSort.Created })));
-        displayMenu.Items.Add(Radio("direction", "最新在前", !preferences.OldestFirst, () => SavePreferences(preferences with { OldestFirst = false })));
-        displayMenu.Items.Add(Radio("direction", "最早在前", preferences.OldestFirst, () => SavePreferences(preferences with { OldestFirst = true })));
-
-        displayMenu.Items.Add(new MenuFlyoutSeparator());
-        var runtimes = new MenuFlyoutSubItem { Text = "Agent 运行时：" + (preferences.RuntimeId is { } runtimeID ? Listing.Configuration.Runtime(runtimeID)?.Name ?? "已移除" : "全部") };
-        runtimes.Items.Add(Radio("runtimeFilter", "全部", preferences.RuntimeId == null, () => SavePreferences(preferences with { RuntimeId = null })));
-        foreach (var runtime in Listing.Configuration.Runtimes)
+        var initiators = new MenuFlyoutSubItem { Text = L10n.Text("发起者") };
+        foreach (var (value, label) in new[] { (ConversationInitiatorFilter.Human, L10n.Text("我发起的")), (ConversationInitiatorFilter.All, L10n.Text("全部")),
+                     (ConversationInitiatorFilter.Agent, L10n.Text("代理发起的")), (ConversationInitiatorFilter.Automation, L10n.Text("自动化")) })
         {
-            runtimes.Items.Add(Radio("runtimeFilter", runtime.Name, preferences.RuntimeId == runtime.Id, () => SavePreferences(preferences with { RuntimeId = runtime.Id })));
+            initiators.Items.Add(Radio("initiatorFilter", label, (preferences.Initiator ?? ConversationInitiatorFilter.Human) == value,
+                () => SavePreferences(preferences with { Initiator = value == ConversationInitiatorFilter.Human ? null : value })));
         }
+        displayMenu.Items.Add(initiators);
+        var runtimes = new MenuFlyoutSubItem { Text = L10n.Text("代理：") + (preferences.RuntimeId is { } runtimeID ? Listing.Configuration.Runtime(runtimeID)?.Name ?? L10n.Text("已移除") : L10n.Text("全部")) };
+        runtimes.Items.Add(Radio("runtimeFilter", L10n.Text("全部"), preferences.RuntimeId == null, () => SavePreferences(preferences with { RuntimeId = null })));
+        Ui.AddAgentChoices(runtimes.Items, Listing.Configuration, Listing.Configuration.Runtimes, runtime =>
+            Radio("runtimeFilter", runtime.Name, preferences.RuntimeId == runtime.Id, () => SavePreferences(preferences with { RuntimeId = runtime.Id })));
         displayMenu.Items.Add(runtimes);
         var shownProject = preferences.Project switch
         {
-            ConversationBrowserProject.Unspecified => "无项目",
+            ConversationBrowserProject.Unspecified => L10n.Text("无项目"),
             ConversationBrowserProject.Path { PathValue: var path } => ProjectName(path),
-            _ => "全部",
+            _ => L10n.Text("全部"),
         };
-        var projects = new MenuFlyoutSubItem { Text = "项目：" + shownProject };
-        projects.Items.Add(Radio("projectFilter", "全部", preferences.Project is ConversationBrowserProject.All,
+        var projects = new MenuFlyoutSubItem { Text = L10n.Text("项目：") + shownProject };
+        projects.Items.Add(Radio("projectFilter", L10n.Text("全部"), preferences.Project is ConversationBrowserProject.All,
             () => SavePreferences(preferences with { Project = new ConversationBrowserProject.All() })));
-        projects.Items.Add(Radio("projectFilter", "无项目", preferences.Project is ConversationBrowserProject.Unspecified,
+        projects.Items.Add(Radio("projectFilter", L10n.Text("无项目"), preferences.Project is ConversationBrowserProject.Unspecified,
             () => SavePreferences(preferences with { Project = new ConversationBrowserProject.Unspecified() })));
         foreach (var project in Listing.Projects)
         {
@@ -184,9 +171,17 @@ sealed partial class ConversationList
                 () => SavePreferences(preferences with { Project = new ConversationBrowserProject.Path(path) })));
         }
         displayMenu.Items.Add(projects);
+        if (preferences.RuntimeId != null || preferences.Project is not ConversationBrowserProject.All ||
+            (preferences.Initiator ?? ConversationInitiatorFilter.Human) != ConversationInitiatorFilter.Human)
+        {
+            displayMenu.Items.Add(MenuItem(L10n.Text("清除筛选"), () => SavePreferences(preferences with
+            {
+                RuntimeId = null, Project = new ConversationBrowserProject.All(), Initiator = null,
+            })));
+        }
         if (Listing.Projects.Length > 0)
         {
-            var editProjects = new MenuFlyoutSubItem { Text = "编辑项目" };
+            var editProjects = new MenuFlyoutSubItem { Text = L10n.Text("编辑项目") };
             foreach (var project in Listing.Projects)
             {
                 var path = project.Path;
@@ -196,19 +191,15 @@ sealed partial class ConversationList
         }
 
         displayMenu.Items.Add(new MenuFlyoutSeparator());
-        displayMenu.Items.Add(MenuItem("已归档会话…", () => window.Shell.OpenArchivedConversations(Device)));
+        displayMenu.Items.Add(MenuItem(L10n.Text("已归档会话…"), () => window.Shell.OpenArchivedConversations(Device)));
     }
 
-    // ProjectName is a project's name, else its primary folder's name.
     string ProjectName(string path) =>
         Listing.Projects.FirstOrDefault(project => project.Path == path)?.Name is { Length: > 0 } name ? name : Listing.LastPart(path);
 
-    // GroupOrder is the order the list shows its groups in now, pinned aside.
     List<ConversationGroupKey> GroupOrder() =>
-        [.. Listing.Groups.Select(group => group.Key).Where(key => key is not ConversationGroupKey.Pinned)];
+        [.. Listing.Groups.Select(group => group.Key).Where(key => key is ConversationGroupKey.Runtime or ConversationGroupKey.Project)];
 
-    // SetManualOrder keeps groups in the given order, which only the user
-    // changes; the other grouping keeps its own order.
     void SetManualOrder(List<ConversationGroupKey> order)
     {
         if (Listing.Preferences is not { } preferences)
@@ -235,7 +226,6 @@ sealed partial class ConversationList
         SetManualOrder(order);
     }
 
-    // FillGroupMenu offers a group's project and its place among the groups.
     void FillGroupMenu(MenuFlyout menu, string id)
     {
         menu.Items.Clear();
@@ -244,11 +234,15 @@ sealed partial class ConversationList
         {
             return;
         }
+        if (group.Key is ConversationGroupKey.Project project)
+            menu.Items.Add(MenuItem(L10n.Text("新建会话"), () => window.NewConversationInGroup(project.Path, null)));
+        else if (group.Key is ConversationGroupKey.Runtime runtime)
+            menu.Items.Add(MenuItem(L10n.Text("新建会话"), () => window.NewConversationInGroup(null, runtime.RuntimeId)));
         if (group.Key is ConversationGroupKey.Project { Path: { } path })
         {
-            menu.Items.Add(MenuItem("编辑项目…", () => EditProject(path)));
+            menu.Items.Add(MenuItem(L10n.Text("编辑项目…"), () => EditProject(path)));
         }
-        if (group.Key is not ConversationGroupKey.Pinned && !Searching && Listing.Preferences is { Grouping: not ConversationBrowserGrouping.None })
+        if (!Searching && group.Key is (ConversationGroupKey.Runtime or ConversationGroupKey.Project))
         {
             var order = GroupOrder();
             var at = order.FindIndex(shown => Listing.GroupID(shown) == Listing.GroupID(group.Key));
@@ -256,19 +250,17 @@ sealed partial class ConversationList
             {
                 menu.Items.Add(new MenuFlyoutSeparator());
             }
-            menu.Items.Add(MenuItem("上移", () => MoveGroup(group.Key, at - 1), at > 0));
-            menu.Items.Add(MenuItem("下移", () => MoveGroup(group.Key, at + 1), at >= 0 && at < order.Count - 1));
-            menu.Items.Add(MenuItem("移到最前", () => MoveGroup(group.Key, 0), at > 0));
-            menu.Items.Add(MenuItem("移到最后", () => MoveGroup(group.Key, order.Count), at >= 0 && at < order.Count - 1));
+            menu.Items.Add(MenuItem(L10n.Text("上移"), () => MoveGroup(group.Key, at - 1), at > 0));
+            menu.Items.Add(MenuItem(L10n.Text("下移"), () => MoveGroup(group.Key, at + 1), at >= 0 && at < order.Count - 1));
+            menu.Items.Add(MenuItem(L10n.Text("移到最前"), () => MoveGroup(group.Key, 0), at > 0));
+            menu.Items.Add(MenuItem(L10n.Text("移到最后"), () => MoveGroup(group.Key, order.Count), at >= 0 && at < order.Count - 1));
         }
         if (menu.Items.Count == 0)
         {
-            menu.Items.Add(MenuHeading(group.Key is ConversationGroupKey.Pinned ? "置顶的会话总在最前" : "不分组时没有组排序"));
+            menu.Items.Add(MenuHeading(group.Key is ConversationGroupKey.Pinned ? L10n.Text("置顶的会话总在最前") : L10n.Text("此分组使用固定顺序")));
         }
     }
 
-    // FillConversationMenu offers what may be done now with the conversation,
-    // or with every chosen one when it is among them.
     void FillConversationMenu(MenuFlyout menu, string id)
     {
         menu.Items.Clear();
@@ -284,30 +276,33 @@ sealed partial class ConversationList
         if (chosen is [var one])
         {
             var target = Target(one);
-            menu.Items.Add(MenuItem("在新标签页中打开", () => window.Open(target, Opening.NewTab)));
-            menu.Items.Add(MenuItem("在右侧拆分中打开", () => window.Open(target, Opening.SplitRight)));
-            menu.Items.Add(MenuItem("在下方拆分中打开", () => window.Open(target, Opening.SplitDown)));
-            menu.Items.Add(MenuItem("在新窗口中打开", () => window.Shell.OpenConversationWindow(Device, null, target, null)));
+            menu.Items.Add(MenuItem(L10n.Text("在新标签页中打开"), () => window.Open(target, Opening.NewTab)));
+            menu.Items.Add(MenuItem(L10n.Text("在右侧拆分中打开"), () => window.Open(target, Opening.SplitRight)));
+            menu.Items.Add(MenuItem(L10n.Text("在下方拆分中打开"), () => window.Open(target, Opening.SplitDown)));
+            menu.Items.Add(MenuItem(L10n.Text("在新窗口中打开"), () => window.Shell.OpenConversationWindow(Device, null, target, null)));
+            menu.Items.Add(window.NativeConversationItem(one.Conversation.RuntimeId, one.Conversation.Id,
+                one.Conversation.ParentConversationId));
             menu.Items.Add(new MenuFlyoutSeparator());
-            var rename = MenuItem("重命名…", () => Rename(one), one.Conversation.CanRename);
+            if (Device.IsLocal && one.Conversation.ParentConversationId is null)
+                menu.Items.Add(MenuItem(L10n.Text("分享到 ChatGPT…"), () => ShareWithChatGPT(one.Conversation)));
+            var rename = MenuItem(L10n.Text("重命名…"), () => Rename(one), one.Conversation.CanRename);
             rename.KeyboardAcceleratorTextOverride = "F2";
             menu.Items.Add(rename);
             menu.Items.Add(new MenuFlyoutSeparator());
         }
         else
         {
-            menu.Items.Add(MenuHeading($"已选择 {chosen.Count} 个会话"));
+            menu.Items.Add(MenuHeading(L10n.Text("已选择 {value} 个会话", chosen.Count)));
         }
         var pinned = chosen.All(listed => listed.Pinned);
-        menu.Items.Add(MenuItem(pinned ? "取消置顶" : "置顶", () => Organize(chosen, pinned
+        menu.Items.Add(MenuItem(pinned ? L10n.Text("取消置顶") : L10n.Text("置顶"), () => Organize(chosen, pinned
             ? new ConversationOrganizationChange.Unpin()
             : new ConversationOrganizationChange.Pin())));
         var unread = chosen.Any(listed => listed.Unread);
-        menu.Items.Add(MenuItem(unread ? "标为已读" : "标为未读", () => Organize(chosen, unread
+        menu.Items.Add(MenuItem(unread ? L10n.Text("标为已读") : L10n.Text("标为未读"), () => Organize(chosen, unread
             ? new ConversationOrganizationChange.MarkRead()
             : new ConversationOrganizationChange.MarkUnread())));
-        // Moving changes only where the list shows it, not where it runs.
-        var move = new MenuFlyoutSubItem { Text = "移到项目" };
+        var move = new MenuFlyoutSubItem { Text = L10n.Text("移到项目") };
         foreach (var project in Listing.Projects)
         {
             var path = project.Path;
@@ -317,23 +312,23 @@ sealed partial class ConversationList
         if (chosen.Any(listed => listed.Moved))
         {
             move.Items.Add(new MenuFlyoutSeparator());
-            move.Items.Add(MenuItem("回到工作目录所在的项目", () => Organize(chosen, new ConversationOrganizationChange.MoveToProject(null))));
+            move.Items.Add(MenuItem(L10n.Text("回到工作目录所在的项目"), () => Organize(chosen, new ConversationOrganizationChange.MoveToProject(null))));
         }
         if (move.Items.Count == 0)
         {
-            move.Items.Add(MenuHeading("还没有项目"));
+            move.Items.Add(MenuHeading(L10n.Text("还没有项目")));
         }
         menu.Items.Add(move);
         var archived = chosen.All(listed => listed.Archived);
-        menu.Items.Add(MenuItem(archived ? "取消归档" : "归档", () => Organize(chosen, archived
+        menu.Items.Add(MenuItem(archived ? L10n.Text("取消归档") : L10n.Text("归档"), () => Organize(chosen, archived
             ? new ConversationOrganizationChange.Unarchive()
             : new ConversationOrganizationChange.Archive())));
         if (chosen is [var single])
         {
             menu.Items.Add(new MenuFlyoutSeparator());
-            var copy = new MenuFlyoutSubItem { Text = "拷贝" };
-            copy.Items.Add(MenuItem("会话 ID", () => Copy(single.Conversation.Id)));
-            copy.Items.Add(MenuItem("Velune 链接", () => Copy($"velune://conversation?runtime={Uri.EscapeDataString(single.Conversation.RuntimeId)}&id={Uri.EscapeDataString(single.Conversation.Id)}")));
+            var copy = new MenuFlyoutSubItem { Text = L10n.Text("拷贝") };
+            copy.Items.Add(MenuItem(L10n.Text("会话 ID"), () => Copy(single.Conversation.Id)));
+            copy.Items.Add(MenuItem(L10n.Text("Velune 链接"), () => Copy($"velune://conversation?runtime={Uri.EscapeDataString(single.Conversation.RuntimeId)}&id={Uri.EscapeDataString(single.Conversation.Id)}")));
             if (single.AgentsUri is { } uri)
             {
                 copy.Items.Add(MenuItem("xURL", () => Copy(uri)));
@@ -343,7 +338,83 @@ sealed partial class ConversationList
         if (chosen.All(listed => listed.Conversation.CanDelete))
         {
             menu.Items.Add(new MenuFlyoutSeparator());
-            menu.Items.Add(MenuItem("删除…", () => Delete(chosen)));
+            menu.Items.Add(MenuItem(L10n.Text("删除…"), () => Delete(chosen)));
+        }
+    }
+
+    static string lastChatGPTGateway = "";
+
+    async void ShareWithChatGPT(ConversationSummary conversation)
+    {
+        try
+        {
+            var gateway = new TextBox { Header = L10n.Text("网关公钥"), Text = lastChatGPTGateway };
+            var read = new CheckBox { Content = L10n.Text("读取近期消息和运行状态"), IsChecked = true };
+            var send = new CheckBox { Content = L10n.Text("发送消息") };
+            var stop = new CheckBox { Content = L10n.Text("停止指定轮次") };
+            var content = new StackPanel { Spacing = 8 };
+            content.Children.Add(new TextBlock
+            {
+                Text = L10n.Text("共享「{value}」将替换该网关在本机已有的共享。", conversation.Title),
+                TextWrapping = TextWrapping.Wrap
+            });
+            content.Children.Add(gateway);
+            content.Children.Add(read);
+            content.Children.Add(send);
+            content.Children.Add(stop);
+            var dialog = new ContentDialog
+            {
+                Title = L10n.Text("分享到 ChatGPT"),
+                Content = content,
+                PrimaryButtonText = L10n.Text("共享"),
+                SecondaryButtonText = L10n.Text("撤销该网关的共享"),
+                CloseButtonText = L10n.Text("取消"),
+                IsPrimaryButtonEnabled = !string.IsNullOrWhiteSpace(gateway.Text),
+                IsSecondaryButtonEnabled = !string.IsNullOrWhiteSpace(gateway.Text),
+            };
+            void Update()
+            {
+                dialog.IsSecondaryButtonEnabled = !string.IsNullOrWhiteSpace(gateway.Text);
+                dialog.IsPrimaryButtonEnabled = dialog.IsSecondaryButtonEnabled &&
+                    (read.IsChecked == true || send.IsChecked == true || stop.IsChecked == true);
+            }
+            gateway.TextChanged += (_, _) => Update();
+            foreach (var action in new[] { read, send, stop })
+            {
+                action.Checked += (_, _) => Update();
+                action.Unchecked += (_, _) => Update();
+            }
+            var choice = await window.ShowDialog(dialog);
+            if (choice == ContentDialogResult.None)
+                return;
+            var key = gateway.Text.Trim();
+            var allow = new BindingSessionShare(conversation.RuntimeId, conversation.Id,
+                read.IsChecked == true, send.IsChecked == true, stop.IsChecked == true);
+            var core = window.Shell.Core;
+            await Task.Run(() =>
+            {
+                var endpoint = core.Remote();
+                if (choice == ContentDialogResult.Secondary)
+                    endpoint.RevokeGatewaySessionShare(key);
+                else
+                    endpoint.ShareSessionsWithGateway(key, [allow], endpoint.ReadMcpGateway().Revision);
+            });
+            lastChatGPTGateway = key;
+        }
+        catch (Exception error)
+        {
+            if (XamlRoot is null)
+                return;
+            try
+            {
+                await window.ShowDialog(new ContentDialog
+                {
+                    Title = L10n.Text("无法更新会话共享"),
+                    Content = Core.Describe(error),
+                    CloseButtonText = L10n.Text("关闭"),
+                });
+            }
+            catch (Exception) { }
         }
     }
 
@@ -354,16 +425,16 @@ sealed partial class ConversationList
         Clipboard.SetContent(data);
     }
 
-    // Delete deletes the conversations in their runtimes, after asking, and
-    // closes the tabs that show them.
     async void Delete(List<ListedConversation> chosen)
     {
         var dialog = new ContentDialog
         {
-            Title = chosen.Count == 1 ? "删除会话？" : $"删除 {chosen.Count} 个会话？",
-            Content = Ui.Text((chosen.Count == 1 ? "「" + chosen[0].Conversation.Title.DisplayText() + "」" : "所选会话") + "将从它的 Agent 运行时中删除，无法撤销。"),
-            PrimaryButtonText = "删除",
-            CloseButtonText = "取消",
+            Title = chosen.Count == 1 ? L10n.Text("删除会话？") : L10n.Text("删除 {value} 个会话？", chosen.Count.ToString()),
+            Content = Ui.Text(chosen.Count == 1
+                ? L10n.Text("「{value}」将从它的代理中删除，无法撤销。", chosen[0].Conversation.Title.DisplayTitle())
+                : L10n.Text("所选会话将从各自的代理中删除，无法撤销。")),
+            PrimaryButtonText = L10n.Text("删除"),
+            CloseButtonText = L10n.Text("取消"),
             DefaultButton = ContentDialogButton.Close,
         };
         if (await window.ShowDialog(dialog) != ContentDialogResult.Primary)
@@ -372,152 +443,10 @@ sealed partial class ConversationList
         }
         foreach (var listed in chosen)
         {
-            window.Shell.Deleted(Device, listed.Conversation.Id);
             var runtimeID = listed.Conversation.RuntimeId;
             var id = listed.Conversation.Id;
-            Change("删除会话", NativeOperation.ConversationWrite, application => application.DeleteConversation(runtimeID, id));
+            Listings.Manage(Device, L10n.Text("删除会话"), application => ConversationManagementFeedback.From(application.DeleteConversation(runtimeID, id)),
+                () => window.Shell.Deleted(Device, id));
         }
-    }
-
-    // EditProject edits a project's name and folders; conversations in any
-    // of its folders, and in git worktrees of its repository, belong to it.
-    async void EditProject(string path)
-    {
-        if (Listing.Projects.FirstOrDefault(project => project.Path == path) is not { } project)
-        {
-            return;
-        }
-        var native = project.NativeRuntimeId != null;
-        var primary = project.PrimaryFolder ?? "";
-        var folders = new List<string>();
-        if (primary.Length > 0) folders.Add(primary);
-        folders.AddRange(project.Folders);
-        var name = new TextBox { Header = "名称", Text = project.Name ?? "", PlaceholderText = Listing.LastPart(primary) };
-        var folderList = new ListView { SelectionMode = ListViewSelectionMode.Single, MaxHeight = 200 };
-        var local = Device.IsLocal;
-        var add = new TextBox { PlaceholderText = local ? "文件夹的绝对路径" : "那台设备上的绝对路径" };
-        var addButton = new Button { Content = "添加" };
-        var browse = new Button { Content = "浏览…", Visibility = local ? Visibility.Visible : Visibility.Collapsed };
-        var remove = new Button { Content = "移除" };
-        var makePrimary = new Button { Content = native ? "移到首位" : "设为主文件夹" };
-        var error = Ui.Error();
-        void Show()
-        {
-            var selected = folderList.SelectedIndex;
-            folderList.Items.Clear();
-            foreach (var folder in folders)
-            {
-                folderList.Items.Add(new ListViewItem { Content = Ui.TwoLines(folder, folder == primary ? (native ? "首个文件夹" : "主文件夹：新会话建议的工作目录") : "") });
-            }
-            folderList.SelectedIndex = Math.Min(selected, folders.Count - 1);
-            name.PlaceholderText = Listing.LastPart(primary);
-        }
-        void Chosen()
-        {
-            var folder = folderList.SelectedIndex >= 0 ? folders[folderList.SelectedIndex] : null;
-            remove.IsEnabled = folder != null && (native || folder != primary);
-            makePrimary.IsEnabled = folder != null && folder != primary;
-        }
-        void Add(string folder)
-        {
-            folder = folder.Trim();
-            if (folder.Length == 0 || folders.Contains(folder))
-            {
-                return;
-            }
-            if (!Path.IsPathFullyQualified(folder))
-            {
-                Ui.Show(error, "请填写绝对路径");
-                return;
-            }
-            Ui.Show(error, "");
-            folders.Add(folder);
-            if (primary.Length == 0) primary = folder;
-            add.Text = "";
-            Show();
-        }
-        folderList.SelectionChanged += (_, _) => Chosen();
-        addButton.Click += (_, _) => Add(add.Text);
-        browse.Click += async (_, _) =>
-        {
-            try
-            {
-                if (await window.PickFolder() is { } picked)
-                {
-                    Add(picked);
-                }
-            }
-            catch (Exception failure)
-            {
-                Ui.Show(error, failure.Message);
-            }
-        };
-        remove.Click += (_, _) =>
-        {
-            if (folderList.SelectedIndex >= 0 && (native || folders[folderList.SelectedIndex] != primary))
-            {
-                var removed = folders[folderList.SelectedIndex];
-                folders.RemoveAt(folderList.SelectedIndex);
-                if (removed == primary) primary = folders.FirstOrDefault() ?? "";
-                Show();
-            }
-        };
-        makePrimary.Click += (_, _) =>
-        {
-            if (folderList.SelectedIndex >= 0)
-            {
-                primary = folders[folderList.SelectedIndex];
-                Show();
-                Chosen();
-            }
-        };
-        Show();
-        Chosen();
-        var addRow = new Grid { ColumnSpacing = 8 };
-        addRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-        addRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-        addRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-        addRow.Children.Add(add);
-        Grid.SetColumn(addButton, 1);
-        addRow.Children.Add(addButton);
-        Grid.SetColumn(browse, 2);
-        addRow.Children.Add(browse);
-        var actions = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
-        actions.Children.Add(makePrimary);
-        actions.Children.Add(remove);
-        var panel = new StackPanel { Spacing = 12, MinWidth = 440 };
-        panel.Children.Add(name);
-        panel.Children.Add(Ui.Labeled("文件夹", new Border { Style = Ui.Style("CardStyle"), CornerRadius = new CornerRadius(4), Child = folderList }));
-        panel.Children.Add(actions);
-        panel.Children.Add(Ui.Field(addRow, native ? "保存到 Codex" : "工作目录在任一文件夹中的会话都归入此项目。", error));
-        if (project.Worktrees.Length > 0)
-        {
-            var worktrees = new StackPanel { Spacing = 2 };
-            foreach (var worktree in project.Worktrees)
-            {
-                worktrees.Children.Add(Ui.Muted(worktree));
-            }
-            panel.Children.Add(Ui.Labeled("按所属仓库归入的 Git worktree", worktrees));
-        }
-        panel.Children.Add(Ui.Muted(native ? "修改项目文件夹不会替换已有会话的工作目录和权限范围。" : "项目的名称与文件夹只是 Velune 的列表记录，不改变会话的工作目录或执行位置。"));
-        var dialog = new ContentDialog
-        {
-            Title = native ? "编辑 Codex 项目" : "编辑项目",
-            Content = new ScrollViewer { Content = panel, Padding = new Thickness(0, 0, 16, 0), MaxHeight = 520 },
-            PrimaryButtonText = "保存",
-            CloseButtonText = "取消",
-            DefaultButton = ContentDialogButton.Primary,
-        };
-        dialog.IsPrimaryButtonEnabled = !native || !string.IsNullOrWhiteSpace(name.Text);
-        name.TextChanged += (_, _) => dialog.IsPrimaryButtonEnabled = !native || !string.IsNullOrWhiteSpace(name.Text);
-        dialog.Resources["ContentDialogMaxWidth"] = 600.0;
-        if (await window.ShowDialog(dialog) != ContentDialogResult.Primary)
-        {
-            return;
-        }
-        var shownName = name.Text.Trim();
-        var others = folders.Where(folder => folder != primary).ToArray();
-        var chosenPrimary = primary;
-        Change("保存项目", NativeOperation.ConfigurationWrite, application => application.SetProject(path, chosenPrimary, shownName.Length > 0 ? shownName : null, others));
     }
 }

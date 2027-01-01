@@ -1,7 +1,3 @@
-//! Nonblocking Codex-only encrypted-compaction summary work.
-//!
-//! Codex runs its tool-free local compaction on a marked fork with the source
-//! model provider. The model turn is asynchronous and the source is read-only.
 use super::codex_history::SOURCE_KINDS;
 use super::*;
 use sha2::{Digest, Sha256};
@@ -9,6 +5,10 @@ use std::{
     sync::mpsc::{self, Receiver, TryRecvError},
     time::{Duration, Instant},
 };
+
+mod digest;
+mod protocol;
+use digest::{read_rollout, source_model_base};
 
 const CANCEL_TIMEOUT: Duration = Duration::from_secs(12);
 const FEATURE_PREFIX: &str = "velune_handoff_summary:";
@@ -51,15 +51,10 @@ pub enum HandoffSummaryCleanupState {
     RetainedUnverified,
 }
 
-/// Private Rust lifecycle receipt for cleaning a terminal work-registry entry.
-/// It is deliberately separate from the stable/FFI-facing status cases.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HandoffSummaryArtifactState {
-    /// The fork RPC was never submitted, so no temporary thread was created.
     NotCreated,
-    /// Codex acknowledged archiving the owned temporary thread.
     Archived,
-    /// A fork may exist and requires conservative marker-based recovery.
     MayExist,
 }
 
@@ -134,8 +129,6 @@ enum RpcStep {
 
 impl RpcStep {
     fn failure(&self, error: &Value) -> (&'static str, String) {
-        // The provider may include request bodies in its errors. Show a
-        // trusted classification and the JSON-RPC code, not the raw payload.
         let step = match self {
             Self::SourceRead => "读取来源会话",
             Self::SourceTurns => "检查来源轮次",
@@ -205,6 +198,11 @@ pub(super) struct Job {
 }
 
 impl Job {
+    pub(super) fn next_deadline(&self) -> Option<Instant> {
+        self.cancel_deadline
+            .filter(|_| self.cancelled && !self.is_terminal())
+    }
+
     fn new(
         request: HandoffSummaryRequest,
         marker: String,
@@ -338,10 +336,6 @@ impl Job {
             && self.failure.is_none()
             && !self.cancelled
         {
-            // Compaction and source CAS completed. A later transport/cleanup
-            // dispatch error must not discard the valid summary; retain the
-            // marked copy for recovery and expose Ready with a conservative
-            // cleanup state.
             self.cleanup_state = HandoffSummaryCleanupState::RetainedUnverified;
         } else if self.failure.is_none() && !self.cancelled {
             self.failure = Some((error.code().to_owned(), error.to_string()));
@@ -373,8 +367,6 @@ impl Job {
 }
 
 impl NativeSession {
-    /// Begin a source-authenticated, nonblocking summary. This connection may
-    /// be dedicated to handoff work and does not need to resume the source.
     pub fn begin_handoff_summary(&mut self, request: HandoffSummaryRequest) -> Result<()> {
         if self.config.kind != NativeKind::Codex166 || self.config.gateway.is_some() {
             return Err(Error::with_code(
@@ -420,9 +412,6 @@ impl NativeSession {
                 "incompatible_provider",
             ));
         }
-        // Compact admission uses the app-server's startup provider. Resolve the
-        // source config in its working directory, then use a dedicated process
-        // with only the compaction capability changed.
         let thread = self.rpc.request(
             "thread/read",
             &json!({"threadId":request.source_native_id,"includeTurns":false}),
@@ -470,14 +459,12 @@ impl NativeSession {
         } else {
             source.to_owned()
         };
-        let mut command = crate::process_tree::command(&self.config.binary);
+        let mut command = velune_process::command(&self.config.binary);
         command
             .arg("app-server")
             .arg("-c")
             .arg(format!("model_provider={}", json!(provider)));
         if source == "openai" {
-            // Codex keeps its built-in OpenAI provider immutable. Use the same
-            // native authentication and endpoint with a process-local ID.
             let key = format!("model_providers.{provider}");
             command.arg("-c").arg(format!(
                 "{key}={{name=\"OpenAI\",wire_api=\"responses\",requires_openai_auth=true,supports_websockets=true,include_internal_metadata=true,env_http_headers={{\"OpenAI-Organization\"=\"OPENAI_ORGANIZATION\",\"OpenAI-Project\"=\"OPENAI_PROJECT\"}},capabilities={{remote_compaction=\"unsupported\"}}}}"
@@ -488,9 +475,6 @@ impl NativeSession {
                     .arg(format!("{key}.base_url={}", json!(base_url)));
             }
         } else {
-            // The CLI splits dotted override paths before parsing TOML.
-            // Encode the provider ID as a key inside the value so IDs with
-            // punctuation are preserved and credentials stay in native config.
             command.arg("-c").arg(format!(
                 "model_providers={{{}={{capabilities={{remote_compaction=\"unsupported\"}}}}}}",
                 json!(provider),
@@ -502,10 +486,11 @@ impl NativeSession {
         command
             .env("CODEX_HOME", &self.config.agent_dir)
             .env_remove("VELUNE_GATEWAY_TOKEN");
-        let rpc = rpc::RpcClient::spawn_at(
+        let rpc = rpc::RpcClient::spawn_with_settings(
             command,
             &self.config.execution,
             self.config.os_home.as_deref(),
+            &self.config.environment_settings,
         )?;
         self.rpc.shutdown();
         self.rpc = rpc;
@@ -531,7 +516,6 @@ impl NativeSession {
         Ok(Some(Retained::from_parts(job.status.clone(), retention)))
     }
 
-    /// A guard-aware receipt for a completed or possibly-created temporary fork.
     pub fn handoff_summary_artifact(
         &self,
         work_id: &str,
@@ -668,380 +652,6 @@ impl NativeSession {
         Ok(())
     }
 
-    pub(super) fn codex_handoff_summary_record(&mut self, record: &Value) -> Result<bool> {
-        let Some(mut job) = self.codex.handoff_summary.take() else {
-            return Ok(false);
-        };
-        macro_rules! preserve_job_on_error {
-            ($operation:expr) => {
-                match $operation {
-                    Ok(value) => value,
-                    Err(error) => {
-                        job.settle_error(&error);
-                        self.codex.handoff_summary = Some(job);
-                        return Err(error);
-                    }
-                }
-            };
-        }
-        if preserve_job_on_error!(self.hide_summary_record(&mut job, record)) {
-            self.codex.handoff_summary = Some(job);
-            return Ok(true);
-        }
-        let Some(id) = record["id"].as_u64() else {
-            self.codex.handoff_summary = Some(job);
-            return Ok(false);
-        };
-        let (expected, next) = match &job.phase {
-            Phase::Rpc { id, next } => (*id, next.clone()),
-            Phase::Digest { .. } | Phase::Compacting => {
-                self.codex.handoff_summary = Some(job);
-                return Ok(false);
-            }
-        };
-        if id != expected || record.get("method").is_some() {
-            job.phase = Phase::Rpc { id: expected, next };
-            self.codex.handoff_summary = Some(job);
-            return Ok(false);
-        }
-        if let Some(error) = record.get("error") {
-            if matches!(
-                next,
-                RpcStep::CleanupForkRead | RpcStep::CleanupForkList { .. } | RpcStep::ArchiveFork
-            ) {
-                job.cleanup_state = HandoffSummaryCleanupState::RetainedUnverified;
-                job.finish();
-                self.codex.handoff_summary = Some(job);
-                return Ok(true);
-            }
-            let (code, detail) = next.failure(error);
-            self.fail_handoff_summary(&mut job, code, detail);
-            preserve_job_on_error!(self.start_summary_cleanup_or_finish(&mut job));
-            self.codex.handoff_summary = Some(job);
-            return Ok(true);
-        }
-        self.data.retain(DataOwner::Handoff);
-        let result = &record["result"];
-        match next {
-            RpcStep::SourceRead | RpcStep::VerifySourceRead => {
-                let thread = &result["thread"];
-                if thread["id"].as_str() != Some(job.request.source_native_id.as_str())
-                    || thread["model"].as_str()
-                        != Some(source_model_base(&job.request.source_model_id).as_str())
-                    || thread["modelProvider"].as_str()
-                        != Some(job.request.source_provider_id.as_str())
-                {
-                    self.fail_handoff_summary(
-                        &mut job,
-                        "source_changed",
-                        "source identity or current model/provider changed".into(),
-                    );
-                    preserve_job_on_error!(self.start_summary_cleanup_or_finish(&mut job));
-                } else if job.cancelled {
-                    preserve_job_on_error!(self.start_summary_cleanup_or_finish(&mut job));
-                } else if let Some(path) = result["thread"]["path"].as_str() {
-                    let path = path.to_owned();
-                    job.source_path = Some(path);
-                    let step = if matches!(next, RpcStep::SourceRead) {
-                        RpcStep::SourceTurns
-                    } else {
-                        RpcStep::VerifySourceTurns
-                    };
-                    let params = json!({"threadId":job.request.source_native_id,"limit":1,"sortDirection":"desc","itemsView":"notLoaded"});
-                    preserve_job_on_error!(self.start_summary_rpc(
-                        &mut job,
-                        "thread/turns/list",
-                        &params,
-                        step
-                    ));
-                } else {
-                    self.fail_handoff_summary(
-                        &mut job,
-                        "source_changed",
-                        "source rollout path is unavailable".into(),
-                    );
-                    preserve_job_on_error!(self.start_summary_cleanup_or_finish(&mut job));
-                }
-            }
-            RpcStep::SourceTurns | RpcStep::VerifySourceTurns => {
-                let turn = result["data"].as_array().and_then(|data| data.first());
-                let Some(turn) = turn else {
-                    self.fail_handoff_summary(
-                        &mut job,
-                        "source_busy",
-                        "source has no completed turn to summarize".into(),
-                    );
-                    preserve_job_on_error!(self.start_summary_cleanup_or_finish(&mut job));
-                    self.codex.handoff_summary = Some(job);
-                    return Ok(true);
-                };
-                let turn_id = turn["id"].as_str().or_else(|| turn["turnId"].as_str());
-                let status = turn["status"].as_str();
-                if status == Some("inProgress") || turn_id.is_none() {
-                    self.fail_handoff_summary(
-                        &mut job,
-                        "source_busy",
-                        "source turn must be idle".into(),
-                    );
-                    preserve_job_on_error!(self.start_summary_cleanup_or_finish(&mut job));
-                } else if matches!(next, RpcStep::SourceTurns) {
-                    job.source_turn_id = turn_id.map(str::to_owned);
-                    if job.cancelled {
-                        preserve_job_on_error!(self.start_summary_cleanup_or_finish(&mut job));
-                    } else if let Some(path) = job.source_path.clone() {
-                        job.phase = Phase::Digest {
-                            receiver: read_rollout(
-                                self.config.execution.clone(),
-                                path.clone(),
-                                None,
-                            ),
-                            next: DigestStep::SourceBefore { path },
-                        };
-                    }
-                } else if turn_id != job.source_turn_id.as_deref() {
-                    self.fail_handoff_summary(
-                        &mut job,
-                        "source_changed",
-                        "latest source turn changed during summary".into(),
-                    );
-                    preserve_job_on_error!(self.start_summary_cleanup_or_finish(&mut job));
-                } else if let Some(path) = job.source_path.clone() {
-                    job.phase = Phase::Digest {
-                        receiver: read_rollout(self.config.execution.clone(), path.clone(), None),
-                        next: DigestStep::SourceAfter { path },
-                    };
-                }
-            }
-            RpcStep::ForkCreate => {
-                let fork = &result["thread"];
-                let Some(thread_id) = fork["id"].as_str() else {
-                    self.fail_handoff_summary(
-                        &mut job,
-                        "native_contract",
-                        "Codex did not return a temporary thread id".into(),
-                    );
-                    self.codex.handoff_summary = Some(job);
-                    return Ok(true);
-                };
-                let thread_id = thread_id.to_owned();
-                job.temporary_thread_id = Some(thread_id.clone());
-                self.data.retain(DataOwner::HandoffHidden);
-                self.codex.handoff_summary_hidden.insert(thread_id.clone());
-                if job.cancelled {
-                    preserve_job_on_error!(self.start_summary_cleanup_or_finish(&mut job));
-                } else if result["model"].as_str()
-                    != Some(
-                        job.request
-                            .selected_model
-                            .as_ref()
-                            .map(|model| source_model_base(&model.id))
-                            .unwrap_or_else(|| source_model_base(&job.request.source_model_id))
-                            .as_str(),
-                    )
-                    || result["modelProvider"].as_str() != Some(job.compact_provider.as_str())
-                    || {
-                        let expected_tier = job.request.selected_model.as_ref().and_then(|model| {
-                            velune_conversation::model_variant::split_codex_speed(&model.id)
-                                .map(|(_, tier)| tier)
-                        });
-                        response_service_tier(&result["serviceTier"]) != expected_tier
-                    }
-                {
-                    self.fail_handoff_summary(
-                        &mut job,
-                        "incompatible_model",
-                        "Codex fork did not retain the selected source provider/model".into(),
-                    );
-                    preserve_job_on_error!(self.start_summary_cleanup_or_finish(&mut job));
-                } else {
-                    let fork_model = result["model"].as_str().unwrap_or_default();
-                    job.summary_model_id =
-                        Some(match response_service_tier(&result["serviceTier"]) {
-                            Some(tier) => velune_conversation::model_variant::codex_speed_model(
-                                fork_model, &tier,
-                            ),
-                            None => fork_model.to_owned(),
-                        });
-                    let params = json!({"threadId":thread_id,"includeTurns":false});
-                    preserve_job_on_error!(self.start_summary_rpc(
-                        &mut job,
-                        "thread/read",
-                        &params,
-                        RpcStep::ForkRead
-                    ));
-                }
-            }
-            RpcStep::ForkRead | RpcStep::CleanupForkRead => {
-                if !self.summary_fork_matches(&job, &result["thread"]) {
-                    if matches!(next, RpcStep::CleanupForkRead) {
-                        job.cleanup_state = HandoffSummaryCleanupState::RetainedChanged;
-                        job.finish();
-                    } else {
-                        job.status = HandoffSummaryStatus::Failed {
-                            code: "cleanup_unverified".into(),
-                            detail: "temporary summary copy identity changed; retained safely"
-                                .into(),
-                        };
-                    }
-                    self.codex.handoff_summary = Some(job);
-                    return Ok(true);
-                }
-                let path = result["thread"]["path"].as_str().map(str::to_owned);
-                let Some(path) = path else {
-                    if matches!(next, RpcStep::CleanupForkRead) {
-                        job.cleanup_state = HandoffSummaryCleanupState::RetainedUnverified;
-                        job.finish();
-                    } else {
-                        self.fail_handoff_summary(
-                            &mut job,
-                            "cleanup_unverified",
-                            "temporary rollout path is unavailable".into(),
-                        );
-                    }
-                    self.codex.handoff_summary = Some(job);
-                    return Ok(true);
-                };
-                if matches!(next, RpcStep::CleanupForkRead)
-                    && job.temporary_path.as_deref() != Some(path.as_str())
-                {
-                    job.cleanup_state = HandoffSummaryCleanupState::RetainedChanged;
-                    job.finish();
-                    self.codex.handoff_summary = Some(job);
-                    return Ok(true);
-                }
-                job.temporary_path = Some(path.clone());
-                if matches!(next, RpcStep::CleanupForkRead) {
-                    job.phase = Phase::Digest {
-                        receiver: read_rollout(self.config.execution.clone(), path.clone(), None),
-                        next: DigestStep::ForkCleanup { path },
-                    };
-                } else {
-                    job.phase = Phase::Digest {
-                        receiver: read_rollout(self.config.execution.clone(), path.clone(), None),
-                        next: DigestStep::ForkBefore { path },
-                    };
-                }
-            }
-            RpcStep::ForkTurns => {
-                let turn = result["data"].as_array().and_then(|data| data.first());
-                let Some(turn) = turn else {
-                    self.fail_handoff_summary(
-                        &mut job,
-                        "source_busy",
-                        "temporary fork has no completed turn".into(),
-                    );
-                    preserve_job_on_error!(self.start_summary_cleanup_or_finish(&mut job));
-                    self.codex.handoff_summary = Some(job);
-                    return Ok(true);
-                };
-                let turn_id = turn["id"].as_str().or_else(|| turn["turnId"].as_str());
-                let status = turn["status"].as_str();
-                if status == Some("inProgress") || turn_id.is_none() {
-                    self.fail_handoff_summary(
-                        &mut job,
-                        "source_changed",
-                        "temporary fork has no latest completed turn".into(),
-                    );
-                    preserve_job_on_error!(self.start_summary_cleanup_or_finish(&mut job));
-                } else if job.cancelled {
-                    preserve_job_on_error!(self.start_summary_cleanup_or_finish(&mut job));
-                } else {
-                    let params = json!({"threadId":job.temporary_thread_id});
-                    preserve_job_on_error!(self.start_summary_rpc(
-                        &mut job,
-                        "thread/compact/start",
-                        &params,
-                        RpcStep::CompactStart
-                    ));
-                }
-            }
-            RpcStep::CompactStart => job.phase = Phase::Compacting,
-            RpcStep::CleanupForkList { .. } => {
-                // The list-page handler below performs child checks.
-                preserve_job_on_error!(self.handle_child_page(&mut job, result));
-            }
-            RpcStep::ArchiveFork => {
-                job.cleanup_state = HandoffSummaryCleanupState::Archived;
-                job.finish();
-                self.codex.handoff_summary = Some(job);
-                return Ok(true);
-            }
-        }
-        job.update_status();
-        self.data.replace(DataOwner::Handoff);
-        self.codex.handoff_summary = Some(job);
-        Ok(true)
-    }
-
-    fn hide_summary_record(&mut self, job: &mut Job, record: &Value) -> Result<bool> {
-        let method = record["method"].as_str();
-        let params = &record["params"];
-        if method == Some("thread/started") {
-            let thread = &params["thread"];
-            let source = thread["threadSource"].as_str().unwrap_or_default();
-            if source == job.marker
-                && let Some(id) = thread["id"].as_str()
-            {
-                self.data.retain(DataOwner::HandoffHidden);
-                self.codex.handoff_summary_hidden.insert(id.to_owned());
-                if source == job.marker {
-                    job.temporary_thread_id = Some(id.to_owned());
-                }
-            }
-        }
-        let thread_id = params["threadId"]
-            .as_str()
-            .or_else(|| params["thread"]["id"].as_str());
-        if let Some(thread_id) = thread_id
-            && self.codex.handoff_summary_hidden.contains(thread_id)
-        {
-            if job.temporary_thread_id.as_deref() == Some(thread_id)
-                && matches!(
-                    job.phase,
-                    Phase::Compacting
-                        | Phase::Rpc {
-                            next: RpcStep::CompactStart,
-                            ..
-                        }
-                )
-            {
-                let turn = &params["turn"];
-                match method {
-                    Some("turn/started") if job.compaction.turn_id.is_none() => {
-                        job.compaction.turn_id = turn["id"].as_str().map(str::to_owned);
-                    }
-                    Some("item/completed")
-                        if params["item"]["type"] == "contextCompaction"
-                            && params["turnId"].as_str() == job.compaction.turn_id.as_deref() =>
-                    {
-                        job.compaction.item_completed = true;
-                    }
-                    Some("turn/completed")
-                        if turn["id"].as_str().is_some()
-                            && turn["id"].as_str() == job.compaction.turn_id.as_deref() =>
-                    {
-                        job.compaction.result = Some(
-                            if turn["status"] == "completed" && turn["error"].is_null() {
-                                Ok(())
-                            } else {
-                                Err("Codex 报告原生压缩轮次未完成")
-                            },
-                        );
-                    }
-                    _ => {}
-                }
-            }
-            if let Some(request_id) = record.get("id") {
-                let _ = self.rpc.enqueue_rejection(
-                    request_id,
-                    "portable summary does not accept tool or approval requests",
-                );
-            }
-            return Ok(true);
-        }
-        Ok(false)
-    }
-
     fn advance_summary_compaction(&mut self, job: &mut Job) -> Result<()> {
         let Some(turn_id) = &job.compaction.turn_id else {
             return Ok(());
@@ -1080,6 +690,7 @@ impl NativeSession {
             .ok_or_else(|| Error::new("缺少原生压缩副本校验值"))?;
         job.phase = Phase::Digest {
             receiver: read_rollout(
+                self.rpc.readiness.clone(),
                 self.config.execution.clone(),
                 path,
                 Some((job.temporary_len, fingerprint, turn_id.clone())),
@@ -1105,163 +716,6 @@ impl NativeSession {
         Ok(())
     }
 
-    fn codex_handoff_summary_digest(
-        &mut self,
-        job: &mut Job,
-        step: DigestStep,
-        rollout: RolloutRead,
-    ) -> Result<()> {
-        match step {
-            DigestStep::SourceBefore { path } => {
-                job.source_path = Some(path);
-                job.source_fingerprint = Some(rollout.fingerprint);
-                if job.cancelled {
-                    self.start_summary_cleanup_or_finish(job)?;
-                } else {
-                    let selected = job.request.selected_model.as_ref();
-                    let mut params = json!({
-                        "threadId":job.request.source_native_id,
-                        "ephemeral":false,
-                        "excludeTurns":true,
-                        "threadSource":job.marker,
-                        "approvalPolicy":"never",
-                        "sandbox":"read-only",
-                        "dynamicTools":[],
-                        "config":{
-                            "agents":{"enabled":false},
-                            "compact_prompt":SUMMARY_PROMPT,
-                            "cloud.skills.enabled":false,
-                            "skills.include_instructions":false,
-                            "tools.experimental_request_user_input.enabled":false,
-                            "tools.update_plan.enabled":false,
-                            "web_search":"disabled"
-                        }
-                    });
-                    for feature in [
-                        "apps",
-                        "code_mode",
-                        "code_mode_only",
-                        "context_management",
-                        "current_time_reminder",
-                        "deferred_executor",
-                        "enable_fanout",
-                        "goals",
-                        "hooks",
-                        "image_generation",
-                        "memories",
-                        "multi_agent",
-                        "multi_agent_v2",
-                        "plugins",
-                        "request_permissions_tool",
-                        "shell_snapshot",
-                        "shell_tool",
-                        "standalone_web_search",
-                        "token_budget",
-                        "tool_suggest",
-                        "unified_exec",
-                        "view_image",
-                    ] {
-                        params["config"][format!("features.{feature}")] = json!(false);
-                    }
-                    let mut servers = serde_json::Map::new();
-                    for name in &job.mcp_servers {
-                        servers.insert(name.clone(), json!({"enabled":false}));
-                    }
-                    params["config"]["mcp_servers"] = Value::Object(servers);
-                    if let Some(effort) = &job.request.effort {
-                        params["config"]["model_reasoning_effort"] = json!(effort);
-                        params["config"]["model_compact_reasoning_effort"] = json!(effort);
-                    }
-                    let selected_id = selected
-                        .map(|model| model.id.as_str())
-                        .unwrap_or(job.request.source_model_id.as_str());
-                    let (model, service_tier) = selected
-                        .and_then(|model| {
-                            velune_conversation::model_variant::split_codex_speed(&model.id)
-                        })
-                        .map(|(model, tier)| (model, Some(tier)))
-                        .unwrap_or_else(|| (source_model_base(selected_id), None));
-                    params["model"] = json!(model);
-                    params["modelProvider"] = json!(job.compact_provider);
-                    params["serviceTier"] = service_tier.map_or(Value::Null, |tier| json!(tier));
-                    // Set before writing because a transport error can happen
-                    // after the native process received a partial request.
-                    job.fork_requested = true;
-                    if let Err(error) =
-                        self.start_summary_rpc(job, "thread/fork", &params, RpcStep::ForkCreate)
-                    {
-                        self.fail_handoff_summary(job, error.code(), error.to_string());
-                        job.finish();
-                    }
-                }
-            }
-            DigestStep::ForkBefore { path } => {
-                job.temporary_path = Some(path);
-                job.temporary_fingerprint = Some(rollout.fingerprint);
-                job.temporary_len = rollout.len;
-                if job.cancelled {
-                    self.start_summary_cleanup_or_finish(job)?;
-                } else if let Some(thread_id) = job.temporary_thread_id.as_deref() {
-                    let params = json!({"threadId":thread_id,"limit":1,"sortDirection":"desc","itemsView":"notLoaded"});
-                    self.start_summary_rpc(job, "thread/turns/list", &params, RpcStep::ForkTurns)?;
-                }
-            }
-            DigestStep::ForkCompacted => {
-                job.temporary_fingerprint = Some(rollout.fingerprint);
-                if job.cancelled {
-                    self.start_summary_cleanup_or_finish(job)?;
-                } else if let Some(summary) = rollout.summary {
-                    job.summary = Some(summary);
-                    let params =
-                        json!({"threadId":job.request.source_native_id,"includeTurns":false});
-                    self.start_summary_rpc(job, "thread/read", &params, RpcStep::VerifySourceRead)?;
-                } else {
-                    self.fail_handoff_summary(
-                        job,
-                        "summary_requires_text_only_response",
-                        "原生压缩未生成新的纯文本摘要".into(),
-                    );
-                    self.start_summary_cleanup_or_finish(job)?;
-                }
-            }
-            DigestStep::SourceAfter { path } => {
-                job.source_path = Some(path);
-                if job.source_fingerprint.as_deref() != Some(rollout.fingerprint.as_str()) {
-                    self.fail_handoff_summary(
-                        job,
-                        "source_changed",
-                        "source rollout changed while the summary was being generated".into(),
-                    );
-                } else {
-                    job.source_verified = true;
-                }
-                self.start_summary_cleanup_or_finish(job)?;
-            }
-            DigestStep::ForkCleanup { path } => {
-                job.temporary_path = Some(path);
-                if job.temporary_fingerprint.as_deref() != Some(rollout.fingerprint.as_str()) {
-                    job.cleanup_state = HandoffSummaryCleanupState::RetainedChanged;
-                    job.finish();
-                } else {
-                    let params = json!({
-                        "limit":100,"archived":false,"modelProviders":[],
-                        "sourceKinds":SOURCE_KINDS,"sortKey":"created_at","sortDirection":"desc"
-                    });
-                    self.start_summary_rpc(
-                        job,
-                        "thread/list",
-                        &params,
-                        RpcStep::CleanupForkList {
-                            saw_child: false,
-                            archived: false,
-                        },
-                    )?;
-                }
-            }
-        }
-        Ok(())
-    }
-
     fn start_summary_cleanup_or_finish(&mut self, job: &mut Job) -> Result<()> {
         if let Some(thread_id) = job.temporary_thread_id.clone() {
             let params = json!({"threadId":thread_id,"includeTurns":false});
@@ -1279,219 +733,6 @@ impl NativeSession {
             job.failure = Some((code.to_owned(), detail));
         }
     }
-
-    fn summary_fork_matches(&self, job: &Job, thread: &Value) -> bool {
-        let id = thread["id"].as_str();
-        let marker = thread["threadSource"].as_str();
-        let parent = thread["forkedFromThreadId"]
-            .as_str()
-            .or_else(|| thread["forkedFromId"].as_str())
-            .or_else(|| thread["forkedFrom"].as_str());
-        id == job.temporary_thread_id.as_deref()
-            && marker == Some(job.marker.as_str())
-            && parent == Some(job.request.source_native_id.as_str())
-    }
-
-    fn handle_child_page(&mut self, job: &mut Job, result: &Value) -> Result<()> {
-        let mut step = match std::mem::replace(
-            &mut job.phase,
-            Phase::Rpc {
-                id: 0,
-                next: RpcStep::SourceRead,
-            },
-        ) {
-            Phase::Rpc {
-                next:
-                    RpcStep::CleanupForkList {
-                        saw_child,
-                        archived,
-                    },
-                ..
-            } => (saw_child, archived),
-            phase => {
-                job.phase = phase;
-                return Ok(());
-            }
-        };
-        let data = result["data"]
-            .as_array()
-            .ok_or_else(|| Error::new("Codex thread/list response omitted data"))?;
-        if let Some(parent) = job.temporary_thread_id.as_deref()
-            && data.iter().any(|thread| {
-                thread["forkedFromThreadId"] == parent
-                    || thread["forkedFromId"] == parent
-                    || thread["parentThreadId"] == parent
-            })
-        {
-            step.0 = true;
-        }
-        if step.0 {
-            job.cleanup_state = HandoffSummaryCleanupState::RetainedUnverified;
-            job.finish();
-            return Ok(());
-        }
-        match result["nextCursor"]
-            .as_str()
-            .filter(|cursor| !cursor.is_empty())
-        {
-            Some(cursor) => {
-                let params = json!({
-                    "cursor":cursor,"limit":100,"archived":step.1,"modelProviders":[],
-                    "sourceKinds":SOURCE_KINDS,"sortKey":"created_at","sortDirection":"desc"
-                });
-                self.start_summary_rpc(
-                    job,
-                    "thread/list",
-                    &params,
-                    RpcStep::CleanupForkList {
-                        saw_child: false,
-                        archived: step.1,
-                    },
-                )?;
-            }
-            None => {
-                if !step.1 {
-                    let params = json!({
-                        "limit":100,"archived":true,"modelProviders":[],
-                        "sourceKinds":SOURCE_KINDS,"sortKey":"created_at","sortDirection":"desc"
-                    });
-                    self.start_summary_rpc(
-                        job,
-                        "thread/list",
-                        &params,
-                        RpcStep::CleanupForkList {
-                            saw_child: false,
-                            archived: true,
-                        },
-                    )?;
-                } else {
-                    let params = json!({"threadId":job.temporary_thread_id});
-                    self.start_summary_rpc(job, "thread/archive", &params, RpcStep::ArchiveFork)?;
-                }
-            }
-        }
-        Ok(())
-    }
-}
-
-fn read_rollout(
-    execution: crate::execution::ExecutionTarget,
-    path: String,
-    compaction: Option<(usize, String, String)>,
-) -> Receiver<std::result::Result<RolloutRead, String>> {
-    let (send, receive) = mpsc::channel();
-    std::thread::spawn(move || {
-        let result = (|| {
-            let bytes = execution
-                .read_file(Path::new(&path))
-                .map_err(|error| error.to_string())?;
-            let summary = if let Some((len, before, turn_id)) = compaction {
-                let prefix = bytes
-                    .get(..len)
-                    .filter(|prefix| format!("{:x}", Sha256::digest(prefix)) == before);
-                if prefix.is_none() {
-                    return Err("接续压缩副本的已有内容发生变化，无法核验新摘要".into());
-                }
-                extract_compaction_summary(&bytes[len..], &turn_id)?
-            } else {
-                None
-            };
-            Ok(RolloutRead {
-                fingerprint: format!("{:x}", Sha256::digest(&bytes)),
-                len: bytes.len(),
-                summary,
-            })
-        })();
-        let _ = send.send(result);
-    });
-    receive
-}
-
-fn extract_compaction_summary(
-    records: &[u8],
-    turn_id: &str,
-) -> std::result::Result<Option<String>, String> {
-    let unverified = || "Codex 未保存可核验的压缩轮次".to_owned();
-    let mut started = false;
-    let mut completed = false;
-    let mut plain_text = true;
-    let mut answer = None;
-    let mut checkpoint = None;
-    for line in records
-        .split(|&byte| byte == b'\n')
-        .filter(|line| !line.iter().all(u8::is_ascii_whitespace))
-    {
-        let record: Value = serde_json::from_slice(line).map_err(|_| unverified())?;
-        let payload = &record["payload"];
-        match (record["type"].as_str(), payload["type"].as_str()) {
-            (Some("event_msg"), Some("task_started")) => {
-                if started || payload["turn_id"].as_str() != Some(turn_id) {
-                    return Err(unverified());
-                }
-                started = true;
-            }
-            (Some("event_msg"), Some("task_complete")) => {
-                if !started || completed || payload["turn_id"].as_str() != Some(turn_id) {
-                    return Err(unverified());
-                }
-                completed = true;
-            }
-            (Some("response_item"), kind) if record["metadata"]["compaction_output"] == true => {
-                if !started
-                    || completed
-                    || payload["internal_chat_message_metadata_passthrough"]["turn_id"]
-                        .as_str()
-                        .is_some_and(|owner| owner != turn_id)
-                {
-                    return Err(unverified());
-                }
-                match kind {
-                    Some("reasoning") => {}
-                    Some("message") if payload["role"] == "assistant" => {
-                        let text: Option<String> =
-                            payload["content"].as_array().and_then(|parts| {
-                                parts
-                                    .iter()
-                                    .map(|part| {
-                                        if part["type"] == "output_text" {
-                                            part["text"].as_str()
-                                        } else {
-                                            None
-                                        }
-                                    })
-                                    .collect()
-                            });
-                        if let Some(text) = text.filter(|text| !text.trim().is_empty()) {
-                            answer = Some(text);
-                        }
-                    }
-                    _ => plain_text = false,
-                }
-            }
-            (Some("compacted"), _) => {
-                if !started || completed || checkpoint.is_some() {
-                    return Err(unverified());
-                }
-                checkpoint = Some(payload["message"].as_str().unwrap_or_default().to_owned());
-            }
-            _ => {}
-        }
-    }
-    if !completed || checkpoint.is_none() {
-        return Err(unverified());
-    }
-    Ok(answer.filter(|text| {
-        plain_text
-            && checkpoint
-                .as_deref()
-                .is_some_and(|checkpoint| checkpoint.ends_with(text))
-    }))
-}
-
-fn source_model_base(model_id: &str) -> String {
-    velune_conversation::model_variant::split_codex_speed(model_id)
-        .map(|(model, _)| model)
-        .unwrap_or_else(|| model_id.to_owned())
 }
 
 fn response_service_tier(value: &Value) -> Option<String> {

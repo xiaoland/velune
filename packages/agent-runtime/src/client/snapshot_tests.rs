@@ -100,7 +100,7 @@ for line in sys.stdin:
     assert!(client.poll().is_empty(), "events are consumed exactly once");
     let requests = std::fs::read_to_string(root.join("requests.jsonl")).unwrap();
     assert!(!requests.contains("get_messages"));
-    client.child.stop();
+    client.child.as_mut().unwrap().stop();
     std::fs::remove_dir_all(root).unwrap();
 }
 
@@ -173,7 +173,40 @@ for line in sys.stdin:
                 .any(|header| header["sessionFile"] == "/synthetic/new.jsonl"
                     || header["snapshotHeaderOnly"] == true)
         );
-        client.child.stop();
+        client.child.as_mut().unwrap().stop();
         std::fs::remove_dir_all(root).unwrap();
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn pi_catalog_allows_sdk_startup_before_timing_the_model_query() {
+    let root = velune_test_support::TempRoot::new("pi-catalog-startup");
+    let helper = root.join("rpc.py");
+    std::fs::write(
+        &helper,
+        r#"
+import json,sys,time
+# The SDK takes longer to start than a normal control request may take.
+time.sleep(3.3)
+model = {"provider":"fixture", "id":"native"}
+for line in sys.stdin:
+    request = json.loads(line)
+    data = {"get_state":{"model":model}, "get_available_models":{"models":[model]}}
+    print(json.dumps({"type":"response","id":request["id"],"success":True,
+                      "data":data[request["type"]]}), flush=True)
+"#,
+    )
+    .unwrap();
+    let config: Config = serde_json::from_value(json!({
+        "execution":{"kind":"local"}, "os_home":root, "binary":"/usr/bin/python3",
+        "node_binary":"/usr/bin/python3", "rpc_entry":helper
+    }))
+    .unwrap();
+    let mut client = Client::spawn(config).unwrap();
+    let models = client.models().unwrap();
+    assert_eq!(models.len(), 1);
+    assert_eq!(models[0].model.id, "native");
+    assert!(models[0].is_default);
+    client.shutdown().unwrap();
 }

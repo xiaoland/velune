@@ -40,15 +40,15 @@ fn tunnel_path_binds_the_immediate_peer_and_rejects_loops() {
     let ids = peers(5);
     for visited in [
         vec![],
-        vec![ids[0].clone()], // Adjacent peer is missing.
+        vec![ids[0].clone()],
         vec![
             ids[0].clone(),
             ids[1].clone(),
             ids[0].clone(),
             ids[1].clone(),
         ],
-        vec![ids[2].clone(), ids[1].clone()], // This relay is already in the path.
-        vec![ids[3].clone(), ids[1].clone()], // Destination has already been visited.
+        vec![ids[2].clone(), ids[1].clone()],
+        vec![ids[3].clone(), ids[1].clone()],
         vec!["not-a-peer".into(), ids[1].clone()],
     ] {
         assert!(enter_path(&ids[2], &ids[1], &ids[3], visited).is_err());
@@ -90,6 +90,7 @@ fn mesh_only_accepts_control_business_requests() {
             sequence: 1,
         },
         trace_context: None,
+        wait_ms: None,
     };
     assert!(allowed_request(&query).is_ok());
     let submit = Request::Submit {
@@ -102,8 +103,19 @@ fn mesh_only_accepts_control_business_requests() {
         execution: Default::default(),
         command: Box::new(velune_application_api::Command::ReadConfiguration),
         trace_context: None,
+        retained: None,
+        completion_wait_ms: None,
     };
     assert!(allowed_request(&submit).is_ok());
+    assert!(allowed_request(&Request::ReadTelemetrySettings).is_ok());
+    assert!(
+        allowed_request(&Request::UpdateTelemetrySettings {
+            expected_revision: 0,
+            preference: velune_telemetry::TelemetryPreference::Off,
+            profile: None,
+        })
+        .is_ok()
+    );
     for request in [
         Request::PairBegin {
             invite_id: "a".repeat(32),
@@ -113,6 +125,7 @@ fn mesh_only_accepts_control_business_requests() {
         },
         Request::PairReady {
             attempt_id: "a".repeat(32),
+            contact: None,
         },
         Request::PairStatus {
             attempt_id: "a".repeat(32),
@@ -120,7 +133,6 @@ fn mesh_only_accepts_control_business_requests() {
         Request::PairCancel {
             attempt_id: "a".repeat(32),
         },
-        Request::ReadTelemetryProfile,
     ] {
         assert_eq!(allowed_request(&request), Err(RemoteError::Unauthorized));
     }
@@ -141,7 +153,6 @@ fn prefixed_control_frame_does_not_consume_following_tunnel_bytes() {
         )
         .await
         .unwrap();
-        // An opaque TLS-like record immediately follows the bootstrap frame.
         let sentinel = [0x16, 0x03, 0x03, 0x00, 0x01, 0xfe];
         sender.write_all(&sentinel).await.unwrap();
         let request: MeshRequest = read_prefixed(&mut receiver, MAX_CONTROL_FRAME)
@@ -157,7 +168,6 @@ fn prefixed_control_frame_does_not_consume_following_tunnel_bytes() {
         let mut actual = [0; 6];
         receiver.read_exact(&mut actual).await.unwrap();
         assert_eq!(actual, sentinel);
-        // Length delimiting does not close the stream after reading a frame.
         write_prefixed(
             &mut sender,
             MeshReply::Ready { path: ids.clone() },
@@ -229,7 +239,6 @@ fn oversized_output_is_rejected_before_writing_a_header() {
             write_prefixed(&mut sender, "x".repeat(65), 64).await,
             Err(RemoteError::FrameTooLarge)
         );
-        // A subsequent valid frame remains readable, so no partial header escaped.
         write_prefixed(&mut sender, "small", 64).await.unwrap();
         assert_eq!(
             read_prefixed::<_, String>(&mut receiver, 64).await.unwrap(),
@@ -270,8 +279,6 @@ fn cancelled_queued_blocking_work_does_not_mutate_the_store() {
                 observed.fetch_add(1, Ordering::SeqCst);
                 Ok(())
             }));
-            // Poll while the only blocking worker is occupied, then cancel the
-            // stream before this queued store-like mutation can begin.
             std::future::poll_fn(|cx| {
                 assert!(queued.as_mut().poll(cx).is_pending());
                 std::task::Poll::Ready(())
@@ -303,21 +310,23 @@ fn direct_mesh_replies_survive_peer_shutdown_and_reuse_preserves_origin() {
             let mut physical: Option<Arc<ConnectionSlot>> = None;
 
             for _ in 0..3 {
-                // The immediate native peer is also the TLS/business target. Its
-                // receive half can close as soon as it has written the reply.
                 let client = connect(network.clone(), &b_id, session.clone())
                     .await
                     .unwrap();
                 assert_eq!(client.descriptor().endpoint_id, b_id);
                 assert!(client.via_device_ids().is_empty());
                 if let Some(shared) = &physical {
-                    assert!(Arc::ptr_eq(shared, &client.connection));
+                    assert_eq!(
+                        client.connection_status().connection_id,
+                        shared.status().connection_id
+                    );
                 } else {
                     physical = Some(client.connection.clone());
                 }
                 mesh_read(&client).await.unwrap();
                 client.close();
                 drop(client);
+                sync::reconcile_once(&network).await;
                 assert!(!physical.as_ref().unwrap().status().closed);
             }
             assert_eq!(*origins.0.lock().unwrap(), vec![a_id; 3]);
@@ -343,7 +352,9 @@ impl crate::Handler for MeshOrigins {
                 revision: velune_application_api::Revision(1),
                 response: velune_application_api::Response::ReadConversation(
                     velune_application_api::SnapshotResult {
+                        composer_target_basis: None,
                         submission_receipt: None,
+                        continuation: None,
                         snapshot: None,
                         submitted_message_id: None,
                     },
@@ -360,20 +371,24 @@ async fn mesh_device(
     Arc::new(
         crate::RemoteAccessService::bind(
             crate::DeviceIdentity::generate(name.into()).unwrap(),
-            crate::EndpointConfig {
-                relay: crate::RelayConfig::Disabled,
-                discovery: crate::DiscoveryConfig::None,
-                local_discovery: false,
-                bind_addresses: vec!["127.0.0.1:0".parse().unwrap()],
-                request_timeout: Duration::from_secs(5),
-                ..crate::EndpointConfig::default()
-            },
+            loopback_config(),
             Arc::new(crate::DeviceStore::memory()),
             handler,
         )
         .await
         .unwrap(),
     )
+}
+
+fn loopback_config() -> crate::EndpointConfig {
+    crate::EndpointConfig {
+        relay: crate::RelayConfig::default(),
+        discovery: crate::DiscoveryConfig::None,
+        local_discovery: false,
+        bind_addresses: vec!["127.0.0.1:0".parse().unwrap()],
+        request_timeout: Duration::from_secs(5),
+        ..crate::EndpointConfig::default()
+    }
 }
 
 async fn pair_members(
@@ -448,19 +463,15 @@ fn handlerless_phone_discovers_and_relays_computers_with_business_control_disabl
             a_net.block_outgoing_for_test(&c_id, true).unwrap();
             c_net.block_outgoing_for_test(&a_id, true).unwrap();
 
-            // P only initiates pairing. It never opens a business ingress or
-            // installs a handler, and A/C never pair with one another.
             pair_members(&p, &a).await;
             pair_members(&p, &c).await;
+            p.set_control_ingress(false).unwrap();
             assert!(!p.state.access().unwrap().ingress);
-            assert!(!p.state.access().unwrap().profile_ingress);
             wait_for_member(&a_net, &c_id).await;
             wait_for_member(&c_net, &a_id).await;
             assert!(a.state.store.allows_control(&a_id, &c_id).unwrap());
             assert!(c.state.store.allows_control(&c_id, &a_id).unwrap());
 
-            // P advertises that it cannot execute business, yet remains a mesh
-            // member and usable first hop. Sync authenticates this role itself.
             let pc = connection(&p_net, &c_id).await.unwrap();
             sync_peer(&p_net, &pc).await.unwrap();
             let ap = connection(&a_net, &p_id).await.unwrap();
@@ -479,14 +490,17 @@ fn handlerless_phone_discovers_and_relays_computers_with_business_control_disabl
                     .can_execute,
                 Some(false),
             );
-            assert!(!a.state.store.contact(&p_id).unwrap().control_authorized);
+            assert!(!a.state.store.contact(&p_id).unwrap().hosts_sessions);
 
             let before = p_net.mesh.forwarded_streams_for_test();
             let to_c = connect(a_net.clone(), &c_id, ClientSession::new().unwrap())
                 .await
                 .unwrap();
             assert_eq!(to_c.via_device_ids(), vec![p_id.clone()]);
-            assert!(Arc::ptr_eq(&to_c.connection, &ap.slot));
+            assert_eq!(
+                to_c.connection_status().connection_id,
+                ap.slot.status().connection_id
+            );
             mesh_read(&to_c).await.unwrap();
             assert!(p_net.mesh.forwarded_streams_for_test() > before);
             assert_eq!(*c_calls.0.lock().unwrap(), vec![a_id.clone()]);
@@ -498,22 +512,39 @@ fn handlerless_phone_discovers_and_relays_computers_with_business_control_disabl
             mesh_read(&to_a).await.unwrap();
             assert_eq!(*a_calls.0.lock().unwrap(), vec![c_id.clone()]);
 
-            // Disabling execution on the final target is still enforced by its
-            // service; the same native first hop and membership remain usable.
             c.set_control_ingress(false).unwrap();
-            assert_eq!(mesh_read(&to_c).await, Err(RemoteError::Closed));
+            assert_eq!(mesh_read(&to_c).await, Err(RemoteError::IngressDisabled));
             assert!(to_c.route.as_ref().unwrap().is_closed());
             assert!(!ap.slot.status().closed);
             c.set_control_ingress(true).unwrap();
             let again = connect(a_net.clone(), &c_id, ClientSession::new().unwrap())
                 .await
                 .unwrap();
-            assert!(Arc::ptr_eq(&again.connection, &ap.slot));
+            assert_eq!(
+                again.connection_status().connection_id,
+                ap.slot.status().connection_id
+            );
             mesh_read(&again).await.unwrap();
 
-            // Local removal excludes the actual TLS origin even when a trusted
-            // relay still forwards its old membership proof to this target.
+            let has_revocation = || {
+                p.state
+                    .store
+                    .export_trust_bundle(None)
+                    .unwrap()
+                    .memberships
+                    .iter()
+                    .any(|edge| edge.issuer == c_id && edge.subject == a_id && edge.revoked)
+            };
+            let mut changes = p.state.store.subscribe_trust();
+            assert!(!has_revocation());
             c.revoke_control(&a_id).unwrap();
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while !has_revocation() {
+                    changes.changed().await.unwrap();
+                }
+            })
+            .await
+            .expect("the idle intermediary did not receive the revocation promptly");
             assert_eq!(mesh_read(&again).await, Err(RemoteError::Unauthorized));
             assert!(!c.state.store.is_member(&a_id).unwrap());
             assert!(p.state.store.is_member(&a_id).unwrap());
@@ -533,44 +564,21 @@ fn handlerless_phone_discovers_and_relays_computers_with_business_control_disabl
 }
 
 #[test]
-fn telemetry_only_peer_cannot_sync_or_open_a_mesh_tunnel() {
+fn nonmember_cannot_sync_or_open_a_mesh_tunnel_with_a_legacy_profile_statement() {
     run(async {
         tokio::time::timeout(Duration::from_secs(15), async {
             let phone = mesh_device("Synthetic member phone", None).await;
             let profile_peer = mesh_device("Synthetic telemetry-only peer", None).await;
             let phone_id = phone.descriptor().unwrap().endpoint_id;
             let profile_id = profile_peer.descriptor().unwrap().endpoint_id;
-            let attempt = "a".repeat(32);
-            phone
-                .state
-                .store
-                .commit_profile_grant(crate::IncomingControlGrant {
-                    peer_id: profile_id.clone(),
-                    name: "Synthetic profile peer".into(),
-                    attempt_id: attempt.clone(),
-                })
-                .unwrap();
-            profile_peer
-                .state
-                .store
-                .save_pin(DeviceContact {
-                    peer_id: phone_id.clone(),
-                    name: "Synthetic member phone".into(),
-                    locator: locator(&phone.descriptor().unwrap()),
-                    confirmation: ContactConfirmation::Pending {
-                        attempt_id: attempt.clone(),
-                    },
-                    paused: false,
-                    locator_source: crate::LocatorSource::PairingOffer,
-                    control_authorized: false,
-                    pairing_permission: crate::PairingPermission::TelemetryProfileRead,
-                })
-                .unwrap();
-            profile_peer
-                .state
-                .store
-                .confirm_pin(&phone_id, &attempt)
-                .unwrap();
+            let retired = crate::TrustStatement::issue(
+                &phone.state.identity.key,
+                &profile_id,
+                crate::PairingPermission::TelemetryProfileRead,
+                1,
+                false,
+            )
+            .unwrap();
             assert!(!phone.state.store.is_member(&profile_id).unwrap());
             assert!(!profile_peer.state.store.is_member(&phone_id).unwrap());
             assert!(matches!(
@@ -578,8 +586,6 @@ fn telemetry_only_peer_cannot_sync_or_open_a_mesh_tunnel() {
                 Err(RemoteError::Unauthorized)
             ));
 
-            // Exercise server admission too, bypassing the local client's member
-            // check with an ordinary authenticated native QUIC connection.
             let native = profile_peer
                 .network()
                 .unwrap()
@@ -594,10 +600,13 @@ fn telemetry_only_peer_cannot_sync_or_open_a_mesh_tunnel() {
                 .await
                 .unwrap();
             for request in [
-                MeshRequest::Sync {
-                    bundle: TrustBundle::default(),
-                    local_descriptor: Some(profile_peer.descriptor().unwrap()),
-                },
+                sync::sync_request_for_test(
+                    profile_peer.descriptor().unwrap(),
+                    TrustBundle {
+                        statements: vec![retired],
+                        ..TrustBundle::default()
+                    },
+                ),
                 MeshRequest::Tunnel {
                     target: phone_id.clone(),
                     visited: vec![profile_id.clone()],
@@ -622,5 +631,72 @@ fn telemetry_only_peer_cannot_sync_or_open_a_mesh_tunnel() {
         })
         .await
         .unwrap();
+    });
+}
+
+#[test]
+fn closing_generation_wakes_pending_and_late_waiters_and_drains_operations() {
+    run(async {
+        let device = mesh_device("Synthetic generation", None).await;
+        let old = device.network().unwrap();
+        let operation = old.operation().await.unwrap();
+        let mut pending = std::pin::pin!(old.cancelled());
+        assert!(futures_util::poll!(&mut pending).is_pending());
+
+        let mut rebind = std::pin::pin!(device.retry_network());
+        tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::select! {
+                _ = &mut pending => {}
+                _ = &mut rebind => panic!("rebind bypassed the live operation"),
+            }
+        })
+        .await
+        .unwrap();
+        assert!(futures_util::poll!(std::pin::pin!(old.cancelled())).is_ready());
+        assert!(futures_util::poll!(&mut rebind).is_pending());
+        drop(operation);
+        rebind.await.unwrap();
+        assert_eq!(old.operation().await.unwrap_err(), RemoteError::Closed);
+
+        let network = device.network().unwrap();
+        assert_ne!(network.id, old.id);
+        assert!(futures_util::poll!(std::pin::pin!(network.cancelled())).is_pending());
+        assert!(network.operation().await.is_ok());
+        device.close().await.unwrap();
+    });
+}
+
+#[path = "dial_tests.rs"]
+mod dial_tests;
+
+#[test]
+fn cooperative_generation_workers_finish_cleanup_before_close_returns() {
+    run(async {
+        let device = mesh_device("Synthetic worker owner", None).await;
+        let network = device.network().unwrap();
+        let (entered, cleaned) = tokio::sync::oneshot::channel();
+        let (release, cleanup) = tokio::sync::oneshot::channel::<()>();
+        let owner = network.clone();
+        network.spawn_cooperative(async move {
+            owner.cancelled().await;
+            entered.send(()).unwrap();
+            cleanup.await.unwrap();
+        });
+        let mut close = std::pin::pin!(device.close());
+        tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::select! {
+                result = cleaned => result.unwrap(),
+                result = &mut close => panic!("close bypassed worker cleanup: {result:?}"),
+            }
+        })
+        .await
+        .unwrap();
+
+        let (late, late_result) = tokio::sync::oneshot::channel();
+        network.spawn_cooperative(async move { late.send(()).unwrap() });
+        assert!(late_result.await.is_err());
+        assert!(futures_util::poll!(&mut close).is_pending());
+        release.send(()).unwrap();
+        close.await.unwrap();
     });
 }

@@ -3,20 +3,16 @@ using Microsoft.UI.Xaml.Controls;
 
 namespace Velune;
 
-// This PC's model routes: provider models chosen together under one name,
-// which the gateway picks among by strategy and fails over between. A route
-// opens in the page, where its members show whether the route can use them.
 sealed class RoutesPage : UserControl
 {
     internal readonly Core Core;
     internal readonly SettingsWindow Window;
-    // EditProvider opens a provider's editor on the providers page.
     internal readonly Action<string> EditProvider;
     readonly ContentControl shown = new() { HorizontalContentAlignment = HorizontalAlignment.Stretch, VerticalContentAlignment = VerticalAlignment.Stretch };
     readonly Grid routeList;
     readonly ListView list = new() { SelectionMode = ListViewSelectionMode.Single, IsDoubleTapEnabled = true };
-    readonly Button remove = Ui.IconButton("\uE738", "删除模型路由");
-    readonly Button edit = new() { Content = "编辑…" };
+    readonly Button remove = Ui.IconButton("\uE738", L10n.Text("删除模型路由"));
+    readonly Button edit = new() { Content = L10n.Text("编辑…") };
     RouteEditor? editor;
     ModelRoute[] routes = [];
     internal ProviderSummary[] Providers { get; private set; } = [];
@@ -27,7 +23,7 @@ sealed class RoutesPage : UserControl
         Core = core;
         Window = window;
         EditProvider = editProvider;
-        var add = Ui.IconButton("\uE710", "添加模型路由");
+        var add = Ui.IconButton("\uE710", L10n.Text("添加模型路由"));
         add.Click += (_, _) => Open(null);
         remove.Click += (_, _) => Delete();
         edit.Click += (_, _) => Open(Chosen());
@@ -41,7 +37,7 @@ sealed class RoutesPage : UserControl
                 Open(Chosen());
             }
         };
-        routeList = Ui.ListPage("模型路由", null, list, new[] { add, remove }, new[] { edit });
+        routeList = Ui.ListPage(L10n.Text("模型路由"), null, list, new[] { add, remove }, new[] { edit });
         shown.Content = routeList;
         Content = shown;
         Reload();
@@ -55,8 +51,6 @@ sealed class RoutesPage : UserControl
         edit.IsEnabled = Chosen() != null;
     }
 
-    // Reload reads routes and providers again, as a provider may have changed
-    // on its page; an open route keeps its fields.
     internal async void Reload()
     {
         try
@@ -67,7 +61,7 @@ sealed class RoutesPage : UserControl
         }
         catch (Exception problem)
         {
-            Problems.Report("读取模型路由", problem);
+            Problems.Report(L10n.Text("读取模型路由"), problem);
         }
     }
 
@@ -84,8 +78,8 @@ sealed class RoutesPage : UserControl
             row.Padding = new Thickness(4, 6, 4, 6);
             var item = new ListViewItem { Content = row };
             item.ContextFlyout = Ui.Menu(
-                Ui.MenuItem("编辑…", () => Open(route)),
-                Ui.MenuItem("删除…", () =>
+                Ui.MenuItem(L10n.Text("编辑…"), () => Open(route)),
+                Ui.MenuItem(L10n.Text("删除…"), () =>
                 {
                     list.SelectedItem = item;
                     Delete();
@@ -95,24 +89,22 @@ sealed class RoutesPage : UserControl
         list.SelectedIndex = Array.FindIndex(routes, route => route.RecordKey == selected) is var index and >= 0
             ? index
             : Math.Min(list.SelectedIndex, routes.Length - 1);
-        Ui.Placeholder(list, "还没有模型路由。用＋把多个提供商模型组成一个路由，按策略选择并在失败时切换。");
+        Ui.Placeholder(list, L10n.Text("还没有模型路由。用＋把多个提供商模型组成一个路由，按策略选择并在失败时切换。"));
         ShowActions();
         editor?.ProvidersChanged();
     }
 
     static string Summary(ModelRoute route) =>
-        string.Join(" · ", new[] { StrategyName(route.Strategy), $"{route.Members.Length} 个成员", route.Sticky ? "会话保持" : "" }.Where(part => part.Length > 0));
+        string.Join(" · ", new[] { StrategyName(route.Strategy), L10n.Text("{value} 个成员", route.Members.Length), route.Sticky ? L10n.Text("会话保持") : "" }.Where(part => part.Length > 0));
 
     internal static string StrategyName(RoutingStrategy strategy) => strategy switch
     {
-        RoutingStrategy.Smart => "智能",
-        RoutingStrategy.Order => "顺序",
-        RoutingStrategy.Rotate => "轮询",
-        _ => "权重",
+        RoutingStrategy.Smart => L10n.Text("智能"),
+        RoutingStrategy.Order => L10n.Text("顺序"),
+        RoutingStrategy.Rotate => L10n.Text("轮询"),
+        _ => L10n.Text("权重"),
     };
 
-    // Member is the provider and model a route member's record names; null
-    // when the model is gone.
     internal (ProviderSummary Provider, ProviderModel Model)? Member(string key)
     {
         foreach (var provider in Providers)
@@ -145,7 +137,7 @@ sealed class RoutesPage : UserControl
     async void Delete()
     {
         if (Chosen() is not { } route
-            || !await Ui.Confirm(Window, "删除模型路由？", "删除路由「" + route.Name + "」。选用它的会话需要重新选择模型；成员提供商与模型保留。", "删除"))
+            || !await Ui.Confirm(Window, L10n.Text("删除模型路由？"), L10n.Text("删除路由「{value}」。选用它的会话需要重新选择模型；成员提供商与模型保留。", route.Name), L10n.Text("删除")))
         {
             return;
         }
@@ -155,7 +147,7 @@ sealed class RoutesPage : UserControl
         }
         catch (Exception problem)
         {
-            Problems.Report("删除模型路由「" + route.Name + "」", problem);
+            Problems.Report(L10n.Text("删除模型路由「{value}」", route.Name), problem);
         }
     }
 }

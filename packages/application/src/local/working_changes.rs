@@ -1,89 +1,181 @@
-//! Uncommitted changes in a conversation's working directory, read through
-//! the local `git` CLI. Git stays the authority; the output is parsed at this
-//! boundary into typed changes and diff lines. Only reads: nothing here
-//! stages, commits or takes the repository's optional locks.
+use super::agent_files::NativeAgentFiles;
 use super::*;
-use crate::{ChangeKind, ChangedFile, DiffLine, DiffLineKind, FileDiff, WorkingChanges};
+use crate::{
+    ChangeKind, ChangedFile, DiffContextRange, DiffLine, DiffLineKind, FileDiff, Response,
+    WorkingChanges,
+};
+use velune_agent_runtime::probe::ProbeBudget;
 
-/// Diff text beyond this many bytes is cut; the rest stays in git.
 const DIFF_LIMIT: usize = 1024 * 1024;
 
-fn git(directory: &Path, args: &[&str]) -> Result<std::process::Output, RuntimeError> {
-    velune_agent_runtime::process::command("git")
-        .arg("-C")
-        .arg(directory)
-        .args(["-c", "core.quotePath=false", "-c", "color.ui=false"])
-        .args(args)
-        // Status may otherwise refresh the index and contend with a Harness
-        // running git in the same repository.
-        .env("GIT_OPTIONAL_LOCKS", "0")
-        .env("LC_ALL", "C")
-        .output()
-        .map_err(|error| RuntimeError::context("git 启动失败", error))
-}
-
-fn git_text(directory: &Path, args: &[&str]) -> Result<String, RuntimeError> {
-    let output = git(directory, args)?;
-    if !output.status.success() {
-        return Err(RuntimeError::Invalid(format!(
-            "git {} 失败：{}",
-            args.first().unwrap_or(&""),
-            String::from_utf8_lossy(&output.stderr).trim()
-        )));
-    }
-    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
-}
-
 impl CoreRuntime {
-    /// The working directory of a conversation, from its open session or the
-    /// runtime's latest listing.
-    fn conversation_directory(&self, runtime_id: &str, id: &str) -> Result<PathBuf, RuntimeError> {
-        let runtime = self.runtime_instance(runtime_id)?;
-        if !self.runtime_location(runtime)?.0.is_local() {
-            return Err(RuntimeError::invalid("远端运行时的会话暂不支持查看变更"));
+    pub(crate) fn working_directory(
+        &self,
+        runtime_id: &str,
+        id: &str,
+    ) -> Result<(NativeAgentFiles, PathBuf), RuntimeError> {
+        self.resolve_working_directory(runtime_id, id, false)
+    }
+
+    pub(super) fn resolve_working_directory(
+        &self,
+        runtime_id: &str,
+        id: &str,
+        record: bool,
+    ) -> Result<(NativeAgentFiles, PathBuf), RuntimeError> {
+        let address = self.conversation_operation_runtime_id(runtime_id, id)?;
+        let runtime_id = address.as_str();
+        let runtime = self
+            .resolve_runtime_address(runtime_id)
+            .require_configured()?
+            .instance();
+        let (runtime_id, id, cwd) =
+            if let Some(segment) = self.link_of(id).and_then(|link| link.segments.last()) {
+                (
+                    segment.runtime_instance_id.as_str(),
+                    segment.native_conversation_id.as_str(),
+                    segment.cwd.clone(),
+                )
+            } else {
+                let cwd = std::iter::once(&self.session)
+                    .chain(&self.parked)
+                    .find(|session| session.presents(id))
+                    .and_then(|session| session.projected()?.conversation.cwd.clone())
+                    .or_else(|| self.listed_summary(runtime, id)?.cwd.clone());
+                (runtime_id, id, cwd)
+            };
+        if record && cwd.is_some() {
+            self.record_workspace_file_origin(runtime_id, id)?;
         }
-        std::iter::once(&self.session)
-            .chain(&self.parked)
-            .find(|session| session.presents(id))
-            .and_then(|session| session.projected()?.conversation.cwd.clone())
-            .or_else(|| self.listed_summary(runtime, id)?.cwd.clone())
-            .map(PathBuf::from)
-            .ok_or_else(|| RuntimeError::invalid("此会话没有工作目录"))
+        let files = self.original_agent_files(runtime_id, id)?;
+        let files = files.native()?.clone();
+        let cwd = cwd.ok_or_else(|| RuntimeError::invalid("此会话没有工作目录"))?;
+        let path = files.path(&cwd, None)?;
+        Ok((files, path))
     }
+}
 
-    /// The branch checked out in the conversation's working directory; absent
-    /// outside a repository or on a detached HEAD.
-    pub(crate) fn working_branch(
-        &self,
-        runtime_id: String,
-        conversation_id: String,
-    ) -> Result<Option<String>, RuntimeError> {
-        let directory = self.conversation_directory(&runtime_id, &conversation_id)?;
-        let output = git(&directory, &["symbolic-ref", "--short", "-q", "HEAD"])?;
-        Ok(output
-            .status
-            .success()
-            .then(|| String::from_utf8_lossy(&output.stdout).trim().to_owned())
-            .filter(|branch| !branch.is_empty()))
-    }
+#[derive(Clone)]
+pub(crate) struct GitRead {
+    pub(super) files: NativeAgentFiles,
+    pub(super) key: GitReadKey,
+}
 
-    pub(crate) fn working_changes(
-        &self,
-        runtime_id: String,
-        conversation_id: String,
-    ) -> Result<WorkingChanges, RuntimeError> {
-        let directory = self.conversation_directory(&runtime_id, &conversation_id)?;
-        let probe = git(&directory, &["rev-parse", "--show-toplevel"])?;
-        if !probe.status.success() {
-            return Ok(WorkingChanges {
-                directory: directory.to_string_lossy().into_owned(),
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(crate) struct GitReadKey {
+    pub(super) machine: String,
+    pub(super) directory: PathBuf,
+    pub(super) kind: GitReadKind,
+}
+
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(crate) enum GitReadKind {
+    Branch,
+    Changes,
+    Diff(String, Option<DiffContextRange>),
+}
+
+impl GitReadKey {
+    pub(crate) fn unavailable(&self) -> Response {
+        match &self.kind {
+            GitReadKind::Branch => Response::ReadWorkingBranch(None),
+            GitReadKind::Changes => Response::ReadWorkingChanges(WorkingChanges {
+                directory: self.directory.to_string_lossy().into_owned(),
                 repository: None,
                 branch: None,
                 files: Vec::new(),
+                unavailable: true,
+            }),
+            GitReadKind::Diff(path, _) => Response::ReadFileDiff(FileDiff {
+                base_revision: None,
+                path: path.clone(),
+                lines: Vec::new(),
+                truncated: false,
+                unavailable: true,
+            }),
+        }
+    }
+}
+
+impl GitRead {
+    fn git(
+        &self,
+        directory: &Path,
+        args: &[&str],
+        budget: &ProbeBudget,
+    ) -> Result<velune_agent_runtime::execution::RuntimeCommandOutput, RuntimeError> {
+        self.files.git(directory, args, budget, 16 * DIFF_LIMIT)
+    }
+
+    fn git_text(
+        &self,
+        directory: &Path,
+        args: &[&str],
+        budget: &ProbeBudget,
+    ) -> Result<String, RuntimeError> {
+        let output = self.git(directory, args, budget)?;
+        if output.exit_code != 0 || output.truncated {
+            return Err(RuntimeError::invalid_message(format!(
+                "git {} 失败或结果超过上限：{}",
+                args.first().unwrap_or(&""),
+                output.stderr.trim(),
+            )));
+        }
+        Ok(output.stdout)
+    }
+
+    pub(crate) fn run(&self, budget: &ProbeBudget) -> Result<Response, RuntimeError> {
+        let result = match &self.key.kind {
+            GitReadKind::Branch => Ok(Response::ReadWorkingBranch(self.branch(budget))),
+            GitReadKind::Changes => self
+                .working_changes(budget)
+                .map(Response::ReadWorkingChanges),
+            GitReadKind::Diff(path, context) => self
+                .file_diff(path, context.as_ref(), budget)
+                .map(Response::ReadFileDiff),
+        };
+        if budget.finished() {
+            return Ok(self.key.unavailable());
+        }
+        result
+    }
+
+    fn branch(&self, budget: &ProbeBudget) -> Option<String> {
+        let output = self
+            .git(
+                &self.key.directory,
+                &["symbolic-ref", "--short", "-q", "HEAD"],
+                budget,
+            )
+            .ok()?;
+        output
+            .exit_code
+            .eq(&0)
+            .then(|| output.stdout.trim().to_owned())
+            .filter(|branch| !branch.is_empty())
+    }
+
+    fn working_changes(&self, budget: &ProbeBudget) -> Result<WorkingChanges, RuntimeError> {
+        let probe = self.git(
+            &self.key.directory,
+            &["rev-parse", "--show-toplevel"],
+            budget,
+        )?;
+        if probe.exit_code != 0 {
+            let reason = probe.stderr;
+            if !reason.contains("not a git repository") {
+                return Err(RuntimeError::invalid_message(reason.trim().to_owned()));
+            }
+            return Ok(WorkingChanges {
+                directory: self.key.directory.to_string_lossy().into_owned(),
+                repository: None,
+                branch: None,
+                files: Vec::new(),
+                unavailable: false,
             });
         }
-        let root = PathBuf::from(String::from_utf8_lossy(&probe.stdout).trim());
-        let status = git_text(
+        let root = PathBuf::from(probe.stdout.trim());
+        let status = self.git_text(
             &root,
             &[
                 "status",
@@ -92,65 +184,108 @@ impl CoreRuntime {
                 "-z",
                 "--untracked-files=all",
             ],
+            budget,
         )?;
         let (branch, mut files) = parse_status(&status);
-        // Line counts against HEAD cover staged and unstaged edits together;
-        // a repository without commits has no HEAD to count against.
-        if let Ok(numstat) = git_text(&root, &["diff", "HEAD", "--numstat", "-z", "--no-renames"]) {
+        if let Ok(numstat) = self.git_text(
+            &root,
+            &[
+                "diff",
+                "HEAD",
+                "--numstat",
+                "-z",
+                "--find-renames",
+                "--no-textconv",
+            ],
+            budget,
+        ) {
             let counts = parse_numstat(&numstat);
             for file in &mut files {
-                if let Some(&(additions, deletions)) = counts.get(&file.path) {
-                    file.additions = additions;
-                    file.deletions = deletions;
+                if let Some(stat) = counts.get(&file.path) {
+                    file.additions = stat.additions;
+                    file.deletions = stat.deletions;
+                    file.binary = stat.binary;
                 }
             }
         }
         Ok(WorkingChanges {
-            directory: directory.to_string_lossy().into_owned(),
+            directory: self.key.directory.to_string_lossy().into_owned(),
             repository: Some(root.to_string_lossy().into_owned()),
             branch,
             files,
+            unavailable: false,
         })
     }
 
-    pub(crate) fn file_diff(
+    fn file_diff(
         &self,
-        runtime_id: String,
-        conversation_id: String,
-        path: String,
+        path: &str,
+        context: Option<&DiffContextRange>,
+        budget: &ProbeBudget,
     ) -> Result<FileDiff, RuntimeError> {
-        if path.is_empty() {
-            return Err(RuntimeError::invalid("file path"));
-        }
-        let path = path.as_str();
-        let directory = self.conversation_directory(&runtime_id, &conversation_id)?;
-        let root = PathBuf::from(git_text(&directory, &["rev-parse", "--show-toplevel"])?.trim());
-        // Paths come from this repository's status; anything else is refused.
         let relative = Path::new(path);
-        if relative.is_absolute()
+        if path.is_empty()
+            || relative.is_absolute()
             || relative
                 .components()
-                .any(|component| matches!(component, std::path::Component::ParentDir))
+                .any(|part| matches!(part, std::path::Component::ParentDir))
         {
-            return Err(RuntimeError::invalid("file path"));
+            return Err(RuntimeError::invalid("指定的文件路径无效"));
         }
-        let tracked = git(&root, &["ls-files", "--error-unmatch", "--", path])?
-            .status
-            .success();
-        let output = if tracked {
-            let head = git(&root, &["rev-parse", "--verify", "--quiet", "HEAD"])?;
-            let base = if head.status.success() {
-                "HEAD"
-            } else {
-                "--cached"
-            };
-            git(
+        let root = PathBuf::from(
+            self.git_text(
+                &self.key.directory,
+                &["rev-parse", "--show-toplevel"],
+                budget,
+            )?
+            .trim(),
+        );
+        let head = self.git(&root, &["rev-parse", "--verify", "--quiet", "HEAD"], budget)?;
+        let base_revision = head.exit_code.eq(&0).then(|| head.stdout.trim().to_owned());
+        let tracked_in_head = if let Some(base) = &base_revision {
+            self.git(
                 &root,
-                &["diff", base, "--no-ext-diff", "--no-renames", "--", path],
+                &["cat-file", "-e", &format!("{base}:{path}")],
+                budget,
+            )?
+            .exit_code
+            .eq(&0)
+        } else {
+            false
+        };
+        let tracked = tracked_in_head
+            || self
+                .git(
+                    &root,
+                    &[
+                        "--literal-pathspecs",
+                        "ls-files",
+                        "--error-unmatch",
+                        "--",
+                        path,
+                    ],
+                    budget,
+                )?
+                .exit_code
+                .eq(&0);
+        let output = if tracked {
+            let base = base_revision.as_deref().unwrap_or("--cached");
+            self.git(
+                &root,
+                &[
+                    "--literal-pathspecs",
+                    "diff",
+                    base,
+                    "--no-ext-diff",
+                    "--no-textconv",
+                    "--no-renames",
+                    "--",
+                    path,
+                ],
+                budget,
             )?
         } else {
-            // Exit status 1 means the files differ.
-            git(
+            self.git(
                 &root,
                 &[
                     "diff",
@@ -160,25 +295,115 @@ impl CoreRuntime {
                     "/dev/null",
                     path,
                 ],
+                budget,
             )?
         };
-        if output.status.code().is_none_or(|code| code > 1) {
-            return Err(RuntimeError::Invalid(format!(
+        if !(0..=1).contains(&output.exit_code) {
+            return Err(RuntimeError::invalid_message(format!(
                 "git diff 失败：{}",
-                String::from_utf8_lossy(&output.stderr).trim()
+                output.stderr.trim()
             )));
         }
-        let truncated = output.stdout.len() > DIFF_LIMIT;
-        let text = String::from_utf8_lossy(&output.stdout[..output.stdout.len().min(DIFF_LIMIT)]);
+        let truncated = output.truncated || output.stdout.len() > DIFF_LIMIT;
+        let text = &output.stdout[..output.stdout.floor_char_boundary(DIFF_LIMIT)];
+        let lines = parse_diff(text);
+        if let Some(range) = context {
+            if !contains_context_range(&lines, range) {
+                return Err(RuntimeError::invalid(
+                    "差异上下文已变化，请重新打开文件差异",
+                ));
+            }
+            return self.read_diff_context(&root, path, range, base_revision.as_deref(), budget);
+        }
         Ok(FileDiff {
             path: path.into(),
-            lines: parse_diff(&text),
+            lines,
+            base_revision,
             truncated,
+            unavailable: false,
+        })
+    }
+
+    fn read_diff_context(
+        &self,
+        root: &Path,
+        path: &str,
+        range: &DiffContextRange,
+        head: Option<&str>,
+        budget: &ProbeBudget,
+    ) -> Result<FileDiff, RuntimeError> {
+        let Some(head) = head.filter(|head| *head == range.base_revision) else {
+            return Err(RuntimeError::invalid(
+                "工作区基线已变化，请重新打开文件差异",
+            ));
+        };
+        if range.old_start == 0 || !(1..=256).contains(&range.count) {
+            return Err(RuntimeError::invalid("差异上下文范围无效"));
+        }
+        let object = format!("{head}:{path}");
+        let size = self.git_text(root, &["cat-file", "-s", &object], budget)?;
+        if size
+            .trim()
+            .parse::<usize>()
+            .ok()
+            .is_none_or(|n| n > 16 * DIFF_LIMIT)
+        {
+            return Err(RuntimeError::invalid("此文件过大，无法读取折叠的上下文"));
+        }
+        let blob = self.git_text(root, &["cat-file", "blob", &object], budget)?;
+        let mut bytes = 0;
+        let mut lines = Vec::new();
+        for text in blob
+            .lines()
+            .skip((range.old_start - 1) as usize)
+            .take(range.count as usize)
+        {
+            bytes += text.len();
+            if bytes > DIFF_LIMIT {
+                break;
+            }
+            lines.push(DiffLine {
+                kind: DiffLineKind::Context,
+                text: text.into(),
+            });
+        }
+        if lines.is_empty() || lines.len() < range.count as usize && bytes <= DIFF_LIMIT {
+            return Err(RuntimeError::invalid("差异上下文范围超出文件"));
+        }
+        Ok(FileDiff {
+            path: path.into(),
+            truncated: lines.len() < range.count as usize,
+            lines,
+            base_revision: Some(head.into()),
+            unavailable: false,
         })
     }
 }
 
-/// `git status --porcelain=v2 --branch -z` records.
+fn contains_context_range(lines: &[DiffLine], range: &DiffContextRange) -> bool {
+    let Some(end) = range.old_start.checked_add(range.count) else {
+        return false;
+    };
+    let mut after_previous = None;
+    for line in lines.iter().filter(|line| line.kind == DiffLineKind::Hunk) {
+        let Some(old_range) = line.text.split_ascii_whitespace().nth(1) else {
+            return false;
+        };
+        let (start, count) = old_range.split_once(',').unwrap_or((old_range, "1"));
+        let (Ok(start), Ok(count)) = (
+            start.trim_start_matches('-').parse::<u32>(),
+            count.parse::<u32>(),
+        ) else {
+            return false;
+        };
+        if after_previous.is_some_and(|after| range.old_start >= after && end <= start) {
+            return true;
+        }
+        after_previous = start.checked_add(count);
+    }
+    false
+}
+
 fn parse_status(output: &str) -> (Option<String>, Vec<ChangedFile>) {
     let mut branch = None;
     let mut files = Vec::new();
@@ -191,6 +416,7 @@ fn parse_status(output: &str) -> (Option<String>, Vec<ChangedFile>) {
             unstaged: false,
             additions: None,
             deletions: None,
+            binary: false,
         };
         let mut fields = record.splitn(2, ' ');
         match (fields.next(), fields.next()) {
@@ -200,8 +426,6 @@ fn parse_status(output: &str) -> (Option<String>, Vec<ChangedFile>) {
                 }
             }
             (Some(kind @ ("1" | "2")), Some(rest)) => {
-                // XY sub mH mI mW hH hI [Xscore] path; renames carry the
-                // original path in the next record.
                 let fields: Vec<&str> = rest.splitn(if kind == "1" { 8 } else { 9 }, ' ').collect();
                 let Some(path) = fields.last() else { continue };
                 let &[index, worktree] = fields[0].as_bytes() else {
@@ -241,18 +465,53 @@ fn parse_status(output: &str) -> (Option<String>, Vec<ChangedFile>) {
     (branch, files)
 }
 
-/// `git diff --numstat -z` without renames: `added\tdeleted\tpath`; binary
-/// files count as `-`.
-fn parse_numstat(output: &str) -> BTreeMap<String, (Option<u32>, Option<u32>)> {
-    output
-        .split('\0')
-        .filter_map(|record| {
-            let mut fields = record.splitn(3, '\t');
-            let additions = fields.next()?.parse().ok();
-            let deletions = fields.next()?.parse().ok();
-            Some((fields.next()?.to_owned(), (additions, deletions)))
-        })
-        .collect()
+struct FileStat {
+    additions: Option<u32>,
+    deletions: Option<u32>,
+    binary: bool,
+}
+
+fn parse_numstat(output: &str) -> BTreeMap<String, FileStat> {
+    let mut records = output.split_terminator('\0');
+    let mut counts = BTreeMap::new();
+    while let Some(record) = records.next() {
+        let mut fields = record.splitn(3, '\t');
+        let (Some(additions), Some(deletions), Some(path)) =
+            (fields.next(), fields.next(), fields.next())
+        else {
+            continue;
+        };
+        let path = if path.is_empty() {
+            let Some((_, destination)) = records.next().zip(records.next()) else {
+                break;
+            };
+            destination
+        } else {
+            path
+        };
+        counts.insert(
+            path.to_owned(),
+            FileStat {
+                additions: additions.parse().ok(),
+                deletions: deletions.parse().ok(),
+                binary: additions == "-" && deletions == "-",
+            },
+        );
+    }
+    counts
+}
+
+#[cfg(test)]
+#[test]
+fn numstat_distinguishes_rename_destination_and_binary_counts() {
+    let stats =
+        parse_numstat("0\t0\t\0docs/old.md\0docs/new.md\0-\t-\tasset.png\x0012\t0\tnew.txt\0");
+    assert_eq!(stats["docs/new.md"].additions, Some(0));
+    assert_eq!(stats["docs/new.md"].deletions, Some(0));
+    assert!(!stats.contains_key("docs/old.md"));
+    assert!(stats["asset.png"].binary);
+    assert_eq!(stats["asset.png"].deletions, None);
+    assert_eq!(stats["new.txt"].additions, Some(12));
 }
 
 fn parse_diff(text: &str) -> Vec<DiffLine> {
@@ -263,8 +522,6 @@ fn parse_diff(text: &str) -> Vec<DiffLine> {
                 in_hunk = true;
                 (DiffLineKind::Hunk, line)
             } else if !in_hunk {
-                // File headers repeat what the list shows; only notices such
-                // as binary content or mode changes carry information.
                 if line.starts_with("Binary files")
                     || line.starts_with("old mode")
                     || line.starts_with("new mode")

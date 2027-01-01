@@ -1,4 +1,3 @@
-"""Private HOME, state and project directories with a controlled process environment."""
 from __future__ import annotations
 
 import os
@@ -7,7 +6,7 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[3]
 RESOURCE_SCRIPTS = REPO / "packages/agent-runtime/resources"
-RUNTIME_SUPPORT = REPO / "target/runtime-support"
+RUNTIME_SUPPORT = REPO / "build-output/runtime-support"
 
 
 @dataclass(frozen=True)
@@ -32,8 +31,6 @@ def resource_sources() -> dict[str, Path]:
 
 
 def resources(root: Path, explicit: Path | None) -> Path:
-    """Use a build's own resources when given; otherwise assemble the runtime
-    helper scripts from the source tree and the installed runtime support."""
     target = root / "resources"
     if explicit is not None:
         target.symlink_to(explicit, target_is_directory=True)
@@ -45,11 +42,6 @@ def resources(root: Path, explicit: Path | None) -> Path:
 
 
 def enter(root: Path, explicit_resources: Path | None) -> Isolated:
-    """Create the directories and replace the process environment.
-
-    Clients that honor the proxy environment reach loopback directly and use
-    a closed local port for other destinations.
-    """
     home, state, project = (root / name for name in ("home", "state", "project"))
     for directory in (home, state, project):
         directory.mkdir(mode=0o700)

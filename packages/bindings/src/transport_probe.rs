@@ -1,4 +1,3 @@
-//! Explicit diagnostic-only marker transport; never opens an application or identity file.
 use crate::{
     remote::{RemoteRuntime, parse_addresses},
     *,
@@ -76,7 +75,6 @@ impl VeluneTransportProbe {
             .block_on(self.probe.refresh_mdns_interfaces())
             .map_err(Into::into)
     }
-    /// Drain this probe's shared event queue, including loss since the previous drain.
     pub fn mdns_events(&self) -> Result<Vec<ProbeMdnsEvent>, BindingError> {
         Ok(self.probe.mdns_events())
     }
@@ -135,7 +133,6 @@ impl VeluneTransportProbeConnection {
     }
 }
 
-/// An observer retains transport evidence, but disposing it does not close business work.
 #[derive(uniffi::Object)]
 pub struct VelunePathObserver {
     runtime: Arc<RemoteRuntime>,
@@ -154,12 +151,9 @@ impl VelunePathObserver {
 }
 #[uniffi::export]
 impl VelunePathObserver {
-    /// Null means no event within the bounded wait, or the stream ended; check status.closed.
     pub fn next(&self, timeout_ms: u64) -> Result<Option<PathObservation>, BindingError> {
         if timeout_ms == 0 || timeout_ms > 5_000 {
-            return Err(BindingError::Invalid {
-                detail: "路径观察等待必须为 1–5000 毫秒".into(),
-            });
+            return Err(BindingError::invalid("路径观察等待必须为 1–5000 毫秒"));
         }
         let status = self.runtime.block_on(async {
             tokio::time::timeout(Duration::from_millis(timeout_ms), async {

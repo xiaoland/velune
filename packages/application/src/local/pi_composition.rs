@@ -1,4 +1,3 @@
-//! Pi catalog, selection and session materialization at the application composition boundary.
 use super::*;
 use runtime_execution::ExecutionContext;
 
@@ -26,16 +25,29 @@ impl PiUse {
             Self::HistoricalEdit | Self::Managed => setting_path_optional(runtime, "sdkHelper"),
             Self::History | Self::Native => None,
         }
-        .unwrap_or_else(|| context.resources.join("pi_sessions.mjs"));
+        .unwrap_or_else(|| {
+            context
+                .target
+                .join_path(&context.resources, Path::new("pi_sessions.mjs"))
+        });
         let (rpc_entry, extension) = match self {
             Self::History => (None, None),
             Self::Native | Self::HistoricalEdit | Self::Managed => (
-                Some(context.resources.join("pi_rpc.mjs")),
-                Some(context.resources.join("pi_virtual_model.mjs")),
+                Some(
+                    context
+                        .target
+                        .join_path(&context.resources, Path::new("pi_rpc.mjs")),
+                ),
+                Some(
+                    context
+                        .target
+                        .join_path(&context.resources, Path::new("pi_virtual_model.mjs")),
+                ),
             ),
         };
         Ok(PiConfig {
             execution: context.target.clone(),
+            environment_settings: context.environment_settings.clone(),
             os_home: context.os_home.clone(),
             agent_dir: Some(context.agent_dir.clone()),
             binary: setting_path(runtime, "binary")?,
@@ -54,6 +66,7 @@ impl PiUse {
             models_path: None,
             selection_file: None,
             model_compaction_reserves: Default::default(),
+            session_resources: Default::default(),
             gateway_token: None,
         })
     }
@@ -64,29 +77,44 @@ impl CoreRuntime {
         &self,
         runtime: &RuntimeInstance,
     ) -> Result<PiConfig, RuntimeError> {
-        let (context, preparation) = self.execution_preparation(runtime)?;
-        let config = PiUse::History.configuration(runtime, &context)?;
+        let (config, preparation) = self.pi_history_preparation(runtime)?;
         self.prepare_captured_execution(preparation)?;
         Ok(config)
+    }
+
+    pub(super) fn pi_history_preparation(
+        &self,
+        runtime: &RuntimeInstance,
+    ) -> Result<(PiConfig, runtime_execution::ExecutionPreparation), RuntimeError> {
+        let (context, preparation) = self.execution_preparation(runtime)?;
+        let config =
+            PiUse::History.configuration(self.checked_runtime(runtime)?.as_ref(), &context)?;
+        Ok((config, preparation))
     }
 
     pub(super) fn pi_history_configuration(
         &self,
         runtime: &RuntimeInstance,
     ) -> Result<PiConfig, RuntimeError> {
-        PiUse::History.configuration(runtime, &self.execution_context(runtime)?)
+        PiUse::History.configuration(
+            self.checked_runtime(runtime)?.as_ref(),
+            &self.reader_execution_context(runtime)?,
+        )
     }
 }
 
 pub(super) fn setting_path(runtime: &RuntimeInstance, key: &str) -> Result<PathBuf, RuntimeError> {
-    setting_path_optional(runtime, key).ok_or_else(|| RuntimeError::invalid("runtime setting path"))
+    setting_path_optional(runtime, key)
+        .ok_or_else(|| RuntimeError::invalid("运行时设置缺少有效路径"))
 }
 
 pub(super) fn setting_path_optional(runtime: &RuntimeInstance, key: &str) -> Option<PathBuf> {
     runtime
         .settings
         .get(key)
-        .filter(|value| !value.is_empty())
+        .filter(|value| {
+            !value.is_empty() && value.as_str() != velune_application_api::FOLLOW_SEARCH
+        })
         .map(PathBuf::from)
 }
 
@@ -96,7 +124,7 @@ pub(super) fn runnable_pi_model<'a>(
 ) -> Result<&'a ProviderModel, RuntimeError> {
     Ok(gateway
         .resolve_dispatch(id)
-        .map_err(RuntimeError::invalid)?
+        .map_err(|error| RuntimeError::invalid(error))?
         .model())
 }
 
@@ -111,21 +139,21 @@ impl PiManagedModel {
         let protocol = pi_gateway_api(
             gateway
                 .resolve_dispatch(key)
-                .map_err(RuntimeError::invalid)?
+                .map_err(|error| RuntimeError::invalid(error))?
                 .provider()
                 .protocol,
         );
         let binding = |key: &str| {
             gateway
                 .pi_binding_id(key, gateway.authentication_revision(key))
-                .map_err(RuntimeError::invalid)
+                .map_err(|error| RuntimeError::invalid(error))
         };
         Ok(Self {
             physical_id: binding(key)?,
             aliases: gateway
                 .selectable_keys()
-                .map(|key| binding(key).map(|alias| (alias, key.to_owned())))
-                .collect::<Result<_, _>>()?,
+                .filter_map(|key| Some((binding(key).ok()?, key.to_owned())))
+                .collect(),
             protocol,
         })
     }
@@ -144,36 +172,10 @@ pub(super) fn pi_compaction_reserves(
     runtime: &RuntimeInstance,
     managed_key: Option<&str>,
 ) -> Result<BTreeMap<String, u32>, RuntimeError> {
-    use crate::ModelSelection;
-    use velune_conversation::AutoCompactionSetting;
-
-    if let Some(model_record_key) = managed_key {
-        let selection = ModelSelection::Managed {
-            model_record_key: model_record_key.to_owned(),
-        };
-        // Pi checks the physical context window, with settings keyed by the virtual selection.
-        return Ok(match runtime.model_auto_compaction(&selection)? {
-            Some(AutoCompactionSetting::Pi { reserve_tokens }) => {
-                BTreeMap::from([("velune/auto".into(), reserve_tokens)])
-            }
-            _ => BTreeMap::new(),
-        });
-    }
-
-    Ok(runtime
-        .model_auto_compactions()?
-        .into_iter()
-        .filter_map(|entry| match (entry.model, entry.setting) {
-            (
-                ModelSelection::Native {
-                    provider_id: Some(provider),
-                    model_id,
-                },
-                AutoCompactionSetting::Pi { reserve_tokens },
-            ) => Some((format!("{provider}/{model_id}"), reserve_tokens)),
-            _ => None,
-        })
-        .collect())
+    Ok(velune_agent_runtime::pi_compaction_reserves(
+        &runtime.model_auto_compactions()?,
+        managed_key,
+    ))
 }
 
 pub(super) fn materialize_models(
@@ -185,10 +187,10 @@ pub(super) fn materialize_models(
     let target = config
         .models_path
         .as_ref()
-        .ok_or_else(|| RuntimeError::invalid("runtime catalog path"))?;
+        .ok_or_else(|| RuntimeError::invalid("运行时没有可用的模型目录文件路径"))?;
     let catalog_dir = target
         .parent()
-        .ok_or_else(|| RuntimeError::invalid("runtime catalog directory"))?;
+        .ok_or_else(|| RuntimeError::invalid("无法确定运行时模型目录文件的父目录"))?;
     let provider = "velune-gateway";
     config
         .execution
@@ -206,17 +208,16 @@ pub(super) fn materialize_models(
     {
         return Err(RuntimeError::invalid("refusing unmanaged runtime catalog"));
     }
-    // Materialize each runnable provider model so Pi can switch using the same gateway revision.
-    // A route takes its first member's parameters under the route's name.
     let entries = gateway
         .selectable_keys()
+        .filter(|key| gateway.resolve_dispatch(key).is_ok())
         .map(|key| -> Result<Value, RuntimeError> {
             let physical_id = gateway
                 .pi_binding_id(key, gateway.authentication_revision(key))
-                .map_err(RuntimeError::invalid)?;
+                .map_err(|error| RuntimeError::invalid(error))?;
             let routed = gateway
                 .resolve_dispatch(key)
-                .map_err(RuntimeError::invalid)?;
+                .map_err(|error| RuntimeError::invalid(error))?;
             let model = routed.model();
             let name = match gateway.route(key) {
                 Some(route) => &route.name,
@@ -232,14 +233,7 @@ pub(super) fn materialize_models(
                 "id": physical_id,
                 "modelRecordKey": key,
                 "name": name,
-                // Velune does not know a gateway model's modalities; images
-                // reach the upstream, which accepts or refuses them.
                 "input": ["text", "image"],
-                // `registerProvider` uses Pi's extension-provider path. Unlike
-                // models.json composition, that path keeps the model object as
-                // provided, while Pi's response accounting reads `cost.tiers`.
-                // Keep the neutral zero-cost shape explicit so the injected
-                // gateway model has the same complete model contract.
                 "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0},
             });
             if let Some(value) = binding.max_output_tokens {
@@ -251,7 +245,6 @@ pub(super) fn materialize_models(
             entry["api"] = Value::String(api.into());
             let origin = endpoint.strip_suffix("/v1").expect("gateway base path");
             match protocol {
-                // Anthropic appends its version path. Pi sends Gemini's versioned URL verbatim.
                 Protocol::Messages => entry["baseUrl"] = json!(origin),
                 Protocol::Gemini => entry["baseUrl"] = json!(format!("{origin}/v1beta")),
                 _ => {}
@@ -267,8 +260,6 @@ pub(super) fn materialize_models(
                         projection.catalog_thinking_level_map(&declared_levels)
                     })
                     .unwrap_or_else(|| {
-                        // Pi treats absent entries as implicit defaults. Null
-                        // prevents it from emitting `none` for models without off.
                         pi::PI_THINKING_LEVELS.into_iter()
                             .map(|level| {
                                 let wire = binding
@@ -352,7 +343,7 @@ pub(super) fn write_selection_file(
     let path = config
         .selection_file
         .as_ref()
-        .ok_or_else(|| RuntimeError::invalid("runtime selection file"))?;
+        .ok_or_else(|| RuntimeError::invalid("无法确定运行时保存选择的文件路径"))?;
     let bytes = serde_json::to_vec(&json!({
         "provider": "velune-gateway",
         "modelRecordKey": model_record_key,
@@ -371,7 +362,6 @@ pub(super) fn pi_session_helper(config: &PiConfig, session: &Path) -> Result<Val
     })
 }
 
-/// Translate the protocol declaration at the Pi adapter boundary, not in the AI model domain.
 pub(super) fn pi_declared_levels(binding: &crate::config::ProviderModel) -> Vec<String> {
     let Some(reasoning) = &binding.reasoning_levels else {
         return Vec::new();

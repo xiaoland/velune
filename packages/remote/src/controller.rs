@@ -1,4 +1,3 @@
-//! One per-peer connection intent, recovery task and write-before-send gate.
 use crate::*;
 mod recovery;
 pub use recovery::{ControllerPhase, ControllerStatus};
@@ -20,7 +19,7 @@ pub struct Controller {
 struct ControllerConnection {
     client: Option<Arc<RemoteClient>>,
     epoch: u64,
-    last_route_probe: Instant,
+    next_route_probe: Instant,
 }
 #[derive(Clone)]
 pub struct ControllerConnectionInfo {
@@ -35,32 +34,22 @@ impl Controller {
         &self.peer
     }
     pub(crate) fn client(&self) -> Result<Arc<RemoteClient>> {
-        if !self
-            .owner()?
-            .state
-            .store
-            .contact(&self.peer)?
-            .control_authorized
-        {
-            return Err(RemoteError::Unauthorized);
-        }
-        self.connection
-            .lock()
-            .map_err(|_| RemoteError::Unavailable)?
-            .client
-            .clone()
-            .filter(|client| !client.connection_status().closed)
-            .ok_or(RemoteError::Closed)
+        self.connected_client().map(|(client, _)| client)
     }
     pub fn connection_info(&self) -> Result<ControllerConnectionInfo> {
-        if !self
-            .owner()?
-            .state
-            .store
-            .contact(&self.peer)?
-            .control_authorized
-        {
+        let (client, epoch) = self.connected_client()?;
+        Ok(ControllerConnectionInfo {
+            descriptor: client.descriptor().clone(),
+            epoch,
+        })
+    }
+    fn connected_client(&self) -> Result<(Arc<RemoteClient>, u64)> {
+        let contact = self.owner()?.state.store.contact(&self.peer)?;
+        if !contact.hosts_sessions {
             return Err(RemoteError::Unauthorized);
+        }
+        if contact.paused {
+            return Err(RemoteError::Closed);
         }
         let connection = self
             .connection
@@ -69,12 +58,9 @@ impl Controller {
         let client = connection
             .client
             .as_ref()
-            .filter(|client| !client.connection_status().closed)
-            .ok_or(RemoteError::Closed)?;
-        Ok(ControllerConnectionInfo {
-            descriptor: client.descriptor().clone(),
-            epoch: connection.epoch,
-        })
+            .filter(|client| !client.is_closed())
+            .ok_or(RemoteError::Unavailable)?;
+        Ok((client.clone(), connection.epoch))
     }
     pub fn descriptor(&self) -> Result<EndpointDescriptor> {
         Ok(self.client()?.descriptor().clone())
@@ -88,60 +74,78 @@ impl Controller {
     pub fn next_request_id(&self) -> Result<RequestId> {
         self.client()?.next_request_id()
     }
-    /// The entry for a command without an explicit scope. An effect is recorded
-    /// before it is sent and acknowledged once its outcome is definite; an
-    /// unknown outcome stays pending for the user and is never resent.
     pub async fn request(
         &self,
         view: ClientViewId,
         execution: ExecutionContext,
         command: Command,
     ) -> std::result::Result<ApplicationReply, CallError> {
-        if command.delivery_class() == DeliveryClass::Observation {
-            return self.observe(view, execution, command).await;
-        }
-        let id = self
-            .next_request_id()
-            .map_err(|error| call_error(None, error))?;
-        let result = self.call(id.clone(), view, execution, command).await;
-        let definite = match &result {
-            Ok(_) => true,
-            Err(error) => matches!(error.failure, CallFailure::Business(_)),
-        };
-        if definite {
-            // A failed acknowledgement leaves the record pending, shown as
-            // unresolved; the caller still receives the outcome.
-            let _ = self.acknowledge(&id);
-        }
-        result
+        self.request_in_incarnation(None, view, execution, command)
+            .await
     }
-    async fn observe(
+
+    pub async fn request_in_incarnation(
         &self,
+        incarnation: Option<&str>,
         view: ClientViewId,
         execution: ExecutionContext,
         command: Command,
     ) -> std::result::Result<ApplicationReply, CallError> {
-        self.client()
-            .map_err(|error| call_error(None, error))?
-            .call(view, execution, command)
+        self.request_with_retained(incarnation, view, execution, command, None)
             .await
     }
-    /// This is the sole explicit submission gate; no body is ever persisted for replay.
+
+    pub async fn request_with_retained(
+        &self,
+        incarnation: Option<&str>,
+        view: ClientViewId,
+        execution: ExecutionContext,
+        command: Command,
+        retained: Option<RetainedMessages>,
+    ) -> std::result::Result<ApplicationReply, CallError> {
+        let client = self.client().map_err(|error| call_error(None, error))?;
+        if incarnation.is_some_and(|incarnation| client.descriptor().incarnation != incarnation) {
+            return Err(call_error(None, RemoteError::ServerRestarted));
+        }
+        if command.delivery_class() == DeliveryClass::Observation {
+            return client.call(view, execution, command).await;
+        }
+        let id = client
+            .next_request_id()
+            .map_err(|error| call_error(None, error))?;
+        let _active = self
+            .recovery
+            .track(&id)
+            .map_err(|error| call_error(None, error))?;
+        let result = self
+            .call(id.clone(), view, execution, command, retained)
+            .await;
+        let definite = match &result {
+            Ok(_) => true,
+            Err(error) => matches!(&error.failure, CallFailure::Business(failure)
+                if failure.code != "runtime_operation_indeterminate"),
+        };
+        if definite {
+            let _ = self.acknowledge(&id);
+        }
+        result
+    }
     async fn submit(
         &self,
         id: RequestId,
         view: ClientViewId,
         execution: ExecutionContext,
         command: Command,
+        retained: Option<RetainedMessages>,
     ) -> Result<RequestStatus> {
         let client = self.client()?;
-        id.validate(&client.descriptor().incarnation)?;
+        crate::protocol::validate_request_id(&id, &client.descriptor().incarnation)?;
         let traits = command.traits();
         let effect = traits.delivery == DeliveryClass::Effect;
         if effect {
             let service = self.owner()?;
             let _access = service.state.access()?;
-            if !service.state.store.contact(&self.peer)?.control_authorized {
+            if !service.state.store.contact(&self.peer)?.hosts_sessions {
                 return Err(RemoteError::Unauthorized);
             }
             let (runtime_id, conversation_id) =
@@ -162,7 +166,9 @@ impl Controller {
                 status: PendingStatus::Recorded,
             })?;
         }
-        let result = client.submit(id.clone(), view, execution, command).await;
+        let result = client
+            .submit_for_call(id.clone(), view, execution, command, retained)
+            .await;
         if effect {
             self.remember(&id, &result)?;
         }
@@ -177,6 +183,11 @@ impl Controller {
         let status = match result {
             Ok(RequestStatus::Running) => PendingStatus::Running,
             Ok(RequestStatus::Completed(Ok(_))) => PendingStatus::Completed,
+            Ok(RequestStatus::Completed(Err(failure)))
+                if failure.code == "runtime_operation_indeterminate" =>
+            {
+                PendingStatus::Unknown
+            }
             Ok(RequestStatus::Completed(Err(_))) => PendingStatus::BusinessFailed,
             Ok(RequestStatus::Unknown) => PendingStatus::Unknown,
             Ok(RequestStatus::ResultExpired) => PendingStatus::ResultExpired,
@@ -210,14 +221,16 @@ impl Controller {
         view: ClientViewId,
         execution: ExecutionContext,
         command: Command,
+        retained: Option<RetainedMessages>,
     ) -> std::result::Result<ApplicationReply, CallError> {
         let timeout = self
             .client()
             .map_err(|error| call_error(Some(id.clone()), error))?
             .timeout;
-        let deadline = Instant::now() + timeout;
+        let timeout = timeout + command.background_timeout().unwrap_or_default();
+        let deadline = tokio::time::Instant::now() + timeout;
         let mut status = self
-            .submit(id.clone(), view, execution, command)
+            .submit(id.clone(), view, execution, command, retained)
             .await
             .map_err(|error| call_error(Some(id.clone()), error))?;
         loop {
@@ -225,7 +238,7 @@ impl Controller {
                 RequestStatus::Completed(result) => {
                     return result.map(|reply| *reply).map_err(|failure| CallError {
                         request_id: Some(id),
-                        failure: CallFailure::Business(Box::new(failure)),
+                        failure: CallFailure::Business(failure),
                     });
                 }
                 RequestStatus::Failed(error) => return Err(call_error(Some(id), error)),
@@ -237,14 +250,13 @@ impl Controller {
                 }
                 RequestStatus::Running => {}
             }
-            if Instant::now() >= deadline {
-                return Err(call_error(Some(id), RemoteError::Timeout));
-            }
-            tokio::time::sleep(Duration::from_millis(25)).await;
-            status = self
-                .query(id.clone())
-                .await
+            let client = self
+                .client()
                 .map_err(|error| call_error(Some(id.clone()), error))?;
+            let result = client.query_before(id.clone(), deadline).await;
+            self.remember(&id, &result)
+                .map_err(|error| call_error(Some(id.clone()), error))?;
+            status = result.map_err(|error| call_error(Some(id.clone()), error))?;
         }
     }
 }
@@ -260,38 +272,86 @@ pub struct RemoteServiceSnapshot {
     pub version: u64,
     pub device_id: String,
     pub control_ingress: bool,
+    pub port_forward_ingress: bool,
+    pub port_forwards: Vec<crate::PortForward>,
     pub descriptor: Option<EndpointDescriptor>,
     pub contacts: Vec<DeviceContact>,
-    /// Current local device-network trust, including discovered members.
     pub members: Vec<DeviceMember>,
-    pub incoming_grants: Vec<IncomingControlGrant>,
-    pub telemetry_profile_grants: Vec<IncomingControlGrant>,
     pub incoming_pairings: Vec<PairingStatus>,
     pub outgoing_pairings: Vec<PairingStatus>,
     pub pending: Vec<PendingOperation>,
     pub controllers: Vec<ControllerStatus>,
     pub network: NetworkState,
+    pub mcp_gateway: McpGatewayState,
     pub reset_notice: Option<ConfigurationResetNotice>,
 }
 pub struct RemoteStateObserver {
     service: Weak<RemoteAccessService>,
     versions: tokio::sync::watch::Receiver<u64>,
     last: Option<u64>,
+    pairing_expiry: Option<tokio::time::Instant>,
 }
 impl RemoteStateObserver {
+    pub async fn next_change(&mut self) -> Result<RemoteServiceSnapshot> {
+        loop {
+            if self.last.is_some() {
+                let changed = self.versions.changed();
+                if let Some(expiry) = self.pairing_expiry {
+                    if let Ok(result) = tokio::time::timeout_at(expiry, changed).await {
+                        result.map_err(|_| RemoteError::Closed)?;
+                    }
+                } else {
+                    changed.await.map_err(|_| RemoteError::Closed)?;
+                }
+            }
+            self.versions.borrow_and_update();
+            let service = self.service.upgrade().ok_or(RemoteError::Closed)?;
+            if service.state.access()?.closed {
+                return Err(RemoteError::Closed);
+            }
+            let state = match service.read_state() {
+                Ok(state) => state,
+                Err(error) => {
+                    self.last = None;
+                    return Err(error);
+                }
+            };
+            self.pairing_expiry = service
+                .state
+                .access()?
+                .pairing
+                .next_deadline()
+                .map(Into::into);
+            if self.last != Some(state.version) {
+                self.last = Some(state.version);
+                return Ok(state);
+            }
+        }
+    }
+
     pub async fn next(&mut self, timeout: Duration) -> Result<Option<RemoteServiceSnapshot>> {
         if timeout.is_zero() || timeout > Duration::from_secs(5) {
             return Err(RemoteError::Configuration);
         }
         let service = self.service.upgrade().ok_or(RemoteError::Closed)?;
-        let state = service.read_state()?;
+        // Interface discovery in read_state can wait for Apple's path monitor.
+        // Keep that synchronous work off the two transport workers.
+        let read = || {
+            let service = service.clone();
+            async move {
+                tokio::task::spawn_blocking(move || service.read_state())
+                    .await
+                    .map_err(|_| RemoteError::Unavailable)?
+            }
+        };
+        let state = read().await?;
         if self.last != Some(state.version) {
             self.last = Some(state.version);
             self.versions.borrow_and_update();
             return Ok(Some(state));
         }
         let _ = tokio::time::timeout(timeout, self.versions.changed()).await;
-        let state = service.read_state()?;
+        let state = read().await?;
         if self.last == Some(state.version) {
             return Ok(None);
         }
@@ -321,7 +381,7 @@ impl RemoteAccessService {
             connection: Mutex::new(ControllerConnection {
                 client: None,
                 epoch: 0,
-                last_route_probe: Instant::now(),
+                next_route_probe: Instant::now(),
             }),
             dial: tokio::sync::Mutex::new(()),
             recovery: recovery::Recovery::new(self.state.store.contact(peer)?.paused),
@@ -329,24 +389,49 @@ impl RemoteAccessService {
         controllers.insert(peer.into(), controller.clone());
         Ok(controller)
     }
+    /// Sets how much this device's windows want a peer. Withdrawing interest has
+    /// nothing left to do once the peer was forgotten or the service closed, so
+    /// windows can let go of a peer in any order with its removal.
+    pub fn set_controller_activity(
+        self: &Arc<Self>,
+        peer: &str,
+        selected: bool,
+        foreground: bool,
+    ) -> Result<()> {
+        if selected || foreground {
+            return self.controller(peer)?.set_activity(selected, foreground);
+        }
+        let existing = self
+            .controllers
+            .lock()
+            .map_err(|_| RemoteError::Unavailable)?
+            .get(peer)
+            .cloned();
+        match existing.map(|controller| controller.set_activity(false, false)) {
+            None | Some(Ok(())) | Some(Err(RemoteError::Closed)) => Ok(()),
+            Some(Err(error)) => Err(error),
+        }
+    }
     pub fn read_state(&self) -> Result<RemoteServiceSnapshot> {
         let mut access = self.state.access()?;
         let (before, changed) = access.pairing.statuses();
         if changed {
             self.state.store.touch();
         }
+        let version = self.state.store.version();
         let stored = self.state.store.snapshot()?;
         let network = self.network_state()?;
         Ok(RemoteServiceSnapshot {
-            version: self.state.store.version(),
+            version,
             network,
+            mcp_gateway: self.read_mcp_gateway_state()?,
             device_id: self.state.identity.id(),
             control_ingress: access.ingress && !access.closed,
+            port_forward_ingress: stored.port_forward_ingress,
+            port_forwards: self.state.port_forwards.snapshot()?,
             descriptor: self.descriptor().ok(),
             contacts: stored.contacts,
             members: stored.members,
-            incoming_grants: stored.incoming_grants,
-            telemetry_profile_grants: stored.telemetry_profile_grants,
             incoming_pairings: before,
             outgoing_pairings: self
                 .state
@@ -367,29 +452,31 @@ impl RemoteAccessService {
             reset_notice: stored.reset_notice,
         })
     }
+    pub fn network_interfaces_changed(&self) {
+        self.state.store.touch();
+    }
     pub fn observe_state(self: &Arc<Self>) -> RemoteStateObserver {
         RemoteStateObserver {
             service: Arc::downgrade(self),
             versions: self.state.store.subscribe(),
             last: None,
+            pairing_expiry: None,
         }
     }
     pub fn forget_device(&self, peer: &str) -> Result<()> {
-        let _access = self.state.access()?;
+        let mut access = self.state.access()?;
         self.state.store.forget_contact(peer)?;
+        access.pairing.revoke(peer);
+        if let Ok(network) = self.network() {
+            network.revoke_member(peer);
+        }
         if let Some(controller) = self
             .controllers
             .lock()
             .map_err(|_| RemoteError::Unavailable)?
             .remove(peer)
-            && let Some(client) = controller
-                .connection
-                .lock()
-                .map_err(|_| RemoteError::Unavailable)?
-                .client
-                .take()
         {
-            client.close();
+            controller.trust_revoked()?;
         }
         self.state
             .outgoing

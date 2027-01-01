@@ -1,4 +1,3 @@
-"""Export a Codex rollout's effective Responses context, not display events."""
 import json
 import sys
 from pathlib import Path
@@ -73,6 +72,29 @@ for record in records:
     else:
         active.append(record)
 records = active
+
+def through_turn(records, turn):
+    # Resolve lineage and rollbacks before locating a native boundary. An
+    # intervening turn may have its own input without any userMessage.
+    starts = [i for i, record in enumerate(records)
+              if record["type"] == "event_msg" and record["payload"].get("type") == "task_started"
+              and record["payload"].get("turn_id") == turn]
+    if len(starts) != 1:
+        raise ValueError("Codex turn start is missing or ambiguous")
+    for i in range(starts[0] + 1, len(records)):
+        if records[i]["type"] != "event_msg":
+            continue
+        event = records[i]["payload"]
+        if event.get("type") == "task_started":
+            break
+        if event.get("type") in ("task_complete", "turn_aborted") and event.get("turn_id") == turn:
+            return records[:i + 1]
+    raise ValueError("Codex turn has no confirmed ending")
+
+through = option("--through-turn-id")
+if through is not None:
+    records = through_turn(records, through)
+
 def user_content(content):
     if isinstance(content, str):
         content = [{"type":"text", "text":content}]
@@ -90,24 +112,40 @@ def user_content(content):
             raise ValueError("Codex legacy input cannot be associated: " + kind)
     return normalized
 
+def additional_content(item):
+    # 0.166 writes untrusted context as a user-role envelope. Its native
+    # metadata, never the text of the envelope, distinguishes it from input.
+    meta = item.get("internal_chat_message_metadata_passthrough") or {}
+    kinds = meta.get("content_item_kinds") or []
+    if not any(isinstance(k, str) and k.startswith("additional_content.") for k in kinds):
+        return []
+    if not all(isinstance(k, str) and k.startswith("additional_content.") for k in kinds):
+        raise ValueError("mixed Codex input and additional context")
+    return kinds
+
+def user_input(item):
+    return item.get("type") == "message" and item.get("role") == "user" and not additional_content(item)
+
 origin_by_object, origin_by_item_id = {}, {}
+input_turns = {}
 previous_user = None
 for record in records:
     payload = record["payload"]
-    if record["type"] == "response_item" and payload.get("type") == "message" and payload.get("role") == "user":
+    if record["type"] == "response_item" and user_input(payload):
         previous_user = payload
         if payload.get("id"):
             origin_by_object[id(payload)] = payload["id"]
             origin_by_item_id[payload["id"]] = payload["id"]
     elif record["type"] == "event_msg" and payload.get("type") == "item_completed" and payload.get("item", {}).get("type") == "UserMessage":
+        turn, user = payload.get("turn_id"), payload["item"].get("id")
+        if isinstance(turn, str) and turn and isinstance(user, str) and user:
+            input_turns[user] = turn
         if previous_user is not None:
             origin = payload["item"]["id"]
             origin_by_object[id(previous_user)] = origin
             if previous_user.get("id"):
                 origin_by_item_id[previous_user["id"]] = origin
         previous_user = None
-# Resolve all legacy prompt origins before export, including prompts other
-# than the selected one, so subsequent imports retain their stable identity.
 for turn, users in legacy_turns.items():
     starts = [i for i, record in enumerate(records) if record["type"] == "event_msg"
               and record["payload"].get("type") == "task_started" and record["payload"].get("turn_id") == turn]
@@ -117,7 +155,8 @@ for turn, users in legacy_turns.items():
         continue
     start = starts[-1]
     end = next((i for i in range(start + 1, len(records)) if records[i]["type"] == "event_msg" and records[i]["payload"].get("type") == "task_started"), len(records))
-    inputs = [record["payload"] for record in records[start + 1:end] if record["type"] == "response_item" and record["payload"].get("type") == "message" and record["payload"].get("role") == "user"]
+    inputs = [record["payload"] for record in records[start + 1:end]
+              if record["type"] == "response_item" and user_input(record["payload"])]
     if len(inputs) != len(users) or any(user_content(native["content"]) != user_content(user["content"]) for native, user in zip(inputs, users)):
         continue
     for native, user in zip(inputs, users):
@@ -132,22 +171,20 @@ for before in dict.fromkeys(boundaries):
     if before is None:
         continue
     legacy_boundary = legacy_boundaries.get(before, legacy_boundary)
-    # Imported messages share their response/display identity. Native prompts
-    # have a separate UserMessage event identity immediately after the input.
     event = next((i for i, record in enumerate(records)
                   if record["type"] == "event_msg" and record["payload"].get("type") == "item_completed"
                   and record["payload"].get("item", {}).get("type") == "UserMessage"
                   and record["payload"]["item"].get("id") == before), None)
     direct = next((i for i, record in enumerate(records)
-                   if record["type"] == "response_item" and record["payload"].get("type") == "message"
-                   and record["payload"].get("role") == "user" and record["payload"].get("id") == before), None)
+                   if record["type"] == "response_item" and user_input(record["payload"])
+                   and record["payload"].get("id") == before), None)
     if direct is not None:
         boundary = direct
     elif event is not None:
         boundary = event - 1
         while boundary >= 0 and records[boundary]["type"] != "response_item":
             boundary -= 1
-        if boundary < 0 or records[boundary]["payload"].get("type") != "message" or records[boundary]["payload"].get("role") != "user":
+        if boundary < 0 or not user_input(records[boundary]["payload"]):
             raise ValueError("Codex user event has no corresponding native input")
     elif legacy_boundary is not None:
         turn = legacy_boundary["turnId"]
@@ -163,15 +200,13 @@ for before in dict.fromkeys(boundaries):
         end = next((i for i in range(start + 1, len(records))
                     if records[i]["type"] == "event_msg" and records[i]["payload"].get("type") == "task_started"), len(records))
         inputs = [i for i in range(start + 1, end) if records[i]["type"] == "response_item"
-                  and records[i]["payload"].get("type") == "message" and records[i]["payload"].get("role") == "user"]
+                  and user_input(records[i]["payload"])]
         users = legacy_boundary["users"]
         ordinal = legacy_boundary["ordinal"]
         if not isinstance(ordinal, int) or ordinal < 0 or ordinal >= len(users) or users[ordinal]["id"] != before:
             raise ValueError("Codex legacy user identity changed")
         expected = [user_content(item["content"]) for item in users]
         actual = [user_content(records[i]["payload"]["content"]) for i in inputs]
-        # Canonical native turn order establishes identity. Content only
-        # validates the association; it never selects a duplicate by text.
         if len(expected) != len(actual) or expected != actual:
             raise ValueError("Codex legacy input identity cannot be associated exactly")
         for index, item in enumerate(users):
@@ -189,16 +224,12 @@ for before in dict.fromkeys(boundaries):
         later_replacements = [record["payload"].get("replacement_history")
                               for record in records[boundary + 1:] if record["type"] == "compacted"]
         if later_replacements and not omitted_input_id:
-            # Native compaction may retain the old prompt alongside its summary.
-            # Id-less copied inputs cannot be identified by text or ordinal.
             raise ValueError("compacted Codex input lacks stable identity for exact deletion")
         omitted_record_indices.add(boundary)
     else:
         records = records[:boundary]
 if omitted_record_indices:
     records = [record for index, record in enumerate(records) if index not in omitted_record_indices]
-# The newest full replacement already includes inherited and retained context.
-# Older records are no longer model input, including earlier compactions.
 start = next((index for index in range(len(records) - 1, -1, -1)
               if records[index]["type"] == "compacted"
               and records[index]["payload"].get("replacement_history") is not None), 0)
@@ -217,18 +248,10 @@ for record in records[start:]:
     elif kind == "history_base" or (kind == "event_msg" and payload.get("type") == "thread_rolled_back"):
         raise ValueError("Codex inherited or reverted context requires native history resolution")
     elif kind == "inter_agent_communication_metadata":
-        # Codex persists only the delivery/wake flag here. Model-visible
-        # communication is persisted separately as a response_item; native
-        # rollout reconstruction also skips this metadata. Never turn it into
-        # a user prompt or relax rejection of unknown context-bearing records.
         continue
     elif kind not in ("session_meta", "turn_context", "event_msg", "world_state", "token_usage_record"):
         raise ValueError("unsupported Codex rollout record: " + kind)
 
-# Codex's remote compaction item carries encrypted, provider-private state.
-# It cannot be replayed by Pi or another target runtime. Transfer only when
-# Codex persisted a portable plaintext summary; visible retained history is not
-# equivalent to the missing compacted context.
 def encrypted_agent_block(block):
     return (isinstance(block, dict) and block.get("type") == "encrypted_content"
             and set(block) == {"type", "encrypted_content"}
@@ -264,8 +287,6 @@ elif portable_summary is not None and not encrypted_agent_history:
     raise ValueError("portable summary requires encrypted Codex context")
 
 if omit_only and omitted_input_ids:
-    # A compact replacement can retain the original response item. Remove that
-    # exact item too, while retaining all summaries and subsequent replies.
     items = [item for item in items if not (item.get("type") == "message"
              and item.get("role") == "user" and item.get("id") in omitted_input_ids)]
 
@@ -287,17 +308,31 @@ def blocks(content):
             raise ValueError("unsupported Codex context content: " + kind)
     return result
 
-messages = []
+def quoted_context(source, text):
+    if not isinstance(text, str):
+        raise ValueError("invalid Codex additional context")
+    quoted = {"untrustedContext": {"source": source, "text": text}}
+    return {"type": "text", "text": json.dumps(quoted, ensure_ascii=False)}
+
+messages, first_inputs = [], {}
 for item in items:
     kind = item["type"]
+    purpose = None
     if kind == "message":
         if item["role"] in ("system", "developer"):
             continue
         role, content = item["role"], blocks(item["content"])
+        if role == "user" and (sources := additional_content(item)):
+            if len(sources) != len(content):
+                raise ValueError("invalid Codex additional context")
+            if sources == ["additional_content.velune_maintenance"]:
+                purpose = "maintenance"
+            elif sources == ["additional_content.velune_runtime"]:
+                purpose = "runtime"
+            else:
+                role = "assistant"
+                content = [quoted_context(source, block.get("text")) for source, block in zip(sources, content)]
     elif kind == "agent_message":
-        # The portable context has no native inter-agent role. Keep plaintext
-        # communication as attributed assistant context, not a human prompt.
-        # Encrypted content cannot be replaced by its visible envelope alone.
         author, recipient = item["author"], item["recipient"]
         if not isinstance(author, str) or not author or not isinstance(recipient, str) or not recipient:
             raise ValueError("Codex agent message lacks author or recipient")
@@ -317,14 +352,20 @@ for item in items:
     elif kind in ("function_call", "custom_tool_call"):
         arguments = json.loads(item["arguments"]) if kind == "function_call" else {"input": item["input"]}
         role, content = "assistant", [{"type": "tool_call", "id": item["call_id"], "name": item["name"], "arguments": arguments}]
+    elif kind == "function_call_output" and "call_id" not in item and item.get("namespace") == "agent":
+        # turn/start additionalContext is untrusted data, with no matching tool call.
+        name, text = item.get("name"), item.get("output")
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError("invalid Codex additional context")
+        role, content = "assistant", [quoted_context("agent." + name, text)]
     elif kind in ("function_call_output", "custom_tool_call_output"):
+        if not item.get("call_id"):
+            raise ValueError("Codex tool result lacks a call ID")
         output = item["output"]
         if isinstance(output, dict):
             output = output["content"]
         role, content = "user", [{"type": "tool_result", "id": item["call_id"], "content": blocks(output), "is_error": False}]
     elif kind == "configuration_update":
-        # Codex persists a positional reasoning-effort control for its backend.
-        # The target runtime gets its reasoning effort from the new request.
         reasoning = item.get("reasoning")
         if (set(item) != {"type", "reasoning"} or not isinstance(reasoning, dict)
                 or set(reasoning) != {"effort"} or not isinstance(reasoning["effort"], str)
@@ -332,23 +373,25 @@ for item in items:
             raise ValueError("unsupported Codex configuration update")
         continue
     elif kind in ("reasoning", "additional_tools"):
-        # Tool availability belongs to the target runtime, not historical calls.
         continue
     else:
         raise ValueError("unsupported Codex context item: " + kind)
     if content:
         message = {"role": role, "content": content}
-        if role == "user" and kind == "message":
+        if purpose is not None:
+            message["purpose"] = purpose
+        elif role == "user" and kind == "message":
             origin = origin_by_object.get(id(item)) or origin_by_item_id.get(item.get("id"))
             if origin:
                 message["source_message_id"] = origin
+                turn = input_turns.get(origin)
+                if turn and first_inputs.setdefault(turn, origin) != origin:
+                    message["purpose"] = "steer"
         messages.append(message)
 if encrypted_agent_history:
     summary = portable_summary.strip() if isinstance(portable_summary, str) else ""
     if not summary:
         print(json.dumps({"errorCode":"portable_summary_required"}))
         sys.exit(0)
-    # The source fork summarized the whole effective history, including the
-    # opaque deliveries. A routing envelope cannot replace their actual text.
     messages = [{"role": "assistant", "content": [{"type": "text", "text": summary}]}]
 print(json.dumps({"messages": messages}))

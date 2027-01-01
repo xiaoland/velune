@@ -1,4 +1,3 @@
-"""Parent runner contracts, using real child processes without loading Rust."""
 from __future__ import annotations
 
 import contextlib
@@ -34,8 +33,6 @@ class RunnerTests(unittest.TestCase):
             write = f"pathlib.Path(sys.argv[4]).write_text({payload!r})\n" if payload is not None else ""
             worker.write_text(f"import pathlib, sys\n{write}sys.exit({exit_code})\n")
             output = io.StringIO()
-            # Only replace the external worker executable and output locations.
-            # The actual parent owns subprocess execution, result parsing and exit policy.
             with patch.object(runner, "__file__", str(worker)), \
                     patch.object(runner, "CASES", cases), \
                     patch.object(runner, "RESULTS", root / "results"), \
@@ -198,6 +195,44 @@ class SuiteReceiptTests(unittest.TestCase):
 
 
 class RunnerEntryPointTests(unittest.TestCase):
+    def test_default_rejects_old_native_source_and_explicit_bindings_can_compare(self):
+        payload = {"case": "synthetic", "status": "passed", "checks": {"ran": True}, "facts": {}}
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            cases, bindings, resources = (root / name for name in ("cases", "bindings", "resources"))
+            for directory in cases, bindings, resources:
+                directory.mkdir()
+            (cases / "synthetic.py").touch()
+            library = bindings / "libvelune_bindings.so"
+            module = bindings / "velune_bindings.py"
+            library.write_bytes(b"synthetic library")
+            module.write_text("synthetic module")
+            receipt = {"inputs": {"library": hashlib.sha256(library.read_bytes()).hexdigest()},
+                       "files": {module.name: hashlib.sha256(module.read_bytes()).hexdigest()},
+                       "native_source": {"identity": "built"}}
+            (bindings / ".velune-bindings.json").write_text(json.dumps(receipt))
+            worker = root / "worker.py"
+            worker.write_text(f"import pathlib, sys\npathlib.Path(sys.argv[4]).write_text({json.dumps(payload)!r})\n")
+            args = [str(HERE / "run.py"), "synthetic", "--resources", str(resources)]
+            stderr = io.StringIO()
+            with (patch.object(runner, "__file__", str(worker)),
+                  patch.object(runner, "CASES", cases),
+                  patch.object(runner, "RESULTS", root / "results"),
+                  patch.object(runner, "DEFAULT_BINDINGS", bindings),
+                  patch.object(runner, "native_source", return_value='{"identity": "edited"}') as native_source,
+                  contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(stderr)):
+                with patch.object(sys, "argv", args), self.assertRaises(SystemExit) as error:
+                    runner.main()
+                self.assertEqual(error.exception.code, 2)
+                self.assertIn("bindings are stale", stderr.getvalue())
+                self.assertFalse((root / "results").exists())
+                with patch.object(sys, "argv", [*args, "--bindings", str(bindings)]):
+                    self.assertEqual(runner.main(), 0)
+                native_source.assert_called_once_with()
+                native_source.return_value = '{"identity": "built"}'
+                with patch.object(sys, "argv", args):
+                    self.assertEqual(runner.main(), 0)
+
     def test_unsupported_python_exits_before_build(self):
         stderr = io.StringIO()
         with (

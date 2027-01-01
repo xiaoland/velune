@@ -1,33 +1,169 @@
-//! Background metadata reads only query an already-owned runtime connection.
 use super::*;
-use velune_conversation::{BackgroundTaskList, BackgroundTaskOutput};
+use velune_agent_runtime::history::ClaudeTasks;
+use velune_application_api::DataTopic;
+use velune_conversation::{BackgroundTaskList, BackgroundTaskOutput, BackgroundTaskOutputStatus};
+
+#[derive(Default)]
+pub(super) struct Observations {
+    lists: BTreeMap<String, BackgroundTaskList>,
+    outputs: BTreeMap<String, u64>,
+    claude: BTreeMap<String, ClaudeObservation>,
+}
+
+struct ClaudeObservation {
+    config: HistoryConfig,
+    native_id: String,
+    tasks: ClaudeTasks,
+    used_at: std::time::Instant,
+}
 
 impl CoreRuntime {
+    pub(super) fn publish_background_observations(&mut self) {
+        let mut next = Observations::default();
+        for session in std::iter::once(&self.session).chain(&self.parked) {
+            let Some(id) = session.conversation_id() else {
+                continue;
+            };
+            let Some(live) = session.active_state.live() else {
+                if let Some(snapshot) = session.projected()
+                    && self.external_turn_is_active(&snapshot.conversation.runtime_id, id)
+                    && self.is_claude_background_runtime(&snapshot.conversation.runtime_id)
+                {
+                    next.lists
+                        .insert(id.into(), Self::externally_managed_background_tasks());
+                }
+                continue;
+            };
+            if let Ok(list) = Self::read_background_observation(live)
+                && list != BackgroundTaskList::default()
+            {
+                next.lists.insert(id.into(), list);
+            }
+            let output_revision = live.background_output_revision();
+            if output_revision != 0 {
+                next.outputs.insert(id.into(), output_revision);
+            }
+        }
+        if next.lists != self.background_observations.lists {
+            self.data_changes.publish(DataTopic::BackgroundTasks);
+        }
+        if next.outputs != self.background_observations.outputs {
+            self.data_changes.publish(DataTopic::BackgroundOutput);
+        }
+        self.background_observations.lists = next.lists;
+        self.background_observations.outputs = next.outputs;
+    }
+
     pub(crate) fn background_tasks(
         &mut self,
         runtime: &str,
         conversation: &str,
         manual: bool,
     ) -> Result<BackgroundTaskList, RuntimeError> {
-        let session = std::iter::once(&mut self.session)
-            .chain(&mut self.parked)
-            .find(|session| session.conversation_id() == Some(conversation));
-        if let Some(session) = session {
-            if !Self::background_runtime_matches(session, runtime) {
-                return Err(RuntimeError::invalid("后台任务来源运行时不匹配"));
-            }
+        let runtime = self.conversation_operation_runtime_id(runtime, conversation)?;
+        let mut observed = BackgroundTaskList::default();
+        let mut connected = false;
+        if let Some(session) =
+            Self::observed_session(&mut self.session, &mut self.parked, &runtime, conversation)?
+        {
             if let Some(live) = session.active_state.live_mut() {
+                connected = true;
                 live.refresh_background_tasks(manual)
                     .map_err(|error| RuntimeError::context("刷新后台任务", error))?;
-                return Self::read_background_observation(live);
+                observed = Self::read_background_observation(live)?;
             }
         }
-        Ok(BackgroundTaskList::default())
+        if !self.is_claude_background_runtime(&runtime) {
+            return Ok(observed);
+        }
+        if !connected && manual {
+            self.request_detached_turn_connection(conversation);
+        }
+        let external = self.external_turn_is_active(&runtime, conversation);
+        match self.refresh_claude_task_history(&runtime, conversation) {
+            Some(source) => Ok(source.tasks.merge(observed, external)),
+            None => Ok(ClaudeTasks::default().merge(observed, external)),
+        }
     }
+
+    fn claude_task_source(
+        &self,
+        runtime: &str,
+        conversation: &str,
+    ) -> Option<(HistoryConfig, String)> {
+        let address = self.conversation_read_address(runtime, conversation).ok()?;
+        let source = self.resolve_runtime_address(&address.context_runtime_id);
+        let runtime = source.configured_instance().ok()?;
+        if runtime.type_id != RuntimeKind::ClaudeCode {
+            return None;
+        }
+        let source = self.runtime_source_key(runtime).ok()?;
+        let runtime_source::Reader::Native(config) = source.reader() else {
+            return None;
+        };
+        let prefix = format!("{}:", address.context_runtime_id);
+        let native = address.native_id.strip_prefix(&prefix)?;
+        Some((config.clone(), native.into()))
+    }
+
+    fn refresh_claude_task_history(
+        &mut self,
+        runtime: &str,
+        conversation: &str,
+    ) -> Option<&ClaudeObservation> {
+        let (config, native_id) = self.claude_task_source(runtime, conversation)?;
+        if !self
+            .background_observations
+            .claude
+            .contains_key(conversation)
+            && self.background_observations.claude.len() >= 12
+            && let Some(old) = self
+                .background_observations
+                .claude
+                .iter()
+                .min_by_key(|(_, entry)| entry.used_at)
+                .map(|(id, _)| id.clone())
+        {
+            self.background_observations.claude.remove(&old);
+        }
+        let entry = self
+            .background_observations
+            .claude
+            .entry(conversation.into())
+            .or_insert_with(|| ClaudeObservation {
+                config: config.clone(),
+                native_id: native_id.clone(),
+                tasks: Default::default(),
+                used_at: std::time::Instant::now(),
+            });
+        if entry.config != config || entry.native_id != native_id {
+            *entry = ClaudeObservation {
+                config,
+                native_id,
+                tasks: Default::default(),
+                used_at: std::time::Instant::now(),
+            };
+        }
+        entry.used_at = std::time::Instant::now();
+        let _ = entry.tasks.refresh(&entry.config, &entry.native_id);
+        Some(entry)
+    }
+    fn is_claude_background_runtime(&self, runtime: &str) -> bool {
+        self.resolve_runtime_address(runtime)
+            .configured_instance()
+            .is_ok_and(|runtime| runtime.type_id == RuntimeKind::ClaudeCode)
+    }
+
+    fn externally_managed_background_tasks() -> BackgroundTaskList {
+        BackgroundTaskList {
+            managed_elsewhere: true,
+            ..BackgroundTaskList::default()
+        }
+    }
+
     fn read_background_observation(
         live: &dyn LiveConversation,
     ) -> Result<BackgroundTaskList, RuntimeError> {
-        // Keep the receive charge on the observation until it crosses this boundary.
         live.background_tasks()
             .map(|result| result.into_parts().0)
             .map_err(|error| RuntimeError::context("读取后台任务", error))
@@ -37,16 +173,19 @@ impl CoreRuntime {
             snapshot.conversation.runtime_id == runtime || snapshot.context_runtime_id == runtime
         })
     }
-    fn background_session(
-        &mut self,
+    fn observed_session<'a>(
+        focused: &'a mut session::Session,
+        parked: &'a mut [session::Session],
         runtime: &str,
         conversation: &str,
-    ) -> Result<&mut session::Session, RuntimeError> {
-        let session = std::iter::once(&mut self.session)
-            .chain(&mut self.parked)
-            .find(|session| session.conversation_id() == Some(conversation))
-            .ok_or_else(|| RuntimeError::invalid("会话没有可用的后台任务连接"))?;
-        if !Self::background_runtime_matches(session, runtime) {
+    ) -> Result<Option<&'a mut session::Session>, RuntimeError> {
+        let session = std::iter::once(focused)
+            .chain(parked)
+            .find(|session| session.conversation_id() == Some(conversation));
+        if session
+            .as_ref()
+            .is_some_and(|session| !Self::background_runtime_matches(session, runtime))
+        {
             return Err(RuntimeError::invalid("后台任务来源运行时不匹配"));
         }
         Ok(session)
@@ -58,13 +197,37 @@ impl CoreRuntime {
         task: &str,
         request: Option<&str>,
     ) -> Result<BackgroundTaskOutput, RuntimeError> {
-        self.background_session(runtime, conversation)?
-            .active_state
-            .live_mut()
-            .ok_or_else(|| RuntimeError::invalid("此历史任务没有可用的输出读取连接"))?
-            .read_background_task_output(task, request)
-            .map(|result| result.into_parts().0)
-            .map_err(|error| RuntimeError::context("读取后台任务输出", error))
+        let runtime = self.conversation_operation_runtime_id(runtime, conversation)?;
+        let historical = if request.is_none() && self.is_claude_background_runtime(&runtime) {
+            self.refresh_claude_task_history(&runtime, conversation)
+                .and_then(|source| source.tasks.output(&source.config, &source.native_id, task))
+        } else {
+            None
+        };
+        if let Some(output) = &historical
+            && output.status == BackgroundTaskOutputStatus::Ready
+        {
+            return Ok(output.clone());
+        }
+        let result =
+            Self::observed_session(&mut self.session, &mut self.parked, &runtime, conversation)?
+                .and_then(|session| session.active_state.live_mut())
+                .map(|live| {
+                    live.read_background_task_output(task, request)
+                        .map(|result| result.into_parts().0)
+                        .map_err(|error| RuntimeError::context("读取后台任务输出", error))
+                });
+        let result = match (result, historical) {
+            (Some(Ok(output)), _) | (_, Some(output)) => Ok(output),
+            (Some(Err(error)), None) => Err(error),
+            (None, None) => Err(RuntimeError::invalid("此历史任务没有可用的输出读取连接")),
+        };
+        if result.as_ref().is_ok_and(|output| {
+            output.status == velune_conversation::BackgroundTaskOutputStatus::Checking
+        }) {
+            self.signal_owner(OwnerEvent::Sessions);
+        }
+        result
     }
     pub(crate) fn stop_background_task(
         &mut self,
@@ -72,14 +235,15 @@ impl CoreRuntime {
         conversation: &str,
         task: &str,
     ) -> Result<BackgroundTaskList, RuntimeError> {
-        let live = self
-            .background_session(runtime, conversation)?
-            .active_state
-            .live_mut()
-            .ok_or_else(|| RuntimeError::invalid("此历史任务不能独立停止"))?;
+        let runtime = self.conversation_operation_runtime_id(runtime, conversation)?;
+        let live =
+            Self::observed_session(&mut self.session, &mut self.parked, &runtime, conversation)?
+                .and_then(|session| session.active_state.live_mut())
+                .ok_or_else(|| RuntimeError::invalid("此历史任务不能独立停止"))?;
         live.stop_background_task(task)
             .map_err(|error| RuntimeError::context("停止后台任务", error))?;
-        Self::read_background_observation(live)
+        self.publish_background_observations();
+        self.background_tasks(&runtime, conversation, false)
     }
 }
 

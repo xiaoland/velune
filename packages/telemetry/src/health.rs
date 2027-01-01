@@ -5,7 +5,6 @@ use std::{
     time::Duration,
 };
 
-/// Transport feedback is independent of application telemetry and never recursively exported.
 #[derive(Clone, Default, serde::Serialize, serde::Deserialize, uniffi::Record)]
 #[serde(rename_all = "camelCase")]
 pub struct TelemetryExportHealth {
@@ -13,12 +12,12 @@ pub struct TelemetryExportHealth {
     pub failed_batches: u64,
     pub last_export_unix_ms: Option<u64>,
     pub last_transport_result: Option<String>,
-    /// SDK queue-drop totals are unavailable from the official batch processors.
     pub dropped_records: Option<u64>,
 }
 pub(crate) struct Observed<T> {
     pub exporter: T,
     pub health: Arc<Mutex<TelemetryExportHealth>>,
+    pub status_changes: Arc<tokio::sync::watch::Sender<()>>,
 }
 impl<T> fmt::Debug for Observed<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -34,15 +33,16 @@ impl<T> Observed<T> {
         } else {
             health.failed_batches += 1;
         }
-        // The SDK returns Ok for partial rejection; the explicit test RPC examines that acknowledgment.
-        health.last_transport_result = Some(
-            if result.is_ok() {
-                "rpc_completed"
-            } else {
-                "transport_error"
-            }
-            .into(),
-        );
+        let result = if result.is_ok() {
+            "rpc_completed"
+        } else {
+            "transport_error"
+        };
+        if health.last_transport_result.as_deref() != Some(result) {
+            health.last_transport_result = Some(result.into());
+            drop(health);
+            self.status_changes.send_replace(());
+        }
     }
 }
 impl<T: opentelemetry_sdk::trace::SpanExporter> opentelemetry_sdk::trace::SpanExporter

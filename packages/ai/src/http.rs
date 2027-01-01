@@ -1,6 +1,3 @@
-//! Small protocol-neutral HTTP result types shared by native operations.
-//! No HTTP client or header implementation is exposed from the domain crate.
-
 use crate::Payload;
 
 #[derive(Clone, PartialEq, Eq)]

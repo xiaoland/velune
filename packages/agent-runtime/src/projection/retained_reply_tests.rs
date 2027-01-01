@@ -10,7 +10,6 @@ fn sdk_reply_boundaries_survive_live_resync_and_remain_visible_once() {
     ]);
     projection
         .replace_history(&json!({"messages":messages,"retainedReplyIds":["reply1","reply2"]}));
-    // RPC get_messages does not repeat the SDK inspect metadata.
     for _ in 0..2 {
         projection.replace_history(&json!({"data":{"messages":messages}}));
         let snapshot = projection.snapshot.as_ref().unwrap();
@@ -31,7 +30,9 @@ fn sdk_reply_boundaries_survive_live_resync_and_remain_visible_once() {
             .collect();
         assert_eq!(visible, ["user1", "reply1", "reply2"]);
         assert_eq!(
-            transcript.turns()[0].last_message_id.as_deref(),
+            transcript.turns()[0]
+                .last_reply()
+                .map(|reply| reply.message_id.as_str()),
             Some("reply1")
         );
     }

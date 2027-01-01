@@ -1,13 +1,9 @@
-//! Explicit public-directory retrieval. Entries remain scoped to their source
-//! provider and are suggestions for editable templates, never configured models.
 use crate::Error;
 use serde::Deserialize;
 use std::{collections::BTreeMap, time::Duration};
 
 pub use velune_application_api::CatalogModel;
 
-/// Read the models.dev provider-scoped API format. Missing and zero limits mean
-/// unknown. A reasoning boolean does not define supported reasoning levels.
 pub fn parse_models_dev(bytes: &[u8]) -> Result<Vec<CatalogModel>, Error> {
     #[derive(Deserialize)]
     struct Provider {
@@ -78,9 +74,6 @@ pub fn parse_models_dev(bytes: &[u8]) -> Result<Vec<CatalogModel>, Error> {
     Ok(entries)
 }
 
-/// Synchronous operation: platform callers must use a worker queue.
-/// Fetch only the fixed public HTTPS endpoint, without provider credentials,
-/// redirects or background refresh. Configuration is not read or modified.
 pub fn fetch_models_dev() -> Result<Vec<CatalogModel>, Error> {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()

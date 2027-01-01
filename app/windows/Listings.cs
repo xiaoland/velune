@@ -1,38 +1,30 @@
 namespace Velune;
 
-// The conversation list of each device a window shows, read once for all of
-// them: quickly while a conversation runs, slowly otherwise. It changes on
-// the UI thread only.
 sealed class Listings(Core core)
 {
     sealed class Feed
     {
         public Listing Listing = Listing.Loading;
         public readonly List<Action> Followers = [];
-        // A new round replaces the reading loop; the old one ends.
-        public int Round;
-        // Changes under way and those finished: a list read while one was
-        // under way may show the state before it, so it is not shown.
+        public IDisposable? Subscription;
+        public bool Reading;
+        public bool Requested;
+        public bool NeedsFull;
         public int Writing;
         public int Written;
-        // Conversations whose read mark is on its way.
         public readonly HashSet<string> MarkingRead = [];
         public readonly Dictionary<string, (string NativeID, string Revision)> AttemptedReadReceipts = [];
-        // Where the device's ended turns were read to, across rounds, and
-        // whether the list was read yet.
+        public readonly Dictionary<string, ConversationReference> ConflictedDisplayedReads = [];
         public ulong Cursor;
         public bool Read;
     }
 
     readonly Dictionary<Device, Feed> feeds = [];
 
-    // Polled tells each new list of a device with the turns that ended since
-    // the last, and whether it is the device's first list.
     public event Action<Device, Listing, FinishedTurn[], bool>? Polled;
 
     public Listing Of(Device device) => feeds.TryGetValue(device, out var feed) ? feed.Listing : Listing.Loading;
 
-    // Follow calls changed after each new list of the device until Leave.
     public void Follow(Device device, Action changed)
     {
         if (!feeds.TryGetValue(device, out var feed))
@@ -43,7 +35,11 @@ sealed class Listings(Core core)
         feed.Followers.Add(changed);
         if (feed.Followers.Count == 1)
         {
-            Poll(device, feed);
+            feed.Subscription = core.Changes.Subscribe(device, update =>
+            {
+                Request(device, feed, update.Initial);
+                return Task.CompletedTask;
+            }, list: true);
         }
     }
 
@@ -56,21 +52,19 @@ sealed class Listings(Core core)
         feed.Followers.Remove(changed);
         if (feed.Followers.Count == 0)
         {
-            feed.Round++;
+            feed.Subscription?.Dispose();
             feeds.Remove(device);
         }
     }
 
-    // Reread reads the device's list now.
     public void Reread(Device device)
     {
         if (feeds.TryGetValue(device, out var feed))
         {
-            Poll(device, feed);
+            Request(device, feed, full: true);
         }
     }
 
-    // Notify shows a change made to the list in place to every follower.
     public void Notify(Device device)
     {
         if (feeds.TryGetValue(device, out var feed))
@@ -83,61 +77,69 @@ sealed class Listings(Core core)
     }
 
 
-    async void Poll(Device device, Feed feed)
+    void Request(Device device, Feed feed, bool full)
     {
-        var current = ++feed.Round;
-        while (feed.Round == current)
-        {
-            (FinishedTurn[] Turns, bool First)? ended = null;
-            var delay = 5_000;
-            var changes = feed.Written;
-            try
-            {
-                var (list, activity) = await core.Call(device, NativeOperation.ConfigurationRead, application =>
-                {
-                    return (application.List(), application.ConversationActivity(feed.Cursor));
-                });
-                if (feed.Round != current)
-                {
-                    return;
-                }
-                if (feed.Writing > 0 || feed.Written != changes)
-                {
-                    // A change of the list was under way; the next read shows it.
-                    await Task.Delay(500);
-                    continue;
-                }
-                feed.Cursor = activity.Cursor;
-                feed.Listing = Listing.From(list, activity.Active);
-                Problems.Recovered(Problems.Key("list", device));
-                var first = !feed.Read;
-                feed.Read = true;
-                ended = (activity.Finished, first);
-                if (activity.Active.Length > 0)
-                {
-                    delay = 2_000;
-                }
-            }
-            catch (Exception failure)
-            {
-                if (feed.Round != current)
-                {
-                    return;
-                }
-                feed.Listing = feed.Listing.Failed();
-                Problems.Failing(Problems.Key("list", device), "读取会话列表", failure, device);
-            }
-            Notify(device);
-            if (ended is var (turns, firstList))
-            {
-                Polled?.Invoke(device, feed.Listing, turns, firstList);
-            }
-            await Task.Delay(delay);
-        }
+        feed.Requested = true;
+        feed.NeedsFull |= full;
+        if (!feed.Reading && feed.Writing == 0 && feed.Followers.Count > 0) _ = Read(device, feed);
     }
 
-    // Change runs one change of the device's list and shows the list it
-    // returns; a failure goes to 问题 under source.
+    async Task Read(Device device, Feed feed)
+    {
+        feed.Reading = true;
+        try
+        {
+            while (feed.Requested && feed.Writing == 0 && feed.Followers.Count > 0)
+            {
+                var full = feed.NeedsFull;
+                feed.Requested = feed.NeedsFull = false;
+                var changes = feed.Written;
+                var cursor = feed.Cursor;
+                var configuration = feed.Listing.Configuration;
+                try
+                {
+                    var (list, activity, devices) = await core.Call(device, NativeOperation.ConfigurationRead, application =>
+                    {
+                        var indexed = full ? null : application.ReadIndexedConversationDirectory();
+                        var list = indexed switch
+                        {
+                            IndexedDirectory.Complete complete => complete.Snapshot,
+                            IndexedDirectory.Partial directory when directory.Snapshot.Conversations.Any() => directory.Snapshot,
+                            _ => application.List(),
+                        };
+                        var activity = application.ConversationActivity(cursor);
+                        var projection = full || !configuration.SameRuntimes(list.RuntimeInstances.Where(instance => instance.Enabled).ToArray())
+                            ? Listing.ReadCatalog(application, device) : configuration.Catalog;
+                        return (list, activity, projection);
+                    });
+                    if (feed.Followers.Count == 0) return;
+                    if (feed.Writing > 0 || feed.Written != changes)
+                    {
+                        feed.Requested = true;
+                        feed.NeedsFull |= full;
+                        continue;
+                    }
+                    feed.Cursor = activity.Cursor;
+                    feed.Listing = Listing.From(list, activity.Active, devices);
+                    Problems.ReconcileList(device, feed.Listing);
+                    Problems.Recovered(Problems.Key("list", device));
+                    var first = !feed.Read;
+                    feed.Read = true;
+                    Notify(device);
+                    Polled?.Invoke(device, feed.Listing, activity.Finished, first);
+                }
+                catch (Exception failure)
+                {
+                    if (feed.Followers.Count == 0) return;
+                    feed.Listing = feed.Listing.Failed();
+                    Problems.Failing(Problems.Key("list", device), L10n.Text("读取会话列表"), failure, device);
+                    Notify(device);
+                }
+            }
+        }
+        finally { feed.Reading = false; }
+    }
+
     public async void Change(Device device, string source, NativeOperation operation, Func<VeluneApplication, ConfigurationSnapshot> work)
     {
         if (!feeds.TryGetValue(device, out var feed))
@@ -148,19 +150,34 @@ sealed class Listings(Core core)
         try
         {
             var list = await core.Call(device, operation, work);
-            feed.Listing = Listing.From(list, [.. feed.Listing.Active.Values]);
+            feed.Listing = Listing.From(list, [.. feed.Listing.Active.Values], feed.Listing.Configuration.Catalog);
         }
         catch (Exception failure)
         {
             Problems.Report(source, failure, device);
         }
-        feed.Writing--;
-        feed.Written++;
+        FinishWrite(device, feed);
         Notify(device);
     }
 
-    // Write runs a change whose result the next read shows, such as the
-    // list's preferences or a conversation's title.
+    public async void Manage(Device device, string source, Func<VeluneApplication, ConversationManagementFeedback> work, Action? completed = null)
+    {
+        if (!feeds.TryGetValue(device, out var feed)) return;
+        feed.Writing++;
+        try
+        {
+            var feedback = await core.Call(device, NativeOperation.ConversationWrite, work);
+            if (feedback.Snapshot is { } snapshot)
+                feed.Listing = Listing.From(snapshot, [.. feed.Listing.Active.Values], feed.Listing.Configuration.Catalog);
+            if (feedback.Complete) completed?.Invoke();
+            if (feedback.Issues.Length != 0)
+                Problems.Report(source, new InvalidOperationException(string.Join("\n", feedback.Issues)), device);
+        }
+        catch (Exception failure) { Problems.Report(source, failure, device); }
+        FinishWrite(device, feed);
+        Notify(device);
+    }
+
     public async void Write(Device device, string source, NativeOperation operation, Action<VeluneApplication> work)
     {
         if (!feeds.TryGetValue(device, out var feed))
@@ -176,39 +193,51 @@ sealed class Listings(Core core)
         {
             Problems.Report(source, failure, device);
         }
-        feed.Writing--;
-        feed.Written++;
+        FinishWrite(device, feed);
     }
 
-    // MarkRead marks a conversation read once a window shows it in front.
-    public async void MarkRead(Device device, ListedConversation listed)
+    public async void MarkRead(Device device, ConversationReference reference)
     {
-        var id = listed.Conversation.Id;
-        if (!feeds.TryGetValue(device, out var feed))
+        var id = reference.ConversationId;
+        if (!feeds.TryGetValue(device, out var feed) || feed.ConflictedDisplayedReads.GetValueOrDefault(id) == reference)
         {
             return;
         }
-        var receipt = listed.Conversation.NativeReadState;
+        var receipt = reference.NativeReadState;
         if (receipt is not null && feed.AttemptedReadReceipts.TryGetValue(id, out var attempted)
             && attempted == (receipt.ConversationId, receipt.Revision)) return;
         if (!feed.MarkingRead.Add(id)) return;
         if (receipt is not null) feed.AttemptedReadReceipts[id] = (receipt.ConversationId, receipt.Revision);
         feed.Writing++;
-        var reference = new ConversationReference(listed.Conversation.RuntimeId, id, listed.Conversation.NativeReadState);
+        var displayedActivityConflict = false;
         try
         {
-            var updated = await core.Call(device, NativeOperation.ConversationWrite, application => application.OrganizeConversations([reference], new ConversationOrganizationChange.MarkRead()));
-            feed.Listing = Listing.From(updated, [.. feed.Listing.Active.Values]);
+            var outcome = await core.Call(device, NativeOperation.ConversationWrite, application => application.OrganizeConversations([reference], new ConversationOrganizationChange.MarkRead()));
+            if (outcome.Items.FirstOrDefault() is { } item && ConversationManagementFeedback.ItemFailure(item.Status) is { } problem) throw problem;
+            if (outcome.Listing is ConversationListing.Failed(var failure))
+                Problems.Report(L10n.Text("刷新会话列表"), ConversationManagementFeedback.Error(failure), device);
+            if (outcome.Listing is ConversationListing.Refreshed(var updated))
+                feed.Listing = Listing.From(updated, [.. feed.Listing.Active.Values], feed.Listing.Configuration.Catalog);
+            feed.ConflictedDisplayedReads.Remove(id);
         }
         catch (Exception failure)
         {
-            if (failure is not BindingException.Diagnostic { code: "read_state_conflict" }) feed.AttemptedReadReceipts.Remove(id);
-            Problems.Report("标为已读", failure, device);
+            displayedActivityConflict = ConversationRead.IsDisplayedActivityConflict(failure);
+            if (displayedActivityConflict) feed.ConflictedDisplayedReads[id] = reference;
+            if (failure is not BindingException.Diagnostic { code: "read_state_conflict" or "runtime_operation_indeterminate" })
+                feed.AttemptedReadReceipts.Remove(id);
+            if (!displayedActivityConflict) Problems.Report(L10n.Text("标为已读"), failure, device);
         }
-        feed.Writing--;
-        feed.Written++;
+        FinishWrite(device, feed, refresh: !displayedActivityConflict);
         feed.MarkingRead.Remove(id);
         Notify(device);
+    }
+
+    void FinishWrite(Device device, Feed feed, bool refresh = true)
+    {
+        feed.Writing--;
+        if (refresh) feed.Written++;
+        if (refresh || feed.Requested) Request(device, feed, full: false);
     }
 
     public bool MarkingRead(Device device, string id) => feeds.TryGetValue(device, out var feed) && feed.MarkingRead.Contains(id);

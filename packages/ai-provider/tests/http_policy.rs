@@ -1,4 +1,3 @@
-//! Observe the provider's physical HTTP boundary, independently of gateway failover.
 use axum::{
     Router,
     body::Body,
@@ -53,7 +52,6 @@ impl Upstream {
             request.uri().path().into(),
             request.headers()["authorization"].to_str().unwrap().into(),
         ));
-        // Consume the request normally; an unread body must not create the failure.
         axum::body::to_bytes(request.into_body(), 1024 * 1024)
             .await
             .unwrap();
@@ -75,8 +73,6 @@ impl Upstream {
 }
 
 fn provider(address: &str, protocol: Protocol) -> NativeHttp {
-    // Deliberately permissive caller settings: the owned boundary must override
-    // both policies, rather than pass merely because reqwest's defaults did.
     let retry = reqwest::retry::for_host("127.0.0.1")
         .no_budget()
         .max_retries_per_request(2)

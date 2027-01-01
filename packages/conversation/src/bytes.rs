@@ -1,4 +1,3 @@
-//! Binary content stays compact on the JSON wire; no filesystem location is encoded here.
 use base64::Engine;
 use serde::{Deserialize, Deserializer, Serializer, de::Error};
 pub fn serialize<S: Serializer>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error> {

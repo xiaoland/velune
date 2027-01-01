@@ -1,5 +1,3 @@
-"""Replayable acceptance cases that drive the real application through its
-generated Python bindings in an isolated home. See tests/acceptance/README.md."""
 from __future__ import annotations
 
 from dataclasses import dataclass, field
@@ -7,12 +5,11 @@ from pathlib import Path
 
 
 class Skip(Exception):
-    """Raised by a case whose external requirement is unavailable."""
+    pass
 
 
 @dataclass
 class Context:
-    """What the runner gives each case."""
 
     bindings: object
     isolated: object
@@ -28,5 +25,4 @@ class Context:
         return path
 
     def passed(self, check: str) -> None:
-        """Record one user-visible guarantee as proven, in order."""
         self.checks[check] = True

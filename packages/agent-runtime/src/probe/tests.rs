@@ -16,7 +16,7 @@ fn cancelling_probe_stops_its_owned_process_tree_before_returning() {
     let ready = root.join("ready");
     let budget = ProbeBudget::new(Duration::from_secs(5));
     let worker_budget = budget.clone();
-    let mut command = crate::process::command("python3");
+    let mut command = velune_process::command("python3");
     command.args([
         "-c",
         r#"
@@ -48,7 +48,7 @@ time.sleep(60)
     for pid in pids.lines() {
         let deadline = Instant::now() + Duration::from_secs(2);
         loop {
-            let alive = crate::process::command("/bin/kill")
+            let alive = velune_process::command("/bin/kill")
                 .args(["-0", pid])
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())

@@ -1,5 +1,3 @@
-//! Lossless schedule editing. Simple controls are a projection, never a second
-//! persisted schedule; unrecognised rules stay custom.
 use super::{Error, occurrences};
 use crate::{SchedulePattern as Pattern, SchedulePreview};
 use chrono::{TimeZone, Utc};
@@ -18,7 +16,6 @@ pub(super) fn normalize(raw: &str, time_zone: &str, at: i64) -> Result<String, E
             .split_once(':')
             .ok_or_else(|| Error::invalid("DTSTART 无效"))?;
         if let Some(old_zone) = property.strip_prefix("DTSTART;TZID=") {
-            // Keep wall-clock time, including exception dates in that same zone.
             return Ok(raw
                 .lines()
                 .map(|line| {
@@ -140,7 +137,6 @@ fn recognize(raw: &str) -> Pattern {
             .parse::<u16>()
             .ok()?;
         let seconds = fields.remove("BYSECOND")?;
-        // Without explicit minute/hour, RFC rules inherit DTSTART; keep them custom.
         if seconds != "0" {
             return None;
         }

@@ -45,7 +45,7 @@ Your computer runs the agents and keeps their native session history. Install yo
 - **Manage shared resources.** Organize instructions, skills, MCP services and sub-agent definitions through each runtime's supported capabilities.
 - **Take control from your phone.** Connect a mobile client to a desktop host. That host keeps running the agents and holding their native histories.
 
-See the [setup guide](https://velune.run/get-started/) or [pair a mobile device](https://velune.run/mobile/). The detailed [user manual](docs/usage.md) is in Chinese.
+See the [setup guide](https://velune.run/get-started/) or [pair a mobile device](https://velune.run/mobile/). The detailed [user manual](docs/manual/index.md) is in Chinese.
 
 ## Platforms
 
@@ -59,36 +59,36 @@ See the [setup guide](https://velune.run/get-started/) or [pair a mobile device]
 
 Public preview builds are available for macOS and Android. macOS builds use ad-hoc signing and have no Apple notarization. Windows installer publication is deferred while dependency licensing is resolved. Follow the installation steps and available assets on the release page. [Releases](https://github.com/xiaoland/velune/releases)
 
-Feature coverage differs by platform. See [platform availability and installation](docs/usage.md#平台与安装).
+Feature coverage differs by platform. See [platform availability and installation](https://velune.run/get-started/).
 
-## Get started
+## Get started with the public preview
 
 ### On your desktop
 
-1. Download a build for your operating system from [Releases](https://github.com/xiaoland/velune/releases), when available. For source builds, follow the [development guide](docs/development.md).
+1. Download a build for your operating system from [Releases](https://github.com/xiaoland/velune/releases), when available. For source builds, follow the [development guide](docs/deployment/development.md).
 2. Install Codex, Claude Code, Pi or an agent that supports the Agent Client Protocol (ACP). In Velune, open Settings → Agent Runtimes and import it.
 3. Open an existing session or create a new one. Use the runtime's native model connection or configure a provider in Velune.
 
-Follow the [runtime setup steps](docs/usage.md#添加运行时) to get started. Adapter versions and execution contracts are covered in the linked technical reference.
+Follow the [runtime setup steps](https://velune.run/get-started/) to get started.
 
 ### On your phone or iPad
 
-Keep Velune running on the desktop. Under **Settings → Devices**, create an invitation. Scan it with your mobile client, compare the codes on both screens and approve the connection on the desktop. See [mobile pairing and connection settings](docs/usage.md#手机与-ipad-连接桌面).
+Keep Velune running on the desktop. Under **Settings → Devices**, create an invitation. Scan it with your mobile client, compare the codes on both screens and approve the connection on the desktop. See [mobile pairing and connection settings](https://velune.run/mobile/).
 
-For iPad, the Mac app's **Settings → Devices → Install on iPad…** builds, signs and installs with your own Apple signing team in one action after setup. Prepare Xcode, the Rust toolchain and the matching Velune source version, then select your team and connected iPad. Device trust and Developer Mode must be enabled. [iPad installation](docs/usage.md#从-mac-应用安装到-ipad)
+For iPad, the Mac app's **Settings → Devices → Install on iPad…** builds, signs and installs with your own Apple signing team in one action after setup. Prepare Xcode, the Rust toolchain and the matching Velune source version, then select your team and connected iPad. Device trust and Developer Mode must be enabled. [iPad installation](https://velune.run/mobile/)
 
 ## Build and contribute
 
-Development targets `develop`. Pull requests promote release source to `main`, where version PRs and releases are managed. Start with the development and contribution guides. [Development](docs/development.md) · [Contributing](CONTRIBUTING.md)
+Development targets `develop`. Pull requests promote release source to `main`, where version PRs and releases are managed. Start with the development and contribution guides. [Development](docs/deployment/development.md) · [Contributing](CONTRIBUTING.md)
 
 For bugs, include the app version, operating system, runtime version and a small reproduction when possible. Remove credentials and private conversation data from diagnostics. Use private vulnerability reporting for security issues. [Report a bug](https://github.com/xiaoland/velune/issues/new/choose) · [Report a vulnerability](https://github.com/xiaoland/velune/security/advisories/new)
 
 ## Documentation
 
-- [User guide](docs/usage.md)
-- [Developer guide](docs/development.md)
+- [User guide](docs/manual/index.md)
+- [Developer guide](docs/deployment/development.md)
 - [Product requirements](docs/prd/index.md)
-- [Architecture](docs/product-tdd/architecture.md)
+- [Development and testing](docs/development/index.md)
 - [Full documentation index](docs/index.md)
 
 ## License

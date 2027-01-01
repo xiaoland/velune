@@ -1,9 +1,5 @@
-//! The adapter a runtime instance runs on.
 use serde::{Deserialize, Serialize};
 
-/// One adapter for one Harness version range; its identifier names the
-/// range (`codex-0.166`). A Harness release that breaks an adapter gets a
-/// new kind rather than a wider range.
 #[derive(
     Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, uniffi::Enum,
 )]
@@ -17,27 +13,83 @@ pub enum RuntimeKind {
     ClaudeCode,
     #[serde(rename = "dsh-acp-0.2")]
     DeepSeek,
-    /// Any Agent speaking ACP protocol version 1.
     #[serde(rename = "acp-v1")]
     Acp,
+    #[serde(rename = "cohub-10")]
+    Cohub,
+    #[serde(rename = "devin-acp")]
+    Devin,
 }
 
 impl RuntimeKind {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 7] = [
         Self::Acp,
         Self::ClaudeCode,
         Self::Pi,
         Self::Codex166,
         Self::DeepSeek,
+        Self::Devin,
+        Self::Cohub,
     ];
+
+    pub fn uses_acp_client(self) -> bool {
+        matches!(self, Self::Acp | Self::Devin)
+    }
+
+    pub fn executable_command(self) -> Option<&'static str> {
+        match self {
+            Self::Codex166 => Some("codex"),
+            Self::ClaudeCode => Some("claude"),
+            Self::Devin => Some("devin"),
+            Self::Pi => Some("pi"),
+            Self::DeepSeek => Some("dsh"),
+            Self::Cohub | Self::Acp => None,
+        }
+    }
 
     pub fn id(self) -> &'static str {
         match self {
+            Self::Devin => "devin-acp",
             Self::Pi => "pi-1.0",
             Self::Codex166 => "codex-0.166",
             Self::ClaudeCode => "claude-code-2.1",
             Self::DeepSeek => "dsh-acp-0.2",
             Self::Acp => "acp-v1",
+            Self::Cohub => "cohub-10",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NativeModelProvider {
+    Required,
+    Optional,
+    Absent,
+}
+
+impl NativeModelProvider {
+    pub fn accepts(self, provider_id: Option<&str>) -> bool {
+        match self {
+            Self::Required => provider_id.is_some(),
+            Self::Optional => true,
+            Self::Absent => provider_id.is_none(),
+        }
+    }
+}
+
+impl RuntimeKind {
+    pub fn native_model_provider(self) -> NativeModelProvider {
+        match self {
+            Self::Pi | Self::DeepSeek => NativeModelProvider::Required,
+            Self::Codex166 | Self::Cohub => NativeModelProvider::Optional,
+            Self::ClaudeCode | Self::Acp | Self::Devin => NativeModelProvider::Absent,
+        }
+    }
+
+    pub fn runs_on_node(self) -> bool {
+        match self {
+            Self::Pi | Self::Codex166 | Self::DeepSeek | Self::Cohub => true,
+            Self::ClaudeCode | Self::Acp | Self::Devin => false,
         }
     }
 }
@@ -50,7 +102,7 @@ impl std::fmt::Display for RuntimeKind {
 
 #[cfg(test)]
 mod tests {
-    use super::RuntimeKind;
+    use super::{NativeModelProvider, RuntimeKind};
     use serde::Deserialize;
 
     #[test]
@@ -58,5 +110,24 @@ mod tests {
         let retired =
             serde::de::value::StrDeserializer::<serde::de::value::Error>::new("codex-0.159");
         assert!(RuntimeKind::deserialize(retired).is_err());
+    }
+
+    #[test]
+    fn contract_capabilities_cover_every_kind() {
+        use NativeModelProvider::*;
+        let table =
+            RuntimeKind::ALL.map(|kind| (kind, kind.native_model_provider(), kind.runs_on_node()));
+        assert_eq!(
+            table,
+            [
+                (RuntimeKind::Acp, Absent, false),
+                (RuntimeKind::ClaudeCode, Absent, false),
+                (RuntimeKind::Pi, Required, true),
+                (RuntimeKind::Codex166, Optional, true),
+                (RuntimeKind::DeepSeek, Required, true),
+                (RuntimeKind::Devin, Absent, false),
+                (RuntimeKind::Cohub, Optional, true),
+            ]
+        );
     }
 }

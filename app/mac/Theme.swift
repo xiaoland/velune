@@ -1,9 +1,13 @@
-import SwiftUI
+import AppKit
 
-// Supplied neutral brand palettes; UI surfaces keep macOS semantic colors.
 enum VeluneTheme {
-    static let graphiteLeft = Color(red: 35 / 255, green: 38 / 255, blue: 41 / 255)
-    static let graphiteRight = Color(red: 115 / 255, green: 126 / 255, blue: 137 / 255)
-    static let darkLeft = Color(red: 233 / 255, green: 237 / 255, blue: 242 / 255)
-    static let darkRight = Color(red: 157 / 255, green: 167 / 255, blue: 179 / 255)
+    static func brandColor(dark: Bool, rightPiece: Bool) -> NSColor {
+        let (red, green, blue): (CGFloat, CGFloat, CGFloat) = switch (dark, rightPiece) {
+        case (false, false): (35, 38, 41)
+        case (false, true): (115, 126, 137)
+        case (true, false): (233, 237, 242)
+        case (true, true): (157, 167, 179)
+        }
+        return NSColor(srgbRed: red / 255, green: green / 255, blue: blue / 255, alpha: 1)
+    }
 }

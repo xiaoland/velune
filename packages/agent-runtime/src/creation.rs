@@ -1,10 +1,12 @@
-//! Bounded receive-data ownership shared by live RPC and cold history.
-//! Retained values keep their data credit without keeping the IO owner alive.
 use serde_json::Value;
 use std::{
     io::{self, BufRead},
     sync::{Arc, Mutex, Weak},
 };
+
+pub(crate) fn unix_ms_now() -> i64 {
+    time::OffsetDateTime::now_utc().unix_timestamp_nanos() as i64 / 1_000_000
+}
 
 pub(crate) fn detail(message: impl std::fmt::Display) -> String {
     use std::fmt::Write;
@@ -25,9 +27,6 @@ pub(crate) fn detail(message: impl std::fmt::Display) -> String {
     output.0
 }
 
-// Finite receive policy, not a claim about an existing protocol cap.
-// 128 MiB single records retain the existing >8 MiB large-record contract. JSON
-// layout/clone costs are charged separately; no first-oversize exemption exists.
 const DEFAULT_RECORD_BYTES: usize = 128 * 1024 * 1024;
 const DEFAULT_RETAINED_BYTES: usize = if usize::BITS >= 64 {
     4_294_967_296u64 as usize
@@ -35,7 +34,6 @@ const DEFAULT_RETAINED_BYTES: usize = if usize::BITS >= 64 {
     usize::MAX - 16 * 1024 * 1024
 };
 const DEFAULT_RECORDS: usize = 512;
-// Existing stderr retention + fixed BufReader/channel/bookkeeping allocation.
 const READER_BASE: usize = 2 * 1024 * 1024 + 128 * 1024;
 const RECORD_BASE: usize = 4096;
 #[derive(Clone, Copy)]
@@ -60,8 +58,6 @@ struct ReadUsage {
     retained_limit: usize,
 }
 
-// Data can outlive its connection without keeping the execution/HOME anchor.
-// Only the reader, writer jobs and protocol owner retain ReadAccount itself.
 struct ReadLedger(Mutex<ReadUsage>);
 pub(crate) struct ReadAccount {
     limits: ReadLimits,
@@ -99,8 +95,6 @@ impl ReadAccount {
 }
 impl Drop for ReadAccount {
     fn drop(&mut self) {
-        // Data leases hold only the ledger. Reaching this boundary means the
-        // actual reader, physical writer jobs and protocol owner are gone.
         self.ledger.0.lock().unwrap().used -= READER_BASE;
     }
 }
@@ -198,19 +192,11 @@ impl Drop for ReadLease {
     }
 }
 
-/// An owned receive result together with its retained-data accounting.
-/// Mapping moves the payload and its charge; it does not retain a process,
-/// HOME lease, reader thread or writer job after their actual cleanup.
 pub struct Retained<T> {
     value: T,
     retention: DataRetention,
 }
 
-// A single decoded record can be moved into more than one typed holder. Its
-// conservative receive charge stays until every moved piece is disposed of.
-/// Ownership of receive charges, separate from execution/HOME lifetimes.
-/// An empty default is for sources outside this RPC receiver only; it is not
-/// proof that an external helper result has a receive-budget charge.
 #[derive(Default)]
 pub struct DataRetention(Vec<Arc<ReadLease>>);
 impl std::fmt::Debug for DataRetention {
@@ -222,8 +208,20 @@ impl std::fmt::Debug for DataRetention {
     }
 }
 impl DataRetention {
-    /// Reserve an independent charge before deep-copying retained payload.
-    /// On failure, all reservations made by this attempt are returned.
+    #[cfg(feature = "receive-budget-test-support")]
+    pub fn test_usage<'a>(owners: impl IntoIterator<Item = &'a Self>) -> (usize, usize) {
+        let mut leases = std::collections::HashSet::new();
+        let mut bytes = 0;
+        for owner in owners {
+            for lease in &owner.0 {
+                if leases.insert(Arc::as_ptr(lease)) {
+                    bytes += lease.charge;
+                }
+            }
+        }
+        (bytes, leases.len())
+    }
+
     pub fn try_clone(&self) -> io::Result<Self> {
         let mut leases = Vec::new();
         for source in &self.0 {
@@ -235,13 +233,13 @@ impl DataRetention {
         }
         Ok(Self(leases))
     }
-    /// Split ownership for disjoint moved or explicitly precharged derived data.
-    /// This is not an admission policy for arbitrary deep payload clones.
     pub fn split(self) -> (Self, Self) {
-        let shared = Self(self.0.clone());
+        let shared = self.shared();
         (shared, self)
     }
-    /// Combine the accounting for payload pieces moved into the same owner.
+    pub(crate) fn shared(&self) -> Self {
+        Self(self.0.clone())
+    }
     pub fn merge(mut self, other: Self) -> Self {
         self.0.extend(other.0);
         self
@@ -259,8 +257,6 @@ impl<T: std::fmt::Debug> std::fmt::Debug for Retained<T> {
     }
 }
 impl<T: Clone> Retained<T> {
-    /// Reserve data credit before cloning the payload. This does not clone any
-    /// process/HOME or location IO lease.
     pub fn try_clone(&self) -> io::Result<Self> {
         let retention = self.retention.try_clone()?;
         Ok(Self {
@@ -281,6 +277,11 @@ impl<T> AsRef<T> for Retained<T> {
     }
 }
 impl<T> Retained<T> {
+    #[cfg(feature = "receive-budget-test-support")]
+    pub fn test_retention(&self) -> &DataRetention {
+        &self.retention
+    }
+
     pub fn map<U>(self, map: impl FnOnce(T) -> U) -> Retained<U> {
         let Self { value, retention } = self;
         Retained {
@@ -295,8 +296,6 @@ impl<T> Retained<T> {
             retention,
         })
     }
-    /// Move disjoint decoded fields into independent owners while retaining
-    /// the original record's charge until both pieces are gone.
     pub fn split_map<U, V>(self, map: impl FnOnce(T) -> (U, V)) -> (Retained<U>, Retained<V>) {
         let (left, right) = map(self.value);
         let shared = DataRetention(self.retention.0.clone());
@@ -327,17 +326,22 @@ impl<T> Retained<T> {
     pub fn from_parts(value: T, retention: DataRetention) -> Self {
         Self { value, retention }
     }
-    /// Move payload and accounting together to an existing typed holder.
-    /// Keep the returned retention in that holder until its payload is dropped.
     pub fn into_parts(self) -> (T, DataRetention) {
         (self.value, self.retention)
     }
 }
 
+impl Retained<velune_conversation::NativeReadState> {
+    /// Share the charge for an already admitted receipt when publishing it to another projection.
+    pub fn share_read_state(&self) -> Self {
+        Self {
+            value: self.value.clone(),
+            retention: self.retention.shared(),
+        }
+    }
+}
+
 impl Retained<Value> {
-    /// A completed read-only Codex history response no longer needs the
-    /// input buffer and creation-stage headroom reserved while framing it.
-    /// Keep a bounded charge for the decoded page and its message projection.
     pub(crate) fn settle_history_page(&mut self) {
         let [lease] = self.retention.0.as_mut_slice() else {
             return;
@@ -351,8 +355,6 @@ impl Retained<Value> {
 }
 
 fn history_projection_cost(value: &Value) -> usize {
-    // Allow decoded strings, transcript fields and intermediate copies.
-    // Object slots cover the map and the per-item projection indexes.
     match value {
         Value::String(text) => 256usize.saturating_add(text.capacity().saturating_mul(8)),
         Value::Array(values) => values.iter().map(history_projection_cost).fold(
@@ -376,12 +378,6 @@ fn budget_error() -> io::Error {
     io::Error::other("runtime receive resource budget exhausted; record not truncated or replayed")
 }
 
-// Incremental size proof, not a second JSON parser. Every input byte is charged
-// 32x for raw Vec, decoded strings and bounded snapshot copies.
-// Every container/string/scalar start additionally reserves 16384/8192/2048 bytes
-// for DOM nodes, BTree unused slots, Vec spare capacity and those same copies.
-// Charges are checked BEFORE buffer growth/serde parsing. Escapes suppress fake
-// structural starts; malformed JSON is subsequently rejected by serde normally.
 #[derive(Clone, Copy, Default)]
 struct Scan {
     quoted: bool,
@@ -439,8 +435,11 @@ impl Scan {
             .ok_or_else(budget_error)
     }
 }
-/// The sole common reader implementation. No read_until(Vec), oversized first
-/// record exemption, eager allocation of the maximum, or truncated JSON success.
+fn sample(bytes: &[u8]) -> String {
+    let text = String::from_utf8_lossy(&bytes[..bytes.len().min(120)]);
+    text.trim().chars().filter(|c| !c.is_control()).collect()
+}
+
 pub(crate) fn read_record(
     reader: &mut impl BufRead,
     account: &Arc<ReadAccount>,
@@ -471,7 +470,14 @@ pub(crate) fn read_record(
             break;
         }
     }
-    let value = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
+    // Not JSON is the stream's problem, not the budget's: InvalidData lets the
+    // caller skip the line while a budget error (ErrorKind::Other) stays fatal.
+    let value = serde_json::from_slice(&bytes).map_err(|error| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("non-JSON line ({error}): {}", sample(&bytes)),
+        )
+    })?;
     lease.complete_record();
     Ok(Some(ReadRecord { value, lease }))
 }

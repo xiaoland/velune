@@ -1,10 +1,7 @@
 #if VELUNE_DEV_CHECKS
 import AppKit
-import SwiftUI
 import VeluneBindings
 
-/// The production preparation Session and generated records, with only the
-/// asynchronous operations replaced. No model, account or native runtime starts.
 private final class ContinuationCheckBackend: @unchecked Sendable {
     struct State {
         var required = true
@@ -29,7 +26,7 @@ private final class ContinuationCheckBackend: @unchecked Sendable {
     init(basis: NextTurnInput) { self.basis = basis }
     func withState<T>(_ body: (inout State) throws -> T) rethrows -> T { try lock.withLock { try body(&state) } }
     func operations() -> ContinuationPreparationOperations {
-        ContinuationPreparationOperations(requirements: { [self] requestID in
+        ContinuationPreparationOperations(requirements: { [self] _, requestID in
             let (result, gate) = withState { state -> (ContinuationRequirement, DispatchSemaphore?) in
                 state.requestIDs.append(requestID)
                 let result: ContinuationRequirement
@@ -41,17 +38,18 @@ private final class ContinuationCheckBackend: @unchecked Sendable {
             }
             if let gate, gate.wait(timeout: .now() + 5) != .success { throw Failure(detail: "合成预检回执超时") }
             return result
-        }, queue: { [self] existingID, model, effort in
+        }, queue: { [self] plan, summary in
+            let existingID: String? = if case .retry(let id) = plan.message { id } else { nil }
             let gate = withState { state in
                 state.queueCalls += 1; state.queuedIDs.append(existingID)
-                state.selectedModel = model; state.effort = effort
+                state.selectedModel = summary.model; state.effort = summary.effort
                 return state.queueGate
             }
             if let gate, gate.wait(timeout: .now() + 5) != .success { throw Failure(detail: "合成队列ACK超时") }
             return try withState { state in
                 if state.queueFailure { throw Failure(detail: "合成队列未受理") }
                 state.acknowledgements += 1
-                return ContinuationQueuedWork(workID: "core-owned-work", queuedMessageID: existingID ?? "accepted-head", result: .init(snapshot: nil))
+                return SnapshotResult(snapshot: nil)
             }
         })
     }
@@ -76,14 +74,14 @@ private final class ContinuationCheckBackend: @unchecked Sendable {
     let alpha = ModelSelection.native(providerId: "synthetic-source", modelId: "alpha")
     let beta = ModelSelection.native(providerId: "synthetic-source", modelId: "beta")
     init(directory: URL, long: Bool = false) {
-        let device = DeviceStore(preview: true)
+        let device = DeviceStore.preview()
         self.device = device
         let alpha = ModelSelection.native(providerId: "synthetic-source", modelId: "alpha")
         let beta = ModelSelection.native(providerId: "synthetic-source", modelId: "beta")
         var codex = device.runtimeInstances.first { $0.id == "sample-instance" }!
-        codex.name = "Codex"; device.saveRuntimeInstance(codex)
+        codex.name = "Codex"; device.saveAgent(codex)
         var pi = device.runtimeInstances.first { $0.id == "sample-review" }!
-        pi.name = "Pi"; device.saveRuntimeInstance(pi)
+        pi.name = "Pi"; device.saveAgent(pi)
         store = ConversationStore(device: device)
         attachment = directory.appendingPathComponent("synthetic-attachment.txt")
         try! Data("Only synthetic attachment bytes".utf8).write(to: attachment)
@@ -102,14 +100,13 @@ private final class ContinuationCheckBackend: @unchecked Sendable {
             kept: TurnChoice(model: piModel, effort: "high"), runtimeChoices: nil,
             newConversation: .chosen(choice: TurnChoice())))
         input.attach(store)
-        input.restore(long ? String(repeating: "保留这条原输入、附件和 Pi 的执行配置，摘要模型独立选择。\n", count: 12) : "保留现有约束，继续检查这个合成项目。", attachments: [attachment])
+        input.fillIfEmpty(long ? String(repeating: "保留这条原输入、附件和 Pi 的执行配置，摘要模型独立选择。\n", count: 12) : "保留现有约束，继续检查这个合成项目。", attachments: [attachment])
         store.selectComposerRuntime("sample-review")
     }
     func session() -> ContinuationPreparationSession {
         let observer = observer
-        return ContinuationPreparationSession(source: store, input: input, target: target,
-            sourceRuntimeID: store.loadedConversationRuntimeID!, sourceContextRuntimeID: store.projectionRuntimeID!,
-            conversationID: store.loadedConversationID!, operations: backend.operations(),
+        return ContinuationPreparationSession(source: store, origin: ContinuationOrigin(store)!, target: target,
+            input: .draft(input, choice: TurnChoice()), operations: backend.operations(),
             send: { session in
                 observer.sends += 1; observer.capturedText = session.text; observer.capturedAttachmentPaths = session.attachments.map(\.path)
                 if !observer.holdSend { session.accepted() }
@@ -166,14 +163,46 @@ private final class ContinuationCheckBackend: @unchecked Sendable {
         session.accepted(); require(f.input.isEmpty, "普通接受消费原baseline")
         f.close(); passed("无需摘要Ready仍走原发送，不新增队列工作或提前清空")
     }
+    let failure = Failure(message: "synthetic dispatch failure", code: "dispatch", phase: "send",
+                          currentRevision: nil, failureClass: .unavailable)
+    for dispatch in [ContinuationDispatch.rejected(failure: failure), .unknown(failure: failure), .awaitingReceipt] {
+        let f = fixture()
+        f.observer.holdSend = true
+        f.backend.withState { $0.required = false }
+        let session = f.session()
+        session.start()
+        wait { session.phase == .sending }
+        let receipt = ContinuationReceipt(conversationId: session.plan.origin.conversationID,
+            target: .imported(runtimeId: "sample-review", nativeConversationId: "synthetic"),
+            association: .committed, dispatch: dispatch)
+        let outgoing = OutgoingSubmissions()
+        let id = outgoing.begin(text: session.text, attachments: [])
+        let outcome = outgoing.settle(id, result: .success(.init(snapshot: nil, continuation: receipt)),
+                                      conversationID: session.plan.origin.conversationID, createdID: nil)
+        switch (dispatch, outcome) {
+        case (.rejected, .interrupted(nil, .rejected)), (.unknown, .interrupted(nil, .deliveryUnknown)),
+             (.awaitingReceipt, .interrupted(nil, .deliveryUnknown)): break
+        default: fatalError("必须保留派发结果的不确定性")
+        }
+        session.finishSubmission(outcome)
+        require(session.phase == .failed && session.isPresented && !f.input.isEmpty && f.observer.sends == 1,
+                "接续回执失败必须退出发送中并保留输入，不能自动重发")
+        session.cancel()
+        require(f.observer.finishes == 1, "失败后可以结束接续")
+        f.close()
+    }
+    passed("接续拒绝和待确认回执均结束发送并保留原稿")
     do {
         let f = fixture(); let session = f.session(); session.start(); wait { session.phase == .ready }
         require(session.isPresented && f.backend.withState { $0.queueCalls == 0 }, "轻确认前不调用模型/队列")
+        let displayedEffort = session.summaryEffortTitle
+        require(displayedEffort == "low", "摘要设置应显示来源模型已解析的档位")
         let gate = DispatchSemaphore(value: 0); f.backend.withState { $0.queueGate = gate }
         session.proceed(); wait { session.phase == .queueing }
         session.hide(); session.cancel()
         require(session.phase == .queueing && !session.isPresented && !f.input.isEmpty, "隐藏不取消已发出的原子受理，也不提前清稿")
         gate.signal(); wait { f.observer.finishes == 1 }
+        require(f.backend.withState { $0.effort == nil }, "未手选档位时，摘要请求应交由宿主解析")
         require(f.input.isEmpty && f.observer.sends == 0 && f.backend.withState { $0.acknowledgements == 1 }, "ACK后清稿，前端不得SendPrepared/第二次派发")
         f.close(); passed("确认后hide，原子ACK才消费；Core拥有压缩与自动派发，前端无第二发送")
     }
@@ -236,15 +265,15 @@ private final class ContinuationCheckBackend: @unchecked Sendable {
         session.close(); f.close(); passed("跨运行时Native同名仍默认源账户")
     }
     do {
-        let f = fixture(); let session = ContinuationPreparationSession(source: f.store, input: f.input, target: f.target,
-            sourceRuntimeID: f.store.loadedConversationRuntimeID!, sourceContextRuntimeID: f.store.projectionRuntimeID!, conversationID: f.store.loadedConversationID!,
-            operations: f.backend.operations(), send: { _ in }, finish: { _ in }, queuedMessageID: "existing-head")
+        let f = fixture()
+        let session = ContinuationPreparationSession(source: f.store, origin: ContinuationOrigin(f.store)!, target: f.target,
+            input: .retry(queuedMessageID: "existing-head"), operations: f.backend.operations(), send: { _ in }, finish: { _ in })
+        require(session.input == nil, "重试已有队列消息不捕获当前输入框")
         session.start(); wait { session.phase == .ready }; f.input.restoreSavedDraft(.init(text: "新Tab的无关草稿", attachments: []))
         session.proceed(); wait { session.phase == .closed }
         require(f.backend.withState { $0.queuedIDs == ["existing-head"] } && f.input.submission == "新Tab的无关草稿", "重开重试复用queueID，不追加/消费新稿")
         f.close(); passed("新Tab重试复用既有queuedMessageID，普通新稿不被消费")
     }
-    // Content-only native rendering: work progress belongs to Core's queue.
     var renderings: [[String: Any]] = []
     let dark = CommandLine.arguments.contains("--continuation-check-dark")
     NSApp.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
@@ -261,16 +290,40 @@ private final class ContinuationCheckBackend: @unchecked Sendable {
             session.proceed(); wait { name == "checking" ? session.phase == .checking : session.phase == .queueing }
         }
         if name == "long" { session.choose(.model(selection: f.beta)); AppearancePreferences.shared.values.ui = .extraLarge }
-        let host = NSHostingView(rootView: ContinuationPreparationView(session: session, settingsExpanded: name == "advanced" || name == "long").applicationAppearance().background(Color(nsColor: .windowBackgroundColor)))
+        let controller = ContinuationPreparationViewController(session: session, settingsExpanded: name == "advanced" || name == "long")
+        let host = controller.view
         host.frame = NSRect(x: 0, y: 0, width: 440, height: 500)
         let window = ContinuationCheckWindow(contentRect: host.frame, styleMask: [.borderless], backing: .buffered, defer: true)
-        window.isReleasedWhenClosed = false; window.isRestorable = false; window.contentView = host
+        window.isReleasedWhenClosed = false; window.isRestorable = false
+        let surface = EnvironmentSurface(frame: host.frame)
+        window.contentView = surface
+        ToolUI.pin(host, in: surface)
         host.layoutSubtreeIfNeeded(); RunLoop.main.run(until: Date().addingTimeInterval(0.1)); host.layoutSubtreeIfNeeded(); safe()
+        func showsSummaryModel(_ view: NSView) -> Bool {
+            if let picker = view as? NSPopUpButton, picker.accessibilityIdentifier() == "continuation-summary-model" {
+                return !picker.isHiddenOrHasHiddenAncestor
+            }
+            return view.subviews.contains(where: showsSummaryModel)
+        }
+        let showsSettings = ["advanced", "long", "default-model"].contains(name)
+        require(showsSummaryModel(host) == showsSettings, "摘要设置应默认收起，并在源模型不可用时展开")
         let height = max(160, host.fittingSize.height); require(height <= 600, "轻确认高度有界")
         window.setContentSize(.init(width: 440, height: height)); host.layoutSubtreeIfNeeded(); safe()
-        guard let bitmap = host.bitmapImageRepForCachingDisplay(in: host.bounds) else { exit(1) }
-        host.cacheDisplay(in: host.bounds, to: bitmap)
+        guard let bitmap = surface.bitmapImageRepForCachingDisplay(in: surface.bounds) else { exit(1) }
+        surface.cacheDisplay(in: surface.bounds, to: bitmap)
         try! bitmap.representation(using: .png, properties: [:])!.write(to: output.appendingPathComponent("\(name)-\(dark ? "dark" : "light").png"))
+        if name == "ready", let disclosure = nativeCheckViews(host).compactMap({ $0 as? DisclosureRow }).first {
+            SettingsRedesignCheck.capture(window, to: output, as: "continuation-disclosure-collapsed")
+            disclosure.setHoveredForCheck(true)
+            SettingsRedesignCheck.capture(window, to: output, as: "continuation-disclosure-hover")
+            disclosure.setHoveredForCheck(false)
+            require(window.makeFirstResponder(disclosure), "摘要设置应支持键盘焦点")
+            SettingsRedesignCheck.capture(window, to: output, as: "continuation-disclosure-focus")
+            nativeCheckClick(disclosure)
+            require(showsSummaryModel(host), "操作整行应展开摘要选项")
+            window.setContentSize(.init(width: 440, height: host.fittingSize.height))
+            SettingsRedesignCheck.capture(window, to: output, as: "continuation-disclosure-expanded")
+        }
         renderings.append(["state": name, "width": host.bounds.width, "height": host.bounds.height, "windowVisible": window.isVisible])
         window.contentView = nil; window.close(); session.close(); gate?.signal(); f.close(); AppearancePreferences.shared.values = before
     }

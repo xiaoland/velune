@@ -1,0 +1,57 @@
+# Mac 接口实例
+
+评审时先看调用点和类型声明。读者能说出操作会影响谁、何时生效、失败后还保留什么吗？下面每个例子都有一个容易写错的场景，可以从对应的检查读起。
+
+## 控件、布局与焦点
+
+| 设计问题 | 参考接口 | 回归场景 |
+| --- | --- | --- |
+| 侧栏操作如何和类别列对齐？ | [ToolSidebar.action](../../app/mac/Tools/ToolSidebar.swift) 复用整行按钮与列表符号列。标题决定首行基线，符号不改变文字缩进。 | [在浅色、深色下测量 1× 和 2× 图标与字身的实际笔画](../../app/mac/Checks/SidebarSymbolChecks.swift) |
+| 哪些尺寸交给 AppKit？ | [消息文档](../../app/mac/Conversation/TranscriptTableController.swift)随视口自动调宽，[虚拟列表](../../app/mac/Conversation/TranscriptTableLayout.swift)按行高设置文档高度。[分屏](../../app/mac/Workspace/PaneSplitView.swift)在缩窗时保留用户比例，拖动范围包含分隔线的实际位置。 | [等高更新后切回同宽标签](../../app/mac/Checks/TranscriptTableChecks.swift)，[缩窗、重新定位分隔线、放大](../../app/mac/Checks/ShellMotionChecks.swift) |
+| 拖动、右键和键盘如何始终操作同一项？ | [路由列表](../../app/mac/Settings/Routes/RouteMemberTable.swift)只让手柄发起拖动。菜单、权重草稿和辅助操作都记住模型，表格负责选择和显示落点。 | [右键后改选另一行、连续移到末尾再删除](../../app/mac/Checks/RouteReorderChecks.swift)，[跨行编辑与滚动条出现后的列对齐](../../app/mac/Checks/RouteEditorChecks.swift) |
+| 取消删除后，关联对象的编辑窗归谁管理？ | [删除提示](../../app/mac/Tools/RemovalReviewPanel.swift)只记录本次影响。[关联编辑窗](../../app/mac/Tools/RelatedEditorWindows.swift)按节点、对象类型和记录键复用窗口，模型路由还区分网关。各窗口独立保存。 | [编辑路由后取消移除，保存前新增引用](../../app/mac/Checks/RelatedRouteChecks.swift)，[同名规则跨节点改绑，关闭原提示后重开](../../app/mac/Checks/RelatedRuleChecks.swift) |
+| 面板盖住另一个会话时，谁接收点击？ | [工作区](../../app/mac/WorkspacePointerRouting.swift)从命中视图找到会话或窗格。[工具栏按钮](../../app/mac/Workspace/ToolbarButtonView.swift)通过原生上下文菜单响应。 | [面板内、遮罩上和撤去遮罩后的同一位置](../../app/mac/Checks/CommandPaletteChecks.swift)，[右键和中键保持原草稿](../../app/mac/Checks/WorkspaceNavigationChecks.swift) |
+| 刚刚用键盘换了位置，查找交给谁？ | [当前窗口](../../app/mac/KeyboardRouting.swift)把字段编辑器还原到正在编辑的控件。[查找](../../app/mac/Workspace.swift)沿响应者链判断列表归属。 | [停靠和独立列表、正文、搜索框之间交替导航](../../app/mac/Checks/ConversationListRevealChecks.swift) |
+| 临时面板关闭后谁接收下一次按键？ | [命令面板](../../app/mac/Workspace/WorkspacePalettePresenter.swift)在关闭时交还焦点，随后命令可以指定新目标。[消息查找栏](../../app/mac/Conversation/TranscriptFindBar.swift)使用相同的恢复规则。 | [执行转到消息与取消二级面板](../../app/mac/Checks/CommandPaletteChecks.swift) |
+| 如何避免工具移动后，菜单勾选和实际布局不同步？ | [工作区](../../app/mac/Workspace.swift)通过 `tools` 修改布局，通过 `toolLayouts` 发布同一份值。[停靠区](../../app/mac/Workspace/DockAreaViewController.swift)只订阅本区的工具及权重。[位置菜单](../../app/mac/Workspace/WorkspaceToolCommands.swift)共用选项和操作。 | [从独立窗口切回内建大纲、在编辑区模式下恢复输入区](../../app/mac/Checks/ShellMotionChecks.swift) |
+| 工具栏按钮被移除或挤入溢出区时，浮层还能出现吗？ | [工具栏](../../app/mac/Workspace/WorkspaceToolbar.swift)从实际可见的按钮定位浮层，按钮不可用时可锚定到[当前窗格](../../app/mac/PaneGrid.swift)。 | [自定工具栏后检查浮层锚点](../../app/mac/Checks/AppKitBootstrapChecks.swift) |
+
+## 会话身份与恢复
+
+| 设计问题 | 参考接口 | 回归场景 |
+| --- | --- | --- |
+| 会话 ID 在哪里唯一？ | [ConversationAddress](../../app/mac/Workspace/ConversationAddress.swift) 把设备和会话一起交给导航入口。 | [两台设备有同名会话，通知只能打开目标设备的标签](../../app/mac/Checks/NotificationNavigationChecks.swift) |
+| 什么情况下能恢复最近的工作区？ | [WindowLaunch](../../app/mac/Workspace/WindowLaunch.swift) 区分恢复工作区、指定目标开窗和系统重开。只有第一种能在本窗口缺少有效布局时查找最近的恢复点。 | [重开窗口不能借用其他窗口的布局](../../app/mac/Checks/WorkspaceContinuityChecks.swift)，[恢复后定位通知，归档时不保存这次聚焦动作](../../app/mac/Checks/NotificationNavigationChecks.swift) |
+| 菜单显示能恢复，就一定有可开的标签吗？ | [ClosedTabs](../../app/mac/Workspace/WindowTabHistory.swift) 让菜单判断和实际重开共用同一个设备查找规则。重开时再核对一次，跳过消失的目标。 | [重开后保留标签身份、原索引和窗格位置](../../app/mac/Checks/WorkspaceNavigationChecks.swift) |
+| 合并列表后向谁请求下一页？ | [Section.Contents](../../app/mac/SessionList/AggregatedSections.swift) 区分设备、项目和状态分组。状态分组保留每个来源的分页信息。 | [跨设备项目合并后每个来源组只显示一个加载更多入口](../../app/mac/Checks/AggregatedListChecks.swift) |
+| 后台标签什么时候加载？ | [ConversationTab](../../app/mac/Conversation/ConversationTabModel.swift) 用同一个 [启动目标](../../app/mac/ConversationStore.swift) 登记会话身份，首次激活时再打开。 | [首列表还未返回，已知会话可定位并单独打开，空白草稿等待配置](../../app/mac/Checks/WorkspaceContinuityChecks.swift) |
+| 打开子会话需要先扫列表吗？ | [openTranscript](../../app/mac/Transport/ConversationReads.swift) 按会话直达。[Rust 读取请求](../../packages/agent-runtime/src/history.rs) 区分浏览、打开转录和准备提交，打开时可以在同一进程内读完只读子会话。 | [旧格式子会话只启动一次读取进程](../../app/mac/Checks/ConversationRequestChecks.swift)，[分页格式的子会话和普通会话分别保留正确的读取方式](../../packages/agent-runtime/src/native/codex_history/tests.rs) |
+| 正文、提纲和搜索的顺序由谁决定？ | [TranscriptSource](../../app/mac/TranscriptModel/TranscriptSource.swift) 提供同一版消息和展示身份。[TranscriptModel](../../app/mac/TranscriptModel/TranscriptModel.swift) 按用途生成条目，只有模块内部能更新[消息行](../../app/mac/TranscriptModel/TranscriptRow.swift)。 | [编辑权限改变时保留行身份，重复投递相同快照不触发布局](../../app/mac/Checks/TranscriptDisplayChecks.swift)，[原生列表遵守消息顺序](../../app/mac/Checks/TranscriptTableChecks.swift) |
+
+## 提交、回执与历史编辑
+
+| 设计问题 | 参考接口 | 回归场景 |
+| --- | --- | --- |
+| 两种 ID 都是字符串，怎么避免传反？ | [ExecutionCatalog](../../app/mac/ExecutionCatalog.swift) 用 `AgentID` 查 `EnvironmentID`，由目录解释运行位置。 | [远端设备的本地环境对这台 Mac 仍是远端](../../app/mac/Checks/ExecutionPickerChecks.swift) |
+| 请求没能入队，界面还会收到结果吗？ | [DeviceStore.runRequest](../../app/mac/Device/DeviceOperations.swift) 给等待中的调用方一次 `Result`，在回调前结清本次计数。[登录面板](../../app/mac/Settings/Agents/CohubAuthController.swift) 只接收当前操作的结果。 | [预览、断连、退出和两个重叠请求](../../app/mac/Checks/DeviceStoreChecks.swift) |
+| 菜单和输入框如何判断能否发送？ | [ComposerContext.submission(for:)](../../app/mac/Composer/ComposerDelivery.swift) 区分当前草稿、菜单和执行命令后保留的附件。[ComposerSubmission](../../app/mac/ComposerSubmission.swift) 按阶段决定可用操作。 | [组字、排队和空输入](../../app/mac/Checks/ComposerControlsChecks.swift)，[执行命令后附件仍在](../../app/mac/Checks/DeviceStoreChecks.swift) |
+| 发送请求获准后，能清空草稿吗？ | [MessageSubmission](../../app/mac/Conversation/MessageSubmission.swift) 用 `Admission` 表示能否开始，用 `Outcome` 表示实际投递结果。 | [调用已返回，投递仍待确认](../../app/mac/Checks/ContinuationPreparationChecks.swift) |
+| 旧回执能结束新发送吗？ | [PendingDelivery](../../app/mac/Conversation/Store/ConversationSubmission.swift) 把发送和取消句柄放在一起。[finishDelivery](../../app/mac/ConversationStore.swift) 按对象身份结清状态。 | [上一条排队请求结束后，停止按钮仍然取消当前发送](../../app/mac/Checks/ConversationAdmissionChecks.swift) |
+| 标签关闭后，谁还要收到结果？ | [ConversationRequests](../../app/mac/Conversation/Store/ConversationRequests.swift) 的队列把已接纳请求的回执交给操作本身。应用结果和展示错误前，再确认视图仍在且会话未切换。 | [先释放标签的最后一个持有者，回执仍到达一次，旧视图不会更新](../../app/mac/Checks/ConversationStoreChecks.swift) |
+| 迟到的回执还能修改哪份输入？ | [ComposerModel.CapturedDraft](../../app/mac/Composer/ComposerModel.swift) 绑定输入框、正文、附件和版本。[续聊](../../app/mac/Conversation/ContinuationPreparationSession.swift) 和 [直接发送](../../app/mac/Composer/ComposerDelivery.swift) 共用清空规则。 | [重新输入相同文字不能被清掉，主动清空后也不能被旧回执填回](../../app/mac/Checks/ConversationAdmissionChecks.swift) |
+| 重试续聊会消耗当前输入框的草稿吗？ | [ContinuationPreparationSession.Input](../../app/mac/Conversation/ContinuationPreparationSession.swift) 只有新发送会捕获草稿。重试使用原队列项 ID，[Transport](../../app/mac/Transport/Handoff.swift) 根据同一份计划选择入队或重试。 | [换标签重试时复用原队列项，保留新草稿](../../app/mac/Checks/ContinuationPreparationChecks.swift) |
+| 刷新请求重叠时，谁决定下一步？ | [ComposerTargetPreparation](../../app/mac/ComposerTargetPreparation.swift) 合并刷新，用请求 ID 识别过期回执。只有同一份选择需要等待失败重试。 | [上次请求的迟到回执不能结束本次请求](../../app/mac/Checks/ComposerTargetChecks.swift)，[旧注册失败后可立即改选新代理](../../app/mac/Checks/CohubUIChecks.swift) |
+| 一次确认允许覆盖什么？ | [MessageEditHistory](../../app/mac/Conversation/MessageEdit.swift) 把确认绑定到历史版本和继续方式。[编辑器](../../app/mac/Conversation/MessageEditingSession.swift) 根据决定提示或提交。 | [从新建切到替换](../../app/mac/Checks/MessageEditorVisualChecks.swift)或[历史再次变化](../../app/mac/Checks/MessageEditingChecks.swift)都要重新确认 |
+| 替换旧消息时，谁负责停止正在生成的轮次？ | [MessageEdit.Submission](../../app/mac/Conversation/MessageEdit.swift) 把原消息、确认过的版本、草稿和执行选择交给同一次请求。[Rust 编辑流程](../../packages/application/src/local/editing/in_place.rs) 在中断前核对历史，等轮次结束后才允许回退或重建。 | [Mac 从旧页发起带附件的替换](../../app/mac/Checks/HistoryWindowChecks.swift)，[中断已受理时仍需等待，子任务未结束时保留历史和草稿](../../packages/application/tests/runtime_contract/history.rs) |
+| 编辑消息时如何退出？ | [MessageEditingSession](../../app/mac/Conversation/MessageEditingSession.swift) 比较原消息与编辑副本，[TerminationCoordinator](../../app/mac/TerminationCoordinator.swift) 复用未保存修改的退出确认。消息编辑 Sheet 关闭 `preventsApplicationTerminationWhenModal`，菜单、Dock 和外部退出请求都走同一流程，副本保留到退出完成。 | [修改和还原消息后检查退出影响](../../app/mac/Checks/AppKitBootstrapChecks.swift) |
+
+## 设置、查询与命令
+
+| 设计问题 | 参考接口 | 回归场景 |
+| --- | --- | --- |
+| 列表多一行来源后，右边的值跟谁对齐？ | [ListValueRow](../../app/mac/Tools/ToolControls.swift) 让右侧值与整列内容居中。[模型行](../../app/mac/Settings/Providers/ProviderSettingsLayout.swift) 通过 [SettingsLink](../../app/mac/Settings/Controls/SettingsRowControls.swift) 添加导航箭头。 | [检查整行以及值与箭头的实际笔画](../../app/mac/Checks/SettingsRowGeometryChecks.swift)，[窄栏长标题不能挤掉右侧状态](../../app/mac/Checks/Wave3AToolChecks.swift)。 |
+| 保存时哪些数据必须来自同一版本？ | [QueuedMessageReplacement](../../app/mac/Conversation/QueuedMessageEditingSession.swift) 把队列版本和保留的附件索引一起交给保存入口。 | [另一处修改了队列项，旧编辑器保留草稿并停止提交](../../app/mac/Checks/QueuedMessageEditorChecks.swift) |
+| 关联工作区时可以同时选已有目录和新建吗？ | [表单](../../app/mac/Settings/Environments/WorkspaceProjectionAttachmentController.swift) 从同一份请求推导按钮状态和提交参数。[Rust 绑定](../../packages/bindings/src/workspaces.rs) 用枚举表达互斥来源，在组装通信命令时才展开字段。 | [已有工作区、新建、审批和重新关联](../../app/mac/Checks/RuntimeWorkspaceChecks.swift) |
+| 读取出错，还能看到上次的记录吗？ | [RecoveryStatus](../../app/mac/Tools/Problems/ProblemsModel.swift) 按设备保存恢复记录和本次读取的错误，成功后一起更新。 | [失败后记录仍可见，下一次成功会清掉错误](../../app/mac/Checks/BackgroundTaskChecks.swift) |
+| 分析页的两个查询会互相覆盖吗？ | [LatestAnalyticsRead](../../app/mac/Analytics/AnalyticsStore.swift) 每次只接收最后发起的查询结果。[用量页](../../app/mac/Analytics/Usage/UsageViewController.swift) 独立跟踪排名和补充信息，切换筛选时让旧请求失效。 | [新查询失败后，旧查询的成功回执不能恢复旧筛选结果](../../app/mac/Checks/ProviderAnalyticsChecks.swift) |
+| 新命令的菜单、默认按键和搜索词写在哪里？ | [ShortcutCommand.definition](../../app/mac/KeyboardCommands.swift) 把同一命令的描述放在一个分支里。[用户设置](../../app/mac/KeyboardShortcuts.swift) 只管理自定义绑定和冲突。 | [菜单和命令面板使用相同的绑定](../../app/mac/Checks/AppKitBootstrapChecks.swift) |

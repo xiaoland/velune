@@ -1,5 +1,7 @@
 use super::*;
 use crate::LiveConversation;
+use crate::conversation::BackgroundTaskStatus;
+use crate::work::BackgroundState;
 
 fn poll_until(session: &mut PiSession, predicate: impl Fn(&PiSession) -> bool) {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
@@ -38,6 +40,7 @@ for line in sys.stdin:
     session.start(
         client,
         PiProjection::new(ConversationSummary {
+            initiator: None,
             native_read_state: None,
             id: "pi:synthetic".into(),
             runtime_id: "pi".into(),
@@ -45,9 +48,11 @@ for line in sys.stdin:
             cwd: None,
             created_at_unix_ms: None,
             updated_at_unix_ms: None,
+            native_activity: None,
             can_rename: false,
             can_delete: false,
             parent_conversation_id: None,
+            fork_parent_id: None,
         }),
     );
     session.config.session = Some("/synthetic/parent-a.jsonl".into());
@@ -60,11 +65,12 @@ for line in sys.stdin:
         }));
     assert!(session.snapshot().unwrap().sub_agents.is_empty());
     assert!(session.work().is_empty());
-    assert!(session.children.is_empty());
-    assert!(session.task_items.is_empty());
-    assert!(session.task_issue.is_none());
+    assert!(session.background.children.is_empty());
+    assert!(session.background.task_items.is_empty());
+    assert!(session.background.task_issue.is_none());
     assert!(
         !session
+            .background
             .settled_notifications
             .contains("foreign-notification")
     );
@@ -93,8 +99,13 @@ for line in sys.stdin:
     );
     assert_eq!(session.snapshot().unwrap().sub_agents.len(), 1);
     assert!(session.has_pending_metadata());
-    // The SDK owner is newer than the launch configuration. Follow it in
-    // both directions rather than accepting frames for the stale launch A.
+    session.apply_background_frame(
+        &json!({"version":1,"kind":"snapshot","tasks":[],"children":[],"subAgents":[]}),
+    );
+    assert!(
+        session.snapshot().unwrap().sub_agents.is_empty(),
+        "An authoritative empty branch must clear the old child"
+    );
     for (owner, rejected) in [("b", "a"), ("a", "b")] {
         let parent = format!("/synthetic/parent-{owner}.jsonl");
         session.apply_events(vec![json!({"type":"extension_ui_request","method":"setStatus",
@@ -161,13 +172,12 @@ for line in sys.stdin:
 "#).unwrap();
     let config: Config = serde_json::from_value(json!({"execution":{"kind":"local"},"os_home":root,"binary":"/usr/bin/python3","node_binary":"/usr/bin/python3","rpc_entry":helper})).unwrap();
     let mut client = Client::spawn(config.clone()).unwrap();
-    // Production execution performs the patient readiness snapshot before
-    // its first ordinary 3s metadata command. Keep the fixture faithful.
     client.state().unwrap();
     let mut session = PiSession::new(config);
     session.start(
         client,
         PiProjection::new(ConversationSummary {
+            initiator: None,
             native_read_state: None,
             id: "pi:synthetic".into(),
             runtime_id: "pi".into(),
@@ -175,9 +185,11 @@ for line in sys.stdin:
             cwd: None,
             created_at_unix_ms: None,
             updated_at_unix_ms: None,
+            native_activity: None,
             can_rename: false,
             can_delete: false,
             parent_conversation_id: None,
+            fork_parent_id: None,
         }),
     );
     poll_until(&mut session, |session| {
@@ -196,7 +208,7 @@ for line in sys.stdin:
             .iter()
             .any(|task| task.id == "a" && task.can_read_output),
         "initial task frame failed: {:?}; metadata={:?}",
-        session.background_error,
+        session.background.error,
         session.background_tasks()
     );
     let start = std::time::Instant::now();
@@ -274,12 +286,12 @@ fn background_startup_frame_leaves_host_observation_pending() {
     let startup = json!({"version":1,"kind":"uninitialized","tasks":[]});
     session.apply_background_frame(&startup);
     assert!(session.has_pending_metadata());
-    assert_eq!(session.background_error, None);
+    assert_eq!(session.background.error, None);
 
     session.apply_background_frame(&json!({"version":1,"kind":"unsupported","tasks":[]}));
     session.apply_background_frame(&startup);
     assert!(!session.has_pending_metadata());
-    assert_eq!(session.background_error, None);
+    assert_eq!(session.background.error, None);
 }
 
 #[test]
@@ -304,7 +316,7 @@ fn background_snapshot_keeps_running_work_and_notification_handoff_separate() {
     assert_eq!(work[0].conversation_id, None);
     assert_eq!(work[0].state, BackgroundState::Running);
     assert!(session.has_pending_metadata());
-    assert_eq!(session.background_error, None);
+    assert_eq!(session.background.error, None);
 
     session.observe_background_notification(&json!({
         "type":"message_end",
@@ -320,13 +332,9 @@ fn background_snapshot_keeps_running_work_and_notification_handoff_separate() {
             ]
         }));
     assert!(session.has_pending_metadata());
-    PiSession::observe_persisted_background_notifications(
-        &json!({"data":{"messages":[
-            {"customType":"background-task-notification","details":{"id":"previous-session-task"}}
-        ]}}),
-        &mut session.settled_notifications,
-        &mut session.pending_notifications,
-    );
+    session.observe_persisted_background_notifications(&json!({"data":{"messages":[
+        {"customType":"background-task-notification","details":{"id":"previous-session-task"}}
+    ]}}));
     assert!(!session.has_pending_metadata());
 
     session.apply_background_frame(&json!({
@@ -336,7 +344,7 @@ fn background_snapshot_keeps_running_work_and_notification_handoff_separate() {
     assert_eq!(session.work().len(), 1);
     assert!(session.has_pending_metadata());
     assert_eq!(
-        session.background_error.as_deref(),
+        session.background.error.as_deref(),
         Some("host query failed")
     );
 
@@ -354,8 +362,6 @@ fn compacted_notification_receipts_settle_without_claiming_undelivered_work() {
     }))
     .unwrap();
     let mut session = PiSession::new(config);
-    // get_messages no longer includes this notification after compaction.
-    // The SDK archive still proves it was delivered to this session.
     session.apply_background_frame(&json!({
             "version":1,"kind":"snapshot","tasks":[
                 {"id":"before-compaction","status":"completed","notifyOnCompletion":true,"notified":true}
@@ -424,6 +430,7 @@ for line in sys.stdin:
     session.start(
         client,
         PiProjection::new(ConversationSummary {
+            initiator: None,
             native_read_state: None,
             id: "pi:synthetic".into(),
             runtime_id: "pi".into(),
@@ -431,9 +438,11 @@ for line in sys.stdin:
             cwd: None,
             created_at_unix_ms: None,
             updated_at_unix_ms: None,
+            native_activity: None,
             can_rename: false,
             can_delete: false,
             parent_conversation_id: None,
+            fork_parent_id: None,
         }),
     );
     poll_until(&mut session, |session| !session.has_pending_metadata());
@@ -507,6 +516,7 @@ for line in sys.stdin:
     session.start(
         client,
         PiProjection::new(ConversationSummary {
+            initiator: None,
             native_read_state: None,
             id: "pi:synthetic".into(),
             runtime_id: "pi".into(),
@@ -514,9 +524,11 @@ for line in sys.stdin:
             cwd: None,
             created_at_unix_ms: None,
             updated_at_unix_ms: None,
+            native_activity: None,
             can_rename: false,
             can_delete: false,
             parent_conversation_id: None,
+            fork_parent_id: None,
         }),
     );
     assert!(
@@ -590,6 +602,7 @@ for line in sys.stdin:
     session.start(
         client,
         PiProjection::new(ConversationSummary {
+            initiator: None,
             native_read_state: None,
             id: "pi:synthetic".into(),
             runtime_id: "pi".into(),
@@ -597,9 +610,11 @@ for line in sys.stdin:
             cwd: None,
             created_at_unix_ms: None,
             updated_at_unix_ms: None,
+            native_activity: None,
             can_rename: false,
             can_delete: false,
             parent_conversation_id: None,
+            fork_parent_id: None,
         }),
     );
     for text in ["handled", "reject", "cancel"] {
@@ -655,4 +670,60 @@ for line in sys.stdin:
     }
     session.shutdown().unwrap();
     std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn pi_listing_resolves_top_level_fork_headers_separately_from_subagents() {
+    use crate::history::list_pi;
+    use std::fs;
+
+    let home = velune_test_support::TempRoot::new("pi-fork-headers");
+    let node = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+        .map(|dir| dir.join(if cfg!(windows) { "node.exe" } else { "node" }))
+        .find(|path| path.is_file())
+        .expect("Pi history test requires Node");
+    let sdk = home.join("sdk");
+    fs::create_dir(&sdk).unwrap();
+    let cli = sdk.join("cli.js");
+    fs::write(&cli, "").unwrap();
+    fs::write(
+        sdk.join("package.json"),
+        r#"{"name":"@earendil-works/pi-coding-agent","version":"1.0.2","bin":{"pi":"cli.js"},"exports":{".":{"import":"./cli.js"}}}"#,
+    )
+    .unwrap();
+    let sessions = home.join("sessions").join("project");
+    let nested = sessions.join("parent/forks/run");
+    fs::create_dir_all(&nested).unwrap();
+    let parent = sessions.join("parent.jsonl");
+    let fork = sessions.join("fork.jsonl");
+    let agent = nested.join("agent.jsonl");
+    let write = |path: &std::path::Path, id: &str, parent: Option<&std::path::Path>| {
+        fs::write(
+            path,
+            serde_json::json!({"type":"session","id":id,"parentSession":parent}).to_string(),
+        )
+        .unwrap();
+    };
+    write(&parent, "parent", None);
+    write(&fork, "fork", Some(&parent));
+    write(&agent, "agent", Some(&parent));
+    let helper = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("resources/pi_sessions.mjs");
+    let config: Config = serde_json::from_value(serde_json::json!({
+        "execution":{"kind":"local"}, "os_home":home.to_path_buf(), "agent_dir":home.to_path_buf(),
+        "binary":cli, "node_binary":node, "sdk_helper":helper
+    }))
+    .unwrap();
+    let listing = list_pi(&config, &[]).unwrap();
+    let lookup = |id| {
+        listing
+            .files
+            .iter()
+            .find(|file| file.session_id.as_deref() == Some(id))
+            .unwrap()
+    };
+    assert_eq!(lookup("fork").fork_parent_path.as_deref(), parent.to_str());
+    assert_eq!(lookup("fork").parent_path, None);
+    assert_eq!(lookup("agent").fork_parent_path, None);
+    assert_eq!(lookup("agent").parent_path.as_deref(), parent.to_str());
+    assert_eq!(lookup("parent").fork_parent_path, None);
 }

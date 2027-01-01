@@ -4,6 +4,7 @@ cd "$(dirname "$0")/.."
 profile=dev
 purpose=development
 rebuild=false
+admit=false
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --profile)
@@ -14,7 +15,8 @@ while [[ $# -gt 0 ]]; do
       purpose="$2"; shift 2 ;;
     --build-only) shift ;;
     --rebuild) rebuild=true; shift ;;
-    *) echo '用法：scripts/build-macos.sh [--profile dev|release] [--purpose development|daily] [--rebuild]' >&2; exit 2 ;;
+    --admit) admit=true; shift ;;
+    *) echo '用法：scripts/build-macos.sh [--profile dev|release] [--purpose development|daily] [--rebuild] [--admit]' >&2; exit 2 ;;
   esac
 done
 [[ "$profile" == dev || "$profile" == release ]] || { echo 'profile 必须是 dev 或 release' >&2; exit 2; }
@@ -24,42 +26,110 @@ command -v cargo >/dev/null
 command -v go >/dev/null
 xcrun --find swiftc >/dev/null
 if [[ "${VELUNE_BUILD_MANAGED:-}" != macos ]]; then
-  reuse=(--reuse-macos-dev)
+  reuse=(--reuse-macos-build)
   [[ "$rebuild" == true ]] && reuse+=(--rebuild)
+  [[ "$admit" == true ]] && reuse+=(--admit)
   exec python3 scripts/build-support.py run --platform macos --profile "$profile" --purpose "$purpose" "${reuse[@]}" -- \
     bash scripts/build-macos.sh --profile "$profile" --purpose "$purpose"
 fi
+identity="${VELUNE_MACOS_SIGNING_SELECTOR:?缺少构建入口选定的 Mac 签名身份}"
 identity_json=$(python3 scripts/macos_identity.py describe --purpose "$purpose" --profile "$profile" --root "$PWD")
 app=$(printf '%s' "$identity_json" | python3 -c 'import json,sys; print(json.load(sys.stdin)["bundlePath"])')
 executable=$(printf '%s' "$identity_json" | python3 -c 'import json,sys; print(json.load(sys.stdin)["executableName"])')
 IFS=$'\t' read -r product_version version_core build_number < <(python3 scripts/version.py --format build-info)
 app_base=$(dirname "$app")
-[[ -d target/runtime-support/node_modules/huihua && -f target/runtime-support/THIRD_PARTY_NOTICES.md ]] || {
-  echo 'Runtime support is missing; run ./scripts/install-runtime-support.sh first.' >&2
-  exit 1
+result_base="$PWD/build-output/build-state/results/macos-$profile-$purpose"
+stage_log="$result_base.stages.jsonl"
+rust_receipt="$result_base.native.json"
+publish_receipt="$result_base.native-publish.json"
+mkdir -p "$(dirname "$stage_log")"
+: > "$stage_log"
+rm -f "$rust_receipt" "$publish_receipt"
+current_stage=""
+current_stage_started=0
+monotonic() {
+  python3 -c 'import time; print(time.monotonic())'
 }
-[[ -x target/runtime-support/xurl/bin/xurl && -f target/runtime-support/xurl/LICENSE && -f target/runtime-support/xurl/REVISION ]] || {
-  echo 'xURL is missing; run bash scripts/install-xurl.sh first.' >&2
-  exit 1
+finish_stage() {
+  local name="$1" status="$2" end
+  end=$(monotonic)
+  printf '{"name":"%s","start":%s,"end":%s,"status":"%s"}\n' "$name" "$current_stage_started" "$end" "$status" >> "$stage_log"
 }
+begin_stage() {
+  current_stage="$1"
+  current_stage_started=$(monotonic)
+}
+end_stage() {
+  finish_stage "$current_stage" ok
+  current_stage=""
+}
+trap 'if [[ -n "$current_stage" ]]; then finish_stage "$current_stage" failed; fi' EXIT
+plan_field() {
+  python3 - "$1" "$2" <<'PY'
+import json,sys
+try:
+    value=json.loads(open(sys.argv[1]).read()).get(sys.argv[2])
+except (OSError,ValueError):
+    value=None
+print('' if value is None else value)
+PY
+}
+write_rust_receipt() {
+  python3 - "$rust_cache_status" "$cache_key" "$cache_reason" "$cargo_started" <<'PY' | python3 scripts/build-support.py write "$rust_receipt"
+import json,sys
+print(json.dumps({'status':sys.argv[1],'key':sys.argv[2] or None,'reason':sys.argv[3],
+                  'cargo_started':sys.argv[4]=='true'},sort_keys=True))
+PY
+}
+begin_stage package_sign
 hapi_tunwg=$(bash scripts/install-hapi-tunwg.sh)
-cargo build --locked --target-dir target/host-rust --profile "$profile" -p velune-bindings --lib
-bindings="$PWD/target/bindings/swift"
-mkdir -p "$bindings"
+end_stage
 native_configuration=debug
 [[ "$profile" == release ]] && native_configuration=release
-native_library="target/host-rust/$native_configuration/libvelune_bindings.dylib"
-python3 scripts/build-support.py bindgen --library "$native_library" --language swift --out-dir "$bindings"
-mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" "$app/Contents/Frameworks"
-# Identity and URL registration come from the shared execution-context owner;
-# the signed bundle then carries the same contract as the application entry.
+bindings="$PWD/build-output/bindings/swift"
+licenses="build-output/build-state/licenses/macos-$profile/rust-licenses.txt"
+mkdir -p "$bindings" "$(dirname "$licenses")" "$app/Contents/MacOS" "$app/Contents/Resources" "$app/Contents/Frameworks" "$app/Contents/Helpers"
+begin_stage rust
+native_plan="$result_base.native-plan.json"
+python3 -B scripts/macos_native_cache.py prepare --profile "$profile" --purpose "$purpose" --plan-out "$native_plan" > /dev/null
+cache_status=$(plan_field "$native_plan" status)
+cache_key=$(plan_field "$native_plan" key)
+cache_reason=$(plan_field "$native_plan" reason)
+cache_library=$(plan_field "$native_plan" library)
+cache_helper=$(plan_field "$native_plan" helper)
+cache_generator=$(plan_field "$native_plan" generator)
+cache_licenses=$(plan_field "$native_plan" licenses)
+rust_cache_status="$cache_status"
+if [[ "$cache_status" == hit ]]; then
+  cargo_started=false
+  native_library="$cache_library"
+  helper_source="$cache_helper"
+  write_rust_receipt
+else
+  cargo_started=true
+  rust_cache_status="$cache_status"
+  write_rust_receipt
+  cargo build --locked --profile "$profile" -p velune-bindings --lib -p velune-mcp --bin velune --features velune-mcp/stdio
+  native_library="target/$native_configuration/libvelune_bindings.dylib"
+  helper_source="target/$native_configuration/velune"
+fi
+[[ -f "$native_library" && -x "$helper_source" ]] || { echo 'Rust 原生产物不完整' >&2; exit 1; }
+# Keep the helper from the selected native artifacts before later build steps can replace target/.
+python3 scripts/build-support.py copy "$helper_source" "$app/Contents/Helpers/velune"
+if [[ "$cache_status" == hit ]]; then
+  [[ -f "$cache_licenses" ]] || { echo '缓存的 Rust 许可清单不完整' >&2; exit 1; }
+  python3 scripts/build-support.py copy "$cache_licenses" "$licenses"
+else
+  python3 -I scripts/android-licenses.py local-runtime,remote "$licenses" "$(rustc -vV | awk '/^host:/ {print $2}')"
+fi
+end_stage
 cat <<'PLIST' | python3 scripts/macos_identity.py stamp --purpose "$purpose" --root "$PWD" | python3 scripts/build-support.py write "$app/Contents/Info.plist"
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
 <key>CFBundleIconFile</key><string>Velune</string>
-<key>CFBundleDevelopmentRegion</key><string>zh_CN</string>
-<key>CFBundleLocalizations</key><array><string>zh-Hans</string></array>
+<key>CFBundleDevelopmentRegion</key><string>en</string>
+<key>CFBundleLocalizations</key><array><string>en</string><string>zh-Hans</string><string>zh-Hant</string></array>
 <key>LSMinimumSystemVersion</key><string>15.0</string>
 <key>NSHighResolutionCapable</key><true/>
 <key>UTExportedTypeDeclarations</key><array><dict>
@@ -73,23 +143,23 @@ cat <<'PLIST' | python3 scripts/macos_identity.py stamp --purpose "$purpose" --r
 </dict></array>
 </dict></plist>
 PLIST
-prepared="$PWD/target/build-state/prepared/macos-$profile/libvelune_bindings.dylib"
-prepared_stamp="$PWD/target/build-state/prepared/macos-$profile/signature.json"
+begin_stage package_sign
+prepared="$PWD/build-output/build-state/prepared/macos-$profile/libvelune_bindings.dylib"
+prepared_stamp="$PWD/build-output/build-state/prepared/macos-$profile/signature.json"
 mkdir -p "$(dirname "$prepared")"
-identity="${VELUNE_CODESIGN_IDENTITY:--}"
-source_hash=$(shasum -a 256 "$native_library" | awk '{print $1}')
-prepared_hash=$(shasum -a 256 "$prepared" 2>/dev/null | awk '{print $1}' || true)
-prepared_is_current=$(python3 - "$prepared_stamp" "$source_hash" "$identity" "$prepared_hash" <<'PY'
-import json,sys
+source_hash=$(python3 scripts/build-support.py sha256 --digest-only "$native_library")
+prepared_hash=$(python3 scripts/build-support.py sha256 --digest-only "$prepared" 2>/dev/null || true)
+prepared_is_current=$(python3 - "$prepared_stamp" "$source_hash" "$prepared_hash" <<'PY'
+import json,os,sys
 from pathlib import Path
 try:
     stamp=json.loads(Path(sys.argv[1]).read_text())
 except (OSError, ValueError):
     stamp={}
 print('yes' if stamp.get('source_sha256') == sys.argv[2]
-      and stamp.get('signing_identity') == sys.argv[3]
-      and stamp.get('prepared_sha256') == sys.argv[4]
-      and sys.argv[4] else 'no')
+      and stamp.get('signing_identity') == os.environ['VELUNE_MACOS_SIGNING_SELECTOR']
+      and stamp.get('prepared_sha256') == sys.argv[3]
+      and sys.argv[3] else 'no')
 PY
 )
 if [[ "$prepared_is_current" != yes ]]; then
@@ -97,94 +167,96 @@ if [[ "$prepared_is_current" != yes ]]; then
   install_name_tool -id '@rpath/libvelune_bindings.dylib' "$prepared"
   codesign --force --sign "$identity" "$prepared"
   codesign --verify --strict "$prepared"
-  prepared_hash=$(shasum -a 256 "$prepared" | awk '{print $1}')
-  python3 - "$source_hash" "$identity" "$prepared_hash" <<'PY' | python3 scripts/build-support.py write "$prepared_stamp"
-import json,sys
+  prepared_hash=$(python3 scripts/build-support.py sha256 --digest-only "$prepared")
+  python3 - "$source_hash" "$prepared_hash" <<'PY' | python3 scripts/build-support.py write "$prepared_stamp"
+import json,os,sys
 print(json.dumps({'source_sha256':sys.argv[1],
-                  'signing_identity':sys.argv[2],
-                  'prepared_sha256':sys.argv[3]},sort_keys=True))
+                  'signing_identity':os.environ['VELUNE_MACOS_SIGNING_SELECTOR'],
+                  'prepared_sha256':sys.argv[2]},sort_keys=True))
 PY
 fi
+end_stage
+begin_stage bindgen
+bindgen_args=(--library "$native_library" --language swift --out-dir "$bindings")
+if [[ "$cache_status" == hit ]]; then
+  [[ -x "$cache_generator" ]] || { echo '缓存的 bindings 生成器不可执行' >&2; exit 1; }
+  bindgen_args+=(--generator "$cache_generator")
+fi
+python3 scripts/build-support.py bindgen "${bindgen_args[@]}"
 python3 scripts/build-support.py copy "$prepared" "$app/Contents/Frameworks/libvelune_bindings.dylib"
-# Each crate with UniFFI types generates its own Swift file and header; all of
-# them form the VeluneBindings module over one VeluneBindingsFFI C module.
-mkdir -p target/swift-ffi target/swift-bindings
-python3 scripts/build-support.py sync "$bindings" target/swift-bindings --include '*.swift' --prune
-python3 scripts/build-support.py sync "$bindings" target/swift-ffi --include '*.h' --prune
+mkdir -p build-output/swift-ffi build-output/swift-bindings
+python3 scripts/build-support.py sync "$bindings" build-output/swift-bindings --include '*.swift' --prune
+python3 scripts/build-support.py sync "$bindings" build-output/swift-ffi --include '*.h' --prune
 {
   echo 'module VeluneBindingsFFI {'
-  for header in target/swift-ffi/*.h; do echo "    header \"$(basename "$header")\""; done
+  for header in build-output/swift-ffi/*.h; do echo "    header \"$(basename "$header")\""; done
   echo '    export *'
   echo '    use "Darwin"'
   echo '    use "_Builtin_stdbool"'
   echo '    use "_Builtin_stdint"'
   echo '}'
-} | python3 scripts/build-support.py write target/swift-ffi/module.modulemap
+} | python3 scripts/build-support.py write build-output/swift-ffi/module.modulemap
+end_stage
+if [[ "$cargo_started" == true && -n "$cache_key" ]]; then
+  if publish_result=$(python3 -B scripts/macos_native_cache.py publish --profile "$profile" --purpose "$purpose" --key "$cache_key" --volatile "$(plan_field "$native_plan" volatile)" --library "$native_library" --helper "$helper_source" --bindings "$bindings" --licenses "$licenses"); then
+    printf '%s\n' "$publish_result" | python3 scripts/build-support.py write "$publish_receipt"
+  else
+    echo '原生产物缓存发布失败；本次应用包不受影响' >&2
+  fi
+fi
 configuration=debug
 if [[ "$profile" == release ]]; then configuration=release; fi
-# The SwiftPM manifest uses the bundle purpose to select Mac-only check code.
 export VELUNE_MAC_BUILD_PURPOSE="$purpose"
-swift build --build-system xcode --arch "$(uname -m)" --configuration "$configuration" --product VeluneMac -j "${CARGO_BUILD_JOBS:-2}" --force-resolved-versions \
+swift_environment=(/usr/bin/env -u CODEX_TOOL_CALL_ID SWIFT_DETERMINISTIC_HASHING=1)
+swift=(swift)
+if [[ "$purpose" == development ]]; then
+  swiftpm_bin="${VELUNE_MACOS_SWIFTPM_BIN:-}"
+  if [[ -n "$swiftpm_bin" ]]; then
+    swift_environment+=(SWIFT_EXEC="$(xcrun --find swiftc)" CC="$(xcrun --find clang)")
+    swift=("$swiftpm_bin/swift")
+  fi
+fi
+if [[ "$configuration" == debug && "$purpose" == development && -z "${XCBUILD_TOOL:-}" && -z "${XCODE_XCCONFIG_FILE:-}" ]]; then
+  backend="$(xcode-select -p)/../SharedFrameworks/SwiftBuild.framework/Versions/A/Support/swbuild"
+  if [[ -x "$backend" ]] && primary_checkout=$(git worktree list --porcelain 2>/dev/null | sed -n '1s/^worktree //p') &&
+     [[ -d "$primary_checkout/app/mac" ]]; then
+    swift_environment+=("VELUNE_SWBUILD=$backend" "VELUNE_MAC_CAS=$primary_checkout/build-output/macos-compilation-cache.noindex"
+                        "XCBUILD_TOOL=$PWD/scripts/macos-swbuild.py")
+  fi
+fi
+swift=("${swift_environment[@]}" "${swift[@]}")
+swiftpm_version=$("${swift[@]}" package --version)
+printf '%s\n' "$swiftpm_version"
+begin_stage swift
+"${swift[@]}" build --build-system xcode --arch "$(uname -m)" --configuration "$configuration" --product VeluneMac -j "${CARGO_BUILD_JOBS:-2}" --force-resolved-versions \
   -Xlinker -L -Xlinker "$(dirname "$prepared")" \
   -Xlinker -lvelune_bindings -Xlinker -rpath -Xlinker '@executable_path/../Frameworks'
-swift_binary_directory=$(swift build --build-system xcode --arch "$(uname -m)" --configuration "$configuration" --product VeluneMac --show-bin-path)
+swift_binary_directory=$("${swift[@]}" build --build-system xcode --arch "$(uname -m)" --configuration "$configuration" --product VeluneMac --show-bin-path)
 python3 scripts/build-support.py copy "$swift_binary_directory/VeluneMac" "$app/Contents/MacOS/$executable"
-# JavaScript is a sealed resource, not a nested macOS executable.
+xcrun swiftc -swift-version 6 -target "$(uname -m)-apple-macosx15.0" \
+  app/mac/LocalQuit.swift scripts/quit-macos.swift -o "$app/Contents/Helpers/velune-quit"
+end_stage
+begin_stage package_sign
 resources="$app/Contents/Resources"
-python3 scripts/build-support.py copy LICENSE "$resources/ThirdParty/LICENSE"
-python3 scripts/build-support.py stage-runtime-scripts "$resources"
-python3 scripts/build-support.py sync target/runtime-support/node_modules "$resources/node_modules" --include '*' --prune
-python3 scripts/build-support.py copy target/runtime-support/xurl/bin/xurl "$resources/xurl/bin/xurl"
-python3 scripts/build-support.py copy target/runtime-support/xurl/LICENSE "$resources/xurl/LICENSE"
-python3 scripts/build-support.py copy target/runtime-support/xurl/REVISION "$resources/xurl/REVISION"
-python3 scripts/build-support.py copy target/runtime-support/xurl/LICENSE "$resources/ThirdParty/xurl/LICENSE"
-python3 scripts/build-support.py copy target/runtime-support/xurl/REVISION "$resources/ThirdParty/xurl/REVISION"
+for catalog in app/i18n/*.json; do
+  python3 scripts/build-support.py copy "$catalog" "$resources/$(basename "$catalog")"
+done
 hapi_relay="$resources/HapiRelay"
-python3 scripts/build-support.py copy "$hapi_tunwg" "$hapi_relay/tunwg"
-mkdir -p "$hapi_relay"
-xcrun clang -arch "$(uname -m)" -mmacosx-version-min=15.0 -Os -Wall -Wextra -Werror \
-  scripts/hapi-relay-supervisor.c -o "$hapi_relay/supervisor"
-python3 scripts/build-support.py sync app/mac/Licenses/Tunwg "$resources/ThirdParty/Tunwg" --include '*.txt' --include '*.md' --include 'UPSTREAM.json' --prune
-python3 - <<'PY' | python3 scripts/build-support.py write "$resources/ThirdParty/THIRD_PARTY_NOTICES.md"
-from pathlib import Path
-value = Path('THIRD_PARTY_NOTICES.md').read_text()
-value += '\n\n## Runtime-support JavaScript dependencies\n\n'
-value += Path('packages/agent-runtime/runtime-support/THIRD_PARTY_NOTICES.md').read_text()
-value += '''\n
-## xURL
-
-本应用包含 Xuanwo 与贡献者开发的官方 xURL CLI，未修改其源码。
-来源：https://github.com/Xuanwo/xurl
-许可证：Apache-2.0。完整许可证与固定源码提交见 xurl/。
-'''
-print(value, end='')
-PY
-licenses="target/build-state/licenses/macos-$profile/rust-licenses.txt"
-mkdir -p "$(dirname "$licenses")"
-python3 -I scripts/android-licenses.py local-runtime,remote "$licenses" "$(rustc -vV | awk '/^host:/ {print $2}')"
-python3 scripts/build-support.py copy "$licenses" "$resources/ThirdParty/rust-licenses.txt"
-python3 scripts/build-support.py copy packages/agent-runtime/runtime-support/package-lock.json "$resources/ThirdParty/runtime-support-package-lock.json"
-python3 scripts/build-support.py copy Package.resolved "$resources/ThirdParty/swift-package-resolved.json"
-python3 scripts/build-support.py sync packages/agent-runtime/runtime-support/licenses "$resources/ThirdParty/licenses" --include '*' --prune
-python3 scripts/build-support.py sync app/mac/Licenses "$resources/ThirdParty/Swift" --include '*.txt' --include 'NOTICE.md' --prune
-python3 scripts/build-support.py sync app/mac/Licenses/SwiftPackages "$resources/ThirdParty/Swift/SwiftPackages" --include '*.txt' --prune
-python3 scripts/build-support.py sync app/mac/Licenses/RelayKit "$resources/ThirdParty/RelayKit" --include '*.txt' --include '*.md' --prune
-python3 scripts/build-support.py copy packages/ai-provider/relaykit-bridge/go.mod "$resources/ThirdParty/RelayKit/go.mod"
-python3 scripts/build-support.py copy packages/ai-provider/relaykit-bridge/go.sum "$resources/ThirdParty/RelayKit/go.sum"
-python3 scripts/build-support.py sync app/mac/Licenses/Mermaid "$resources/ThirdParty/Mermaid" --include '*' --prune
-python3 scripts/build-support.py sync assets/brand "$resources/Brand" --include '*' --prune
-python3 scripts/build-support.py sync app/mac/Assets/Artifacts "$resources/Artifacts" --include '*' --prune
-iconset="target/build-state/icons/macos-$profile.iconset"
+iconset="build-output/build-state/icons/macos-$profile.iconset"
 mkdir -p "$(dirname "$iconset")"
 icon="$app_base/Velune.icns"
 icon_inputs=$(find assets/brand scripts/render-app-icon.swift -type f -print0 | sort -z | xargs -0 shasum -a 256 | shasum -a 256 | awk '{print $1}')
-icon_stamp="target/build-state/icons/macos-$profile.sha256"
+icon_stamp="build-output/build-state/icons/macos-$profile.sha256"
 if [[ "$(cat "$icon_stamp" 2>/dev/null || true)" != "$icon_inputs" || ! -f "$icon" ]]; then
   xcrun swift scripts/render-app-icon.swift assets/brand "$iconset"
   iconutil -c icns "$iconset" -o "$icon"
   printf '%s\n' "$icon_inputs" | python3 scripts/build-support.py write "$icon_stamp"
 fi
-python3 scripts/build-support.py copy "$icon" "$resources/Velune.icns"
+python3 scripts/build-support.py stage-macos-resources "$resources" "$hapi_tunwg" "$licenses" "$icon"
+python3 scripts/build-support.py stage-cloudflare-template "$resources/cloudflare-sandbox"
+mkdir -p "$hapi_relay"
+xcrun clang -arch "$(uname -m)" -mmacosx-version-min=15.0 -Os -Wall -Wextra -Werror \
+  scripts/hapi-relay-supervisor.c -o "$hapi_relay/supervisor"
 python3 - "$app/Contents/Info.plist" "$product_version" "$version_core" "$build_number" <<'PY' | python3 scripts/build-support.py write "$app/Contents/Info.plist"
 import plistlib,sys
 from pathlib import Path
@@ -196,7 +268,7 @@ plist['VeluneDisplayVersion']=version
 plist['CFBundleGetInfoString']=version
 sys.stdout.buffer.write(plistlib.dumps(plist))
 PY
-python3 - "$profile" "$purpose" "$app/Contents/Info.plist" "$product_version" "$hapi_tunwg" <<'PY' | python3 scripts/build-support.py write "$resources/build-manifest.json"
+python3 - "$profile" "$purpose" "$app/Contents/Info.plist" "$product_version" "$hapi_tunwg" "$swiftpm_version" <<'PY' | python3 scripts/build-support.py write "$resources/build-manifest.json"
 import hashlib,json,platform,plistlib,re,subprocess,sys
 from pathlib import Path
 def cmd(*args): return subprocess.check_output(args,text=True).strip()
@@ -207,21 +279,21 @@ provenance=json.loads(cmd('python3','scripts/build-support.py','source-provenanc
 schema=int(re.search(r'const CURRENT_SCHEMA_VERSION: u32 = (\d+);', Path('packages/application/src/repository.rs').read_text()).group(1))
 manifest={'source_commit':provenance['source_commit'],'dirty':provenance['dirty'],'lock_sha256':hashlib.sha256(Path('Cargo.lock').read_bytes()).hexdigest(),'bindings_version':'0.1.0','uniffi_version':'0.32.2','ui_version':version,'simulation':False,'control_transport':'uniffi','language_contract':'typed','config_schema_version':schema,'supported_modes':['conversation_projection','llm_gateway','runtime_instances','synthetic_preview'],'native_verified':False,'rust':cmd('rustc','--version'),'swift':cmd('xcrun','swiftc','--version'),'xcode':cmd('xcodebuild','-version'),'architecture':platform.machine(),'macos':platform.mac_ver()[0],'build_command':f'bash scripts/build-macos.sh --profile {profile} --purpose {purpose}','profile':profile,'purpose':purpose,'execution_context':context}
 manifest['go']=cmd('go','version')
-manifest['xurl_revision']=Path('target/runtime-support/xurl/REVISION').read_text().strip()
+manifest['swiftpm']=sys.argv[6]
+manifest['xurl_revision']=Path('build-output/runtime-support/xurl/REVISION').read_text().strip()
 manifest['hapi_tunwg_revision']=Path(sys.argv[5]).parent.name
 manifest['hapi_tunwg_sha256']=hashlib.sha256(Path(sys.argv[5]).read_bytes()).hexdigest()
 manifest['relaykit_go_mod_sha256']=hashlib.sha256(Path('packages/ai-provider/relaykit-bridge/go.mod').read_bytes()).hexdigest()
 manifest['relaykit_go_sum_sha256']=hashlib.sha256(Path('packages/ai-provider/relaykit-bridge/go.sum').read_bytes()).hexdigest()
 print(json.dumps(manifest,ensure_ascii=False,indent=2))
 PY
-# Local signing, not notarization. VELUNE_CODESIGN_IDENTITY names a code
-# signing identity in the keychain (e.g. an Apple Development certificate):
-# its signature stays the same app to macOS privacy permissions across
-# builds. Unset, the build is signed ad hoc, a new app to them each build.
+codesign --force --sign "$identity" "$app/Contents/Helpers/velune"
+codesign --force --sign "$identity" "$app/Contents/Helpers/velune-quit"
 codesign --force --sign "$identity" "$app/Contents/Resources/xurl/bin/xurl"
 codesign --force --sign "$identity" "$hapi_relay/tunwg"
 codesign --force --sign "$identity" "$hapi_relay/supervisor"
 codesign --force --sign "$identity" "$app"
 codesign --verify --deep --strict "$app"
-shasum -a 256 "$app/Contents/MacOS/$executable" "$app/Contents/Frameworks/libvelune_bindings.dylib" | python3 scripts/build-support.py write "$app_base/binary-sha256.txt"
+python3 scripts/build-support.py sha256 "$app/Contents/MacOS/$executable" "$app/Contents/Frameworks/libvelune_bindings.dylib" | python3 scripts/build-support.py write "$app_base/binary-sha256.txt"
+end_stage
 printf '已构建：%s\n' "$app"

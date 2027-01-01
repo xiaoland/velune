@@ -1,11 +1,10 @@
 #!/usr/bin/env python3
-"""Check CI routing against independent examples of build and test inputs."""
 import importlib.util
-from pathlib import Path
 import subprocess
 import sys
 import tempfile
 import unittest
+from pathlib import Path
 
 SCRIPT = Path(__file__).with_name('ci-inputs.py').resolve()
 spec = importlib.util.spec_from_file_location('ci_inputs', SCRIPT)
@@ -15,17 +14,17 @@ spec.loader.exec_module(inputs)
 
 class RustInputChecks(unittest.TestCase):
     def test_compiled_sources_helpers_fixtures_and_ffi_consumers_run(self):
-        # The non-Rust examples are consumed by include_str!/include_bytes!,
-        # build scripts, generated-language contracts or the acceptance runner.
         for name in (
             'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'clippy.toml', '.cargo/config.toml',
             '.github/workflows/pr-checks.yml', 'scripts/ci-inputs.py', 'scripts/build-support.py',
+            'scripts/build_inputs.py', 'scripts/build_source.py',
             'scripts/run-migrations.py', 'scripts/migrations/composer-state.py',
             'packages/agent-runtime/resources/codex_context.py',
-            'packages/application-api/src/command/traits_expected.tsv',
+            'packages/application-api/src/command/delivery.jsonl',
             'packages/gateway/tests/fixtures/gemini/google-text.json',
             'tools/bindgen/Cargo.toml', 'third-party/iroh/SOURCE.json',
-            'tests/acceptance/cases/history_cache_pressure.py',
+            'tests/acceptance/cases/history_cache_pressure.py', 'models/ScheduledRestart.tla',
+            'models/WriteReservationsTight.cfg',
         ):
             with self.subTest(path=name):
                 self.assertTrue(inputs.requires_rust([name]), name)

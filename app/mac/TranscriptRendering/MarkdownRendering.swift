@@ -1,0 +1,284 @@
+import AppKit
+import Markdown
+
+private extension NSFont {
+    func adding(_ trait: NSFontDescriptor.SymbolicTraits) -> NSFont {
+        NSFont(descriptor: fontDescriptor.withSymbolicTraits(fontDescriptor.symbolicTraits.union(trait)), size: pointSize) ?? self
+    }
+}
+
+package enum MarkdownSegment {
+    case prose(NSAttributedString)
+    case code(language: String?, text: NSAttributedString, source: String, indent: CGFloat)
+}
+
+package struct MarkdownAttributedRenderer {
+    private struct Paragraph {
+        var text: NSMutableAttributedString
+        var style: NSMutableParagraphStyle
+    }
+    private struct Context {
+        var indent: CGFloat = 0
+        var blocks: [NSTextBlock] = []
+        var color: NSColor = .labelColor
+        var listDepth = 0
+    }
+    private let typography: TranscriptTypography
+    private let imagePlaceholder: String
+    private var paragraphs: [Paragraph] = []
+    private var pendingSpacing: CGFloat = 0
+    private var segments: [MarkdownSegment] = []
+
+    package static func render(_ source: String, typography: TranscriptTypography, imagePlaceholder: String) -> [MarkdownSegment] {
+        var renderer = MarkdownAttributedRenderer(typography: typography, imagePlaceholder: imagePlaceholder)
+        let document = parseTranscriptDocument(source)
+        for child in document.children { renderer.block(child, Context()) }
+        renderer.flush()
+        return renderer.segments
+    }
+
+    private mutating func flush() {
+        guard !paragraphs.isEmpty else { return }
+        segments.append(.prose(joined()))
+        paragraphs = []
+        pendingSpacing = 0
+    }
+
+    private func joined() -> NSAttributedString {
+        let result = NSMutableAttributedString()
+        for (index, paragraph) in paragraphs.enumerated() {
+            let start = result.length
+            result.append(paragraph.text)
+            if index < paragraphs.count - 1 {
+                let attributes = paragraph.text.length > 0 ? paragraph.text.attributes(at: paragraph.text.length - 1, effectiveRange: nil) : [.font: typography.body]
+                result.append(NSAttributedString(string: "\n", attributes: attributes))
+            }
+            result.addAttribute(.paragraphStyle, value: paragraph.style, range: NSRange(location: start, length: result.length - start))
+        }
+        return result
+    }
+
+    private mutating func emit(_ text: NSMutableAttributedString, _ style: NSMutableParagraphStyle, spacingAfter: CGFloat? = nil) {
+        let spacing = paragraphs.isEmpty ? 0 : max(style.paragraphSpacingBefore, pendingSpacing)
+        func outer(_ block: NSTextBlock) -> NSTextBlock { (block as? NSTextTableBlock)?.table ?? block }
+        let previous = (paragraphs.last?.style.textBlocks ?? []).map(outer)
+        let current = style.textBlocks.map(outer)
+        let closed = previous.last { block in !current.contains { $0 === block } && block.backgroundColor == nil && !(block is NSTextTable) }
+        let opened = current.first { block in !previous.contains { $0 === block } && block.backgroundColor == nil && !(block is NSTextTable) }
+        style.paragraphSpacingBefore = 0
+        if spacing <= 0 {
+        } else if let closed {
+            closed.setWidth(spacing, type: .absoluteValueType, for: .margin, edge: .maxY)
+        } else if let opened {
+            opened.setWidth(spacing, type: .absoluteValueType, for: .margin, edge: .minY)
+        } else if let last = paragraphs.last, last.style.textBlocks.isEmpty || current.isEmpty || previous.elementsEqual(current, by: ===) {
+            if current.isEmpty || previous.elementsEqual(current, by: ===) { style.paragraphSpacingBefore = spacing }
+            else { last.style.paragraphSpacing = max(last.style.paragraphSpacing, spacing) }
+        } else {
+            style.paragraphSpacingBefore = spacing
+        }
+        if text.length == 0 { text.append(NSAttributedString(string: " ", attributes: [.font: typography.body])) }
+        paragraphs.append(Paragraph(text: text, style: style))
+        pendingSpacing = spacingAfter ?? typography.blockSpacing
+    }
+
+    private func style(_ context: Context) -> NSMutableParagraphStyle {
+        let style = typography.paragraph()
+        style.firstLineHeadIndent = context.indent
+        style.headIndent = context.indent
+        style.textBlocks = context.blocks
+        return style
+    }
+
+    private mutating func block(_ markup: Markup, _ context: Context) {
+        switch markup {
+        case let paragraph as Markdown.Paragraph:
+            emit(inlines(paragraph, font: typography.body, context: context), style(context))
+        case let heading as Heading:
+            let font = typography.heading(level: heading.level)
+            let style = style(context)
+            style.paragraphSpacingBefore = 6
+            emit(inlines(heading, font: font, context: context), style, spacingAfter: 6)
+        case let code as CodeBlock:
+            codeBlock(code, context)
+        case let quote as BlockQuote:
+            var inner = context
+            let quoteBlock = NSTextBlock()
+            quoteBlock.setWidth(3, type: .absoluteValueType, for: .border, edge: .minX)
+            quoteBlock.setBorderColor(.tertiaryLabelColor, for: .minX)
+            quoteBlock.setWidth(10, type: .absoluteValueType, for: .padding, edge: .minX)
+            quoteBlock.setWidth(context.indent, type: .absoluteValueType, for: .margin, edge: .minX)
+            quoteBlock.setValue(100, type: .percentageValueType, for: .width)
+            inner.blocks.append(quoteBlock)
+            inner.indent = 0
+            inner.color = .secondaryLabelColor
+            for child in quote.children { block(child, inner) }
+        case let list as UnorderedList:
+            listItems(Array(list.listItems), ordered: nil, context)
+        case let list as OrderedList:
+            listItems(Array(list.listItems), ordered: Int(list.startIndex), context)
+        case let table as Markdown.Table:
+            self.table(table, context)
+        case is ThematicBreak:
+            let block = NSTextBlock()
+            block.setWidth(1, type: .absoluteValueType, for: .border, edge: .maxY)
+            block.setBorderColor(.separatorColor, for: .maxY)
+            block.setValue(100, type: .percentageValueType, for: .width)
+            block.setWidth(context.indent, type: .absoluteValueType, for: .margin, edge: .minX)
+            let style = typography.paragraph()
+            style.textBlocks = context.blocks + [block]
+            style.minimumLineHeight = 4; style.maximumLineHeight = 4; style.lineSpacing = 0
+            emit(NSMutableAttributedString(string: " ", attributes: [.font: NSFont.systemFont(ofSize: 2)]), style)
+        case let html as HTMLBlock:
+            let text = html.rawHTML.trimmingCharacters(in: .newlines)
+            emit(NSMutableAttributedString(string: text, attributes: [.font: typography.code, .foregroundColor: NSColor.secondaryLabelColor]), style(context))
+        default:
+            if markup.childCount > 0 { for child in markup.children { block(child, context) } }
+            else if let text = (markup as? PlainTextConvertibleMarkup)?.plainText, !text.isEmpty {
+                emit(NSMutableAttributedString(string: text, attributes: [.font: typography.body, .foregroundColor: context.color]), style(context))
+            }
+        }
+    }
+
+    private mutating func listItems(_ items: [ListItem], ordered start: Int?, _ context: Context) {
+        let bullets = ["•", "◦", "▪︎"]
+        let markerWidth: CGFloat = start == nil ? 16 : 24
+        for (offset, item) in items.enumerated() {
+            var marker: String
+            if let start { marker = "\(start + offset)." } else { marker = bullets[context.listDepth % bullets.count] }
+            switch item.checkbox {
+            case .checked: marker = "☑︎"
+            case .unchecked: marker = "☐"
+            case nil: break
+            }
+            var inner = context
+            inner.indent = context.indent + markerWidth
+            inner.listDepth = context.listDepth + 1
+            var first = true
+            for child in item.children {
+                if first, let paragraph = child as? Markdown.Paragraph {
+                    let text = NSMutableAttributedString(string: marker + "\t", attributes: [.font: typography.body, .foregroundColor: context.color == .labelColor ? NSColor.secondaryLabelColor : context.color])
+                    text.append(inlines(paragraph, font: typography.body, context: context))
+                    let style = self.style(inner)
+                    style.firstLineHeadIndent = context.indent
+                    style.tabStops = [NSTextTab(textAlignment: .left, location: inner.indent)]
+                    style.defaultTabInterval = markerWidth
+                    if offset > 0 { style.paragraphSpacingBefore = 3 }
+                    emit(text, style, spacingAfter: 3)
+                } else {
+                    block(child, inner)
+                }
+                first = false
+            }
+        }
+        pendingSpacing = typography.blockSpacing
+    }
+
+    private mutating func codeBlock(_ code: CodeBlock, _ context: Context) {
+        flush()
+        let source = code.code.hasSuffix("\n") ? String(code.code.dropLast()) : code.code
+        let style = typography.paragraph()
+        style.lineSpacing = 1
+        style.lineBreakMode = .byCharWrapping
+        let text = NSAttributedString(string: source, attributes: [.font: typography.code, .foregroundColor: NSColor.labelColor, .paragraphStyle: style])
+        let language = code.language.flatMap { $0.isEmpty ? nil : $0 }
+        segments.append(.code(language: language, text: text, source: source, indent: context.indent))
+    }
+
+    private mutating func table(_ table: Markdown.Table, _ context: Context) {
+        let columns = max(table.maxColumnCount, 1)
+        let textTable = NSTextTable()
+        textTable.numberOfColumns = columns
+        textTable.collapsesBorders = true
+        textTable.layoutAlgorithm = .automaticLayoutAlgorithm
+        textTable.setWidth(context.indent, type: .absoluteValueType, for: .margin, edge: .minX)
+        let rows: [[Markdown.Table.Cell]] = [Array(table.head.cells)] + table.body.rows.map { Array($0.cells) }
+        let alignments = table.columnAlignments
+        for (rowIndex, row) in rows.enumerated() {
+            var column = 0
+            for cell in row where column < columns {
+                let span = max(Int(cell.colspan), 1)
+                guard cell.rowspan > 0 else { column += span; continue }
+                let cellBlock = NSTextTableBlock(table: textTable, startingRow: rowIndex, rowSpan: max(Int(cell.rowspan), 1), startingColumn: column, columnSpan: min(span, columns - column))
+                cellBlock.setWidth(0.5, type: .absoluteValueType, for: .border)
+                cellBlock.setBorderColor(.separatorColor)
+                cellBlock.setWidth(6, type: .absoluteValueType, for: .padding)
+                if rowIndex == 0 { cellBlock.backgroundColor = .quaternarySystemFill }
+                let style = typography.paragraph()
+                style.textBlocks = context.blocks + [cellBlock]
+                switch column < alignments.count ? alignments[column] : nil {
+                case .center: style.alignment = .center
+                case .right: style.alignment = .right
+                default: style.alignment = .natural
+                }
+                let font = rowIndex == 0 ? NSFont.systemFont(ofSize: typography.body.pointSize, weight: .semibold) : typography.body
+                emit(inlines(cell, font: font, context: context), style, spacingAfter: 0)
+                column += span
+            }
+        }
+        pendingSpacing = typography.blockSpacing
+    }
+
+    private func inlines(_ markup: Markup, font: NSFont, context: Context) -> NSMutableAttributedString {
+        let result = NSMutableAttributedString()
+        func append(_ text: String, _ attributes: [NSAttributedString.Key: Any]) {
+            let rendered = NSMutableAttributedString(string: text, attributes: attributes)
+            if attributes[.link] == nil,
+               let pattern = try? NSRegularExpression(pattern: #"(?<![\w:/])(?:/|~/)[^\s<>\[\]\"`]+?:[0-9]+(?::[0-9]+)?(?=$|[\s),.;])"#) {
+                for match in pattern.matches(in: text, range: NSRange(location: 0, length: rendered.length)) {
+                    rendered.addAttribute(.link, value: (text as NSString).substring(with: match.range), range: match.range)
+                }
+            }
+            result.append(rendered)
+        }
+        func walk(_ node: Markup, _ attributes: [NSAttributedString.Key: Any]) {
+            let font = attributes[.font] as? NSFont ?? typography.body
+            switch node {
+            case let text as Markdown.Text:
+                append(text.string, attributes)
+            case is SoftBreak:
+                result.append(NSAttributedString(string: " ", attributes: attributes))
+            case is LineBreak:
+                result.append(NSAttributedString(string: "\u{2028}", attributes: attributes))
+            case let code as InlineCode:
+                var attributes = attributes
+                var codeFont = typography.code
+                if font.fontDescriptor.symbolicTraits.contains(.bold) { codeFont = codeFont.adding(.bold) }
+                if font.fontDescriptor.symbolicTraits.contains(.italic) { codeFont = codeFont.adding(.italic) }
+                attributes[.font] = codeFont
+                attributes[.backgroundColor] = NSColor.quaternarySystemFill
+                append(code.code, attributes)
+            case is Emphasis:
+                var attributes = attributes
+                attributes[.font] = font.adding(.italic)
+                for child in node.children { walk(child, attributes) }
+            case is Strong:
+                var attributes = attributes
+                attributes[.font] = font.adding(.bold)
+                for child in node.children { walk(child, attributes) }
+            case is Strikethrough:
+                var attributes = attributes
+                attributes[.strikethroughStyle] = NSUnderlineStyle.single.rawValue
+                for child in node.children { walk(child, attributes) }
+            case let link as Markdown.Link:
+                var attributes = attributes
+                if let destination = link.destination { attributes[.link] = destination }
+                for child in node.children { walk(child, attributes) }
+            case let image as Markdown.Image:
+                var attributes = attributes
+                if let source = image.source { attributes[.link] = source }
+                let alt = image.plainText
+                result.append(NSAttributedString(string: alt.isEmpty ? (image.source ?? imagePlaceholder) : alt, attributes: attributes))
+            case let html as InlineHTML:
+                result.append(NSAttributedString(string: html.rawHTML, attributes: attributes))
+            default:
+                if node.childCount > 0 { for child in node.children { walk(child, attributes) } }
+                else if let text = (node as? PlainTextConvertibleMarkup)?.plainText { result.append(NSAttributedString(string: text, attributes: attributes)) }
+            }
+        }
+        let base: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: context.color]
+        for child in markup.children { walk(child, base) }
+        return result
+    }
+
+}

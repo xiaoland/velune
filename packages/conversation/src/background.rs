@@ -1,4 +1,3 @@
-//! Background work has its own identity; a task need not have a conversation.
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, uniffi::Enum)]
@@ -29,10 +28,11 @@ pub struct BackgroundTaskInfo {
 #[serde(rename_all = "camelCase")]
 pub struct BackgroundTaskList {
     pub tasks: Vec<BackgroundTaskInfo>,
-    /// True means the list is an observation of a live owner.
-    /// An offline list without an issue is an ordinary connection state.
     pub live: bool,
     pub issue: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[uniffi(default = false)]
+    pub managed_elsewhere: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, uniffi::Enum)]

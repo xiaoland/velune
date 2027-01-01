@@ -1,4 +1,3 @@
-//! Session configuration an ACP Agent offers, as it offers it.
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, uniffi::Record)]
@@ -7,15 +6,12 @@ pub struct AcpConfigOption {
     pub id: String,
     pub name: String,
     pub description: Option<String>,
-    /// Optional agent-owned UX category; config identity never depends on it.
     pub category: Option<String>,
     pub value: AcpConfigValue,
     pub choices: Vec<AcpConfigChoice>,
 }
 
 impl AcpConfigOption {
-    /// These session controls change the target or its permissions, so they
-    /// cannot be used as a remembered automatic compaction control.
     pub fn can_bind_auto_compaction(&self) -> bool {
         fn is_reserved(value: &str) -> bool {
             matches!(
@@ -38,8 +34,6 @@ impl AcpConfigOption {
         !is_reserved(&self.id) && !self.category.as_deref().is_some_and(is_reserved)
     }
 
-    /// ACP leaves compaction settings to Agents. A generic model setting or
-    /// localized name alone cannot identify an automatic compaction control.
     pub fn is_auto_compaction(&self) -> bool {
         fn has_compaction_id(id: &str) -> bool {
             matches!(

@@ -67,16 +67,15 @@ jobs:
           set -euo pipefail
           [[ "$RELEASE_TAG" == "v$RELEASE_VERSION" ]]
           git fetch --force origin "refs/tags/$RELEASE_TAG:refs/tags/$RELEASE_TAG"
-          [[ "$(git rev-parse "$RELEASE_TAG^{commit}")" == "$RELEASE_SHA" ]]
           [[ "$(python3 scripts/version.py --format full)" == "$RELEASE_VERSION" ]]
           python3 scripts/release-run.py write \
             --tag "$RELEASE_TAG" --commit "$RELEASE_SHA" \
             --build-number "$RUN_NUMBER" --run-id "$RUN_ID" --run-number "$RUN_NUMBER" \
-            --output target/release-build.json
-          mkdir -p target/release
-          cp target/release-build.json target/release/release-build.json
+            --output build-output/release-build.json
+          mkdir -p build-output/release
+          cp build-output/release-build.json build-output/release/release-build.json
           gh release view "$RELEASE_TAG" --json isDraft --jq '.isDraft' | grep -qx true
-          gh release upload "$RELEASE_TAG" target/release/release-build.json --clobber
+          gh release upload "$RELEASE_TAG" build-output/release/release-build.json --clobber
           echo "publish=true" >> "$GITHUB_OUTPUT"
           echo "tag=$RELEASE_TAG" >> "$GITHUB_OUTPUT"
           echo "sha=$RELEASE_SHA" >> "$GITHUB_OUTPUT"
@@ -92,18 +91,18 @@ jobs:
           set -euo pipefail
           [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]
           gh release view "$RELEASE_TAG" --json isDraft --jq '.isDraft' | grep -qx true
-          mkdir -p target/retry
-          gh release download "$RELEASE_TAG" --pattern release-build.json --dir target/retry
+          mkdir -p build-output/retry
+          gh release download "$RELEASE_TAG" --pattern release-build.json --dir build-output/retry
           git fetch --force origin "refs/tags/$RELEASE_TAG:refs/tags/$RELEASE_TAG"
-          git checkout --detach "$RELEASE_TAG"
-          metadata=$(python3 scripts/release-run.py verify --metadata target/retry/release-build.json --tag "$RELEASE_TAG")
+          git checkout --detach "$(git show-ref --verify --hash "refs/tags/$RELEASE_TAG")"
+          metadata=$(python3 scripts/release-run.py verify --metadata build-output/retry/release-build.json --tag "$RELEASE_TAG")
           echo "publish=true" >> "$GITHUB_OUTPUT"
           echo "tag=$(jq -r .tag <<<"$metadata")" >> "$GITHUB_OUTPUT"
           echo "sha=$(jq -r .source_commit <<<"$metadata")" >> "$GITHUB_OUTPUT"
           echo "version=$(jq -r .version <<<"$metadata")" >> "$GITHUB_OUTPUT"
           echo "build_number=$(jq -r .build_number <<<"$metadata")" >> "$GITHUB_OUTPUT"
-          mkdir -p target/release
-          cp target/retry/release-build.json target/release/release-build.json
+          mkdir -p build-output/release
+          cp build-output/retry/release-build.json build-output/release/release-build.json
       - name: Validate no-op result
         if: github.event_name == 'push' && steps.release_please.outputs.release_created != 'true' && steps.release_please.outputs.prs_created != 'true'
         run: echo 'No new release or release PR is needed.'
@@ -162,16 +161,16 @@ jobs:
         run: |
           set -euo pipefail
           read -r -a platforms <<<"$SOURCE_PLATFORMS"
-          python3 scripts/create-source-bundle.py --tag "$TAG" --commit "$SHA" --platforms "${platforms[@]}" --output-dir target/source
-          archives=(target/source/*.tar.gz)
+          python3 scripts/create-source-bundle.py --tag "$TAG" --commit "$SHA" --platforms "${platforms[@]}" --output-dir build-output/source
+          archives=(build-output/source/*.tar.gz)
           [[ "${#archives[@]}" == 1 && -s "${archives[0]}" ]]
           archive=${archives[0]}
-          python3 scripts/package-release.py source --input "$archive" --output-dir target/release \
+          python3 scripts/package-release.py source --input "$archive" --output-dir build-output/release \
             --tag "$TAG" --version "$VERSION" --commit "$SHA" --build-number "$BUILD_NUMBER" --arch all
       - uses: actions/upload-artifact@v4
         with:
           name: release-source
-          path: target/release/*
+          path: build-output/release/*
           if-no-files-found: error
           retention-days: 2
 
@@ -203,27 +202,51 @@ jobs:
         run: |
           set -euo pipefail
           [[ "$(git rev-parse HEAD)" == "$SHA" ]]
-          [[ "$(git rev-parse "$TAG^{commit}")" == "$SHA" ]]
+          tag_object=$(git show-ref --verify --hash "refs/tags/$TAG")
+          [[ "$(git rev-parse --verify "$tag_object^{commit}")" == "$SHA" ]]
           [[ "$(python3 scripts/version.py --format full)" == "$VERSION" ]]
           python3 scripts/version.py --format build-number --build-number "$VELUNE_BUILD_NUMBER" >/dev/null
+      - name: Prepare remote acceptance and fetch the previous release outside alpha
+        id: remote-pair
+        if: matrix.name == 'macos-arm64'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ needs.release.outputs.sha }}
+          VERSION: ${{ needs.release.outputs.version }}
+          WORKFLOW_SHA: ${{ github.workflow_sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/velune-remote-release"
+          mkdir -p "$out"
+          git worktree add --quiet --detach "$out/check" "$WORKFLOW_SHA"
+          if [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+-alpha([.+]|$) ]]; then
+            echo 'same_version=true' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          python3 -B "$out/check/scripts/release_assets.py" remote-baseline \
+            --repository "$GITHUB_REPOSITORY" --commit "$SHA" > "$out/baseline.json"
+          baseline=$(jq -er '.tag' "$out/baseline.json")
+          artifact=$(jq -er '.artifact' "$out/baseline.json")
+          gh release download "$baseline" --repo "$GITHUB_REPOSITORY" --pattern "$artifact" --dir "$out"
       - name: Cache native tool outputs
         uses: actions/cache@v4
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
-            target/host-rust
-            target/cross-rust
-            target/build-tools
-            target/tools
+            target
+            build-output/cross-rust
+            build-output/build-tools
+            build-output/tools
             .build
             ~/.gradle/caches
-          key: velune-${{ matrix.name }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', 'Package.resolved', 'app/android/**/*.gradle.kts', 'app/android/gradle.properties', 'app/android/gradle/wrapper/gradle-wrapper.properties') }}
+          key: velune-layout-v2-${{ matrix.name }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', 'Package.resolved', 'app/android/**/*.gradle.kts', 'app/android/gradle.properties', 'app/android/gradle/wrapper/gradle-wrapper.properties') }}
       - name: Set up Node.js
         if: matrix.platform == 'macos'
         uses: actions/setup-node@v4
         with:
-          node-version: '22.18.0'
+          node-version: '24.22.1'
           cache: npm
           cache-dependency-path: packages/agent-runtime/runtime-support/package-lock.json
       - name: Select Xcode 26.3
@@ -261,14 +284,8 @@ jobs:
       - name: Set up Rust Android target
         if: matrix.platform == 'android'
         run: rustup target add aarch64-linux-android
-      - name: Install runtime support and xURL
-        if: matrix.platform == 'macos'
-        shell: bash
-        run: |
-          set -euo pipefail
-          bash scripts/install-runtime-support.sh
-          bash scripts/install-xurl.sh
       - name: Build and package macOS app
+        id: mac-package
         if: matrix.platform == 'macos'
         env:
           TAG: ${{ needs.release.outputs.tag }}
@@ -279,8 +296,38 @@ jobs:
         run: |
           set -euo pipefail
           bash scripts/build-macos.sh --profile release --purpose daily
-          python3 scripts/package-release.py macos --input target/macos/Velune.app --output-dir target/release \
-            --tag "$TAG" --version "$VERSION" --commit "$SHA" --build-number "$VELUNE_BUILD_NUMBER" --arch '${{ matrix.architecture }}'
+          app=$(python3 scripts/macos_identity.py describe --purpose daily --profile release --root "$PWD" | jq -er '.bundlePath')
+          archive=$(python3 scripts/package-release.py macos --input "$app" --output-dir build-output/release \
+            --tag "$TAG" --version "$VERSION" --commit "$SHA" --build-number "$VELUNE_BUILD_NUMBER" --arch '${{ matrix.architecture }}')
+          printf 'archive=%s\n' "$archive" >> "$GITHUB_OUTPUT"
+      - name: Verify remote reads and writes after each endpoint restarts
+        if: matrix.name == 'macos-arm64'
+        env:
+          CANDIDATE_ARCHIVE: ${{ steps.mac-package.outputs.archive }}
+          SAME_VERSION: ${{ steps.remote-pair.outputs.same_version }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/velune-remote-release"
+          if [[ "$SAME_VERSION" == true ]]; then
+            set -- --same-version
+          else
+            baseline=$(jq -er '.artifact' "$out/baseline.json")
+            set -- --older "$out/$baseline" --older-record "$out/baseline.json"
+          fi
+          generator=$(python3 -B -c 'import runpy; print(runpy.run_path("scripts/build-support.py")["ensure_bindgen"]())')
+          python3 -B "$out/check/tests/acceptance/release_pair.py" "$@" \
+            --newer "$CANDIDATE_ARCHIVE" --newer-record "$CANDIDATE_ARCHIVE.build.json" \
+            --generator "$generator" --output "$out/result.json"
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() && matrix.name == 'macos-arm64' }}
+        with:
+          name: remote-release-compatibility
+          path: |
+            ${{ runner.temp }}/velune-remote-release/baseline.json
+            ${{ runner.temp }}/velune-remote-release/result.json
+          if-no-files-found: ignore
+          retention-days: 7
       - name: Prepare fixed Android release keystore
         if: matrix.platform == 'android'
         env:
@@ -319,8 +366,8 @@ jobs:
           apksigner="$ANDROID_HOME/build-tools/36.0.0/apksigner"
           export VELUNE_AAPT="$ANDROID_HOME/build-tools/36.0.0/aapt"
           [[ -x "$apksigner" ]] || { echo "Missing pinned verifier: $apksigner" >&2; exit 1; }
-          mkdir -p target
-          verification=target/android-apk-verification.txt
+          mkdir -p build-output
+          verification=build-output/android-apk-verification.txt
           if ! "$apksigner" verify --verbose --print-certs "$apk" > "$verification" 2>&1; then
             cat "$verification" >&2
             echo 'Android APK signature verification failed' >&2
@@ -332,7 +379,7 @@ jobs:
             echo "Unexpected Android signing certificate SHA-256: ${cert:-missing}" >&2
             exit 1
           fi
-          python3 scripts/package-release.py android --input "$apk" --output-dir target/release \
+          python3 scripts/package-release.py android --input "$apk" --output-dir build-output/release \
             --tag "$TAG" --version "$VERSION" --commit "$SHA" --build-number "$VELUNE_BUILD_NUMBER" --arch arm64 \
             --certificate-sha256 "$cert"
       - name: Remove temporary Android signing key
@@ -345,14 +392,14 @@ jobs:
         with:
           name: android-packaging-diagnostics
           path: |
-            target/android-apk-verification.txt
+            build-output/android-apk-verification.txt
             app/android/app/build/outputs/apk/release/app-release.apk
           if-no-files-found: ignore
           retention-days: 2
       - uses: actions/upload-artifact@v4
         with:
           name: release-${{ matrix.name }}
-          path: target/release/*
+          path: build-output/release/*
           if-no-files-found: error
           retention-days: 2
 
@@ -374,13 +421,13 @@ jobs:
           SHA: ${{ needs.release.outputs.sha }}
         run: |
           set -euo pipefail
-          mkdir -p target
-          git show HEAD:scripts/release_assets.py > target/release_assets.py
+          mkdir -p build-output
+          git show HEAD:scripts/release_assets.py > build-output/release_assets.py
           git checkout --detach "$SHA"
       - uses: actions/download-artifact@v4
         with:
           pattern: release-*
-          path: target/release
+          path: build-output/release
           merge-multiple: true
       - name: Verify and publish exactly the release contract assets
         env:
@@ -392,9 +439,9 @@ jobs:
         run: |
           set -euo pipefail
           [[ "$(git rev-parse HEAD)" == "$SHA" ]]
-          gh release download "$TAG" --pattern release-build.json --dir target/release
-          python3 scripts/release-run.py verify --metadata target/release/release-build.json --tag "$TAG" --commit "$SHA"
-          uploads=$(python3 target/release_assets.py prepare-upload --directory target/release \
+          gh release download "$TAG" --pattern release-build.json --dir build-output/release
+          python3 scripts/release-run.py verify --metadata build-output/release/release-build.json --tag "$TAG" --commit "$SHA"
+          uploads=$(python3 build-output/release_assets.py prepare-upload --directory build-output/release \
             --tag "$TAG" --version "$VERSION" --commit "$SHA" --build-number "$BUILD_NUMBER")
           mapfile -t assets <<<"$uploads"
           gh release view "$TAG" --json isDraft --jq '.isDraft' | grep -qx true
@@ -405,9 +452,9 @@ jobs:
             diff -u <(printf '%s\n' "$expected") <(printf '%s\n' "$actual")
             exit 1
           fi
-          gh release view "$TAG" --json body --jq '.body' > target/release-notes-current.md
-          python3 scripts/release-notes.py --input target/release-notes-current.md --output target/release-notes.md --tag "$TAG"
-          gh release edit "$TAG" --draft=false --notes-file target/release-notes.md
+          gh release view "$TAG" --json body --jq '.body' > build-output/release-notes-current.md
+          python3 scripts/release-notes.py --input build-output/release-notes-current.md --output build-output/release-notes.md --tag "$TAG"
+          gh release edit "$TAG" --draft=false --notes-file build-output/release-notes.md
       - name: Create or reuse main-to-develop sync PR
         env:
           GH_TOKEN: ${{ github.token }}

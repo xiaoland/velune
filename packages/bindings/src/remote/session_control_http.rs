@@ -1,5 +1,3 @@
-//! The host's versioned HTTP projection for external session controllers.
-
 use std::sync::Arc;
 
 use axum::extract::rejection::{JsonRejection, PathRejection};
@@ -12,12 +10,11 @@ use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use subtle::ConstantTimeEq;
 use velune_application_api::conversation::{
-    ConversationSummary, InteractionKind, InteractionOption, MessageRole, RunState,
-    RuntimeInteraction, ToolState,
+    ConversationSummary, InteractionOption, MessageRole, RunState, RuntimeInteraction, ToolState,
 };
-use velune_application_api::{DeliveredBlock, DeliveredMessage, Failure, FailureKind};
+use velune_application_api::{DeliveredBlock, DeliveredMessage, Failure, FailureClass};
 
-use super::session_control::{SessionControl, one_shot_options};
+use super::session_control::{SessionControl, compact_approval, one_shot_options};
 
 const MAX_BODY_BYTES: usize = 400 * 1024;
 const MAX_HISTORY_MESSAGES: usize = 120;
@@ -131,31 +128,27 @@ impl IntoResponse for ApiError {
 
 impl From<Failure> for ApiError {
     fn from(error: Failure) -> Self {
-        if error.code == "conversation_not_shared" {
-            return Self::new(
+        match (error.class(), error.code.as_str()) {
+            (FailureClass::NotFound, _) => Self::new(
                 StatusCode::NOT_FOUND,
                 "Session not found",
                 "session_not_found",
-            );
-        }
-        // Keep filesystem paths, provider responses and other application
-        // diagnostics on the host.
-        match error.kind {
-            FailureKind::Invalid => Self::invalid(),
-            FailureKind::Unsupported => Self::new(
+            ),
+            (FailureClass::RejectedInput, _) => Self::invalid(),
+            (FailureClass::Unsupported, _) => Self::new(
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "Action unavailable",
                 "unsupported",
             ),
-            FailureKind::StaleInteraction => Self::new(
+            (_, "stale_interaction") => Self::new(
                 StatusCode::CONFLICT,
                 "Approval already resolved or expired",
                 "stale_interaction",
             ),
-            FailureKind::Conflict | FailureKind::OutstandingWork => {
+            (FailureClass::Stale | FailureClass::Busy, _) => {
                 Self::new(StatusCode::CONFLICT, "Session state changed", "conflict")
             }
-            FailureKind::Closed => Self::new(
+            (FailureClass::Closed, _) => Self::new(
                 StatusCode::GONE,
                 "Session sharing has ended",
                 "sharing_closed",
@@ -307,8 +300,6 @@ fn project_text(message: &DeliveredMessage, limit: usize) -> String {
     for block in &message.blocks {
         let text = match block {
             DeliveredBlock::Text { text } if message.role != MessageRole::Tool => text.as_str(),
-            // Some runtimes use the raw shell command as the tool title.
-            // A status summary works without forwarding the command or output.
             DeliveredBlock::Tool { state, .. } => match state {
                 ToolState::Pending => "工具等待执行",
                 ToolState::Running => "工具执行中",
@@ -350,30 +341,21 @@ struct Interaction {
 }
 
 fn project_interaction(request: RuntimeInteraction) -> Option<Interaction> {
-    let InteractionKind::Approval {
-        title,
-        detail,
-        options,
-    } = request.kind
-    else {
-        return None;
-    };
-    // An approval must include all of the host's explanation, so an operator
-    // can assess what the option does.
+    let (title, detail, options) = compact_approval(&request)?;
     if !valid_id(&request.id, MAX_ID_BYTES)
         || title.len() > MAX_TITLE_BYTES
         || detail.len() > MAX_INTERACTION_DETAIL_BYTES
     {
         return None;
     }
-    let options = one_shot_options(&options)
+    let options = one_shot_options(options)
         .filter(|option| option.label.len() <= MAX_OPTION_LABEL_BYTES)
         .take(MAX_OPTIONS)
         .cloned()
         .collect::<Vec<_>>();
     (!options.is_empty()).then_some(Interaction {
-        id: request.id,
-        title,
+        id: request.id.clone(),
+        title: title.into(),
         detail,
         options,
     })
@@ -464,6 +446,7 @@ async fn reply(
 mod tests {
     use super::*;
     use velune_application_api::MessagePayload;
+    use velune_application_api::conversation::InteractionKind;
 
     #[test]
     fn bearer_is_exact_and_rejects_ambiguous_headers() {
@@ -486,6 +469,7 @@ mod tests {
     fn transcript_limits_preserve_utf8_and_exclude_tool_input_and_output() {
         let text = |id: &str, count: usize| DeliveredMessage {
             stamp: 1,
+            delivery: None,
             completed: true,
             id: id.into(),
             role: MessageRole::Assistant,
@@ -500,6 +484,7 @@ mod tests {
         source.push(text("large", MAX_MESSAGE_BYTES));
         source.push(DeliveredMessage {
             stamp: 2,
+            delivery: None,
             completed: true,
             id: "tool".into(),
             role: MessageRole::Tool,
@@ -527,8 +512,11 @@ mod tests {
     #[test]
     fn approval_projection_preserves_only_host_allowed_options() {
         let approval = RuntimeInteraction {
+            source: None,
+            tool_id: None,
             id: "request-1".into(),
             kind: InteractionKind::Approval {
+                mode: Default::default(),
                 title: "Approval".into(),
                 detail: "Full details".into(),
                 options: [
@@ -554,6 +542,23 @@ mod tests {
                 .collect(),
             },
         };
+        use velune_application_api::conversation::{ApprovalMode, InteractionSource};
+        for restricted_mode in [ApprovalMode::Explicit, ApprovalMode::NativeOnly] {
+            let mut restricted = approval.clone();
+            let InteractionKind::Approval { mode, .. } = &mut restricted.kind else {
+                unreachable!()
+            };
+            *mode = restricted_mode;
+            assert!(project_interaction(restricted).is_none());
+        }
+        let mut child = approval.clone();
+        child.source = Some(InteractionSource {
+            conversation_id: "child-42".into(),
+            sub_agent: true,
+            turn_id: None,
+            approval: None,
+        });
+        assert!(compact_approval(&child).unwrap().1.contains("child-42"));
         let projected = project_interaction(approval).unwrap();
         assert_eq!(
             projected

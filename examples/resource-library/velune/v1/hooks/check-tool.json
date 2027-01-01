@@ -1,0 +1,6 @@
+{
+  "event": "PreToolUse",
+  "matcher": "^(Bash|exec)$",
+  "command": "echo {}",
+  "timeoutSeconds": 5
+}

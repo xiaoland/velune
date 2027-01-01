@@ -1,9 +1,7 @@
-//! Exercise actual native request lifetimes without a model, account or user data.
 use super::*;
 use velune_test_support::TempRoot;
 
 pub(super) struct Fixture {
-    /// Owns the session's directories until the fixture drops.
     _root: TempRoot,
     pub(super) session: NativeSession,
 }
@@ -14,6 +12,7 @@ impl Fixture {
             .join("tests/fixtures/question_lifecycle_peer.py");
         let mut session = NativeSession::connect(NativeConfig {
             execution: crate::execution::ExecutionTarget::Local,
+            environment_settings: Default::default(),
             os_home: Some(root.to_path_buf()),
             kind: NativeKind::Codex166,
             binary,
@@ -25,6 +24,7 @@ impl Fixture {
             auto_compaction: None,
             mcp_servers: vec![],
             session_agents: vec![],
+            session_resources: Default::default(),
         })
         .unwrap();
         session.replace_snapshot("parent", Some(root.path()), "runtime", vec![]);

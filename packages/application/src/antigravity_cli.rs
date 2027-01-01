@@ -1,21 +1,11 @@
-//! Binds a gateway provider to an official agy process on one execution target.
+use crate::acp_subscription::{Workspace, target};
 use crate::{antigravity_quota, credential_helper::execute_prepared_timeout};
-use std::{
-    fs,
-    path::{Path, PathBuf},
-    process::Command,
-    time::Duration,
-};
-use velune_agent_runtime::{
-    execution::{ExecutionTarget, LoopbackTunnel, SshTarget},
-    process::command,
-};
+use std::{path::Path, process::Command, time::Duration};
 use velune_ai::{NativeErrorKind, OperationFuture};
-use velune_ai_provider::antigravity::{Launch, Process, probe_models};
+use velune_ai_provider::acp_cli::{Launch, Process, probe_models};
 use velune_gateway::QuotaWindow;
+use velune_process::command;
 
-// Do not let an inherited Gemini key or Cloud configuration take precedence
-// over the CLI's own login. The CLI inherits its OS login environment.
 const REMOVED_ENVIRONMENT: &[&str] = &[
     "AGY_ADC_AUTH",
     "CLOUD_CODE_URL",
@@ -30,8 +20,6 @@ const REMOVED_ENVIRONMENT: &[&str] = &[
     "GOOGLE_OAUTH_ACCESS_TOKEN",
 ];
 
-// Only the request's MCP server may authorize tools. Explicit command, file
-// and web denies are independent of the CLI's sandbox availability.
 const ACP_SETTINGS: &str = r#"{
   "agentMode": "",
   "toolPermission": "request-review",
@@ -63,35 +51,6 @@ const SETTINGS_PATH: &str = ".gemini/antigravity-cli/settings.json";
 
 pub(crate) const SSH_UNSUPPORTED: &str = "Windows 上的 Antigravity 订阅只支持本机执行";
 
-pub(crate) fn validate_target(binary: &str, destination: Option<&str>) -> Result<(), &'static str> {
-    let absolute = if destination.is_some() {
-        binary.starts_with('/')
-    } else {
-        Path::new(binary).is_absolute()
-    };
-    if !absolute || binary.chars().any(char::is_control) {
-        return Err("Antigravity CLI 可执行文件必须是执行环境中的绝对路径");
-    }
-    if let Some(destination) = destination {
-        let invalid_component = |part: &str| part.is_empty() || part.starts_with('-');
-        let invalid_address = match destination.split_once('@') {
-            Some((user, host)) => {
-                invalid_component(user) || invalid_component(host) || host.contains('@')
-            }
-            None => invalid_component(destination),
-        };
-        if invalid_address
-            || destination.contains(['/', '\\'])
-            || destination
-                .chars()
-                .any(|c| c.is_whitespace() || c.is_control())
-        {
-            return Err("Antigravity SSH 目标须为 OpenSSH 主机别名或 user@host");
-        }
-    }
-    Ok(())
-}
-
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct Launcher {
     binary: String,
@@ -106,52 +65,22 @@ impl Launcher {
         }
     }
 
-    fn target(&self) -> Result<ExecutionTarget, NativeErrorKind> {
-        validate_target(&self.binary, self.destination.as_deref())
-            .map_err(|_| NativeErrorKind::InvalidInput)?;
-        if cfg!(windows) && self.destination.is_some() {
-            return Err(NativeErrorKind::Unsupported);
-        }
-        Ok(match &self.destination {
-            Some(destination) => ExecutionTarget::Ssh(SshTarget {
-                binary: ssh_binary().ok_or(NativeErrorKind::Transport)?,
-                destination: destination.clone(),
-                port: None,
-            }),
-            None => ExecutionTarget::Local,
-        })
-    }
-
-    fn prepare_process(self, loopback_mcp: &str) -> Result<Process, NativeErrorKind> {
-        let target = self.target()?;
-        let mut workspace =
-            Workspace::create(target.clone(), &[(SETTINGS_PATH, ACP_SETTINGS, 0o600)])
-                .map_err(|_| NativeErrorKind::Transport)?;
-        let cwd = workspace
-            .path
-            .to_str()
-            .ok_or(NativeErrorKind::InvalidInput)?
-            .to_owned();
+    fn prepare_process(self, loopback_mcp: &str, system: &str) -> Result<Process, NativeErrorKind> {
+        let target = target(&self.binary, self.destination.as_deref())?;
+        let workspace = Workspace::create(target, &[(SETTINGS_PATH, ACP_SETTINGS, 0o600)])
+            .map_err(|_| NativeErrorKind::Transport)?;
         let mut child = command(&self.binary);
         child.args(ACP_ARGS);
         configure(&mut child, &workspace.path, "acp.log");
-        let prepared = target
-            .prepare(child, None)
-            .map_err(|_| NativeErrorKind::Transport)?;
-        let tunnel =
-            LoopbackTunnel::open(&target, loopback_mcp).map_err(|_| NativeErrorKind::Transport)?;
-        let mcp_endpoint = tunnel.endpoint().to_owned();
-        workspace.tunnel = Some(tunnel);
-        Ok(Process {
-            command: prepared.command,
-            input_prefix: prepared.input_prefix,
-            cwd,
-            mcp_endpoint,
-            guard: Some(Box::new(workspace)),
-        })
+        workspace.prepare(
+            child,
+            loopback_mcp,
+            velune_ai_provider::acp_cli::SessionProfile::antigravity(system),
+        )
     }
+
     pub(crate) async fn quota_windows(&self, ttl_ms: i64) -> Result<Vec<QuotaWindow>, ()> {
-        let target = self.target().map_err(|_| ())?;
+        let target = target(&self.binary, self.destination.as_deref()).map_err(|_| ())?;
         let workspace = tokio::task::spawn_blocking(move || Workspace::create(target, QUOTA_FILES))
             .await
             .map_err(|_| ())??;
@@ -166,8 +95,6 @@ impl Launcher {
             return Err(());
         }
 
-        // A successful session/new is the preflight for account-backed
-        // /usage. Authentication and prompts are never requested over ACP.
         let acp = workspace
             .target
             .prepare(self.quota_command(&workspace, ACP_ARGS)?, None)
@@ -175,6 +102,7 @@ impl Launcher {
         let models = tokio::time::timeout(
             CATALOG_TIMEOUT,
             probe_models(Process {
+                profile: Default::default(),
                 command: acp.command,
                 input_prefix: acp.input_prefix,
                 cwd: workspace.path.to_str().ok_or(())?.to_owned(),
@@ -217,8 +145,6 @@ impl Launcher {
             child.env("PATH", path);
             child
         } else {
-            // Preserve the target login's PATH. The argument list goes through
-            // the existing SSH bootstrap, and Python replaces itself with agy.
             let mut child = command("python3");
             child
                 .args([
@@ -242,10 +168,14 @@ os.execv(sys.argv[1], sys.argv[1:])
 }
 
 impl Launch for Launcher {
-    fn prepare(&self, loopback_mcp: String) -> OperationFuture<Result<Process, NativeErrorKind>> {
+    fn prepare(
+        &self,
+        loopback_mcp: String,
+        system: String,
+    ) -> OperationFuture<Result<Process, NativeErrorKind>> {
         let launcher = self.clone();
         Box::pin(async move {
-            tokio::task::spawn_blocking(move || launcher.prepare_process(&loopback_mcp))
+            tokio::task::spawn_blocking(move || launcher.prepare_process(&loopback_mcp, &system))
                 .await
                 .map_err(|_| NativeErrorKind::Transport)?
         })
@@ -284,120 +214,11 @@ const QUOTA_FILES: &[(&str, &str, u32)] = &[
     (BROWSER_GUARD, "@exit /b 1\r\n", 0o600),
 ];
 
-fn ssh_binary() -> Option<PathBuf> {
-    std::iter::once(PathBuf::from("/usr/bin/ssh"))
-        .chain(
-            std::env::var_os("PATH")
-                .iter()
-                .flat_map(std::env::split_paths)
-                .map(|path| path.join("ssh")),
-        )
-        .find(|path| path.is_absolute() && path.is_file())
-}
-
-struct Workspace {
-    target: ExecutionTarget,
-    path: PathBuf,
-    tunnel: Option<LoopbackTunnel>,
-}
-
-impl Workspace {
-    fn create(target: ExecutionTarget, files: &[(&str, &str, u32)]) -> Result<Self, ()> {
-        let mut bytes = [0_u8; 16];
-        getrandom::fill(&mut bytes).map_err(|_| ())?;
-        let nonce = u128::from_ne_bytes(bytes);
-        let name = format!("velune-agy-{nonce:032x}");
-        if target.is_local() {
-            let path = std::env::temp_dir().join(name);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::DirBuilderExt;
-                fs::DirBuilder::new()
-                    .mode(0o700)
-                    .create(&path)
-                    .map_err(|_| ())?;
-            }
-            #[cfg(not(unix))]
-            fs::create_dir(&path).map_err(|_| ())?;
-            let workspace = Self {
-                target,
-                path,
-                tunnel: None,
-            };
-            for (relative, content, mode) in files {
-                use std::io::Write;
-                let path = workspace.path.join(relative);
-                fs::create_dir_all(path.parent().ok_or(())?).map_err(|_| ())?;
-                let mut options = fs::OpenOptions::new();
-                options.write(true).create_new(true);
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::OpenOptionsExt;
-                    options.mode(*mode);
-                }
-                #[cfg(not(unix))]
-                let _ = mode;
-                options
-                    .open(path)
-                    .and_then(|mut file| file.write_all(content.as_bytes()))
-                    .map_err(|_| ())?;
-            }
-            return Ok(workspace);
-        }
-
-        let path = PathBuf::from(format!("/tmp/{name}"));
-        let mut mkdir = command("python3");
-        mkdir
-            .args([
-                "-c",
-                r#"
-import json, os, shutil, sys
-path = sys.argv[1]
-os.mkdir(path, 0o700)
-try:
-    for relative, content, mode in json.loads(sys.argv[2]):
-        file_path = os.path.join(path, relative)
-        os.makedirs(os.path.dirname(file_path), exist_ok=True)
-        fd = os.open(file_path, os.O_CREAT | os.O_WRONLY | os.O_EXCL, mode)
-        with os.fdopen(fd, "w", encoding="utf-8") as file:
-            file.write(content)
-except BaseException:
-    shutil.rmtree(path, ignore_errors=True)
-    raise
-"#,
-            ])
-            .arg(&path)
-            .arg(serde_json::to_string(files).map_err(|_| ())?);
-        target.output(mkdir, None, None).map_err(|_| ())?;
-        Ok(Self {
-            target,
-            path,
-            tunnel: None,
-        })
-    }
-}
-
-impl Drop for Workspace {
-    fn drop(&mut self) {
-        if self.target.is_local() {
-            let _ = fs::remove_dir_all(&self.path);
-            return;
-        }
-        let target = self.target.clone();
-        let path = self.path.clone();
-        let tunnel = self.tunnel.take();
-        // Remote transport has a bounded timeout and must not block async
-        // cancellation or the final response.
-        let _ = std::thread::Builder::new().spawn(move || {
-            drop(tunnel);
-            let _ = target.remove_dir_all(&path);
-        });
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::{fs, path::PathBuf};
+    use velune_agent_runtime::execution::ExecutionTarget;
 
     #[cfg(unix)]
     #[tokio::test]
@@ -496,7 +317,6 @@ mod tests {
 
         fs::write(&calls_path, "").unwrap();
         reply(json!({"jsonrpc":"2.0","id":2,"result":legacy}));
-        // A valid prefix alone is insufficient when the complete payload is oversized.
         fs::write(
             fixture.path.join("report"),
             format!("{REPORT}{}", " ".repeat(70_000)),
@@ -514,7 +334,7 @@ mod tests {
         let executable = std::env::temp_dir().join("synthetic agy fixture");
         let endpoint = "http://127.0.0.1:3210/mcp";
         let process = Launcher::new(executable.to_str().unwrap().into(), None)
-            .prepare_process(endpoint)
+            .prepare_process(endpoint, "")
             .map_err(|e| format!("{e:?}"))
             .unwrap();
         let cwd = PathBuf::from(&process.cwd);

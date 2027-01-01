@@ -1,4 +1,3 @@
-//! This store owns its SQLite version and the definition/run records it rewrites.
 use crate::{Error, ScheduledRun, ScheduledTask};
 use rusqlite::{Connection, OpenFlags, TransactionBehavior, backup::Backup};
 use std::{fs, path::Path, time::Duration};
@@ -17,7 +16,6 @@ enum Schema {
     Current,
 }
 
-/// The application holds the state-directory lock through preparation and use.
 pub(super) fn prepare(db: &mut Connection, home: &Path) -> Result<(), Error> {
     let schema = read_schema(db)?;
     if schema != Schema::Empty {
@@ -48,12 +46,10 @@ fn read_schema(db: &Connection) -> Result<Schema, Error> {
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .map_err(super::db)?;
     if version != 0 && version != VERSION {
-        return Err(Error::Invalid(format!(
+        return Err(Error::invalid_message(format!(
             "定时任务数据库 schema {version} 不受支持；原数据库保留"
         )));
     }
-    // SQLite stores the known writer's CREATE TABLE SQL without IF NOT EXISTS.
-    // Include user-created indexes, views and triggers to reject foreign layouts.
     let mut statement = db
         .prepare("SELECT sql FROM sqlite_schema WHERE sql IS NOT NULL AND name NOT GLOB 'sqlite_*' ORDER BY name")
         .map_err(super::db)?;
@@ -93,8 +89,6 @@ fn validate_rows(db: &Connection) -> Result<(), Error> {
         let id: String = row.get(0).map_err(super::db)?;
         let task_id: String = row.get(1).map_err(super::db)?;
         let due: i64 = row.get(2).map_err(super::db)?;
-        // The slot identifies the original project. A worktree run may later
-        // record a different execution directory in its body.
         let _: String = row.get(3).map_err(super::db)?;
         let phase: String = row.get(4).map_err(super::db)?;
         let body: String = row.get(5).map_err(super::db)?;
@@ -127,8 +121,6 @@ fn ensure_backup(source: &Connection, home: &Path) -> Result<(), Error> {
 }
 
 fn publish_backup(source: &Connection, home: &Path, backup_path: &Path) -> Result<(), Error> {
-    // A failed or interrupted copy stays in a private staging directory. Only
-    // the validated, standalone database gets the recovery name.
     let staging = home.join(format!(".scheduled-tasks-backup-{}", super::id()?));
     let mut directory = fs::DirBuilder::new();
     let mut file = fs::OpenOptions::new();

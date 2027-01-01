@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-"""Verify direct remote control while one already paired macOS endpoint upgrades."""
 
 import argparse
 from contextlib import ExitStack, suppress
@@ -42,8 +41,17 @@ class ParticipantError(RuntimeError):
         self.code = reply.get("code")
 
 
-def prepare_artifact(path, expected_hash, destination, generator):
+def prepare_artifact(path, expected_hash, destination, generator, record_path=None):
     path = path.resolve(strict=True)
+    record = None
+    if record_path is not None:
+        record = json.loads(record_path.read_bytes())
+        require(isinstance(record, dict) and record.get("artifact") == path.name
+                and isinstance(record.get("sha256"), str)
+                and re.fullmatch(r"[0-9a-f]{64}", record["sha256"]),
+                f"构建记录与发行 ZIP 不匹配：{record_path}")
+        require(expected_hash is None, "构建记录与独立 SHA-256 参数只能指定一项")
+        expected_hash = record["sha256"]
     destination.mkdir()
     library = destination / "libvelune_bindings.dylib"
     archive_hash = None
@@ -79,6 +87,9 @@ def prepare_artifact(path, expected_hash, destination, generator):
     version = manifest.get("ui_version")
     require(isinstance(commit, str) and re.fullmatch(r"[0-9a-f]{40}", commit)
             and isinstance(version, str) and version, "构建清单缺少有效的提交或版本")
+    if record is not None:
+        require(record.get("source_commit") == commit and record.get("version") == version,
+                f"包内构建身份与发行记录不匹配：{record_path}")
     generator_manifest = tomllib.loads((REPO / "tools/bindgen/Cargo.toml").read_text())
     uniffi = generator_manifest["dependencies"]["uniffi"]["version"]
     require(uniffi == "=" + str(manifest.get("uniffi_version")),
@@ -97,7 +108,6 @@ def participant_main(artifact, directory, name, port, blocked_port, response_fd)
     directory.mkdir(mode=0o700, exist_ok=True)
     for name_part in ("home", "state", "resources"):
         (directory / name_part).mkdir(mode=0o700, exist_ok=True)
-    # A restart reopens the same private state, but imports fresh bindings.
     with tempfile.TemporaryDirectory(prefix="participant-", dir=directory) as run, os.fdopen(response_fd, "w") as replies:
         if blocked_port:
             with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
@@ -114,9 +124,11 @@ def participant_main(artifact, directory, name, port, blocked_port, response_fd)
         app = native.VeluneApplication.open(native.BindingOptions(
             home_directory=str(directory / "state"), resources_directory=str(directory / "resources"),
         ))
+        relay = (remote.RelayConfig.DISABLED() if hasattr(remote.RelayConfig, "DISABLED")
+                 else remote.RelayConfig(built_in=False, urls=[]))
         endpoint = native.VeluneRemoteEndpoint.open(native.BindingRemoteOptions(
             identity_file=str(directory / "device.json"), state_file=str(directory / "network.json"),
-            device_name=name, relay=remote.RelayConfig.DISABLED(), discovery=remote.DiscoveryConfig.NONE(),
+            device_name=name, relay=relay, discovery=remote.DiscoveryConfig.NONE(),
             path_policy=remote.PathPolicy.AUTOMATIC, bind_addresses=[f"127.0.0.1:{port}"], request_timeout_ms=5000,
         ), app)
         target = None
@@ -201,7 +213,7 @@ class Participant:
                 command = ["/usr/bin/sandbox-exec", "-p", policy, *command]
             self.process = subprocess.Popen(
                 command,
-                stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
                 text=True, env=environment, pass_fds=(write_fd,),
             )
         finally:
@@ -247,7 +259,7 @@ def pair(controller, host):
     invitation = host.call("offer")
     attempt, code = controller.call("begin", invitation)
     require(host.call("approve", attempt, controller.identity, code) == "GRANTED"
-            and controller.call("pairing_status", host.identity) == "GRANTED", "旧版两端未完成配对")
+            and controller.call("pairing_status", host.identity) == "GRANTED", "两端未完成配对")
 
 
 def wait_for_member(controller, host):
@@ -267,9 +279,6 @@ def v3_write_refusal(controller, host):
 
 
 def observe(connection, host_id, result):
-    # Opening a proxy and reading configuration are both observations.
-    # Across a routed host restart the older controller may still be retiring
-    # its previous path. Keep the rejection in the receipt and never retry a write.
     started = time.monotonic()
     while True:
         try:
@@ -294,9 +303,10 @@ def checked_path(controller, host, relay):
     return path
 
 
-def scenario(older, newer, directory, upgraded, transport, check_v3):
+def scenario(initial, candidate, directory, restarted, transport, check_v3):
     directory.mkdir()
-    result = {"upgraded": upgraded, "transport": transport, "status": "failed"}
+    action = "restarted" if initial == candidate else "upgraded"
+    result = {action: restarted, "transport": transport, "status": "failed"}
     host_port, controller_port, relay_port = ports(3)
     routed = transport == "routed"
     with ExitStack() as cleanup:
@@ -305,12 +315,12 @@ def scenario(older, newer, directory, upgraded, transport, check_v3):
                 return Participant(cleanup, artifact, directory / side, f"Acceptance {side}", port,
                                    blocked_port if routed else 0)
 
-            host = start(older, "host", host_port, controller_port)
-            controller = start(older, "controller", controller_port, host_port)
+            host = start(initial, "host", host_port, controller_port)
+            controller = start(initial, "controller", controller_port, host_port)
             result["before"] = {"host": host.identity, "controller": controller.identity}
             relay = None
             if routed:
-                relay = Participant(cleanup, older, directory / "relay", "Acceptance relay", relay_port)
+                relay = Participant(cleanup, initial, directory / "relay", "Acceptance relay", relay_port)
                 result["relay_id"] = relay.identity
                 pair(controller, relay)
                 pair(relay, host)
@@ -321,27 +331,27 @@ def scenario(older, newer, directory, upgraded, transport, check_v3):
             controller.call("connect", host.identity)
             controller.call("activate", host.identity)
             result["before_protocols"] = controller.call("read")
-            require(SHARED_PROTOCOLS.issubset(result["before_protocols"]), "旧版工作基线缺少共享业务协议")
+            require(SHARED_PROTOCOLS.issubset(result["before_protocols"]), "重启前缺少共享业务协议")
             result["before_path"] = checked_path(controller, host, relay)
-            if upgraded == "host":
-                require(host.close() == 0, "旧执行端未正常退出")
-                host = start(newer, "host", host_port, controller_port)
+            if restarted == "host":
+                require(host.close() == 0, "执行端未正常退出")
+                host = start(candidate, "host", host_port, controller_port)
             else:
-                require(controller.close() == 0, "旧控制端未正常退出")
-                controller = start(newer, "controller", controller_port, host_port)
+                require(controller.close() == 0, "控制端未正常退出")
+                controller = start(candidate, "controller", controller_port, host_port)
             result["after"] = {"host": host.identity, "controller": controller.identity}
-            require(result["before"] == result["after"], "升级后设备身份变化")
+            require(result["before"] == result["after"], "重启后设备身份变化")
             result["host_write_count"] = host.call("count")
             require(result["host_write_count"] == 0, "测试写入前资源库已有记录")
             try:
                 result["after_protocols"] = observe(controller, host.identity, result)
-                require(SHARED_PROTOCOLS.issubset(result["after_protocols"]), "升级后未读出共享业务协议")
+                require(SHARED_PROTOCOLS.issubset(result["after_protocols"]), "重启后未读出共享业务协议")
                 result["path"] = checked_path(controller, host, relay)
                 controller.call("write")
             finally:
                 result["host_write_count"] = host.call("count")
             require(result["host_write_count"] == 1, "执行端应恰好创建一份资源模板")
-            if check_v3 and upgraded == "controller":
+            if check_v3 and restarted == "controller":
                 result["v3_write_refusal"] = v3_write_refusal(controller, host)
                 refusal = result["v3_write_refusal"]
                 require(refusal["kind"] == "UNSUPPORTED" and "需要两端更新" in refusal.get("detail", "")
@@ -357,26 +367,37 @@ def scenario(older, newer, directory, upgraded, transport, check_v3):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--older", type=Path, required=True)
+    parser = argparse.ArgumentParser(description="验证已配对的 macOS 设备在单端重启或升级后的远控读写。")
+    baseline = parser.add_mutually_exclusive_group(required=True)
+    baseline.add_argument("--same-version", action="store_true", help="两端都使用候选包，分别重启执行端和控制端")
+    baseline.add_argument("--older", type=Path)
     parser.add_argument("--newer", type=Path, required=True)
     parser.add_argument("--older-sha256")
     parser.add_argument("--newer-sha256")
+    parser.add_argument("--older-record", type=Path, help="旧版发行记录 JSON")
+    parser.add_argument("--newer-record", type=Path, help="候选 ZIP 的构建记录 JSON")
     parser.add_argument("--generator", type=Path, help="复用当前检出对应的 velune-bindgen")
     parser.add_argument("--routed", action="store_true", help="用两端进程隔离 UDP 直达，再验收指定中转设备")
     parser.add_argument("--v3-write-refusal", action="store_true", help="已知旧包仅用 wire v3 时验证升级提示和零写入")
     parser.add_argument("--output", type=Path, required=True, help="写入结果 JSON 的位置")
     args = parser.parse_args()
+    if args.same_version and (args.older_sha256 or args.older_record or args.v3_write_refusal):
+        parser.error("同版本验收不使用旧包参数")
     report = {"status": "failed", "transport": {"direct": "not_run", "routed": "not_configured"}}
     try:
         require(sys.platform == "darwin", "此入口验证实际 macOS 构建动态库")
         generator = args.generator.resolve(strict=True) if args.generator else None
         with tempfile.TemporaryDirectory(prefix="velune-release-pair-") as workspace:
             workspace = Path(workspace).resolve()
-            old, new = workspace / "older", workspace / "newer"
-            report["older"] = prepare_artifact(args.older, args.older_sha256, old, generator)
-            report["newer"] = prepare_artifact(args.newer, args.newer_sha256, new, generator)
-            require(report["older"]["library_sha256"] != report["newer"]["library_sha256"], "两侧不能使用同一份动态库")
+            new = workspace / "newer"
+            report["newer"] = prepare_artifact(args.newer, args.newer_sha256, new, generator, args.newer_record)
+            if args.same_version:
+                old = new
+            else:
+                old = workspace / "older"
+                report["older"] = prepare_artifact(args.older, args.older_sha256, old, generator, args.older_record)
+                require(any(report["older"][key] != report["newer"][key] for key in ("commit", "library_sha256")),
+                        "升级验收必须来自不同的构建")
             transports = ("direct", "routed") if args.routed else ("direct",)
             report["scenarios"] = []
             for transport in transports:

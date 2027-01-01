@@ -24,12 +24,30 @@ pub fn import_codex_conversation_owned(
     );
     let mut turn: Option<String> = None;
     for message in &context.messages {
-        // A tool-result message continues the turn that issued its calls.
-        let starts_turn = message.role == Role::User
-            && message
-                .content
-                .iter()
-                .any(|b| !matches!(b, Block::ToolResult { .. }));
+        if message.context_only() {
+            let source = if message.purpose == ContextPurpose::Maintenance {
+                "additional_content.velune_maintenance"
+            } else {
+                "additional_content.velune_runtime"
+            };
+            for block in &message.content {
+                let content = match block {
+                    Block::Text { text } => json!({"type":"input_text","text":text}),
+                    Block::Image { media_type, data } => {
+                        json!({"type":"input_image","image_url":format!("data:{media_type};base64,{data}")})
+                    }
+                    _ => return Err(Error::new("无法把工具事件导入为上下文")),
+                };
+                push(
+                    "response_item",
+                    json!({"type":"message","id":prefixed_id("msg_")?,
+                    "role":"user","content":[content],
+                    "internal_chat_message_metadata_passthrough":{"content_item_kinds":[source]}}),
+                );
+            }
+            continue;
+        }
+        let starts_turn = message.user_input() && message.purpose != ContextPurpose::Steer;
         if starts_turn || turn.is_none() {
             if let Some(previous) = turn.take() {
                 push(
@@ -45,34 +63,52 @@ pub fn import_codex_conversation_owned(
             turn = Some(id);
         }
         let turn_id = turn.as_ref().expect("import turn");
-        let role = if message.role == Role::User {
-            "user"
-        } else {
-            "assistant"
+        // One user submission has one display id, including when it contains
+        // both text and images. Tool results keep their exact positions.
+        let input = |block: &Block| {
+            message.role == Role::User && matches!(block, Block::Text { .. } | Block::Image { .. })
         };
-        for block in &message.content {
+        for group in message.content.chunk_by(|a, b| input(a) && input(b)) {
+            let block = &group[0];
             let (item, display) = match block {
-                Block::Text { text } => {
+                _ if input(block) => {
                     let id = prefixed_id("msg_")?;
-                    // The translated context does not carry assistant message phases.
+                    let (content, display): (Vec<Value>, Vec<Value>) = group
+                        .iter()
+                        .map(|part| match part {
+                            Block::Text { text } => (
+                                json!({"type":"input_text","text":text}),
+                                json!({"type":"text","text":text,"text_elements":[]}),
+                            ),
+                            Block::Image { media_type, data } => {
+                                let url = format!("data:{media_type};base64,{data}");
+                                (
+                                    json!({"type":"input_image","image_url":url}),
+                                    json!({"type":"image","image_url":url}),
+                                )
+                            }
+                            _ => unreachable!("user content group"),
+                        })
+                        .unzip();
+                    if let Some(source) = &message.source_message_id {
+                        origins.entry(source.clone()).or_default().push(id.clone());
+                    }
                     (
-                        json!({"type":"message","id":id,"role":role,"content":[{"type":if role == "user" {"input_text"} else {"output_text"},"text":text}]}),
-                        Some(if role == "user" {
-                            json!({"type":"UserMessage","id":id,"content":[{"type":"text","text":text,"text_elements":[]}]})
-                        } else {
-                            json!({"type":"AgentMessage","id":id,"content":[{"type":"Text","text":text}]})
-                        }),
+                        json!({"type":"message","id":id,"role":"user","content":content}),
+                        Some(json!({"type":"UserMessage","id":id,"content":display})),
                     )
                 }
-                Block::Image { media_type, data } => {
-                    let url = format!("data:{media_type};base64,{data}");
+                Block::Text { text } => {
                     let id = prefixed_id("msg_")?;
                     (
-                        json!({"type":"message","id":id,"role":role,"content":[{"type":"input_image","image_url":url}]}),
+                        json!({"type":"message","id":id,"role":"assistant","content":[{"type":"output_text","text":text}]}),
                         Some(
-                            json!({"type":"UserMessage","id":id,"content":[{"type":"image","image_url":url}]}),
+                            json!({"type":"AgentMessage","id":id,"content":[{"type":"Text","text":text}]}),
                         ),
                     )
+                }
+                Block::Image { .. } => {
+                    return Err(Error::new("Codex 无法按助手身份导入图片，未交接"));
                 }
                 Block::ToolCall {
                     id,
@@ -105,8 +141,6 @@ pub fn import_codex_conversation_owned(
                             _ => None,
                         })
                         .expect("validated tool pair");
-                    // Responses has no is_error flag. Keep it in the output text
-                    // as well as the native display event.
                     let mut output = output;
                     if *is_error {
                         output.insert(
@@ -123,19 +157,6 @@ pub fn import_codex_conversation_owned(
                     )
                 }
             };
-            if message.role == Role::User
-                && matches!(block, Block::Text { .. } | Block::Image { .. })
-                && let Some(source) = &message.source_message_id
-            {
-                let id = display
-                    .as_ref()
-                    .and_then(|item| item["id"].as_str())
-                    .expect("imported user identity");
-                origins
-                    .entry(source.clone())
-                    .or_default()
-                    .push(id.to_owned());
-            }
             push("response_item", item);
             if let Some(display) = display {
                 push(
@@ -152,17 +173,22 @@ pub fn import_codex_conversation_owned(
         );
     }
     let date = OffsetDateTime::now_utc();
-    let path = codex_home
-        .join("sessions")
-        .join(format!(
-            "{:04}/{:02}/{:02}",
+    let directory = execution.join_path(
+        codex_home,
+        Path::new(&format!(
+            "sessions/{:04}/{:02}/{:02}",
             date.year(),
             u8::from(date.month()),
             date.day()
-        ))
-        .join(codex_rollout_name(now, &thread_id));
+        )),
+    );
+    let path = execution.join_path(&directory, Path::new(&codex_rollout_name(now, &thread_id)));
     write_jsonl(execution, &path, &records)?;
     let imported = ImportedConversation::Codex { thread_id };
     let ownership = ImportOwnership::capture(execution, path, imported.clone())?;
-    Ok((imported, origins, ownership))
+    Ok(OwnedImport {
+        conversation: imported,
+        origins,
+        ownership,
+    })
 }

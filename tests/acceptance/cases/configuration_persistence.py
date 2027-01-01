@@ -1,8 +1,3 @@
-"""Save and edit configuration and unfinished input through generated bindings.
-
-Both reopenings construct a new application owner over the files written by
-the previous owner. No Harness, network response or prewritten state is used.
-"""
 from __future__ import annotations
 
 from velune_acceptance import Context

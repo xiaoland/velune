@@ -1,4 +1,3 @@
-"""Account-free ACP peer. Wire records acknowledge reads, never elapsed sleeps."""
 import json
 import pathlib
 import sys
@@ -49,9 +48,32 @@ def result(request, value):
     emit({"id": request["id"], "result": value})
 
 
-def update(text, session="session"):
-    emit({"method": "session/update", "params": {"sessionId": session, "update": {
-        "sessionUpdate": "agent_message_chunk", "content": {"text": text}}}})
+def update(text, session="session", message_id=None):
+    update = {"sessionUpdate": "agent_message_chunk", "content": {"text": text}}
+    if message_id:
+        update["messageId"] = message_id
+    emit({"method": "session/update", "params": {"sessionId": session, "update": update}})
+
+
+def persist_usage_turn(request):
+    directory = root / "sessions" / "session"
+    directory.mkdir(parents=True, exist_ok=True)
+    records = [{"type": "session", "version": 0, "id": "session", "cwd": str(root)}]
+
+    def append(kind, data):
+        records.append({"type": kind, "seq": len(records), "time": 1700000000000 + len(records), "data": data})
+
+    append("turn/start", {"turn": 1})
+    prompt = request["params"]["prompt"][0]["text"]
+    append("user/message", {"id": "prompt", "content": [{"type": "text", "text": prompt}]})
+    for step, usage in enumerate([
+        {"inputTokens": 11, "outputTokens": 5, "cacheReadTokens": 3, "cacheWriteTokens": 9, "reasoningTokens": 0},
+        {"inputTokens": 17, "outputTokens": 7, "totalTokens": 28, "cacheWriteTokens": 0, "reasoningTokens": 2},
+    ]):
+        append("assistant/message", {"turn": 1, "step": step, "message": {
+            "id": f"reply-{step}", "content": [{"type": "text", "text": "Reply"}]}, "usage": usage})
+    append("turn/end", {"turn": 1, "reason": {"kind": "completed"}})
+    (directory / "session.jsonl").write_text("".join(json.dumps(record) + "\n" for record in records))
 
 
 def permission(session, identity):
@@ -94,7 +116,11 @@ for line in sys.stdin:
         result(request, {})
     elif method == "session/prompt":
         turn = request["id"]
-        update("Streaming")
+        if MODE == "usage":
+            persist_usage_turn(request)
+            update("Reply", message_id="reply-1")
+        else:
+            update("Streaming")
         if MODE in ("late", "turn-error"):
             emit({"id": "unsupported", "method": "elicitation/create",
                   "params": {"sessionId": "session"}})

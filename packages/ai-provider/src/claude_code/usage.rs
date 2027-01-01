@@ -1,4 +1,3 @@
-//! Per-CLI-turn accounting across the HTTP segments parked on caller tools.
 use serde_json::{Map, Value};
 use std::collections::HashMap;
 
@@ -65,7 +64,6 @@ impl TurnUsage {
         };
         let step = self.steps.entry(id.to_owned()).or_default();
         if let Some(usage) = message["usage"].as_object() {
-            // Assistant output is the message_start placeholder, never the final response count.
             for index in [0, 2, 3] {
                 if let Some(value) = usage.get(FIELDS[index]) {
                     step.counters[index].observe(value, false, FIELDS[index]);

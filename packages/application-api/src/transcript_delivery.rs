@@ -1,15 +1,11 @@
-//! Transcript transfer records for presentation clients. Projections keep
-//! complete messages; a delivered snapshot carries large payloads only by size,
-//! and a client polling with a cursor receives only messages whose content changed.
+use crate::AgentUriUnavailableReason;
 use serde::{Deserialize, Serialize};
 use velune_conversation::{
-    ConversationActions, ConversationSummary, MessageIdentityConfirmation, MessageRole, RateLimit,
-    RunState, RuntimeInteraction, ToolState, TranscriptItem, TranscriptMessageIdentity,
-    TranscriptOutlineEntry, TranscriptTurn,
+    ConversationActions, ConversationSummary, MessageDelivery, MessageIdentityConfirmation,
+    MessageRole, RateLimit, RunState, RuntimeInteraction, ToolState, TranscriptItem,
+    TranscriptMessageIdentity, TranscriptOutlineEntry, TranscriptTurn,
 };
 
-/// Position in one view's delivery history. A generation identifies the view
-/// instance; a sequence advances whenever delivered content changes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, uniffi::Record)]
 #[serde(rename_all = "camelCase")]
 pub struct TranscriptCursor {
@@ -17,7 +13,6 @@ pub struct TranscriptCursor {
     pub sequence: u64,
 }
 
-/// A cursor can only order deliveries for this conversation and runtime context.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct TranscriptDeliveryPosition {
     pub context_runtime_id: String,
@@ -33,9 +28,6 @@ pub enum TranscriptDeliveryDisposition {
     ReadFull,
 }
 
-/// Decide before touching the installed header, messages, or cached payloads.
-/// The presentation owner supplies whether its request still refers to the
-/// installed view. Only that request can replace a generation or context.
 #[uniffi::export]
 pub fn classify_transcript_delivery(
     installed: Option<TranscriptDeliveryPosition>,
@@ -72,13 +64,8 @@ pub fn classify_transcript_delivery(
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, uniffi::Enum)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum MessagePayload {
-    Inline {
-        text: String,
-    },
-    /// Read with `message_payloads`; the size lets clients describe it without content.
-    Deferred {
-        bytes: u64,
-    },
+    Inline { text: String },
+    Deferred { bytes: u64 },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, uniffi::Enum)]
@@ -87,7 +74,6 @@ pub enum DeliveredBlock {
     Text {
         text: String,
     },
-    /// Reasoning with a summary; `text` is what to show under it.
     Reasoning {
         summary: String,
         text: MessagePayload,
@@ -98,8 +84,6 @@ pub enum DeliveredBlock {
         title: String,
         state: ToolState,
         output: Option<MessagePayload>,
-        /// The conversation this call started or addressed, when it was one of
-        /// Velune's collaboration tools; clients offer to open it.
         #[serde(rename = "linkedConversationID")]
         linked_conversation_id: Option<String>,
     },
@@ -118,12 +102,12 @@ pub enum DeliveredBlock {
         media_type: Option<String>,
         source: DeliveredImageSource,
     },
-    /// A non-image file the user attached by path.
     File {
         path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[uniffi(default = None)]
+        bytes: Option<u64>,
     },
-    /// The conversation whose agent sent this user-side message through
-    /// Velune; it precedes the message text.
     AgentSender {
         #[serde(rename = "conversationID")]
         conversation_id: String,
@@ -135,45 +119,49 @@ pub enum DeliveredBlock {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, uniffi::Enum)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum DeliveredImageSource {
-    Path {
-        path: String,
-    },
-    /// Base64 content; usually large enough to be read with `message_payloads`.
-    Data {
-        data: MessagePayload,
-    },
+    Path { path: String },
+    Data { data: MessagePayload },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, uniffi::Record)]
 pub struct DeliveredMessage {
-    /// Opaque value for matching a message with its deferred payload. It stays
-    /// equal for unchanged content in the same view and cannot order deliveries.
     pub stamp: u64,
     pub completed: bool,
     pub id: String,
     pub role: MessageRole,
     pub timestamp_unix_ms: Option<i64>,
     pub blocks: Vec<DeliveredBlock>,
+    /// Absent once the runtime has acknowledged the input.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[uniffi(default = None)]
+    pub delivery: Option<MessageDelivery>,
 }
 
-/// A conversation projection as transferred to a presentation client.
 #[derive(Debug, Clone, Serialize, Deserialize, uniffi::Record)]
 #[serde(rename_all = "camelCase")]
 pub struct DeliveredSnapshot {
     pub cursor: TranscriptCursor,
-    /// None: `messages` is complete. Some: `messages` holds only messages
-    /// changed after this cursor, and `message_ids` gives the complete order.
     pub base: Option<TranscriptCursor>,
     pub message_ids: Vec<String>,
     pub messages: Vec<DeliveredMessage>,
-    pub revision: u64,
     pub conversation: ConversationSummary,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[uniffi(default = None)]
+    pub agents_uri: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[uniffi(default = None)]
+    pub agent_uri_unavailable: Option<AgentUriUnavailableReason>,
     pub context_runtime_id: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[uniffi(default = false)]
+    pub can_read_working_changes: bool,
     pub resource_id: Option<String>,
     pub model_record_key: Option<String>,
     pub run_state: RunState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[uniffi(default = None)]
+    pub stop_target: Option<String>,
     pub transcript_turns: Vec<TranscriptTurn>,
-    /// What the turns' native records say the conversation used.
     pub usage: ConversationUsage,
     pub transcript_items: Vec<TranscriptItem>,
     pub transcript_outline: Vec<TranscriptOutlineEntry>,
@@ -184,18 +172,33 @@ pub struct DeliveredSnapshot {
     pub follow_up: velune_conversation::FollowUp,
     pub sub_agents: Vec<velune_conversation::SubAgent>,
     pub collaborators: Vec<velune_conversation::Collaborator>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[uniffi(default = None)]
+    pub older_cursor: Option<String>,
 }
 
-/// Where a conversation stands by its turns' native records: context is
-/// the latest recorded turn's, counts are summed over the turns that
-/// recorded them (absent when none did), and cost and account limits are
-/// the latest reported. Nothing is estimated.
+#[derive(Debug, Clone, Serialize, Deserialize, uniffi::Record)]
+#[serde(rename_all = "camelCase")]
+pub struct ConversationHistoryPage {
+    pub snapshot: DeliveredSnapshot,
+    pub older_cursor: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[uniffi(default = None)]
+    pub composer_target_basis: Option<crate::ComposerTargetBasis>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, uniffi::Record)]
+#[serde(rename_all = "camelCase")]
+pub struct HistoryPageMessageReference {
+    pub id: String,
+    pub stamp: u64,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, uniffi::Record)]
 #[serde(rename_all = "camelCase")]
 pub struct ConversationUsage {
     #[uniffi(default = 0)]
     pub ended_turns: u32,
-    /// Ended turns whose native record has no usage.
     #[uniffi(default = 0)]
     pub unrecorded_turns: u32,
     #[uniffi(default = None)]
@@ -210,11 +213,19 @@ pub struct ConversationUsage {
     pub output_tokens: Option<u64>,
     #[uniffi(default = None)]
     pub reasoning_tokens: Option<u64>,
-    /// Input and output together, when either is recorded.
     #[uniffi(default = None)]
     pub session_tokens: Option<u64>,
+    #[serde(default)]
+    #[uniffi(default = false)]
+    pub cache_read_complete: bool,
     #[uniffi(default = None)]
     pub session_cost_micro_usd: Option<u64>,
+    #[serde(default)]
+    #[uniffi(default = false)]
+    pub tokens_complete: bool,
+    #[serde(default)]
+    #[uniffi(default = false)]
+    pub cost_complete: bool,
     #[uniffi(default = [])]
     pub rate_limits: Vec<RateLimit>,
 }
@@ -227,54 +238,127 @@ impl ConversationUsage {
                 .filter_map(count)
                 .reduce(|a, b| a.saturating_add(b))
         };
-        let latest = recorded().next_back();
-        let input_tokens = total(|usage| usage.input_tokens);
+        let latest = recorded()
+            .rev()
+            .find(|usage| usage.context_tokens.is_some() || usage.context_window.is_some());
+        let input_tokens = total(velune_conversation::TurnUsage::inclusive_input);
+        let cache_read_complete = recorded()
+            .filter(|usage| usage.input_tokens.is_some() || usage.output_tokens.is_some())
+            .all(|usage| usage.known_cache_read().is_some());
         let output_tokens = total(|usage| usage.output_tokens);
         let ended = || turns.iter().filter(|turn| !turn.is_running);
-        Self {
+        let mut result = Self {
             ended_turns: ended().count() as u32,
             unrecorded_turns: ended().filter(|turn| turn.usage.is_none()).count() as u32,
             context_tokens: latest.and_then(|usage| usage.context_tokens),
             context_window: latest.and_then(|usage| usage.context_window),
             input_tokens,
-            cache_read_tokens: total(|usage| usage.cache_read_tokens),
+            cache_read_tokens: total(velune_conversation::TurnUsage::known_cache_read),
             output_tokens,
             reasoning_tokens: total(|usage| usage.reasoning_tokens),
-            session_tokens: (input_tokens.is_some() || output_tokens.is_some()).then(|| {
-                input_tokens
-                    .unwrap_or(0)
-                    .saturating_add(output_tokens.unwrap_or(0))
-            }),
+            session_tokens: None,
+            cache_read_complete,
             session_cost_micro_usd: recorded()
                 .rev()
                 .find_map(|usage| usage.session_cost_micro_usd),
+            tokens_complete: !turns.is_empty()
+                && turns.iter().all(|turn| {
+                    turn.usage.as_ref().is_some_and(|usage| {
+                        usage.input_tokens.is_some() && usage.output_tokens.is_some()
+                    })
+                }),
+            cost_complete: !turns.is_empty()
+                && turns.iter().all(|turn| {
+                    turn.usage
+                        .as_ref()
+                        .is_some_and(|usage| usage.session_cost_micro_usd.is_some())
+                }),
             rate_limits: recorded()
                 .rev()
                 .map(|usage| &usage.rate_limits)
                 .find(|limits| !limits.is_empty())
                 .cloned()
                 .unwrap_or_default(),
-        }
+        };
+        result.refresh_token_total();
+        result
     }
+
+    pub fn refresh_token_total(&mut self) {
+        self.session_tokens = crate::token_display::token_total(
+            self.input_tokens,
+            self.output_tokens,
+            self.complete_cache_read(),
+        );
+    }
+
+    fn complete_cache_read(&self) -> Option<u64> {
+        self.cache_read_tokens.filter(|_| self.cache_read_complete)
+    }
+
+    pub fn token_display(&self) -> Option<crate::TokenDisplay> {
+        self.session_tokens.map(|total| crate::TokenDisplay {
+            shown: crate::token_display::token_text(
+                total,
+                self.complete_cache_read(),
+                self.tokens_complete,
+            ),
+            exact: total.to_string(),
+        })
+    }
+}
+
+#[uniffi::export]
+pub fn conversation_token_display(usage: ConversationUsage) -> Option<crate::TokenDisplay> {
+    usage.token_display()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, uniffi::Enum)]
 #[serde(tag = "kind", rename_all = "camelCase")]
-#[allow(clippy::large_enum_variant)]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "Snapshot changes carry the complete record in the generated bindings"
+)]
 pub enum SnapshotUpdate {
-    /// No conversation is loaded in the queried runtime context.
     Absent,
-    /// The cursor is current.
     Unchanged,
-    Changed {
-        snapshot: DeliveredSnapshot,
-    },
+    Changed { snapshot: DeliveredSnapshot },
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use velune_conversation::TurnUsage;
+
+    #[test]
+    fn a_message_with_a_sized_file_survives_a_tagged_envelope() {
+        #[derive(Debug, PartialEq, Serialize, Deserialize)]
+        #[serde(tag = "kind")]
+        enum Envelope {
+            Changed { message: DeliveredMessage },
+        }
+        let sent = Envelope::Changed {
+            message: DeliveredMessage {
+                stamp: 1,
+                delivery: None,
+                completed: true,
+                id: "message".into(),
+                role: MessageRole::User,
+                timestamp_unix_ms: None,
+                blocks: vec![
+                    DeliveredBlock::Text {
+                        text: "range file".into(),
+                    },
+                    DeliveredBlock::File {
+                        path: "/tmp/velune-range-check.bin".into(),
+                        bytes: Some(3 * 1024 * 1024),
+                    },
+                ],
+            },
+        };
+        let json = serde_json::to_string(&sent).unwrap();
+        assert_eq!(serde_json::from_str::<Envelope>(&json).unwrap(), sent);
+    }
 
     fn position(context: &str, generation: u64, sequence: u64) -> TranscriptDeliveryPosition {
         TranscriptDeliveryPosition {
@@ -336,9 +420,16 @@ mod tests {
         TranscriptTurn {
             id: String::new(),
             user_message_id: String::new(),
-            work_message_ids: Vec::new(),
-            last_message_id: None,
-            reply_start_block: 0,
+            segments: vec![velune_conversation::TranscriptSegment {
+                is_running: false,
+                shows_turn_details: true,
+                id: "segment".into(),
+                work_message_ids: Vec::new(),
+                work_steps: Vec::new(),
+                work_status: Vec::new(),
+                live: None,
+                reply: None,
+            }],
             duration_ms: None,
             is_running: running,
             can_fork: false,
@@ -346,6 +437,28 @@ mod tests {
             settings: None,
             usage,
         }
+    }
+
+    #[test]
+    fn mixed_cache_availability_keeps_the_inclusive_total() {
+        let first = TurnUsage {
+            input_tokens: Some(100),
+            cache_read_tokens: Some(70),
+            output_tokens: Some(10),
+            ..Default::default()
+        };
+        let second = TurnUsage {
+            input_tokens: Some(20),
+            output_tokens: Some(5),
+            ..Default::default()
+        };
+        let usage = ConversationUsage::of(&[turn(false, Some(first)), turn(false, Some(second))]);
+        assert_eq!(usage.session_tokens, Some(135));
+        assert!(!usage.cache_read_complete);
+        assert_eq!(
+            usage.token_display().unwrap().shown.template,
+            "{0}（含缓存）"
+        );
     }
 
     #[test]
@@ -377,7 +490,13 @@ mod tests {
                     ..Default::default()
                 }),
             ),
-            turn(true, None),
+            turn(
+                true,
+                Some(TurnUsage {
+                    session_cost_micro_usd: Some(8),
+                    ..Default::default()
+                }),
+            ),
         ];
         let usage = ConversationUsage::of(&turns);
         assert_eq!(usage.ended_turns, 3);
@@ -396,9 +515,10 @@ mod tests {
             (usage.context_tokens, usage.context_window),
             (Some(250), Some(1000))
         );
-        // The latest turn reported neither; the earlier reports stand.
-        assert_eq!(usage.session_cost_micro_usd, Some(5));
+        assert_eq!(usage.session_cost_micro_usd, Some(8));
+        assert!(!usage.tokens_complete);
+        assert!(!usage.cost_complete);
         assert_eq!(usage.rate_limits, vec![limit]);
-        assert_eq!(ConversationUsage::of(&[]), ConversationUsage::default());
+        assert!(ConversationUsage::of(&[]).token_display().is_none());
     }
 }

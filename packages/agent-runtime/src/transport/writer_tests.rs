@@ -28,7 +28,7 @@ impl Gate {
                 .as_nanos()
         ));
         std::fs::create_dir(&root).unwrap();
-        let mut command = crate::process::command("python3");
+        let mut command = velune_process::command("python3");
         command
             .arg("-u")
             .arg("-c")
@@ -190,7 +190,6 @@ fn blocked_lease_survives_receipt_timeout_and_drop_and_queued_controls_expire() 
     );
     gate.release();
     assert!(gate.line().contains("prompt"));
-    // Read the actual worker outcomes, not the observation-time timeout.
     let until = Instant::now() + Duration::from_secs(3);
     loop {
         if writer.usage.lock().unwrap().control_count == 0 {
@@ -210,7 +209,6 @@ fn blocked_lease_survives_receipt_timeout_and_drop_and_queued_controls_expire() 
     }
     assert_eq!(writer.usage.lock().unwrap().ordinary_bytes, 0);
     assert!(gate.output.recv_timeout(Duration::from_millis(40)).is_err());
-    // A skipped expired frame does not prevent subsequent valid FIFO writes.
     control(
         &writer,
         "after-expiry",
@@ -301,7 +299,6 @@ fn oversized_exclusivity_capacity_budget_and_control_byte_limit_are_real() {
         )
         .unwrap();
     assert_eq!(gate.line(), "notification");
-    // Even an empty ordinary allocation cannot bypass oversized exclusivity.
     assert!(writer.enqueue(Vec::new(), deadline).is_err());
     let frame = OwnedFrame::new(Vec::with_capacity(1024 * 1024 + 1), 2 * 1024 * 1024);
     let pointer = frame.bytes.as_ptr();

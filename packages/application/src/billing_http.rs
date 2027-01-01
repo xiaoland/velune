@@ -1,4 +1,3 @@
-//! Parse untrusted account responses once, then aggregate typed rows.
 use crate::{
     BilledCost, BillingConfiguration, BillingRateLimit, BillingReport, BillingScope,
     BillingService, BillingSpendLimit, BillingUsage,
@@ -423,7 +422,6 @@ async fn collect_with_client(
     starting: i64,
 ) -> Result<BillingReport> {
     let observed = Utc::now().timestamp_millis();
-    // Analytics rounds whole-range queries down to UTC hours; preserve its real interval.
     let precision = match configuration.service {
         BillingService::OpenAi => 1000,
         BillingService::Anthropic => 3_600_000,

@@ -1,10 +1,9 @@
-"""Native transport actions for the capabilities declared in svc.json."""
 import argparse
 import http.client
 import json
-from pathlib import Path
 import socket
 import subprocess
+from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 STATE = Path.home() / ".local/state/velune/dev"
@@ -16,8 +15,7 @@ def run(*argv, timeout=15):
 
 
 def ensure(target):
-    # SVC owns coordination and readiness; native tools retain their lifecycle.
-    run("svc", "dev", "ensure", target, "--repo", str(ROOT), "--json", timeout=200)
+    run("svc", "dev", "up", target, "--workspace", str(ROOT), "--json", timeout=200)
 
 
 def backend_ready():
@@ -54,7 +52,6 @@ def tunnel(args):
         return
     STATE.mkdir(parents=True, exist_ok=True, mode=0o700)
     direction = "-L" if args.service == "telemetry" else "-R"
-    # ExitOnForwardFailure preserves an unrelated listener instead of taking its port.
     argv = [*SSH, "-M", "-S", str(control), "-fNT", "-o", "ExitOnForwardFailure=yes",
             "-o", "ControlPersist=no",
             "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3",
@@ -82,7 +79,7 @@ def android(args):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description='Native transport actions for the capabilities declared in svc.json.')
     parser.add_argument("service", choices=("telemetry", "windows", "android"))
     parser.add_argument("action", choices=("status", "start", "stop"))
     parser.add_argument("--host", help="SSH config 主机别名")

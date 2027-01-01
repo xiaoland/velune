@@ -5,13 +5,17 @@ edition = "2024"
 publish = false
 
 [dependencies]
+backon = { version = "1.6", default-features = false }
+tempfile = "3"
+velune-mcp = { path = "../mcp", features = ["server", "observability"] }
 velune-telemetry = { path = "../telemetry" }
 velune-application-api = { path = "../application-api" }
+pulldown-cmark = { version = "0.13", default-features = false }
 base64 = "0.23"
 rrule = "=0.14.0"
 chrono-tz = "=0.10.4"
 toml_edit = { version = "0.25", features = ["serde"] }
-chrono = { version = "0.4", default-features = false, features = ["std"] }
+chrono = { version = "0.4", default-features = false, features = ["std","clock"] }
 url = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -24,6 +28,7 @@ hmac = { version = "0.12" }
 sha2 = { version = "=0.10.9" }
 velune-conversation = { path = "../conversation" }
 velune-agent-runtime = { path = "../agent-runtime" }
+velune-process = { path = "../process", features = ["tokio"] }
 velune-ai = { path = "../ai" }
 velune-ai-provider = { path = "../ai-provider" }
 velune-gateway = { path = "../gateway" }
@@ -32,11 +37,14 @@ tokio = { version = "1", features = ["rt", "time", "process", "io-util", "net", 
 reqwest = { version = "0.13", default-features = false, features = ["native-tls", "system-proxy", "stream", "query"] }
 rusqlite = { version = "0.37", features = ["bundled", "backup"] }
 
-[target.'cfg(unix)'.dependencies]
-rustix = { version = "1", features = ["process"] }
+[target.'cfg(any(target_os = "macos", target_os = "linux", windows))'.dependencies]
+notify = "8.2"
 
-[target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading"] }
+[target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
+velune-mcp = { path = "../mcp", features = ["stdio"] }
+libc = "0.2"
 
 [dev-dependencies]
+velune-telemetry = { path = "../telemetry", features = ["test-receiver"] }
+velune-agent-runtime = { path = "../agent-runtime", features = ["receive-budget-test-support"] }
 velune-test-support = { path = "../test-support" }

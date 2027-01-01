@@ -1,13 +1,21 @@
 import Foundation
 import VeluneBindings
+import VeluneTranscriptModel
 
-/// A tab's explicit creation workspace. The core resolves its opaque key again
-/// at send time, so saved labels and roots never grant stale workspace access.
 struct NewConversationProject: Codable, Sendable, Equatable {
     var key: String
     var name: String
     var runtimeID: String
     var directories: [String]
+}
+
+enum ComposerProjectID: Codable, Sendable, Hashable {
+    case device(peerID: String?, key: String)
+}
+
+struct ComposerProjectSelection: Codable, Sendable, Equatable {
+    let id: ComposerProjectID
+    let name: String
 }
 
 struct Conversation: Codable, Sendable, Identifiable, Equatable {
@@ -18,51 +26,87 @@ struct Conversation: Codable, Sendable, Identifiable, Equatable {
     var runtimeID: String
     var cwd: String?
     var creationProject: NewConversationProject? = nil
+    var selectedProject: ComposerProjectSelection? = nil
+    var explicitWorkingDirectory: Bool? = nil
+    var temporaryWorkingDirectory: Bool? = nil
     var canRename = true
     var canDelete = true
-    /// A native sub-agent's conversation: opened from its parent's transcript,
-    /// not listed in the sidebar, and continued only by the parent's agent.
     var parentConversationID: String? = nil
     var nativeReadState: NativeReadState? = nil
-    /// Velune's organization of the conversation in the list; see `ListedConversation`.
+    var forkParentID: String? = nil
+    var initiator: ConversationInitiator? = nil
     var nativeID = ""
+    var resolvedNativeID: String {
+        if !nativeID.isEmpty { return nativeID }
+        let prefix = "\(runtimeID):"
+        let local = localConversation(conversationId: id)
+        guard id.hasPrefix(prefix), local != .draft, local != .sideChat else { return "" }
+        let native = String(id.dropFirst(prefix.count))
+        return native == "draft" ? "" : native
+    }
     var agentsURI: String? = nil
+    var agentURIUnavailable: AgentUriUnavailableReason? = nil
+    var positions: ConversationPositions? = nil
     var pinned = false
     var unread = false
+    var status: ConversationActivityStatus = .read
     var archived = false
-    /// Where the list files it: where it was moved, else its working
-    /// directory, unless the runtime started it there without a project.
     var project: String? = nil
+    var worktreeLabel: String? = nil
+    var worktreeBranch: String? = nil
     var moved = false
-    /// Its latest turn failed; known for unread conversations only.
     var failed = false
-    /// The list group showing it; nil for an open conversation the list does not show.
     var group: ConversationGroupKey? = nil
+    /// Every host group that emitted this conversation in the page revision backing a local projection.
+    var sourceGroups: [ConversationGroupKey] = []
     static func hasNumberedTitleSuffix(_ title: String) -> Bool {
         title.range(of: #" \([0-9]+\)$"#, options: .regularExpression) != nil
     }
-    enum CodingKeys: String, CodingKey { case id, title, updatedAtUnixMs, createdAtUnixMs, cwd, creationProject, canRename, canDelete; case runtimeID = "runtimeId"; case parentConversationID = "parentConversationId" }
-    /// This conversation's runtime fields with `listed`'s organization.
+    enum CodingKeys: String, CodingKey {
+        case id, title, updatedAtUnixMs, createdAtUnixMs, cwd, creationProject, selectedProject, explicitWorkingDirectory, temporaryWorkingDirectory, canRename, canDelete
+        case runtimeID = "runtimeId"
+        case parentConversationID = "parentConversationId"
+        case forkParentID = "forkParentId"
+        case initiator
+    }
     func organized(like listed: Conversation) -> Conversation {
         var value = self
-        value.nativeID = listed.nativeID; value.pinned = listed.pinned; value.unread = listed.unread; value.archived = listed.archived
-        value.agentsURI = listed.agentsURI
+        value.nativeID = listed.nativeID.isEmpty ? resolvedNativeID : listed.nativeID
+        value.positions = listed.positions
+        value.pinned = listed.pinned; value.unread = listed.unread; value.status = listed.status; value.archived = listed.archived
+        value.forkParentID = listed.forkParentID ?? forkParentID
+        value.initiator = listed.initiator ?? initiator
         value.project = listed.project; value.moved = listed.moved; value.failed = listed.failed; value.group = listed.group
+        value.sourceGroups = listed.sourceGroups
+        value.worktreeLabel = listed.worktreeLabel
+        value.worktreeBranch = listed.worktreeBranch
         return value
     }
 }
 
+
+func createdDescending(_ lhs: Conversation, _ rhs: Conversation, tie: (String, String)? = nil) -> Bool {
+    switch (lhs.createdAtUnixMs, rhs.createdAtUnixMs) {
+    case let (left?, right?) where left != right: return left > right
+    case (.some, .none): return true
+    case (.none, .some): return false
+    default:
+        if lhs.id != rhs.id { return lhs.id < rhs.id }
+        if let tie, tie.0 != tie.1 { return tie.0 < tie.1 }
+        return false
+    }
+}
+
 struct ConversationSnapshot: Codable, Sendable, Equatable {
-    /// Nil for local drafts and previews, which the core has not delivered.
     var cursor: TranscriptCursor? = nil
-    var revision: UInt64
+    var olderCursor: String? = nil
     var conversation: Conversation
     var contextRuntimeID: String
     var modelRecordKey: String?
     var runState: RunState
+    var stopTarget: String? = nil
     var messages: [DeliveredMessage]
     var transcriptTurns: [TranscriptTurn] = []
-    /// What the turns' native records say the conversation used, as the core sums it.
     var usage = ConversationUsage()
     var transcriptItems: [TranscriptItem] = []
     var transcriptOutline: [TranscriptOutlineEntry] = []
@@ -70,49 +114,94 @@ struct ConversationSnapshot: Codable, Sendable, Equatable {
     var messageIdentityConfirmations: [MessageIdentityConfirmation] = []
     var pendingInteractions: [RuntimeInteraction] = []
     var actions: ConversationActions
-    /// Velune's queue and next actions; previews and drafts have none.
     var followUp = FollowUp()
-    /// Native sub-agents; whether one runs is conversation activity.
     var subAgents: [SubAgent] = []
-    /// Conversations of Velune's agent-to-agent collaboration, either way.
     var collaborators: [Collaborator] = []
-    enum CodingKeys: String, CodingKey { case revision, conversation, runState, messages, transcriptTurns, usage, transcriptItems, transcriptOutline, transcriptMessageIdentities, messageIdentityConfirmations, pendingInteractions, actions; case modelRecordKey = "modelRecordKey", contextRuntimeID = "contextRuntimeId" }
+    enum CodingKeys: String, CodingKey { case conversation, runState, stopTarget, messages, transcriptTurns, usage, transcriptItems, transcriptOutline, transcriptMessageIdentities, messageIdentityConfirmations, pendingInteractions, actions; case modelRecordKey = "modelRecordKey", contextRuntimeID = "contextRuntimeId" }
 }
 
-/// The models a runtime instance offers, read from the core when first needed.
+extension ConversationSnapshot: TranscriptSource {
+    var editableMessageIDs: Set<String> { Set(followUp.editable.map(\.messageId)) }
+}
+
 enum RuntimeModelCatalog: Equatable, Sendable {
     case loading
     case failed(String)
-    /// The runtime's default when it has one, its own models, then managed models.
     case ready([RuntimeModel])
+    case refreshing([RuntimeModel])
+    case refreshFailed(String, [RuntimeModel])
+    /// The last list the host read; its latest refresh failed. The line says so.
+    case stale([RuntimeModel], String)
 
-    var models: [RuntimeModel]? { if case .ready(let models) = self { models } else { nil } }
+    var composerCatalog: ComposerCatalog {
+        switch self {
+        case .loading: .loading(retained: nil)
+        case .failed: .failed(retained: nil)
+        case .ready(let models): .ready(models: models)
+        case .stale(let models, _): .failed(retained: models)
+        case .refreshing(let models): .loading(retained: models)
+        case .refreshFailed(_, let models): .failed(retained: models)
+        }
+    }
+
+    var models: [RuntimeModel]? {
+        switch self {
+        case .ready(let models), .refreshing(let models), .refreshFailed(_, let models), .stale(let models, _): models
+        case .loading, .failed: nil
+        }
+    }
+
+    var isLoading: Bool {
+        switch self { case .loading, .refreshing: true; default: false }
+    }
+
+    var failure: String? {
+        switch self { case .failed(let detail), .refreshFailed(let detail, _): detail; default: nil }
+    }
+
+    /// Secondary information next to a usable list.
+    var staleNote: String? {
+        if case .stale(_, let note) = self { note } else { nil }
+    }
+
+    /// What the host's snapshot says: shared by every client, so every client shows the same.
+    init(_ snapshot: VeluneBindings.RuntimeModelCatalog) {
+        if snapshot.refreshing {
+            self = .refreshing(snapshot.models)
+        } else if let failure = snapshot.refreshFailure {
+            if let at = snapshot.observedAtMs {
+                let time = Date(timeIntervalSince1970: Double(at) / 1000).formatted(date: .abbreviated, time: .shortened)
+                self = .stale(snapshot.models, L10n.text("上次更新于 {0}，刷新失败", time))
+            } else {
+                self = .refreshFailed(L10n.diagnostic(failure.message), snapshot.models)
+            }
+        } else {
+            self = .ready(snapshot.models)
+        }
+    }
 }
 
-/// How core reaches the provider; template kind does not determine its authentication method.
 struct ProviderComposition: Sendable, Equatable {
     var executionBackend: ExecutionBackend = .http
     var requestProfile: RequestProfile = .native
     var authenticationSource: ProviderAuthenticationSource = .apiKey
     var quotaSource: ProviderQuotaSource = .none
-    /// Core owns the subscription composition and its presentation metadata.
     var subscriptionTemplate: ProviderTemplate? {
         providerSubscriptionTemplate(executionBackend: executionBackend, requestProfile: requestProfile, authenticationSource: authenticationSource, quotaSource: quotaSource)
     }
-    var subscriptionName: String? { subscriptionTemplate?.name }
-    /// How signing in proceeds once a new subscription provider is saved.
+    var subscriptionName: String? { subscriptionTemplate.map { L10n.text($0.name) } }
     var signInHint: String? {
         switch authenticationSource {
-        case .codexOAuth: return "保存后在浏览器中登录一个 ChatGPT 账户。"
-        case .claudeCli: return "保存后由 Claude Code CLI 在浏览器中登录一个 Claude 账户。"
-        case .none, .apiKey, .runtimeProvider, .antigravityCli: return nil
+        case .codexOAuth: return L10n.text("保存后在浏览器中登录一个 ChatGPT 账户。")
+        case .claudeCli: return L10n.text("保存后由 Claude Code CLI 在浏览器中登录一个 Claude 账户。")
+        case .none, .apiKey, .runtimeProvider, .antigravityCli, .devinCli: return nil
         }
     }
     var cliBinary: String? {
         get {
             switch executionBackend {
             case .http: nil
-            case .claudeCli(let binary), .antigravityCli(let binary, _): binary
+            case .claudeCli(let binary), .antigravityCli(let binary, _), .devinCli(let binary, _): binary
             }
         }
         set {
@@ -122,17 +211,30 @@ struct ProviderComposition: Sendable, Equatable {
             case .claudeCli: executionBackend = .claudeCli(binary: newValue)
             case .antigravityCli(_, let destination):
                 executionBackend = .antigravityCli(binary: newValue, sshDestination: destination)
+            case .devinCli(_, let destination):
+                executionBackend = .devinCli(binary: newValue, sshDestination: destination)
             }
         }
     }
-    var antigravitySSHDestination: String? {
+    var usesACPSubscription: Bool {
+        switch executionBackend {
+        case .antigravityCli, .devinCli: true
+        case .http, .claudeCli: false
+        }
+    }
+    var cliSSHDestination: String? {
         get {
-            guard case .antigravityCli(_, let destination) = executionBackend else { return nil }
-            return destination
+            switch executionBackend {
+            case .antigravityCli(_, let destination), .devinCli(_, let destination): destination
+            case .http, .claudeCli: nil
+            }
         }
         set {
-            guard case .antigravityCli(let binary, _) = executionBackend else { return }
-            executionBackend = .antigravityCli(binary: binary, sshDestination: newValue)
+            switch executionBackend {
+            case .antigravityCli(let binary, _): executionBackend = .antigravityCli(binary: binary, sshDestination: newValue)
+            case .devinCli(let binary, _): executionBackend = .devinCli(binary: binary, sshDestination: newValue)
+            case .http, .claudeCli: break
+            }
         }
     }
 }
@@ -154,6 +256,6 @@ struct CatalogModel: Identifiable, Sendable {
     var reasoningLevels: [String]?
     var id: String { "\(sourceProviderID.count):\(sourceProviderID)\(modelID)" }
     var template: ModelTemplate {
-        ModelTemplate(id: "", name: "\(name)（\(sourceProviderName)，models.dev）", suggestedProviderModelId: modelID, nickname: name, contextWindow: contextWindow, maxOutputTokens: maxOutputTokens, reasoningLevels: reasoningLevels)
+        ModelTemplate(id: "", name: L10n.text("{0}（{1}，models.dev）", name, sourceProviderName), suggestedProviderModelId: modelID, nickname: name, contextWindow: contextWindow, maxOutputTokens: maxOutputTokens, reasoningLevels: reasoningLevels)
     }
 }

@@ -15,7 +15,6 @@ pub enum TelemetryPreference {
     On,
 }
 
-/// Connection material contains credentials. Never include it in diagnostics or ordinary snapshots.
 #[derive(Clone, PartialEq, Serialize, Deserialize, uniffi::Record)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct TelemetryProfile {
@@ -38,6 +37,7 @@ impl TelemetryProfile {
         {
             return Err(Error::InvalidEndpoint);
         }
+        crate::transport::endpoint(self)?;
         if !self.sample_ratio.is_finite() || !(0.0..=1.0).contains(&self.sample_ratio) {
             return Err(Error::InvalidSampling);
         }
@@ -72,6 +72,7 @@ impl TelemetryProfile {
                 return Err(Error::InvalidHeaders);
             }
         }
+        crate::transport::metadata(self)?;
         if serde_json::to_vec(self)?.len() > MAX_PROFILE_BYTES {
             return Err(Error::TooLarge);
         }
@@ -162,7 +163,6 @@ pub(crate) fn write<T: Serialize>(path: &Path, value: &T) -> Result<()> {
     file.write_all(&bytes)?;
     file.as_file().sync_all()?;
     file.persist(path).map_err(|error| error.error)?;
-    // Rename is the commit boundary. A later directory fsync failure cannot mean "not saved".
     #[cfg(unix)]
     if let Ok(directory) = std::fs::File::open(parent) {
         let _ = directory.sync_all();
@@ -198,6 +198,11 @@ mod tests {
         assert!(p.validate().is_ok());
         for endpoint in [
             "file:///tmp/a",
+            " http://localhost",
+            "http://localhost ",
+            "http://local\thost",
+            "https://local\nhost",
+            "https://例子.test",
             "http://u:p@localhost",
             "http://localhost/v1/traces",
             "http://localhost?token=secret",

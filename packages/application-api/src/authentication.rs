@@ -1,4 +1,3 @@
-//! Provider-owned authentication edits and non-secret UI descriptions.
 use crate::config::Protocol;
 use serde::{Deserialize, Serialize};
 
@@ -11,6 +10,7 @@ pub enum ProviderAuthenticationSource {
     RuntimeProvider,
     ClaudeCli,
     AntigravityCli,
+    DevinCli,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, uniffi::Enum)]
 #[serde(rename_all = "camelCase")]
@@ -31,11 +31,9 @@ pub struct SubscriptionDisclosure {
     pub title: String,
     pub detail: String,
 }
-/// The protocol and endpoint a provider with Codex subscription authentication must use.
 pub const CODEX_SUBSCRIPTION_PROTOCOL: Protocol = Protocol::Responses;
 pub const CODEX_SUBSCRIPTION_ENDPOINT: &str = "https://chatgpt.com/backend-api/codex";
 impl SubscriptionDisclosure {
-    /// What choosing Codex subscription authentication means, shown before and after choosing it.
     pub fn codex_subscription() -> Self {
         Self { title: "Codex 订阅协议接入".into(), detail: "当前借用 Codex 客户端协议，非正式 SIWC 接入。多订阅自动轮换与用量池化和 SIWC 禁止规则冲突，不代表供应商认可。使用者应自行决定，并承担账户受限或接入失效的风险。".into() }
     }
@@ -54,12 +52,15 @@ impl SubscriptionDisclosure {
             detail: "由官方 agy 使用执行环境中已有的登录。Google Antigravity 条款限制第三方接入，账户权限、可用模型和额度由 Google 决定。".into(),
         }
     }
-    /// What choosing a subscription source means; other sources have nothing to disclose.
     pub fn for_source(source: ProviderAuthenticationSource) -> Option<Self> {
         match source {
             ProviderAuthenticationSource::CodexOAuth => Some(Self::codex_subscription()),
             ProviderAuthenticationSource::ClaudeCli => Some(Self::claude_cli()),
             ProviderAuthenticationSource::AntigravityCli => Some(Self::antigravity_cli()),
+            ProviderAuthenticationSource::DevinCli => Some(Self {
+                title: "Devin 订阅".into(),
+                detail: "通过 Devin CLI 发送请求，使用所选环境中已登录账户的模型与额度。".into(),
+            }),
             ProviderAuthenticationSource::None
             | ProviderAuthenticationSource::ApiKey
             | ProviderAuthenticationSource::RuntimeProvider => None,
@@ -75,11 +76,8 @@ pub struct ProviderAuthenticationDescription {
     pub provenance: Option<AuthenticationProvenance>,
     pub actions: Vec<crate::conversation::SettingAction>,
     pub disclosure: Option<SubscriptionDisclosure>,
-    /// The existing Claude Code login the provider references, if it does.
     pub linked_login: Option<LinkedClaudeLogin>,
 }
-/// An existing Claude Code login referenced by its owner, without credentials or local paths.
-/// The official CLI keeps saving and renewing it; Velune never signs out this login.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, uniffi::Enum)]
 #[serde(
     tag = "kind",
@@ -88,26 +86,18 @@ pub struct ProviderAuthenticationDescription {
     deny_unknown_fields
 )]
 pub enum LinkedClaudeLogin {
-    /// The execution machine user's own default login.
     UserDefault,
-    /// The login of a local Claude Code runtime on the execution machine.
     Runtime { instance_id: String },
 }
 #[derive(Clone, Serialize, Deserialize, uniffi::Enum)]
 #[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
 pub enum AuthenticationEdit {
     Keep,
-    SetApiKey {
-        value: String,
-    },
+    SetApiKey { value: String },
     Clear,
-    /// Reference an existing Claude Code login instead of signing in anew.
-    UseClaudeCodeLogin {
-        login: LinkedClaudeLogin,
-    },
+    UseClaudeCodeLogin { login: LinkedClaudeLogin },
 }
 
-/// Credentials used only for the provider's fixed quota query, never model requests.
 #[derive(Clone, Serialize, Deserialize, uniffi::Enum)]
 #[serde(
     tag = "kind",
@@ -129,7 +119,6 @@ impl std::fmt::Debug for QuotaAuthenticationEdit {
         f.write_str("QuotaAuthenticationEdit([redacted])")
     }
 }
-/// Confirmation is a user assertion, not server verification of model-key ownership.
 #[derive(Debug, Clone, Serialize, Deserialize, uniffi::Record)]
 #[serde(rename_all = "camelCase")]
 pub struct QuotaAuthenticationDescription {

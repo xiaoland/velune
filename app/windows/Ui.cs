@@ -1,18 +1,38 @@
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Controls.Primitives;
+using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
 
 namespace Velune;
 
-// The pieces the windows and pages share.
 static class Ui
 {
+    public static string DisplayTitle(this ConversationTitle title) =>
+        title is ConversationTitle.Untitled ? L10n.Text("未命名会话") : title.DisplayText();
+
+    public static string DisplayName(this AgentRuntimeSummary environment) =>
+        environment is { BuiltIn: true, Kind: RuntimeEnvironmentKind.Local } ? L10n.Text("本机") : environment.Name;
+
     public static Style Style(string key) => (Style)Application.Current.Resources[key];
 
-    // Chrome dresses a window of its own: Velune's icon, a tall title bar
-    // and Mica where it is supported. The root's first row is the title
-    // bar; the caller adds the rows after it.
+    public static void AddAgentChoices(IList<MenuFlyoutItemBase> items, Configuration configuration,
+        IEnumerable<RuntimeInstance> agents, Func<RuntimeInstance, RadioMenuFlyoutItem> choice)
+    {
+        foreach (var group in agents.GroupBy(agent => configuration.Catalog.Environment(agent.Id)?.Id))
+        {
+            IList<MenuFlyoutItemBase> choices = items;
+            if (configuration.Catalog.Environment(group.First().Id) is { } environment)
+            {
+                var location = new MenuFlyoutSubItem { Text = environment.DisplayName() };
+                items.Add(location);
+                choices = location.Items;
+            }
+            foreach (var agent in group)
+                choices.Add(choice(agent));
+        }
+    }
+
     public static Grid Chrome(Window window, string title)
     {
         window.Title = title;
@@ -36,7 +56,6 @@ static class Ui
         return root;
     }
 
-    // Row adds a row to a grid and puts an element in it.
     public static void Row(Grid grid, FrameworkElement element, GridLength height)
     {
         grid.RowDefinitions.Add(new RowDefinition { Height = height });
@@ -44,7 +63,6 @@ static class Ui
         grid.Children.Add(element);
     }
 
-    // Divided puts a hairline above content, under a window's header.
     public static Border Divided(UIElement content) => new()
     {
         BorderThickness = new Thickness(0, 1, 0, 0),
@@ -77,7 +95,6 @@ static class Ui
         error.Visibility = message.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
     }
 
-    // Field is a control with its explanation and what is wrong with it below.
     public static StackPanel Field(FrameworkElement control, string description = "", TextBlock? error = null)
     {
         var field = new StackPanel { Spacing = 4 };
@@ -93,7 +110,6 @@ static class Ui
         return field;
     }
 
-    // Labeled is a control that has no header of its own, under its label.
     public static StackPanel Labeled(string label, FrameworkElement control)
     {
         var labeled = new StackPanel { Spacing = 4 };
@@ -102,7 +118,6 @@ static class Ui
         return labeled;
     }
 
-    // Card is one settings row: what it is on the left, its controls on the right.
     public static Border Card(FrameworkElement body, FrameworkElement? trailing = null)
     {
         var row = new Grid { ColumnSpacing = 16 };
@@ -126,8 +141,6 @@ static class Ui
         };
     }
 
-    // TwoLines shows a title over a muted detail, trimmed to one line unless the
-    // detail explains rather than summarizes.
     public static StackPanel TwoLines(string title, string detail, bool wrap = false)
     {
         var lines = new StackPanel { Spacing = 2 };
@@ -167,8 +180,63 @@ static class Ui
         return item;
     }
 
-    // ListPage is a settings page of one bordered list and, below it, its
-    // actions: ＋ and − first, the others after.
+    public static MenuFlyoutItem DisabledMenuItem(string text, string reason)
+    {
+        var item = new MenuFlyoutItem { Text = text, IsEnabled = false };
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetHelpText(item, reason);
+        var tip = new ToolTip { Content = reason, Placement = PlacementMode.Right, PlacementTarget = item };
+        var timer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(650) };
+        MenuFlyoutPresenter? presenter = null;
+        timer.Tick += (_, _) =>
+        {
+            timer.Stop();
+            tip.IsOpen = true;
+        };
+
+        void Hide()
+        {
+            timer.Stop();
+            tip.IsOpen = false;
+        }
+
+        PointerEventHandler update = (_, args) =>
+        {
+            var point = args.GetCurrentPoint(item).Position;
+            if (point.X < 0 || point.Y < 0 || point.X >= item.ActualWidth || point.Y >= item.ActualHeight)
+                Hide();
+            else if (!timer.IsEnabled && !tip.IsOpen)
+                timer.Start();
+        };
+        PointerEventHandler exit = (_, _) => Hide();
+        item.Loaded += (_, _) =>
+        {
+            for (var parent = VisualTreeHelper.GetParent(item); parent != null; parent = VisualTreeHelper.GetParent(parent))
+            {
+                if (parent is MenuFlyoutPresenter found)
+                {
+                    presenter = found;
+                    tip.XamlRoot = item.XamlRoot;
+                    found.AddHandler(UIElement.PointerMovedEvent, update, true);
+                    found.PointerEntered += update;
+                    found.PointerExited += exit;
+                    break;
+                }
+            }
+        };
+        item.Unloaded += (_, _) =>
+        {
+            Hide();
+            if (presenter is { } found)
+            {
+                found.RemoveHandler(UIElement.PointerMovedEvent, update);
+                found.PointerEntered -= update;
+                found.PointerExited -= exit;
+                presenter = null;
+            }
+        };
+        return item;
+    }
+
     public static Grid ListPage(string title, FrameworkElement? notice, ListView list, IEnumerable<UIElement> leading, IEnumerable<UIElement> trailing)
     {
         var page = new Grid { Padding = new Thickness(24, 12, 24, 20), RowSpacing = 12 };
@@ -220,7 +288,6 @@ static class Ui
         bar.IsOpen = failure.Length > 0;
     }
 
-    // Confirm asks before a removal; the default answer is to keep.
     public static async Task<bool> Confirm(SettingsWindow window, string title, string message, string action)
     {
         var dialog = new ContentDialog
@@ -228,13 +295,12 @@ static class Ui
             Title = title,
             Content = Text(message),
             PrimaryButtonText = action,
-            CloseButtonText = "取消",
+            CloseButtonText = L10n.Text("取消"),
             DefaultButton = ContentDialogButton.Close,
         };
         return await window.ShowDialog(dialog) == ContentDialogResult.Primary;
     }
 
-    // Placeholder shows text over an empty list.
     public static void Placeholder(ListView list, string text)
     {
         list.Header = list.Items.Count == 0 ? new TextBlock
@@ -256,8 +322,6 @@ static class Ui
         return menu;
     }
 
-    // Reconcile makes items hold wanted, in order, moving rather than
-    // re-adding the ones it has: an element has one parent at a time.
     public static void Reconcile<T>(IList<T> items, List<T> wanted) where T : class
     {
         for (var i = 0; i < wanted.Count; i++)
@@ -286,7 +350,6 @@ static class Ui
         }
     }
 
-    // Descendant finds the first element of a type in a control's template.
     public static T? Descendant<T>(DependencyObject root) where T : DependencyObject
     {
         for (var i = 0; i < VisualTreeHelper.GetChildrenCount(root); i++)

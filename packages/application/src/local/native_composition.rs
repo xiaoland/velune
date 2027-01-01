@@ -1,13 +1,12 @@
-//! Native runtime composition maps model ownership into a credential-blind gateway injection.
 use super::*;
 use velune_agent_runtime::native::SessionAgent;
-/// Preserve whether the native operation was rejected, may have completed,
-/// or already created a target, so callers never create a duplicate fallback.
 pub(super) fn fork_failure(error: velune_agent_runtime::native::Error) -> RuntimeError {
-    let mut failure =
-        crate::Failure::new(crate::FailureKind::Internal, format!("会话分叉：{error}"));
+    let mut failure = crate::Failure::new(
+        RuntimeError::native_class(&error),
+        format!("会话分叉：{error}"),
+    );
     failure.code = error.code().into();
-    RuntimeError::Contract(failure)
+    RuntimeError::from(failure)
 }
 
 impl CoreRuntime {
@@ -48,7 +47,7 @@ impl CoreRuntime {
         let resolved = gateway
             .config()
             .resolve_dispatch(key)
-            .map_err(RuntimeError::invalid)?;
+            .map_err(|error| RuntimeError::invalid(error))?;
         let provider = resolved.provider();
         let model = resolved.model();
         let ingress = crate::config::runtime_ingress(runtime.type_id, &provider.protocol)
@@ -77,10 +76,6 @@ impl CoreRuntime {
             reasoning_levels: model.reasoning_levels.clone(),
         })
     }
-    /// The turn's model under its provider model ID, and each sub-agent
-    /// definition enabled on the runtime that names a native model ID, under
-    /// that ID, when exactly one Velune model has it. The turn's own model
-    /// keeps its name.
     pub(super) fn native_aliases(
         &self,
         runtime: &RuntimeInstance,
@@ -90,10 +85,10 @@ impl CoreRuntime {
             .gateways
             .iter()
             .find(|g| g.id == runtime.gateway_id)
-            .ok_or_else(|| RuntimeError::invalid("runtime gateway"))?;
+            .ok_or_else(|| RuntimeError::not_found("网关", &runtime.gateway_id))?;
         let model = gateway
             .resolve_dispatch(key)
-            .map_err(RuntimeError::invalid)?
+            .map_err(|error| RuntimeError::invalid(error))?
             .model();
         let mut aliases = BTreeMap::from([(model.provider_model_id.clone(), key.into())]);
         for template in self.enabled_subagents(runtime) {
@@ -114,7 +109,6 @@ impl CoreRuntime {
         Ok(aliases)
     }
 
-    /// The library's sub-agent definitions enabled on a runtime.
     fn enabled_subagents(&self, runtime: &RuntimeInstance) -> Vec<&crate::ResourceTemplate> {
         self.resource_bindings
             .iter()
@@ -128,8 +122,6 @@ impl CoreRuntime {
             .collect()
     }
 
-    /// The enabled sub-agents on a Velune model, supplied to a turn through
-    /// the runtime's gateway, which routes every Velune model by record key.
     pub(super) fn turn_subagents(&self, runtime: &RuntimeInstance) -> Vec<SessionAgent> {
         let Some(gateway) = self.gateways.iter().find(|g| g.id == runtime.gateway_id) else {
             return Vec::new();
@@ -149,7 +141,6 @@ impl CoreRuntime {
                 else {
                     return None;
                 };
-                // A model removed since, or kept by another gateway, leaves the agent out.
                 gateway
                     .providers
                     .iter()
@@ -168,47 +159,73 @@ impl CoreRuntime {
             .collect()
     }
     pub(super) fn active_instance(&self) -> Result<&RuntimeInstance, RuntimeError> {
-        if let Some(configuration) = self.session.execution() {
+        self.session_instance(&self.session)
+    }
+    pub(super) fn session_instance<'a>(
+        &'a self,
+        session: &'a session::Session,
+    ) -> Result<&'a RuntimeInstance, RuntimeError> {
+        if let Some(configuration) = session.execution() {
             return Ok(&configuration.runtime);
         }
-        match &self.session.active_state {
-            ActiveState::History(snapshot) => {
-                self.runtime_instance(&snapshot.conversation.runtime_id)
-            }
-            _ => Err(RuntimeError::invalid("active runtime")),
+        match &session.active_state {
+            ActiveState::History(snapshot) => self
+                .resolve_runtime_address(&snapshot.conversation.runtime_id)
+                .configured_instance(),
+            _ => Err(RuntimeError::invalid("当前会话没有可用的执行运行时")),
         }
     }
     pub(super) fn history_config(
         &self,
         runtime: &RuntimeInstance,
     ) -> Result<HistoryConfig, RuntimeError> {
-        let config = self.history_configuration(runtime)?;
-        self.prepare_execution_context(runtime)?;
+        let (context, preparation) = self.execution_preparation(runtime)?;
+        let config = self.history_configuration_at(runtime, context)?;
+        self.prepare_captured_execution(preparation)?;
         Ok(config)
     }
 
-    /// The exact reader configuration, resolved without preparing processes or resources.
     pub(super) fn history_configuration(
         &self,
         runtime: &RuntimeInstance,
     ) -> Result<HistoryConfig, RuntimeError> {
+        self.history_configuration_at(runtime, self.reader_execution_context(runtime)?)
+    }
+
+    pub(super) fn history_configuration_at(
+        &self,
+        runtime: &RuntimeInstance,
+        context: runtime_execution::ExecutionContext,
+    ) -> Result<HistoryConfig, RuntimeError> {
+        let resolved = if runtime.type_id == RuntimeKind::ClaudeCode {
+            std::borrow::Cow::Borrowed(runtime)
+        } else {
+            self.checked_runtime(runtime)?
+        };
         let sessions = match runtime.type_id {
             RuntimeKind::ClaudeCode => "projects",
             RuntimeKind::Codex166 | RuntimeKind::DeepSeek => "sessions",
-            RuntimeKind::Pi | RuntimeKind::Acp => {
-                return Err(RuntimeError::invalid("native history type"));
+            RuntimeKind::Pi | RuntimeKind::Acp | RuntimeKind::Devin | RuntimeKind::Cohub => {
+                return Err(RuntimeError::invalid(
+                    "此类运行时不提供可读取的原生会话历史",
+                ));
             }
         };
-        let context = self.execution_context(runtime)?;
         let home = context.agent_dir;
+        let root = context.target.join_path(&home, Path::new(sessions));
         Ok(HistoryConfig {
             kind: runtime.type_id,
-            binary: setting_path(runtime, "binary")?,
-            node_binary: setting_path_optional(runtime, "nodeBinary").unwrap_or_default(),
+            binary: if runtime.type_id == RuntimeKind::ClaudeCode {
+                setting_path_optional(runtime, "binary").unwrap_or_default()
+            } else {
+                setting_path(&resolved, "binary")?
+            },
+            node_binary: setting_path_optional(&resolved, "nodeBinary").unwrap_or_default(),
             resources_directory: context.resources,
             execution: context.target,
+            environment_settings: context.environment_settings,
             os_home: context.os_home,
-            root: home.join(sessions),
+            root,
             home,
         })
     }
@@ -218,7 +235,7 @@ impl CoreRuntime {
         key: &str,
         project: Option<
             &velune_agent_runtime::creation::Retained<
-                velune_agent_runtime::native::codex_projects::NativeProject,
+                velune_agent_runtime::projects::NativeProject,
             >,
         >,
     ) -> Result<(), RuntimeError> {
@@ -244,9 +261,6 @@ impl CoreRuntime {
             }
         }
         if runtime.type_id == RuntimeKind::DeepSeek {
-            // ACP new flushes its native header before replying, but does not
-            // return its date. Read the existing source adapter rather than
-            // inventing a timestamp or reimplementing the persistence format.
             let id = self
                 .current_snapshot()
                 .expect("created native session")
@@ -262,33 +276,6 @@ impl CoreRuntime {
         self.session.model_record_key = Some(key.into());
         Ok(())
     }
-    pub(super) fn native_fork_source(
-        &mut self,
-        source: &crate::conversation::ConversationSnapshot,
-        key: &str,
-        through_turn: &str,
-    ) -> Result<(), RuntimeError> {
-        let runtime = self.active_instance()?.clone();
-        let source_id = source
-            .conversation
-            .id
-            .strip_prefix(&format!("{}:", runtime.id))
-            .ok_or_else(|| RuntimeError::invalid("conversation id"))?;
-        let ActiveState::Native(session) = &mut self.session.active_state else {
-            return Err(RuntimeError::invalid("分叉执行尚未准备"));
-        };
-        session
-            .fork_codex_from(
-                source_id,
-                source.conversation.cwd.as_deref().map(Path::new),
-                &runtime.id,
-                through_turn,
-            )
-            .map_err(fork_failure)?;
-        self.session.model_record_key = Some(key.into());
-        Ok(())
-    }
-
     pub(super) fn native_resume(
         &mut self,
         snapshot: &velune_agent_runtime::creation::Retained<
@@ -302,7 +289,9 @@ impl CoreRuntime {
             .id
             .strip_prefix(&format!("{}:", runtime.id))
             .filter(|id| !id.is_empty())
-            .ok_or_else(|| RuntimeError::invalid("conversation id"))?;
+            .ok_or_else(|| {
+                RuntimeError::invalid_conversation_id(&snapshot.conversation.id, &runtime.id)
+            })?;
         let cwd = snapshot.conversation.cwd.as_deref().map(PathBuf::from);
         let side = self.session.side.is_some();
         if let ActiveState::Native(session) = &mut self.session.active_state {
@@ -311,27 +300,22 @@ impl CoreRuntime {
                     .open_side(native_id, cwd.as_deref(), &runtime.id)
                     .map_err(|error| RuntimeError::context("侧聊打开失败", error))?;
             } else {
-                let history = snapshot
-                    .try_clone()
-                    .map_err(|error| RuntimeError::context("会话历史保留额度", error))?
-                    .map(|snapshot| snapshot.messages);
+                let continuity =
+                    velune_agent_runtime::native::NativeResumeContext::from_snapshot(snapshot);
                 telemetry::observe(self.telemetry.as_ref(), "harness.resume", || {
-                    session.open(native_id, cwd.as_deref(), &runtime.id, history)
+                    session.open(native_id, cwd.as_deref(), &runtime.id, continuity)
                 })
                 .map_err(|error| {
                     if error.code() == "control_held_elsewhere" {
                         let mut failure = crate::Failure::new(
-                            crate::FailureKind::Conflict,
+                            crate::FailureClass::Busy,
                             "另一个客户端正在控制此会话；草稿已保留，未自动重发",
                         );
                         failure.code = error.code().into();
-                        RuntimeError::Contract(failure)
+                        RuntimeError::from(failure)
                     } else {
                         RuntimeError::context("会话恢复失败", error)
                     }
-                })?;
-                session.restore_context(snapshot).map_err(|error| {
-                    RuntimeError::context("native context retained credit", error)
                 })?;
             }
         }
@@ -345,7 +329,7 @@ impl CoreRuntime {
         reply: velune_conversation::RuntimeInteractionReply,
     ) -> Result<crate::SnapshotResult, RuntimeError> {
         self.ensure_active(runtime_id)?;
-        if let Some(snapshot) = self.current_snapshot()
+        if let Some(snapshot) = self.submission_context()
             && let Some(interaction) = snapshot
                 .pending_interactions
                 .iter()
@@ -355,34 +339,49 @@ impl CoreRuntime {
                 delivery: velune_conversation::AsyncQuestionDelivery::ConversationInput,
             } = &interaction.kind
         {
-            let text = async_answer_text(questions, &reply)?;
+            if self.async_question_answer_pending(id) {
+                return Err(RuntimeError::busy());
+            }
+            let text = async_answer_text(id, questions, &reply)?;
+            let admission = Self::submission_admission(&self.session, &snapshot);
             let mut accepted_error = None;
             if let Some(text) = text {
                 let running = self.turn_running();
-                let dispatched =
-                    if running && snapshot.follow_up.can_steer && !self.session.compacting {
-                        self.steer_turn(&async_turn_request(&snapshot, None, text).turn, None)
+                let dispatched = if running && admission.can_steer && !self.session.compacting {
+                    self.steer_turn(
+                        &crate::ComposedTurn {
+                            text,
+                            effort: None,
+                            permission_mode: None,
+                            attachments: Vec::new(),
+                            ignore_daily_limit: false,
+                        },
+                        None,
+                        None,
+                    )
+                } else {
+                    let queued = running || self.session.compacting;
+                    if queued && !admission.offer_queue {
+                        return Err(RuntimeError::invalid("当前会话暂时不能接收回答"));
+                    }
+                    let request = async_turn_request(&snapshot, text);
+                    if queued {
+                        self.send_queue(
+                            &request.conversation_id,
+                            crate::SendQueueOperation::Add {
+                                source_runtime_id: request.source_runtime_id,
+                                target_runtime_id: request.runtime_id,
+                                selection: request.selection,
+                                turn: request.turn,
+                            },
+                        )
                     } else {
-                        let queued = running || self.session.compacting;
-                        if queued && !snapshot.follow_up.can_queue {
-                            return Err(RuntimeError::invalid("当前会话暂时不能接收回答"));
-                        }
-                        let selection = self.async_question_selection(&snapshot)?;
-                        let request = async_turn_request(&snapshot, selection, text);
-                        if queued {
-                            self.send_queue(
-                                &request.conversation_id,
-                                crate::SendQueueOperation::Add {
-                                    source_runtime_id: request.source_runtime_id,
-                                    target_runtime_id: request.runtime_id,
-                                    selection: request.selection,
-                                    turn: request.turn,
-                                },
-                            )
-                        } else {
-                            self.send_turn(request)
-                        }
-                    };
+                        self.send_question_turn(request)
+                    }
+                };
+                if self.defer_async_question_mark(&snapshot.conversation.id, id) {
+                    return dispatched;
+                }
                 if let Err(error) = dispatched {
                     if !error.delivery_accepted() {
                         return Err(error);
@@ -390,44 +389,19 @@ impl CoreRuntime {
                     accepted_error = Some(error);
                 }
             }
-            let mut next = self.organization.clone();
-            let index = next
-                .conversations
-                .iter()
-                .position(|marks| marks.conversation_id == snapshot.conversation.id)
-                .unwrap_or_else(|| {
-                    next.conversations.push(crate::config::ConversationMarks {
-                        conversation_id: snapshot.conversation.id.clone(),
-                        ..Default::default()
-                    });
-                    next.conversations.len() - 1
-                });
-            if !next.conversations[index]
-                .resolved_async_questions
-                .iter()
-                .any(|known| known == id)
-            {
-                next.conversations[index]
-                    .resolved_async_questions
-                    .push(id.to_owned());
-            }
-            // Preserve the accepted/dismissed state in memory if its persisted
-            // presentation mark fails, and retry only that mark, not the input.
-            let stored = self.repository.store_conversation_organization(&next);
-            self.organization = next;
-            self.async_question_marks_retry_at = stored
-                .as_ref()
-                .err()
-                .map(|_| std::time::Instant::now() + std::time::Duration::from_secs(5));
-            stored.map_err(|error| {
-                RuntimeError::context("回答已处理，但无法保存问题卡片状态；请勿重复发送", error)
-            })?;
+            self.mark_async_question_resolved(&snapshot.conversation.id, id)
+                .map_err(|error| {
+                    RuntimeError::operation_completed(RuntimeError::context(
+                        "回答已处理，但无法保存问题卡片状态，请勿重复发送",
+                        error,
+                    ))
+                })?;
             if let Some(error) = accepted_error {
                 return Err(error);
             }
             return self.snapshot_result();
         }
-        if self.try_start_pi_control(Some((id, reply.clone())))? {
+        if self.try_start_pi_control(Some((id, reply.clone())), false)? {
             return self.snapshot_result();
         }
         if self.start_native_control(velune_agent_runtime::native::CodexCommand::Reply {
@@ -437,7 +411,7 @@ impl CoreRuntime {
             return self.snapshot_result();
         }
         let id = id.to_owned();
-        self.start_live_operation("reply", move |state| {
+        self.start_live_operation(LiveOperation::Reply, move |state| {
             state
                 .live_mut()
                 .ok_or_else(|| RuntimeError::invalid("此运行时没有待回复的请求"))?
@@ -455,92 +429,63 @@ impl CoreRuntime {
         self.snapshot_result()
     }
 
-    fn async_question_selection(
+    pub(super) fn mark_async_question_resolved(
         &mut self,
-        snapshot: &crate::conversation::ConversationSnapshot,
-    ) -> Result<Option<crate::ModelSelection>, RuntimeError> {
-        if let Some(selection) = self.session.model_selection.clone() {
-            return Ok(selection);
+        conversation_id: &str,
+        id: &str,
+    ) -> Result<(), RuntimeError> {
+        let mut next = self.organization.clone();
+        let index = next
+            .conversations
+            .iter()
+            .position(|marks| marks.conversation_id == conversation_id)
+            .unwrap_or_else(|| {
+                next.conversations.push(crate::config::ConversationMarks {
+                    conversation_id: conversation_id.to_owned(),
+                    ..Default::default()
+                });
+                next.conversations.len() - 1
+            });
+        if !next.conversations[index]
+            .resolved_async_questions
+            .iter()
+            .any(|known| known == id)
+        {
+            next.conversations[index]
+                .resolved_async_questions
+                .push(id.to_owned());
         }
-        if let Some(selection) = self.history_send_selection(&snapshot.context_runtime_id)? {
-            return Ok(selection);
-        }
-        // A question restored from native history need not have a Velune
-        // send record. Resolve its recorded model just as an ordinary next
-        // turn does, rather than waiting for a preparation that never occurs.
-        let runtime = self.runtime_instance(&snapshot.context_runtime_id)?.clone();
-        let mut input = self.conversation_next_turn_input(&runtime, Some(snapshot), None)?;
-        let (catalog, _catalog_retention) = self.runtime_models(runtime.id.clone())?.into_parts();
-        input.catalog = Some(catalog);
-        // Answer the question in this conversation's execution context. Its
-        // missing facts must not borrow another conversation's last choice or
-        // the instance's new-conversation policy.
-        input.runtime_choices = None;
-        input.new_conversation = crate::config::NewConversationChoice::Chosen {
-            choice: Default::default(),
-        };
-        let next = velune_application_api::resolve_next_turn(input);
-        let selection = next
-            .has_current
-            .then_some(next.model)
-            .flatten()
-            .ok_or_else(|| {
-                RuntimeError::invalid(
-                    "无法确认此问题所属会话的模型；请先在输入框选择模型并发送，或忽略此问题",
-                )
-            })?;
-        if runtime.type_id == RuntimeKind::Codex166 {
-            // A raw model ID may exist in both native and managed catalogs.
-            // Answering a restored question must not treat that match as an
-            // instruction to switch providers and create another context.
-            let native = self
-                .native_snapshot()
-                .ok_or_else(|| RuntimeError::invalid("问题所属的原生会话不可用"))?;
-            let native_id = native
-                .conversation
-                .id
-                .strip_prefix(&format!("{}:", runtime.id))
-                .ok_or_else(|| RuntimeError::invalid("问题所属的 Codex 会话身份无效"))?;
-            if !velune_agent_runtime::native::resume_provider_matches(
-                &self.history_config(&runtime)?,
-                native_id,
-                matches!(selection, crate::ModelSelection::Managed { .. }),
-                native.conversation.cwd.as_deref(),
-            )
-            .map_err(|error| RuntimeError::context("核验问题所属会话的提供商", error))?
-            {
-                return Err(RuntimeError::invalid(
-                    "无法确认问题所属会话的提供商与模型；未切换提供商或创建新上下文",
-                ));
-            }
-        }
-        Ok(Some(selection))
+        let stored = self.repository.store_conversation_organization(&next);
+        self.replace_organization(next);
+        self.async_question_marks_retry_at = stored
+            .as_ref()
+            .err()
+            .map(|_| std::time::Instant::now() + std::time::Duration::from_secs(5));
+        stored
     }
 }
 
-pub(super) fn async_turn_request(
-    snapshot: &crate::conversation::ConversationSnapshot,
-    selection: Option<crate::ModelSelection>,
-    text: String,
-) -> TurnRequest {
+pub(super) fn async_turn_request(snapshot: &ConversationHead, text: String) -> TurnRequest {
+    let settings = snapshot.settings.latest(&snapshot.context_runtime_id);
     TurnRequest {
         submission_id: None,
+        cohub_source: velune_agent_runtime::cohub::CohubPromptSource::Human,
         source_runtime_id: snapshot.conversation.runtime_id.clone(),
         conversation_id: snapshot.conversation.id.clone(),
         runtime_id: snapshot.context_runtime_id.clone(),
-        selection,
+        selection: None,
         turn: crate::ComposedTurn {
+            ignore_daily_limit: false,
             text,
             effort: None,
-            permission_mode: None,
+            permission_mode: settings.and_then(|settings| settings.permission_mode.clone()),
             attachments: Vec::new(),
         },
     }
 }
 
-/// Async questions have no native RPC response. Send the user's explicit
-/// answers with their questions as ordinary input, preserving free-form text.
 fn async_answer_text(
+    interaction_id: &str,
     questions: &[velune_conversation::InteractionQuestion],
     reply: &velune_conversation::RuntimeInteractionReply,
 ) -> Result<Option<String>, RuntimeError> {
@@ -551,28 +496,35 @@ fn async_answer_text(
             if answers.len() != questions.len() {
                 return Err(RuntimeError::invalid("请回答所有问题"));
             }
-            let mut lines = Vec::new();
+            let mut matched = Vec::new();
             for question in questions {
                 let matching = answers
                     .iter()
                     .filter(|answer| answer.question_id == question.id)
                     .collect::<Vec<_>>();
-                if matching.len() != 1
-                    || matching[0].values.is_empty()
+                if matching.len() != 1 {
+                    return Err(RuntimeError::invalid("答案与当前问题不匹配或为空"));
+                }
+                if matching[0].values.is_empty()
                     || matching[0]
                         .values
                         .iter()
                         .any(|value| value.trim().is_empty())
                 {
-                    return Err(RuntimeError::invalid("答案与当前问题不匹配或为空"));
+                    return Err(RuntimeError::rejected_input(
+                        "答案",
+                        "答案与当前问题不匹配或为空",
+                    ));
                 }
-                lines.push(format!(
-                    "{}\n回答：{}",
-                    question.text,
-                    matching[0].values.join("、")
+                matched.push((
+                    question.id.as_str(),
+                    question.text.as_str(),
+                    matching[0].values.join("、"),
                 ));
             }
-            Ok(Some(lines.join("\n\n")))
+            velune_agent_runtime::native::codex_question_reply(interaction_id, &matched)
+                .map(Some)
+                .ok_or_else(|| RuntimeError::invalid("此问题不能以会话消息回答"))
         }
         _ => Err(RuntimeError::invalid("此请求需要用户输入答案")),
     }
@@ -613,12 +565,20 @@ mod async_question_tests {
         let reply = RuntimeInteractionReply::Answers {
             answers: vec![answer("0", "A"), answer("1", "my own answer")],
         };
+        let text = async_answer_text("codex-async:ask", &questions, &reply)
+            .unwrap()
+            .unwrap();
+        assert!(
+            text.contains(r#"[\"request_user_input_async\",\"ask\",1]"#),
+            "{text}"
+        );
         assert_eq!(
-            async_answer_text(&questions, &reply).unwrap(),
-            Some("Choose\n回答：A\n\nDetails\n回答：my own answer".into())
+            velune_agent_runtime::native::codex_question_reply_text(&text).unwrap(),
+            "Choose\n回答：A\n\nDetails\n回答：my own answer"
         );
         assert!(
             async_answer_text(
+                "codex-async:ask",
                 &questions,
                 &RuntimeInteractionReply::Answers {
                     answers: vec![answer("0", "A")]
@@ -628,6 +588,7 @@ mod async_question_tests {
         );
         assert!(
             async_answer_text(
+                "codex-async:ask",
                 &questions,
                 &RuntimeInteractionReply::Answers {
                     answers: vec![answer("0", "A"), answer("0", "B")]
@@ -636,7 +597,12 @@ mod async_question_tests {
             .is_err()
         );
         assert_eq!(
-            async_answer_text(&questions, &RuntimeInteractionReply::Cancel).unwrap(),
+            async_answer_text(
+                "codex-async:ask",
+                &questions,
+                &RuntimeInteractionReply::Cancel
+            )
+            .unwrap(),
             None
         );
     }

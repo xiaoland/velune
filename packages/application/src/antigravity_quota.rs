@@ -1,7 +1,6 @@
-//! Parse the structured output of Antigravity's read-only /usage command.
 use serde_json::Value;
 use std::collections::{BTreeSet, HashMap, HashSet};
-use velune_ai_provider::antigravity::Model;
+use velune_ai_provider::acp_cli::Model;
 use velune_gateway::QuotaWindow;
 
 pub(super) fn supported_version(output: &str) -> bool {
@@ -77,7 +76,6 @@ pub(super) fn parse(
                 .filter(|time| *time > 0);
             let used = (1.0 - remaining) * 100.0;
             let whole = used.round();
-            // Absorb floating-point noise at whole-percent cap boundaries.
             let used_percent = if (used - whole).abs() <= 1e-12 {
                 whole
             } else {
@@ -130,8 +128,6 @@ impl<'a> Catalog<'a> {
                 .insert(model.id.as_str(), name.clone())
                 .is_some_and(|earlier| earlier != name)
             {
-                // A catalog assigning multiple names to one ID cannot prove
-                // uniqueness for names that appear to match either entry.
                 return Self(Vec::new());
             }
         }
@@ -184,8 +180,6 @@ impl<'a> Catalog<'a> {
                 }
             }
         } else if let Some(name) = group["name"].as_str() {
-            // A whole group name can name exactly one model (for example,
-            // the separate Argon pool). A vendor label is not a model list.
             ids.extend(self.named(&normalize(name)).into_iter().flatten());
         }
         ids.into_iter().map(str::to_owned).collect()
@@ -263,6 +257,8 @@ mod tests {
         Model {
             id: id.to_owned(),
             name: name.to_owned(),
+            reasoning_levels: None,
+            needs_selection: false,
         }
     }
 

@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
-"""Install a verified daily bundle after the application has exited normally."""
 
 import argparse
 import os
-from pathlib import Path
 import plistlib
 import subprocess
 import tempfile
+from pathlib import Path
 
+from macos_build import verify_macos_signature
 from macos_identity import daily_home, identity, validate_bundle
+from macos_signing import signing_identity
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -50,10 +51,6 @@ def describe(instances):
     return "\n".join(f"  PID {pid}：{executable}" for pid, executable in instances)
 
 
-def verify(bundle):
-    subprocess.run(["/usr/bin/codesign", "--verify", "--deep", "--strict", str(bundle)], check=True)
-
-
 def validate_destination(destination):
     if destination.is_symlink():
         raise RuntimeError("安装目标是符号链接，未进行覆盖。")
@@ -63,8 +60,6 @@ def validate_destination(destination):
     if "VeluneExecutionContext" in info:
         validate_bundle(destination, "daily")
         return
-    # This exception only admits the explicitly selected legacy installation.
-    # New source bundles always require sealed metadata above.
     daily = identity(ROOT, "daily")
     if (info.get("CFBundleIdentifier") != daily["bundleIdentifier"]
             or info.get("CFBundleExecutable") != daily["executableName"]):
@@ -72,17 +67,19 @@ def validate_destination(destination):
 
 
 def preflight(source, destination):
-    # Admission precedes codesign, process inspection, quit, and filesystem writes.
     validate_bundle(source, "daily")
     info = bundle_info(source)
     daily_home()
     validate_destination(destination)
-    verify(source)
-    return info
+    certificate = signing_identity(os.environ)
+    if certificate == "-":
+        raise ValueError("临时签名的发布归档不能作为本机日常版安装。")
+    verify_macos_signature(source, certificate)
+    return info, certificate
 
 
 def install(source, destination):
-    info = preflight(source, destination)
+    info, certificate = preflight(source, destination)
     identifier = info["CFBundleIdentifier"]
     found = running_instances(identifier)
     if found:
@@ -93,8 +90,7 @@ def install(source, destination):
         backup = Path(temporary) / "previous.app"
         subprocess.run(["/usr/bin/ditto", str(source), str(staging)], check=True)
         validate_bundle(staging, "daily")
-        verify(staging)
-        # Check again after copying so a launched app cannot be replaced accidentally.
+        verify_macos_signature(staging, certificate)
         found = running_instances(identifier)
         if found:
             raise RuntimeError("复制期间 Velune 已启动，未替换应用：\n" + describe(found))
@@ -103,7 +99,7 @@ def install(source, destination):
             os.replace(destination, backup)
         try:
             os.replace(staging, destination)
-            verify(destination)
+            verify_macos_signature(destination, certificate)
         except Exception:
             if destination.exists():
                 os.replace(destination, staging)

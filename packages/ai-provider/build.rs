@@ -1,18 +1,11 @@
 use std::{env, path::PathBuf, process::Command};
 
 fn main() {
-    for path in [
-        "relaykit-bridge/main.go",
-        "relaykit-bridge/go.mod",
-        "relaykit-bridge/go.sum",
-    ] {
-        println!("cargo:rerun-if-changed={path}");
-    }
+    println!("cargo:rerun-if-changed=relaykit-bridge");
     let manifest_dir =
         PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").expect("Cargo package directory"));
     let bridge_dir = manifest_dir.join("relaykit-bridge");
     let module_mode = if bridge_dir.join("vendor/modules.txt").is_file() {
-        println!("cargo:rerun-if-changed=relaykit-bridge/vendor");
         "vendor"
     } else {
         "readonly"
@@ -48,18 +41,21 @@ fn main() {
         "freebsd" => "freebsd",
         other => panic!("RelayKit Go bridge has no Go target mapping for {other}"),
     };
-    // A MinGW static archive does not link reliably into MSVC binaries, so
-    // Windows uses a DLL, bound by raw-dylib in the bridge module.
     let (mode, artifact) = match os.as_str() {
         "android" => ("-buildmode=c-shared", "libvelune_relaykit.so"),
         "windows" => ("-buildmode=c-shared", "velune_relaykit.dll"),
         _ => ("-buildmode=c-archive", "libvelune_relaykit.a"),
     };
-    // The build runs in a console, not in the GUI host.
-    #[allow(clippy::disallowed_methods)]
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "A Cargo build script launches the toolchain outside the application process"
+    )]
     let mut command = Command::new(env::var_os("GO").unwrap_or_else(|| "go".into()));
+    if os == "macos" {
+        // Keep the archive symbol table's timestamp from invalidating unchanged Rust dependents.
+        command.env("ZERO_AR_DATE", "1");
+    }
     if os == "windows" {
-        // Cargo's CC may name MSVC; cgo needs a MinGW compiler.
         let compiler = env::var_os("VELUNE_RELAYKIT_CC")
             .unwrap_or_else(|| format!("{arch}-w64-mingw32-clang").into());
         command.env("CC", compiler);
@@ -78,8 +74,6 @@ fn main() {
         .expect("RelayKit requires Go 1.25.1+ and a target C compiler");
     assert!(status.success(), "RelayKit bridge build failed");
     if os == "windows" {
-        // Windows finds the DLL beside the executable: OUT_DIR is
-        // <profile>/build/<package>/out, so place a copy in <profile>.
         let profile = out.ancestors().nth(3).expect("Cargo profile directory");
         std::fs::copy(out.join(artifact), profile.join(artifact))
             .expect("RelayKit DLL copied beside the executables");

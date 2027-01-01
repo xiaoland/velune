@@ -1,9 +1,6 @@
-//! Provider-owned configuration operations with one atomic commit.
 use super::*;
 use crate::provider_configuration::ProviderEdit;
 impl CoreRuntime {
-    /// A managed session can route to any model in its captured gateway,
-    /// including models used by native sub-agents. Native-only sessions do not use it.
     pub(super) fn session_uses_gateway(&self, gateway_id: &str) -> bool {
         self.session
             .gateway()
@@ -28,7 +25,6 @@ impl CoreRuntime {
             })
     }
 
-    /// Owned credentials outlive every execution that captured them.
     pub(super) fn cleanup_retired_provider(&self, provider: &crate::config::ProviderDefinition) {
         use crate::provider_authentication::AuthenticationMaterial;
         let material = &provider.authentication.material;
@@ -129,12 +125,7 @@ impl CoreRuntime {
         provider_id: String,
         refresh: bool,
     ) -> Result<crate::ProviderBillingStatus, RuntimeError> {
-        let provider = self
-            .gateways
-            .iter()
-            .find(|g| g.id == gateway_id)
-            .and_then(|g| g.providers.iter().find(|p| p.id == provider_id))
-            .ok_or_else(|| RuntimeError::invalid("提供商不存在"))?;
+        let provider = self.provider(&gateway_id, &provider_id)?;
         Ok(self.billing.query(&gateway_id, provider, refresh))
     }
     pub(crate) fn save_provider_billing(
@@ -149,12 +140,12 @@ impl CoreRuntime {
             .gateways
             .iter()
             .position(|g| g.id == gateway_id)
-            .ok_or_else(|| RuntimeError::invalid("网关不存在"))?;
+            .ok_or_else(|| RuntimeError::not_found("网关", &gateway_id))?;
         let provider_index = self.gateways[gateway_index]
             .providers
             .iter()
             .position(|p| p.id == provider_id)
-            .ok_or_else(|| RuntimeError::invalid("提供商不存在"))?;
+            .ok_or_else(|| RuntimeError::not_found("提供商", &provider_id))?;
         let provider = &self.gateways[gateway_index].providers[provider_index];
         let previous = provider.billing.clone();
         let mut pending = previous.clone();
@@ -173,13 +164,48 @@ impl CoreRuntime {
         provider_id: String,
         refresh: bool,
     ) -> Result<crate::ProviderQuotaStatus, RuntimeError> {
-        if refresh {
-            return self
-                .subscription_quota
-                .refresh_provider(&gateway_id, &provider_id);
+        let mut status = if refresh {
+            self.subscription_quota
+                .refresh_provider(&gateway_id, &provider_id)?
+        } else {
+            self.subscription_quota
+                .query(&gateway_id, &provider_id, false)?
+        };
+        // Daily usage belongs to the account, even when only a route has a daily rule.
+        // Keep rule selection at the consumer: no route's threshold leaks into direct use.
+        if status.observation.freshness == crate::QuotaFreshness::Fresh
+            && let Some(gateway) = self.gateways.iter().find(|g| g.id == gateway_id)
+            && let Some(provider) = gateway.providers.iter().find(|p| p.id == provider_id)
+        {
+            let daily = provider
+                .quota_limits
+                .iter()
+                .chain(
+                    gateway
+                        .routes
+                        .iter()
+                        .filter_map(|r| r.quota_limits.get(&provider_id))
+                        .flatten(),
+                )
+                .filter(|v| v.daily_percent.is_some())
+                .map(|v| v.window_id.as_str())
+                .collect::<std::collections::BTreeSet<_>>();
+            if !daily.is_empty() {
+                let source = self.subscription_quota.source(&gateway_id);
+                for w in &mut status.observation.windows {
+                    if daily.contains(w.id.as_str()) {
+                        w.policy = Some(super::composer_quota::observe_policy(
+                            source.as_ref(),
+                            &provider_id,
+                            w,
+                            true,
+                            None,
+                        ));
+                    }
+                }
+            }
         }
-        self.subscription_quota
-            .query(&gateway_id, &provider_id, false)
+        Ok(status)
     }
 
     pub(crate) fn provider_account(
@@ -230,15 +256,7 @@ impl CoreRuntime {
         gateway_id: String,
         provider_id: String,
     ) -> Result<String, RuntimeError> {
-        let provider = self
-            .gateways
-            .iter()
-            .find(|g| g.id == gateway_id)
-            .ok_or_else(|| RuntimeError::invalid("gateway id"))?
-            .providers
-            .iter()
-            .find(|p| p.id == provider_id)
-            .ok_or_else(|| RuntimeError::invalid("provider id"))?;
+        let provider = self.provider(&gateway_id, &provider_id)?;
         crate::authentication_resolver::read_api_key(provider, &self.options)
     }
 
@@ -267,6 +285,67 @@ impl CoreRuntime {
         self.edit_gateway(&gateway_id, ProviderEdit::Delete { provider_id })
     }
 
+    pub(crate) fn preview_model_route(
+        &self,
+        gateway_id: String,
+        mut route: crate::config::ModelRoute,
+    ) -> Result<Vec<crate::config::RouteDecision>, RuntimeError> {
+        let mut config = self
+            .gateways
+            .iter()
+            .find(|g| g.id == gateway_id)
+            .cloned()
+            .ok_or_else(|| RuntimeError::invalid("找不到网关"))?;
+        if route.record_key.is_empty() {
+            route.record_key = crate::new_record_key()
+        }
+        let id = route.record_key.clone();
+        config.routes.retain(|r| r.record_key != id);
+        config.routes.push(route);
+        config.prune_route_limits(Some(&id));
+        self.preview_gateway_route(&config, &id)
+    }
+
+    pub(super) fn preview_gateway_route(
+        &self,
+        config: &crate::config::GatewayConfig,
+        id: &str,
+    ) -> Result<Vec<crate::config::RouteDecision>, RuntimeError> {
+        let gateway_id = &config.id;
+        let source = self.subscription_quota.source(gateway_id);
+        let recent = self.scheduling_state.recent(gateway_id, id);
+        let decisions = velune_gateway::runtime::preview_route(
+            &config.to_gateway_config()?,
+            id,
+            &self.scheduling_state,
+            source.as_ref(),
+        )
+        .map_err(RuntimeError::invalid)?;
+        Ok(decisions
+            .into_iter()
+            .map(|d| crate::config::RouteDecision {
+                last_used_ms: recent
+                    .as_ref()
+                    .filter(|(m, _, _)| *m == d.model)
+                    .map(|(_, at, _)| *at),
+                last_reason: recent
+                    .as_ref()
+                    .filter(|(m, _, _)| *m == d.model)
+                    .map(|(_, _, reason)| reason.clone()),
+                model: d.model,
+                path: d.path,
+                rank: d.rank,
+                reason: d.reason,
+                active: d.active as u64,
+                latency_ms: d.latency_ms,
+                margin: d.margin,
+                daily_used: d.daily_used,
+                blocked_limit: d.blocked_limit,
+                retry_at_ms: d.retry_at_ms,
+                cents: d.cents,
+            })
+            .collect())
+    }
     pub(crate) fn save_model_route(
         &mut self,
         gateway_id: String,
@@ -283,31 +362,46 @@ impl CoreRuntime {
         self.edit_gateway(&gateway_id, ProviderEdit::DeleteRoute { route_record_key })
     }
 
-    fn edit_gateway(
-        &mut self,
+    pub(super) fn prepare_gateway_edit(
+        &self,
         gateway_id: &str,
         edit: ProviderEdit,
-    ) -> Result<crate::GatewayUpdate, RuntimeError> {
-        if self
-            .authentication
-            .as_ref()
-            .is_some_and(authentication::Login::is_running)
-            || self
-                .subscription_login
+    ) -> Result<Vec<crate::config::GatewayConfig>, RuntimeError> {
+        let availability_only = crate::provider_configuration::availability_only_save(
+            &self.gateways,
+            gateway_id,
+            &edit,
+        );
+        if !availability_only
+            && (self
+                .authentication
                 .as_ref()
-                .is_some_and(crate::provider_login::Login::is_running)
+                .is_some_and(authentication::Login::is_running)
+                || self
+                    .subscription_login
+                    .as_ref()
+                    .is_some_and(crate::provider_login::Login::is_running))
         {
             return Err(RuntimeError::invalid(
                 "请先完成登录，再修改提供商或模型配置",
             ));
         }
+        let mut pending = self.gateways.clone();
+        let runtimes = &self.runtime_instances;
+        crate::provider_configuration::edit_provider(&mut pending, gateway_id, edit, &|login| {
+            crate::claude_cli::linked_directory(login, runtimes)
+        })?;
+        Ok(pending)
+    }
+
+    pub(crate) fn edit_gateway(
+        &mut self,
+        gateway_id: &str,
+        edit: ProviderEdit,
+    ) -> Result<crate::GatewayUpdate, RuntimeError> {
+        let mut pending = self.prepare_gateway_edit(gateway_id, edit)?;
         let previous = self.gateways.clone();
         let previous_runtimes = self.runtime_instances.clone();
-        let mut pending = previous.clone();
-        let runtimes = self.runtime_instances.clone();
-        crate::provider_configuration::edit_provider(&mut pending, gateway_id, edit, &|login| {
-            crate::claude_cli::linked_directory(login, &runtimes)
-        })?;
         link_claude_logins(&previous, &mut pending)?;
         self.gateways = pending;
         if let Err(error) = self.persist() {
@@ -316,8 +410,27 @@ impl CoreRuntime {
             return Err(error);
         }
         self.sync_scheduling(&previous);
-        let reconnect =
-            previous != self.gateways && self.invalidate_gateway_execution(gateway_id)?;
+        let availability_only = crate::config::availability_only_change(&previous, &self.gateways);
+        let reconnect = if availability_only {
+            let replacement = self
+                .gateways
+                .iter()
+                .find(|gateway| gateway.id == gateway_id)
+                .cloned();
+            if let Some(replacement) = replacement {
+                self.for_each_session(|core| {
+                    if let Some(gateway) = core.session.gateway()
+                        && gateway.config().id == gateway_id
+                    {
+                        gateway.replace_availability(&replacement)?;
+                    }
+                    Ok(())
+                })?;
+            }
+            false
+        } else {
+            previous != self.gateways && self.invalidate_gateway_execution(gateway_id)?
+        };
         Ok(crate::GatewayUpdate {
             gateways: self.public_gateways(),
             execution_invalidated: reconnect,
@@ -355,8 +468,6 @@ impl CoreRuntime {
     }
 }
 
-/// Reads the status of each newly referenced Claude Code login, and keeps one
-/// Claude account bound to one provider whether signed in here or referenced.
 fn link_claude_logins(
     previous: &[crate::config::GatewayConfig],
     pending: &mut [crate::config::GatewayConfig],

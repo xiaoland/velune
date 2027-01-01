@@ -1,17 +1,11 @@
 #!/usr/bin/env python3
-"""显式迁移普通配置 schema 10 → 11；默认预览，退出 Velune 后 --apply。
-
-保留模型认证、查询 AK/SK、关联修订及其余配置。只将 quotaAuthentication
-中的 accessKey 包装为有类型的 credential；不创建账单配置，不读取原生会话。
-文件名前缀使本步骤先于要求 schema 11 的 Codex 适配器迁移执行。
-"""
 import argparse
 import json
 import os
-from pathlib import Path
 import re
 import tempfile
 import unicodedata
+from pathlib import Path
 
 
 def object_fields(value, allowed, required, label):
@@ -60,7 +54,7 @@ def migrate(config):
                 "quotaSource", "authentication", "models", "quotaLimits",
             }, "提供商")
             if "quotaAuthentication" not in provider:
-                continue  # Both versions default an absent query credential.
+                continue
             query = provider["quotaAuthentication"]
             object_fields(query, {"accessKey", "generation", "confirmedModelGeneration"}, {"generation"}, "额度查询认证")
             generation = query["generation"]
@@ -89,7 +83,7 @@ def migrate(config):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description='显式迁移普通配置 schema 10 → 11；默认预览，退出 Velune 后 --apply。\n\n保留模型认证、查询 AK/SK、关联修订及其余配置。只将 quotaAuthentication\n中的 accessKey 包装为有类型的 credential；不创建账单配置，不读取原生会话。\n文件名前缀使本步骤先于要求 schema 11 的 Codex 适配器迁移执行。\n')
     parser.add_argument("--home", type=Path, required=True, help="VELUNE_HOME 状态目录")
     parser.add_argument("--apply", action="store_true", help="保留原文件备份并原子写入")
     args = parser.parse_args()
@@ -122,7 +116,6 @@ def main():
                 raise ValueError("仅支持 schema 10 → 11；请保留原文件并人工核对其他版本")
             converted = migrate(config)
         except (ValueError, UnicodeError) as error:
-            # JSON parser excerpts can contain secrets; only report our own errors.
             if isinstance(error, (json.JSONDecodeError, UnicodeError)):
                 parser.error("配置不是有效 UTF-8 JSON，原文件未修改")
             parser.error(str(error))

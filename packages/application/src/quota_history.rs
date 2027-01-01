@@ -1,14 +1,9 @@
-//! Retained quota observations, one file per provider. Only values, times and
-//! an opaque binding epoch are stored; never credentials, accounts or payloads.
-//! A binding whose epoch changed starts a separate history, and the previous
-//! one is discarded with its next write.
 use crate::QuotaHistoryPoint;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, io::Write, path::PathBuf, sync::Mutex};
 
 pub(crate) const RETENTION_MS: i64 = 30 * 24 * 60 * 60 * 1000;
-/// Unchanged values are kept at most this often, bounding a busy provider.
 const UNCHANGED_INTERVAL_MS: i64 = 10 * 60 * 1000;
 const PRUNE_INTERVAL_MS: i64 = 24 * 60 * 60 * 1000;
 
@@ -72,7 +67,6 @@ impl QuotaHistory {
         std::fs::write(&temporary, text)?;
         std::fs::rename(temporary, self.path(name))
     }
-    /// Append one successful observation. Failures leave earlier history readable.
     pub(crate) fn record(
         &self,
         gateway: &str,
@@ -82,8 +76,6 @@ impl QuotaHistory {
     ) {
         let name = Self::name(gateway, provider);
         let mut state = self.state.lock().expect("quota history");
-        // Old configuration workers may finish after a binding was replaced or
-        // removed. Their live quota stays with that execution's service only.
         if state.bindings.get(&name).and_then(Option::as_deref) != Some(epoch) {
             return;
         }
@@ -129,7 +121,6 @@ impl QuotaHistory {
                     file.write_all(text.as_bytes())
                 })
             }
-            // A new epoch replaces the file; otherwise retention is applied daily.
             _ => {
                 let mut lines: Vec<Line> = self
                     .read_lines(&name)
@@ -157,7 +148,6 @@ impl QuotaHistory {
             );
         }
     }
-    /// The epoch's retained points at or after `since_ms`, oldest first.
     pub(crate) fn read(
         &self,
         gateway: &str,
@@ -191,8 +181,6 @@ impl QuotaHistory {
             _ => Ok(()),
         }
     }
-    /// Delete history of providers no longer configured, including ones
-    /// removed while the application was not running.
     pub(crate) fn configure(&self, bindings: BTreeMap<String, Option<String>>) {
         let mut state = self.state.lock().expect("quota history");
         state.last.retain(|name, _| bindings.contains_key(name));

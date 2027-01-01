@@ -1,5 +1,3 @@
-//! The unmodified CLI owns authentication and secrets: in an application-owned
-//! directory, or in a login the user already has that a provider only references.
 use crate::config::RuntimeKind;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -17,15 +15,11 @@ use velune_conversation::authentication::{AuthenticationEvent, LoginProgress};
 pub(crate) fn directory(home: &Path, id: &str) -> PathBuf {
     home.join("claude-cli").join(id)
 }
-/// `config_dir` is the login's `CLAUDE_CONFIG_DIR`; `None` runs on the user's
-/// own default login, which setting the variable would hide.
 pub(crate) fn command(binary: &str, config_dir: Option<&Path>) -> tokio::process::Command {
-    let mut command = tokio::process::Command::from(velune_agent_runtime::process::command(binary));
+    let mut command = tokio::process::Command::from(velune_process::command(binary));
     command
         .current_dir(config_dir.map_or_else(std::env::temp_dir, Path::to_path_buf))
         .env_clear();
-    // macOS resolves the login keychain through the OS user's HOME and identity.
-    // CLAUDE_CONFIG_DIR, rather than a synthetic HOME, isolates CLI credentials.
     for key in ["HOME", "USER", "LOGNAME", "PATH"] {
         if let Some(value) = std::env::var_os(key) {
             command.env(key, value);
@@ -146,7 +140,6 @@ pub(crate) async fn status(
             )
         )
     });
-    // The tail tells logins apart; platforms add their own wording.
     let label = identity.as_ref().map(|id| id[id.len() - 8..].to_owned());
     Ok(Status {
         configured,
@@ -155,7 +148,6 @@ pub(crate) async fn status(
         failure,
     })
 }
-/// Only for application-owned directories; a referenced login is never signed out.
 pub(crate) async fn logout(binary: &str, dir: &Path) -> Result<(), ()> {
     let mut cmd = command(binary, Some(dir));
     cmd.args(["auth", "logout"]);
@@ -164,43 +156,6 @@ pub(crate) async fn logout(binary: &str, dir: &Path) -> Result<(), ()> {
         .map(|_| ())
         .map_err(|_| ())
 }
-pub(crate) async fn usage(binary: &str, config_dir: Option<&Path>) -> Result<String, ()> {
-    let mut cmd = command(binary, config_dir);
-    // /usage is the CLI's built-in command; never retry it as a model prompt.
-    cmd.args([
-        "-p",
-        "/usage",
-        "--output-format",
-        "json",
-        "--tools",
-        "",
-        "--strict-mcp-config",
-        "--setting-sources",
-        "",
-        "--no-session-persistence",
-        "--settings",
-        "{\"disableAllHooks\":true}",
-    ]);
-    let output = crate::credential_helper::execute(cmd)
-        .await
-        .map_err(|_| ())?;
-    let value: Value = serde_json::from_str(&output).map_err(|_| ())?;
-    let result = match &value {
-        Value::Array(items) => items
-            .iter()
-            .rev()
-            .find(|v| v["type"] == "result")
-            .ok_or(())?,
-        Value::Object(_) => &value,
-        _ => return Err(()),
-    };
-    if result["type"] != "result" || result["is_error"].as_bool() != Some(false) {
-        return Err(());
-    }
-    result["result"].as_str().map(str::to_owned).ok_or(())
-}
-/// The `CLAUDE_CONFIG_DIR` of a referenced login: `None` for the user's
-/// default, else a local Claude Code runtime instance's own directory.
 pub(crate) fn linked_directory(
     login: &crate::provider_authentication::LinkedClaudeLogin,
     runtimes: &[crate::config::RuntimeInstance],
@@ -212,7 +167,7 @@ pub(crate) fn linked_directory(
     let runtime = runtimes
         .iter()
         .find(|runtime| &runtime.id == instance_id && runtime.type_id == RuntimeKind::ClaudeCode)
-        .ok_or_else(|| crate::Error::invalid("所选 Claude Code 运行时已不存在"))?;
+        .ok_or_else(|| crate::Error::not_found("Claude Code 运行时", instance_id))?;
     if runtime.execution()? != crate::RuntimeExecution::default() {
         return Err(crate::Error::invalid(
             "只能沿用使用本机 HOME 的 Claude Code 运行时的登录",
@@ -229,8 +184,6 @@ pub(crate) fn linked_directory(
             .map(|dir| dir.to_string_lossy().into_owned()),
     )
 }
-/// Reads a referenced login's status into its material; an unavailable CLI or
-/// login leaves it unconfigured rather than failing the caller.
 pub(crate) fn refresh_linked(
     material: &mut crate::provider_authentication::AuthenticationMaterial,
     binary: &str,
@@ -256,7 +209,6 @@ pub(crate) fn refresh_linked(
     *identity = status.and_then(|status| status.identity);
     Ok(())
 }
-/// One Claude account backs one provider, signed in here or referenced.
 pub(crate) fn reject_duplicate_account(
     gateways: &[crate::config::GatewayConfig],
     provider_id: &str,
@@ -329,7 +281,6 @@ impl Login {
             });
             let successful=outcome.is_ok();
             let delivered=sender.send(outcome).is_ok();
-            // No subprocess remains while waiting for the configuration commit decision.
             let keep=successful && delivered && finalization.recv().unwrap_or(false);
             if !keep {
                 if runtime.block_on(logout(&binary,&dir)).is_err() { tracing::warn!(event="claude_staged_logout_failed"); }

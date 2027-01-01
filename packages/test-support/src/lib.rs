@@ -1,126 +1,26 @@
-//! Shared fixtures for Velune's test suites: isolated directories,
-//! fake executables and deadline-bounded waits. Dev-dependency only.
 use std::{
     fs,
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
 
-/// A unique temporary directory that is removed on drop, even after a panic.
-///
-/// The path is canonical, so native IDs, indexes and child-process working
-/// directories agree on platforms whose temporary directory is an alias
-/// (macOS `/var` → `/private/var`).
-pub struct TempRoot {
-    path: PathBuf,
-    // Held only for its drop; `None` once kept for debugging.
-    _dir: Option<tempfile::TempDir>,
-}
+#[cfg(unix)]
+pub mod cloudflare;
+#[cfg(unix)]
+mod pi;
+#[cfg(unix)]
+pub use pi::{pi_fixture_header, pi_fixture_session_id, write_pi_fixture};
 
-impl TempRoot {
-    /// Create `velune-<label>-<random>` in the system temporary directory.
-    pub fn new(label: &str) -> Self {
-        let dir = tempfile::Builder::new()
-            .prefix(&format!("velune-{label}-"))
-            .tempdir()
-            .expect("create test temporary directory");
-        let path = dir
-            .path()
-            .canonicalize()
-            .expect("canonicalize test temporary directory");
-        if std::env::var_os("VELUNE_TEST_KEEP").is_some() {
-            eprintln!("VELUNE_TEST_KEEP: {}", path.display());
-            let _ = dir.keep();
-            return Self { path, _dir: None };
-        }
-        Self {
-            path,
-            _dir: Some(dir),
-        }
-    }
+pub const COHUB_PYTHON_NODE: &str = include_str!("../fixtures/cohub/python_node.sh");
+pub const CODEX_MCP_SCRIPT: &str = include_str!("../fixtures/codex_mcp.py");
 
-    pub fn path(&self) -> &Path {
-        &self.path
-    }
+pub const HUNG_CAGE_PROBE: &str = include_str!("../fixtures/remote/hung_cage.sh");
+pub const BOOTSTRAP_SSH: &str = include_str!("../fixtures/remote/bootstrap_ssh.sh");
+pub const HUNG_SSH_PREPARATION: &str = include_str!("../fixtures/remote/hung_ssh.py");
 
-    pub fn join(&self, relative: impl AsRef<Path>) -> PathBuf {
-        self.path.join(relative)
-    }
+mod temp_root;
+pub use temp_root::TempRoot;
 
-    /// Create a directory (and its parents) below the root.
-    pub fn dir(&self, relative: impl AsRef<Path>) -> PathBuf {
-        let path = self.join(relative);
-        fs::create_dir_all(&path).expect("create test directory");
-        path
-    }
-
-    /// Write a file below the root, creating parent directories.
-    pub fn write(&self, relative: impl AsRef<Path>, contents: impl AsRef<[u8]>) -> PathBuf {
-        let path = self.join(relative);
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).expect("create test file parent");
-        }
-        fs::write(&path, contents).expect("write test file");
-        path
-    }
-
-    /// Write an owner-executable script, such as a fake Harness binary.
-    pub fn executable(&self, relative: impl AsRef<Path>, script: impl AsRef<[u8]>) -> PathBuf {
-        let path = self.write(relative, script);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&path, fs::Permissions::from_mode(0o700))
-                .expect("mark test script executable");
-        }
-        path
-    }
-
-    /// Create an empty marker file, e.g. to release a gated fake process.
-    pub fn touch(&self, relative: impl AsRef<Path>) -> PathBuf {
-        self.write(relative, [])
-    }
-
-    pub fn exists(&self, relative: impl AsRef<Path>) -> bool {
-        self.join(relative).exists()
-    }
-
-    /// Read a UTF-8 file below the root; panics with the path when missing.
-    pub fn read(&self, relative: impl AsRef<Path>) -> String {
-        let path = self.join(relative);
-        fs::read_to_string(&path).unwrap_or_else(|error| panic!("read {}: {error}", path.display()))
-    }
-
-    /// Wait until a marker file exists below the root.
-    pub fn wait_for(&self, relative: impl AsRef<Path>, timeout: Duration) -> bool {
-        let path = self.join(relative);
-        wait_until(timeout, || path.exists())
-    }
-}
-
-impl AsRef<Path> for TempRoot {
-    fn as_ref(&self) -> &Path {
-        &self.path
-    }
-}
-
-/// Serializes as its path, so fixtures can embed the root in JSON configs.
-impl serde::Serialize for TempRoot {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        self.path.serialize(serializer)
-    }
-}
-
-impl std::ops::Deref for TempRoot {
-    type Target = Path;
-
-    fn deref(&self) -> &Path {
-        &self.path
-    }
-}
-
-/// Materialize a three-turn synthetic session written by the Pi 1.4 SDK.
-/// Only the native session header's working directory varies per test.
 pub fn write_pi_three_turn_session(agent: &Path, workspace: &Path, model_url: &str) -> PathBuf {
     use serde_json::{Value, json};
 
@@ -147,8 +47,6 @@ pub fn write_pi_three_turn_session(agent: &Path, workspace: &Path, model_url: &s
     source
 }
 
-/// Poll `ready` every few milliseconds until it holds or `timeout` elapses.
-/// Returns whether it held, so callers assert with their own message.
 pub fn wait_until(timeout: Duration, mut ready: impl FnMut() -> bool) -> bool {
     let deadline = Instant::now() + timeout;
     loop {
@@ -165,6 +63,14 @@ pub fn wait_until(timeout: Duration, mut ready: impl FnMut() -> bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[should_panic(expected = "invalid JSONL record")]
+    fn jsonl_reader_rejects_partial_rows() {
+        let root = TempRoot::new("partial-log");
+        fs::write(root.join("test.jsonl"), b"{}\n{").unwrap();
+        jsonl_records(root.path());
+    }
 
     #[test]
     fn root_is_unique_canonical_and_removed_on_drop() {
@@ -195,4 +101,32 @@ mod tests {
         assert!(root.wait_for("marker", Duration::from_secs(1)));
         assert_eq!(root.read("marker"), "ready");
     }
+}
+
+/// Call after a durable barrier or shutdown. Panics on I/O errors, invalid
+/// UTF-8 or invalid JSON on any line, including a malformed final line.
+pub fn jsonl_records(directory: &Path) -> Vec<serde_json::Value> {
+    let mut files = fs::read_dir(directory)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|ext| ext == "jsonl"))
+        .collect::<Vec<_>>();
+    files.sort();
+    let mut rows = Vec::new();
+    for file in files {
+        for line in fs::read_to_string(file).unwrap().lines() {
+            rows.push(serde_json::from_str(line).expect("invalid JSONL record"));
+        }
+    }
+    rows
+}
+
+#[path = "../../agent-runtime/src/execution/bootstrap/program.rs"]
+mod bootstrap_program;
+pub use bootstrap_program::PROGRAM as REMOTE_BOOTSTRAP;
+
+pub fn cohub_resources() -> impl Iterator<Item = &'static str> {
+    include_str!("../../agent-runtime/resource-scripts.txt")
+        .lines()
+        .filter(|name| name.starts_with("cohub_"))
 }

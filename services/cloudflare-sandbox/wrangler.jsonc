@@ -1,0 +1,25 @@
+{
+  "name": "velune-cloudflare-sandbox",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-08-08",
+  "containers": [
+    {
+      "class_name": "VeluneSandbox",
+      "image": "./Dockerfile",
+      "instance_type": "basic",
+      "max_instances": 10
+    }
+  ],
+  "durable_objects": {
+    "bindings": [
+      { "name": "VELUNE_SANDBOX", "class_name": "VeluneSandbox" },
+      { "name": "VELUNE_SANDBOX_REGISTRY", "class_name": "VeluneSandboxRegistry" }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["VeluneSandbox", "VeluneSandboxRegistry"]
+    }
+  ]
+}

@@ -1,10 +1,9 @@
 #include <errno.h>
 #include <fcntl.h>
-#include <poll.h>
 #include <signal.h>
 #include <spawn.h>
+#include <sys/event.h>
 #include <sys/wait.h>
-#include <time.h>
 #include <unistd.h>
 
 extern char **environ;
@@ -23,6 +22,24 @@ static int child_result(int status) {
     return WIFSIGNALED(status) ? 128 + WTERMSIG(status) : 1;
 }
 
+static int wait_event(int queue) {
+    struct kevent event;
+    int count;
+    do {
+        count = kevent(queue, NULL, 0, &event, 1, NULL);
+    } while (count < 0 && errno == EINTR);
+    return count > 0 ? event.filter : 0;
+}
+
+static int reap(pid_t child) {
+    int status;
+    pid_t result;
+    do {
+        result = waitpid(child, &status, 0);
+    } while (result < 0 && errno == EINTR);
+    return result == child ? child_result(status) : 1;
+}
+
 int main(int argc, char **argv) {
     if (argc < 2) {
         return 2;
@@ -31,6 +48,17 @@ int main(int argc, char **argv) {
     sigemptyset(&action.sa_mask);
     if (sigaction(SIGTERM, &action, NULL) != 0 ||
         sigaction(SIGINT, &action, NULL) != 0) {
+        return 2;
+    }
+    int queue = kqueue();
+    if (queue < 0 || fcntl(queue, F_SETFD, FD_CLOEXEC) < 0) {
+        return 2;
+    }
+    struct kevent owner[3];
+    EV_SET(&owner[0], STDIN_FILENO, EVFILT_READ, EV_ADD | EV_ONESHOT, 0, 0, NULL);
+    EV_SET(&owner[1], SIGTERM, EVFILT_SIGNAL, EV_ADD | EV_ONESHOT, 0, 0, NULL);
+    EV_SET(&owner[2], SIGINT, EVFILT_SIGNAL, EV_ADD | EV_ONESHOT, 0, 0, NULL);
+    if (kevent(queue, owner, 3, NULL, 0, NULL) < 0) {
         return 2;
     }
     posix_spawn_file_actions_t files;
@@ -47,33 +75,33 @@ int main(int argc, char **argv) {
         return 2;
     }
 
-    // The App owns the sole write end. Even SIGKILL closes that end.
-    struct pollfd owner = {.fd = STDIN_FILENO, .events = POLLIN};
-    int status;
-    while (!stopping) {
-        pid_t exited = waitpid(child, &status, WNOHANG);
-        if (exited == child) {
-            return child_result(status);
+    struct kevent watch;
+    EV_SET(&watch, child, EVFILT_PROC, EV_ADD | EV_ONESHOT, NOTE_EXIT, 0, NULL);
+    if (kevent(queue, &watch, 1, NULL, 0, NULL) < 0) {
+        if (errno == ESRCH) {
+            int result = reap(child);
+            return stopping ? 0 : result;
         }
-        if (exited == -1 && errno != EINTR) {
-            return 1;
-        }
-        int ready = poll(&owner, 1, 100);
-        if (ready > 0 || (ready < 0 && errno != EINTR)) {
-            break;
-        }
+        kill(child, SIGKILL);
+        reap(child);
+        return 1;
+    }
+    if (!stopping && wait_event(queue) == EVFILT_PROC) {
+        int result = reap(child);
+        return stopping ? 0 : result;
     }
 
-    // Until we reap the child, the PID cannot be reused for another process.
     kill(child, SIGTERM);
-    for (int attempt = 0; attempt < 20; attempt++) {
-        pid_t exited = waitpid(child, &status, WNOHANG);
-        if (exited == child || (exited == -1 && errno != EINTR)) {
+    EV_SET(&watch, 0, EVFILT_TIMER, EV_ADD | EV_ONESHOT, 0, 2000, NULL);
+    if (kevent(queue, &watch, 1, NULL, 0, NULL) == 0) {
+        int event;
+        while ((event = wait_event(queue)) == EVFILT_READ || event == EVFILT_SIGNAL) {}
+        if (event == EVFILT_PROC) {
+            reap(child);
             return 0;
         }
-        nanosleep(&(struct timespec){.tv_nsec = 100000000}, NULL);
     }
     kill(child, SIGKILL);
-    while (waitpid(child, &status, 0) < 0 && errno == EINTR) {}
+    reap(child);
     return 0;
 }

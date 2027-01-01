@@ -1,20 +1,5 @@
-# Community standards
+# 社区准则
 
-Velune welcomes people who use, discuss, and contribute to the project. Keep participation respectful and focused on the work.
-
-## Expected behavior
-
-- Keep disagreements focused on ideas and evidence, and treat people with consideration.
-- Share technical context in a way that helps others participate, including when you are new to the project.
-- Respect privacy. Do not publish another person's private information, credentials, account state, or session data.
-- Accept that maintainers may defer, decline, or narrow a proposal based on project scope and capacity.
-
-## Unacceptable behavior
-
-Harassment, threats, discriminatory or sexualized abuse, doxxing, impersonation, repeated personal attacks, and publishing private data or secrets are not acceptable. Do not use project channels for spam or to mislead people about Velune's affiliation with other projects or vendors.
-
-## Reporting and moderation
-
-Use GitHub's report action on the relevant issue, discussion, pull request, comment, or account. If GitHub offers **Report to repository admins**, use it for conduct concerns. Otherwise use **Report abuse to GitHub Support**. See [GitHub's reporting guidance](https://docs.github.com/en/communities/maintaining-your-safety-on-github/reporting-abuse-or-spam).
-
-The project maintainer can review reports delivered through GitHub and may remove or edit content, close or lock a conversation, or restrict participation where the repository tools allow. GitHub Support handles reports sent to GitHub.
+- 围绕事实和想法讨论，尊重不同意见、项目范围与维护能力。
+- 尊重他人的隐私与身份。禁止骚扰、威胁、歧视、冒名、垃圾内容及披露私人信息。
+- 通过 GitHub 的举报功能提交行为问题。维护者可移除内容、限制参与或关闭讨论，GitHub 支持团队处理送达平台的报告。

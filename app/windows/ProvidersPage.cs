@@ -3,9 +3,6 @@ using Microsoft.UI.Xaml.Controls;
 
 namespace Velune;
 
-// This PC's gateway providers and the model templates their models fill from.
-// A provider is added from a template or imported from an Agent runtime, and
-// edited in the page itself, where its sections disclose what it needs.
 sealed class ProvidersPage : UserControl
 {
     internal const string DefaultGateway = "default";
@@ -18,10 +15,9 @@ sealed class ProvidersPage : UserControl
     readonly Grid providerList;
     readonly ModelTemplatesList templateList;
     readonly ListView list = new() { SelectionMode = ListViewSelectionMode.Single, IsDoubleTapEnabled = true };
-    // Tells how an import went; failures go to 问题.
     readonly InfoBar notice = new() { Severity = InfoBarSeverity.Informational, IsClosable = true };
-    readonly Button remove = Ui.IconButton("\uE738", "删除 AI 提供商");
-    readonly Button edit = new() { Content = "编辑…" };
+    readonly Button remove = Ui.IconButton("\uE738", L10n.Text("删除 AI 提供商"));
+    readonly Button edit = new() { Content = L10n.Text("编辑…") };
     ProviderEditor? editor;
     ProviderSummary[] providers = [];
     internal ProtocolDescriptor[] Protocols { get; private set; } = [];
@@ -37,7 +33,7 @@ sealed class ProvidersPage : UserControl
     {
         Core = core;
         Window = window;
-        var add = Ui.IconButton("\uE710", "添加 AI 提供商");
+        var add = Ui.IconButton("\uE710", L10n.Text("添加 AI 提供商"));
         add.Click += (_, _) => Add();
         remove.Click += (_, _) => Delete();
         edit.Click += (_, _) => Edit(Chosen());
@@ -51,11 +47,11 @@ sealed class ProvidersPage : UserControl
                 Edit(Chosen());
             }
         };
-        providerList = Ui.ListPage("AI提供商", notice, list, new[] { add, remove }, new[] { edit });
+        providerList = Ui.ListPage(L10n.Text("AI提供商"), notice, list, new[] { add, remove }, new[] { edit });
         templateList = new ModelTemplatesList(this);
 
-        tabs.Items.Add(new SelectorBarItem { Text = "提供商", IsSelected = true });
-        tabs.Items.Add(new SelectorBarItem { Text = "模型模板" });
+        tabs.Items.Add(new SelectorBarItem { Text = L10n.Text("提供商"), IsSelected = true });
+        tabs.Items.Add(new SelectorBarItem { Text = L10n.Text("模型模板") });
         tabs.Margin = new Thickness(16, 4, 16, 0);
         tabs.SelectionChanged += (_, _) => ShowTab();
         root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
@@ -85,7 +81,6 @@ sealed class ProvidersPage : UserControl
         edit.IsEnabled = Chosen() != null;
     }
 
-    // Reload reads what the page shows; the editor keeps its own fields.
     internal async void Reload()
     {
         try
@@ -103,11 +98,10 @@ sealed class ProvidersPage : UserControl
         }
         catch (Exception problem)
         {
-            Problems.Report("读取 AI 提供商", problem);
+            Problems.Report(L10n.Text("读取 AI 提供商"), problem);
         }
     }
 
-    // SetGateway shows the providers saved now; it returns them.
     internal ProviderSummary[] SetGateway(GatewaySummary[] gateways)
     {
         var selected = Chosen()?.Id;
@@ -119,8 +113,8 @@ sealed class ProvidersPage : UserControl
             row.Padding = new Thickness(4, 6, 4, 6);
             var item = new ListViewItem { Content = row };
             item.ContextFlyout = Ui.Menu(
-                Ui.MenuItem("编辑…", () => Edit(provider)),
-                Ui.MenuItem("删除…", () =>
+                Ui.MenuItem(L10n.Text("编辑…"), () => Edit(provider)),
+                Ui.MenuItem(L10n.Text("删除…"), () =>
                 {
                     list.SelectedItem = item;
                     Delete();
@@ -130,23 +124,21 @@ sealed class ProvidersPage : UserControl
         list.SelectedIndex = Array.FindIndex(providers, provider => provider.Id == selected) is var index and >= 0
             ? index
             : Math.Min(list.SelectedIndex, providers.Length - 1);
-        Ui.Placeholder(list, "还没有 AI 提供商。用＋从模板添加，或从 Agent 运行时导入。");
+        Ui.Placeholder(list, L10n.Text("还没有 AI 提供商。用＋从模板添加，或从代理导入。"));
         ShowActions();
         return providers;
     }
 
-    // Summary is a provider's row detail: its models, where it connects, and
-    // whether its sign-in is done.
     static string Summary(ProviderSummary provider)
     {
-        var parts = new List<string> { $"{provider.Models.Length} 个模型" };
+        var parts = new List<string> { L10n.Text("{value} 个模型", provider.Models.Length) };
         if (provider.ExecutionBackend is ExecutionBackend.ClaudeCli)
         {
             parts.Add("Claude Code CLI");
         }
         else if (provider.ExecutionBackend is ExecutionBackend.AntigravityCli antigravity)
         {
-            parts.Add(antigravity.SshDestination is { } destination ? $"SSH {destination}（需改用本机 agy）" : "本机 agy 执行目标");
+            parts.Add(antigravity.SshDestination is { } destination ? L10n.Text("SSH {value}（需改用本机 agy）", destination) : L10n.Text("本机 agy 执行目标"));
         }
         else if (provider.Endpoint.Length > 0)
         {
@@ -154,13 +146,13 @@ sealed class ProvidersPage : UserControl
         }
         if (provider.AuthenticationSource != ProviderAuthenticationSource.None && !provider.Authentication.Configured)
         {
-            parts.Add(provider.Authentication.Method == AuthenticationMethod.OAuth ? "未登录" : "未配置认证");
+            parts.Add(provider.Authentication.Method == AuthenticationMethod.OAuth ? L10n.Text("未登录") : L10n.Text("未配置认证"));
         }
         return string.Join(" · ", parts);
     }
 
     internal string ProtocolName(Protocol protocol) =>
-        Protocols.FirstOrDefault(descriptor => descriptor.Id == protocol)?.Name ?? $"协议 {protocol}";
+        Protocols.FirstOrDefault(descriptor => descriptor.Id == protocol)?.Name ?? L10n.Text("协议 {value}", protocol);
 
     async void Add()
     {
@@ -179,7 +171,6 @@ sealed class ProvidersPage : UserControl
         }
     }
 
-    // EditProvider opens a saved provider's editor unless one is open.
     internal async void EditProvider(string providerID)
     {
         if (editor != null)
@@ -197,7 +188,7 @@ sealed class ProvidersPage : UserControl
         }
         catch (Exception problem)
         {
-            Problems.Report("读取 AI 提供商", problem);
+            Problems.Report(L10n.Text("读取 AI 提供商"), problem);
         }
     }
 
@@ -216,7 +207,6 @@ sealed class ProvidersPage : UserControl
         shown.Content = opened;
     }
 
-    // Close returns from the editor to the list.
     internal void Close()
     {
         editor = null;
@@ -231,8 +221,8 @@ sealed class ProvidersPage : UserControl
         {
             return;
         }
-        var message = "删除「" + provider.Name + "」及其模型配置。使用这些模型的运行时需要重新选择模型；原运行时文件与会话保留。";
-        if (!await Ui.Confirm(Window, "删除 AI 提供商？", message, "删除"))
+        var message = L10n.Text("删除「{value}」及其模型配置。使用这些模型的代理需要重新选择模型；原代理文件与会话保留。", provider.Name);
+        if (!await Ui.Confirm(Window, L10n.Text("删除 AI 提供商？"), message, L10n.Text("删除")))
         {
             return;
         }
@@ -244,7 +234,7 @@ sealed class ProvidersPage : UserControl
         }
         catch (Exception problem)
         {
-            Problems.Report("删除提供商「" + provider.Name + "」", problem);
+            Problems.Report(L10n.Text("删除提供商「{value}」", provider.Name), problem);
         }
         Busy = false;
         ShowActions();

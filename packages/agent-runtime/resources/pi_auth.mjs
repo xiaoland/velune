@@ -1,5 +1,3 @@
-// Pi owns this source's credential store and refresh lock. Only request
-// auth crosses the helper boundary; refresh credentials never leave the SDK.
 import { stat, realpath } from "node:fs/promises";
 import { isAbsolute } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -37,8 +35,6 @@ export async function createSourceRuntime(source, { login = false } = {}) {
   const metadata = await store.list();
   const existing = metadata.find((entry) => entry.providerId === source.providerId);
   if (existing && existing.type !== "oauth") throw new Error("source_oauth_type_mismatch");
-  // Missing, removed, or wrong-type credentials must fail before the SDK can
-  // consult ambient auth. modify keeps the SDK's original cross-process lock.
   const requireOAuth = (value) => {
     if (value?.type !== "oauth") throw new Error("source_oauth_missing");
     return value;
@@ -91,8 +87,6 @@ export async function inspectSource(source, { factory = createSourceRuntime } = 
 
 export async function loginSource(source, interaction, { factory = createSourceRuntime, getDeviceId } = {}) {
   validate(source);
-  // User-triggered login may create the first OAuth entry in the source. The
-  // SDK still persists it through AuthStorage.modify under the original lock.
   const { runtime } = await factory(source, { login: true });
   await runtime.login(source.providerId, "oauth", interaction, { getDeviceId });
   return { contractVersion: 1, providerId: source.providerId, completed: true };
@@ -147,7 +141,6 @@ async function main() {
 
 if (process.argv[1] && import.meta.url === pathToFileURL(await realpath(process.argv[1])).href) {
   main().catch(() => {
-    // SDK error causes can contain upstream response bodies or credential data.
     if (process.argv.includes("login")) {
       process.stdout.write(JSON.stringify({ type: "result", ok: false,
         error: "Pi 认证来源操作失败，请检查来源配置后重试。", errorCode: "authentication_failed" }) + "\n");

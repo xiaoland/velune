@@ -1,5 +1,3 @@
-//! Read-only facts from original protocol responses, before any translation.
-//! Missing numeric values remain unknown; this observer never changes delivery.
 use crate::gemini;
 use eventsource_stream::EventStream;
 use futures_util::{FutureExt, Stream, StreamExt};
@@ -47,8 +45,6 @@ impl Stream for Input {
         }
     }
 }
-/// Synchronously drains the standard SSE parser after each received chunk.
-/// The source is polled only here, so it does not need to schedule a waker.
 pub struct ResponseMetrics {
     protocol: Protocol,
     feed: Arc<Mutex<Feed>>,
@@ -93,7 +89,6 @@ impl ResponseMetrics {
         self.usage.clone()
     }
     pub fn stream_chunk(&mut self, bytes: &[u8]) {
-        // Match the existing conversion body's bound without limiting native delivery.
         if self.degraded {
             return;
         }
@@ -113,8 +108,6 @@ impl ResponseMetrics {
         self.feed.lock().expect("owned metrics feed").ended = true;
         self.drain();
         if self.protocol == Protocol::Gemini && self.observed_bytes != 0 && !self.degraded {
-            // Gemini can send more candidates and a final usage-only frame
-            // after a finished candidate. Resolve the model outcome at EOF.
             self.terminal = self.gemini_response.terminal();
         }
     }
@@ -337,7 +330,6 @@ impl ResponseMetrics {
                     value["cache_creation_input_tokens"].as_u64(),
                 );
                 self.usage.cached_input = self.usage.cache_read_input;
-                // No fabricated cache zero: partial Messages input remains unknown.
                 self.usage.input = self
                     .messages_input
                     .zip(self.usage.cache_read_input)

@@ -1,6 +1,3 @@
-//! Templates a new provider starts from. A subscription fixes the protocol,
-//! address and how requests run, so it is offered as a template rather than as
-//! an authentication option on an arbitrary provider.
 use crate::authentication::{
     CODEX_SUBSCRIPTION_ENDPOINT, CODEX_SUBSCRIPTION_PROTOCOL, ProviderAuthenticationSource,
     SubscriptionDisclosure,
@@ -11,13 +8,10 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, uniffi::Enum)]
 #[serde(rename_all = "camelCase")]
 pub enum ProviderTemplateKind {
-    /// Uses one subscription account with its model-request composition.
     Subscription,
-    /// Reaches an API with a key; protocol and address remain editable.
     Api,
 }
 
-/// The whole composition a new provider saves, with what choosing it means.
 #[derive(Debug, Clone, Serialize, Deserialize, uniffi::Record)]
 #[serde(rename_all = "camelCase")]
 pub struct ProviderTemplate {
@@ -31,13 +25,41 @@ pub struct ProviderTemplate {
     pub request_profile: RequestProfile,
     pub authentication_source: ProviderAuthenticationSource,
     pub quota_source: ProviderQuotaSource,
-    /// The execution machine's command, located by its platform or supplied by the user.
-    /// Fill the CLI backend's empty binary with an absolute path before saving.
     pub executable_command: Option<String>,
     pub disclosure: Option<SubscriptionDisclosure>,
 }
 
-/// Subscriptions first, then the editable API provider and official API services.
+#[derive(Debug, Clone, Serialize, Deserialize, uniffi::Enum)]
+#[serde(
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+pub enum SubscriptionModelSource {
+    AcpSelection {
+        backend: ExecutionBackend,
+        model_ids: Vec<String>,
+    },
+    Acp {
+        backend: ExecutionBackend,
+    },
+    Saved {
+        gateway_id: String,
+        provider_id: String,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, uniffi::Record)]
+#[serde(rename_all = "camelCase")]
+pub struct SubscriptionModel {
+    pub id: String,
+    pub label: String,
+    #[uniffi(default = None)]
+    pub reasoning_levels: Option<Vec<String>>,
+    #[uniffi(default = false)]
+    pub needs_selection: bool,
+}
+
 pub fn provider_templates() -> Vec<ProviderTemplate> {
     vec![
         ProviderTemplate {
@@ -90,6 +112,23 @@ pub fn provider_templates() -> Vec<ProviderTemplate> {
             disclosure: SubscriptionDisclosure::for_source(
                 ProviderAuthenticationSource::AntigravityCli,
             ),
+        },
+        ProviderTemplate {
+            id: "devinCliSubscription".into(),
+            kind: ProviderTemplateKind::Subscription,
+            name: "Devin 订阅".into(),
+            summary: "使用本机或 SSH 主机上的 Devin CLI 登录，从账户中选择模型。".into(),
+            protocol: Protocol::Messages,
+            endpoint: String::new(),
+            execution_backend: ExecutionBackend::DevinCli {
+                binary: String::new(),
+                ssh_destination: None,
+            },
+            request_profile: RequestProfile::Native,
+            authentication_source: ProviderAuthenticationSource::DevinCli,
+            quota_source: ProviderQuotaSource::DevinCliUsage,
+            executable_command: Some("devin".into()),
+            disclosure: SubscriptionDisclosure::for_source(ProviderAuthenticationSource::DevinCli),
         },
         ProviderTemplate {
             id: "kimiCodingPlan".into(),
@@ -178,7 +217,6 @@ pub fn provider_templates() -> Vec<ProviderTemplate> {
     ]
 }
 
-/// API protocol and account metadata support are independent choices.
 fn api_template(
     id: &str,
     name: &str,
@@ -203,11 +241,6 @@ fn api_template(
     }
 }
 
-/// Describe saved model-request metadata using the same catalog as creation.
-/// Quota collection is independently editable and never changes this identity.
-/// The template is presentation metadata, never a live configuration reference:
-/// saved values remain authoritative and application validates their full composition.
-/// Neither protocol, endpoint nor API key authentication alone identifies a subscription.
 pub fn provider_subscription_template(
     execution_backend: &ExecutionBackend,
     request_profile: RequestProfile,
@@ -223,8 +256,6 @@ pub fn provider_subscription_template(
     })
 }
 
-/// Quota collection is selected independently of the creation template and
-/// model request profile. Saving validates the chosen service address/auth.
 pub fn provider_quota_sources(
     execution_backend: ExecutionBackend,
     authentication_source: ProviderAuthenticationSource,
@@ -245,6 +276,7 @@ pub fn provider_quota_sources(
         (ExecutionBackend::AntigravityCli { .. }, Auth::AntigravityCli) => {
             vec![Quota::AntigravityCliUsage]
         }
+        (ExecutionBackend::DevinCli { .. }, Auth::DevinCli) => vec![Quota::DevinCliUsage],
         _ => vec![Quota::None],
     }
 }

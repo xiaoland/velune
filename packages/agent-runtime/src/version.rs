@@ -1,18 +1,23 @@
-//! Versioned adapter identities. A family is a grouping, never a dispatch key.
-use crate::native::{Error, Result};
+mod pi_installation;
+pub(crate) use pi_installation::PI_INSTALLATION_PROBE;
+use pi_installation::resolve_pi_installation;
+pub use pi_installation::{parse_pi_installation, resolve_pi_binary, resolve_pi_binary_at};
+
+use crate::{
+    execution::{ExecutableFile, ExecutionTarget, RuntimeEnvironmentSettings},
+    native::{Error, Result},
+    probe::ProbeBudget,
+};
 use regex::Regex;
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 pub use velune_ai::Protocol;
 pub use velune_conversation::RuntimeKind;
-/// A permission mode a runtime version offers a turn: its own identifier and
-/// name, with what it allows.
 pub struct PermissionMode {
     pub id: &'static str,
     pub label: &'static str,
     pub detail: &'static str,
 }
-/// Claude Code 2.1 `--permission-mode` choices, in its own cycle order.
 pub(crate) const CLAUDE_PERMISSION_MODES: &[PermissionMode] = &[
     PermissionMode {
         id: "manual",
@@ -45,8 +50,33 @@ pub(crate) const CLAUDE_PERMISSION_MODES: &[PermissionMode] = &[
         detail: "跳过全部权限检查，请谨慎使用",
     },
 ];
-/// Codex 0.166 built-in permission presets and Auto-review, applied per
-/// turn as approval policy, sandbox policy and approvals reviewer.
+const DEVIN_PERMISSION_MODES: &[PermissionMode] = &[
+    PermissionMode {
+        id: "accept-edits",
+        label: "Code",
+        detail: "自动接受文件编辑",
+    },
+    PermissionMode {
+        id: "smart",
+        label: "Smart",
+        detail: "由 Devin 判断哪些操作需要确认",
+    },
+    PermissionMode {
+        id: "ask",
+        label: "Ask",
+        detail: "需要权限的操作逐次询问",
+    },
+    PermissionMode {
+        id: "plan",
+        label: "Plan",
+        detail: "分析并制定计划",
+    },
+    PermissionMode {
+        id: "bypass",
+        label: "Bypass Permissions",
+        detail: "跳过权限检查",
+    },
+];
 pub(crate) const CODEX_PERMISSION_MODES: &[PermissionMode] = &[
     PermissionMode {
         id: "read-only",
@@ -69,47 +99,46 @@ pub(crate) const CODEX_PERMISSION_MODES: &[PermissionMode] = &[
         detail: "无需批准即可编辑工作区外的文件和访问网络，请谨慎使用",
     },
 ];
-/// The versions an adapter carries.
 pub enum Versions {
-    /// A dedicated adapter's CLI versions: from the one verified with the
-    /// actual CLI through its highest supported minor series. The minimum
-    /// compares by major.minor.patch, so an alpha or beta counts as its release.
     Cli {
         minimum: &'static str,
         through: &'static str,
     },
-    /// The protocol major version `acp-v1` negotiates.
+    BundledCohubSdk,
     AcpProtocol(u64),
 }
 impl Versions {
-    /// Whether a version the CLI reports is in the range.
     pub fn contains(&self, version: &str) -> bool {
-        let Self::Cli { minimum, through } = self else {
-            return false;
-        };
-        let (Ok(version), Ok(minimum), Ok(through)) = (
-            semver::Version::parse(version),
-            semver::Version::parse(minimum),
-            semver::Version::parse(through),
-        ) else {
+        let Ok(version) = semver::Version::parse(version) else {
             return false;
         };
         let core = |v: &semver::Version| (v.major, v.minor, v.patch);
-        core(&version) >= core(&minimum)
-            && (version.major, version.minor) <= (through.major, through.minor)
+        match self {
+            Self::Cli { minimum, through } => {
+                let (Ok(minimum), Ok(through)) = (
+                    semver::Version::parse(minimum),
+                    semver::Version::parse(through),
+                ) else {
+                    return false;
+                };
+                core(&version) >= core(&minimum)
+                    && (version.major, version.minor) <= (through.major, through.minor)
+            }
+            Self::BundledCohubSdk => false,
+            Self::AcpProtocol(_) => false,
+        }
     }
-    /// The range as users read it.
     pub fn describe(&self) -> String {
         match self {
             Self::Cli { minimum, through } => {
                 let maximum = semver::Version::parse(through).expect("supported runtime version");
-                format!("≥{minimum}，<{}.{}.0", maximum.major, maximum.minor + 1)
+                format!("≥{minimum}, <{}.{}.0", maximum.major, maximum.minor + 1)
             }
-            Self::AcpProtocol(major) => format!("协议 {major}"),
+            Self::BundledCohubSdk => format!("SDK {}", cohub_sdk_version()),
+            Self::AcpProtocol(major) => format!("ACP {major}"),
         }
     }
 }
-/// Preserve the user's continue action when native empty-input resume is unavailable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ResumeStrategy {
     Unsupported,
@@ -117,7 +146,6 @@ pub enum ResumeStrategy {
     Message(&'static str),
 }
 
-/// The adapter operation that keeps side questions outside the saved conversation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SideChatStrategy {
     Unsupported,
@@ -135,70 +163,85 @@ impl SideChatStrategy {
 pub struct RuntimeVariant {
     pub kind: RuntimeKind,
     pub family_id: &'static str,
-    /// The command a user's PATH conventionally provides. Executable
-    /// discovery looks for it at the range's minimum version.
-    pub command: Option<&'static str>,
     pub name: &'static str,
     pub versions: Versions,
     pub can_rename_conversations: bool,
     pub can_delete_conversations: bool,
-    /// The runtime archives conversations itself; others are archived by Velune.
     pub can_archive_conversations: bool,
-    /// Where under the user's home the runtime starts conversations given no
-    /// project; they belong to no project.
     pub projectless_directories: &'static [&'static str],
     pub supported_protocols: &'static [Protocol],
-    /// Empty when the runtime offers no per-turn choice.
     pub permission_modes: &'static [PermissionMode],
-    /// How an interrupted context continues on this runtime.
     pub resume: ResumeStrategy,
     pub side_chat: SideChatStrategy,
-    /// Compacts a conversation's context when the user asks.
     pub can_compact: bool,
-    /// A new conversation persists only with its first turn, so it can
-    /// still move to another runtime or model before then.
     pub persists_on_first_turn: bool,
     pub accepts_images: bool,
+    pub names_conversations: bool,
+    pub imports_context: bool,
 }
-/// Pi's range, shared with the Pi provider import.
+
+#[derive(Debug, Clone)]
+pub struct VersionOutOfRange {
+    pub path: PathBuf,
+    pub detected: String,
+    pub supported: String,
+}
+
+impl RuntimeVariant {
+    pub fn validate_version(
+        &self,
+        binary: &Path,
+        version: String,
+    ) -> std::result::Result<String, VersionOutOfRange> {
+        if self.versions.contains(&version) {
+            Ok(version)
+        } else {
+            Err(VersionOutOfRange {
+                path: binary.to_owned(),
+                detected: version,
+                supported: self.versions.describe(),
+            })
+        }
+    }
+}
 pub const PI_VERSIONS: Versions = Versions::Cli {
     minimum: "1.0.2",
     through: "1.4.0",
 };
-/// Highest supported Codex client version used as the subscription default.
-pub const CODEX_LATEST_SUPPORTED_VERSION: &str = "0.171.0";
+pub const CODEX_LATEST_SUPPORTED_VERSION: &str = "0.180.0";
 
 pub const ANTIGRAVITY_FAMILY: &str = "antigravity";
-// 1.5.1 exposes the account's models to ACP clients under their own names.
 pub const ANTIGRAVITY_ACP_MINIMUM: semver::Version = semver::Version::new(1, 5, 1);
 
 pub fn supports_antigravity_acp(version: &str) -> bool {
     semver::Version::parse(version).is_ok_and(|version| version >= ANTIGRAVITY_ACP_MINIMUM)
 }
 
+const ACP_V1: RuntimeVariant = RuntimeVariant {
+    kind: RuntimeKind::Acp,
+    family_id: "acp",
+    name: "ACP v1",
+    versions: Versions::AcpProtocol(1),
+    can_rename_conversations: false,
+    can_delete_conversations: false,
+    can_archive_conversations: false,
+    projectless_directories: &[],
+    supported_protocols: &[],
+    permission_modes: &[],
+    resume: ResumeStrategy::Unsupported,
+    side_chat: SideChatStrategy::Unsupported,
+    can_compact: false,
+    persists_on_first_turn: false,
+    accepts_images: true,
+    names_conversations: false,
+    imports_context: false,
+};
+
 const VARIANTS: &[RuntimeVariant] = &[
-    RuntimeVariant {
-        kind: RuntimeKind::Acp,
-        family_id: "acp",
-        command: None,
-        name: "ACP v1",
-        versions: Versions::AcpProtocol(1),
-        can_rename_conversations: false,
-        can_delete_conversations: false,
-        can_archive_conversations: false,
-        projectless_directories: &[],
-        supported_protocols: &[],
-        permission_modes: &[],
-        resume: ResumeStrategy::Unsupported,
-        side_chat: SideChatStrategy::Unsupported,
-        can_compact: false,
-        persists_on_first_turn: false,
-        accepts_images: true,
-    },
+    ACP_V1,
     RuntimeVariant {
         kind: RuntimeKind::ClaudeCode,
         family_id: "claude-code",
-        command: Some("claude"),
         name: "Claude Code 2.1",
         versions: Versions::Cli {
             minimum: "2.1.286",
@@ -215,11 +258,12 @@ const VARIANTS: &[RuntimeVariant] = &[
         can_compact: true,
         persists_on_first_turn: true,
         accepts_images: true,
+        names_conversations: false,
+        imports_context: true,
     },
     RuntimeVariant {
         kind: RuntimeKind::Pi,
         family_id: "pi",
-        command: Some("pi"),
         name: "Pi Agent 1.4",
         versions: PI_VERSIONS,
         can_rename_conversations: true,
@@ -238,12 +282,13 @@ const VARIANTS: &[RuntimeVariant] = &[
         can_compact: true,
         persists_on_first_turn: true,
         accepts_images: true,
+        names_conversations: false,
+        imports_context: true,
     },
     RuntimeVariant {
         kind: RuntimeKind::Codex166,
         family_id: "codex",
-        command: Some("codex"),
-        name: "Codex 0.166",
+        name: "Codex",
         versions: Versions::Cli {
             minimum: "0.166.0",
             through: CODEX_LATEST_SUPPORTED_VERSION,
@@ -251,7 +296,6 @@ const VARIANTS: &[RuntimeVariant] = &[
         can_rename_conversations: true,
         can_delete_conversations: true,
         can_archive_conversations: true,
-        // The Codex app's default folder for chats without a project.
         projectless_directories: &["Documents/Codex"],
         supported_protocols: &[Protocol::Responses],
         permission_modes: CODEX_PERMISSION_MODES,
@@ -260,11 +304,12 @@ const VARIANTS: &[RuntimeVariant] = &[
         can_compact: true,
         persists_on_first_turn: true,
         accepts_images: true,
+        names_conversations: true,
+        imports_context: true,
     },
     RuntimeVariant {
         kind: RuntimeKind::DeepSeek,
         family_id: "deepseek-harness",
-        command: Some("dsh"),
         name: "DeepSeek Harness 0.2",
         versions: Versions::Cli {
             minimum: "0.2.0-rc.2",
@@ -285,17 +330,57 @@ const VARIANTS: &[RuntimeVariant] = &[
         can_compact: false,
         persists_on_first_turn: false,
         accepts_images: false,
+        names_conversations: false,
+        imports_context: false,
+    },
+    RuntimeVariant {
+        kind: RuntimeKind::Devin,
+        family_id: "devin",
+        name: "Devin",
+        permission_modes: DEVIN_PERMISSION_MODES,
+        ..ACP_V1
+    },
+    RuntimeVariant {
+        kind: RuntimeKind::Cohub,
+        family_id: "cohub",
+        name: "Cohub",
+        versions: Versions::BundledCohubSdk,
+        can_rename_conversations: true,
+        can_delete_conversations: false,
+        can_archive_conversations: true,
+        projectless_directories: &[],
+        supported_protocols: &[],
+        permission_modes: &[],
+        resume: ResumeStrategy::Unsupported,
+        side_chat: SideChatStrategy::Unsupported,
+        can_compact: false,
+        persists_on_first_turn: true,
+        accepts_images: true,
+        names_conversations: false,
+        imports_context: false,
     },
 ];
 impl RuntimeVariant {
-    /// The PATH command and minimum version platforms look for, when the
-    /// runtime is a versioned CLI with a conventional command.
     pub fn executable(&self) -> Option<(&'static str, &'static str)> {
-        match (self.command, &self.versions) {
+        match (self.kind.executable_command(), &self.versions) {
             (Some(command), Versions::Cli { minimum, .. }) => Some((command, minimum)),
+            (Some(command), Versions::AcpProtocol(_)) => Some((command, "")),
             _ => None,
         }
     }
+}
+
+fn cohub_sdk_version() -> &'static str {
+    static VERSION: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    VERSION.get_or_init(|| {
+        let lock: serde_json::Value =
+            serde_json::from_str(include_str!("../runtime-support/package-lock.json"))
+                .expect("valid runtime support lock");
+        lock["packages"]["node_modules/@neta-art/cohub"]["version"]
+            .as_str()
+            .expect("locked Cohub SDK")
+            .to_owned()
+    })
 }
 
 pub fn variants() -> &'static [RuntimeVariant] {
@@ -318,6 +403,7 @@ pub fn check_version(
         node_binary,
         &crate::execution::ExecutionTarget::Local,
         None,
+        &RuntimeEnvironmentSettings::default(),
     )
 }
 pub fn check_version_at(
@@ -326,132 +412,150 @@ pub fn check_version_at(
     node_binary: Option<&Path>,
     execution: &crate::execution::ExecutionTarget,
     os_home: Option<&Path>,
+    settings: &RuntimeEnvironmentSettings,
 ) -> Result<String> {
     let adapter = variant(kind);
-    let version = probe_version_at(adapter.family_id, binary, node_binary, execution, os_home)?;
-    if !adapter.versions.contains(&version) {
-        return Err(Error::new(format!(
-            "运行时版本 {version} 不在 {} 的兼容范围（{}）内；请选择对应版本的运行时类型。",
-            adapter.name,
-            adapter.versions.describe()
-        )));
+    if matches!(adapter.versions, Versions::BundledCohubSdk) {
+        return Ok(cohub_sdk_version().to_owned());
     }
-    Ok(version)
-}
-
-/// Resolve only a Pi installation's public CLI and manifest, including known
-/// npm/pnpm literal launchers. No shell evaluation or Agent startup occurs.
-pub fn resolve_pi_binary(binary: &Path, node: &Path) -> Result<PathBuf> {
-    resolve_pi_binary_at(
+    let version = probe_version_at(
+        adapter.family_id,
         binary,
-        node,
-        &crate::execution::ExecutionTarget::Local,
-        None,
-    )
-}
-pub fn resolve_pi_binary_at(
-    binary: &Path,
-    node: &Path,
-    execution: &crate::execution::ExecutionTarget,
-    os_home: Option<&Path>,
-) -> Result<PathBuf> {
-    if !binary.is_absolute() || !node.is_absolute() {
-        return Err(Error::new("Pi 与 Node 入口必须为绝对路径"));
-    }
-    let script = concat!(
-        include_str!("../resources/pi_sdk.mjs"),
-        r#"
-import {inspect} from "node:util";
-try {
-  const installation = resolvePiInstallation(process.argv[1]);
-  console.log(JSON.stringify({binary:installation.cli}));
-} catch (error) {
-  console.log(JSON.stringify({error:error?.code ?? "sdk_resolution_failed", detail:error?.stack ?? error?.message ?? String(error), configuredBinary:process.argv[1], path:error?.path ?? null}));
-}
-"#
-    );
-    let mut command = crate::process_tree::command(node);
-    command
-        .args(["--input-type=module", "--eval", script])
-        .arg(binary);
-    let output = execution.output(command, None, os_home)?;
-    let value: serde_json::Value = serde_json::from_slice(&output)
-        .map_err(|error| Error::new(format!("Pi 安装解析未返回有效结果：{error}")))?;
-    if let Some(binary) = value["binary"]
-        .as_str()
-        .filter(|path| Path::new(path).is_absolute())
-    {
-        return Ok(PathBuf::from(binary));
-    }
-    let (message, code) = match value["error"].as_str() {
-        Some("sdk_entrypoint_missing") => (
-            "Pi 安装入口缺失或启动链接已失效，请修复外部安装后重试",
-            "entrypoint_missing",
-        ),
-        Some("sdk_source_not_found") => (
-            "无法找到此入口所属的 Pi 安装包，请选择已安装的 Pi CLI",
-            "package_missing",
-        ),
-        Some("sdk_launcher_unsupported") => (
-            "无法解析此 Pi 启动脚本，请手动选择安装包中的 CLI",
-            "launcher_unsupported",
-        ),
-        Some("invalid_sdk_manifest") => (
-            "Pi 安装包描述或 CLI 关联无效，请检查外部安装",
-            "invalid_package",
-        ),
-        Some(error) => (error, "installation_resolution_failed"),
-        None => (
-            "无法解析 Pi 安装，请检查入口与 Node 配置",
-            "installation_resolution_failed",
-        ),
-    };
-    let detail = value["detail"].as_str().unwrap_or("");
-    let configured = value["configuredBinary"]
-        .as_str()
-        .map(str::to_owned)
-        .unwrap_or_else(|| binary.to_string_lossy().into_owned());
-    tracing::warn!(
-        runtime_family = "pi",
-        code,
-        phase = "installation",
-        configured_binary = %configured,
-        detail = %detail,
-        "runtime discovery failed"
-    );
-    Err(Error::with_code(
-        format!("{message}；configuredBinary={configured}；cause={detail}"),
-        code,
-    ))
+        node_binary,
+        execution,
+        os_home,
+        settings,
+    )?;
+    adapter
+        .validate_version(binary, version)
+        .map_err(|version| {
+            Error::new(format!(
+                "运行时版本 {} 不在 {} 的兼容范围（{}）内；请选择对应版本的运行时类型。",
+                version.detected, adapter.name, version.supported
+            ))
+            .with_version_out_of_range(version)
+        })
 }
 
-/// The path used for version probing, with its public version or diagnostic.
+#[derive(Clone, Copy)]
+pub enum VersionProbeStage {
+    PiInstallation,
+    BinaryVersion,
+}
+
+struct VersionProbe<'a> {
+    target: &'a ExecutionTarget,
+    home: Option<&'a Path>,
+    settings: &'a RuntimeEnvironmentSettings,
+    budget_for: &'a dyn Fn(VersionProbeStage) -> ProbeBudget,
+}
+
+impl VersionProbe<'_> {
+    fn output(
+        &self,
+        stage: VersionProbeStage,
+        command: std::process::Command,
+        source: Option<&str>,
+    ) -> crate::execution::Result<Vec<u8>> {
+        self.target.probe_output_with_settings(
+            command,
+            source.map(|source| source.as_bytes().to_vec()),
+            self.home,
+            self.settings,
+            &(self.budget_for)(stage),
+        )
+    }
+}
+
+fn version_budget() -> ProbeBudget {
+    ProbeBudget::new(crate::native::rpc::CONTROL_TIMEOUT)
+}
+
 pub struct InstallationProbe {
     pub binary: PathBuf,
     pub version: Result<String>,
+    pub file: Option<ExecutableFile>,
 }
 
-/// Resolve and probe a local installation once for the discovery UI.
 pub fn probe_installation(
     family_id: &str,
     binary: &Path,
     node_binary: Option<&Path>,
 ) -> InstallationProbe {
-    let mut binary = Cow::Borrowed(binary);
-    let version = probe_version_for_binary(
+    probe_installation_at(
         family_id,
-        &mut binary,
+        binary,
         node_binary,
-        &crate::execution::ExecutionTarget::Local,
+        &ExecutionTarget::Local,
+        &RuntimeEnvironmentSettings::default(),
+        &version_budget(),
+    )
+}
+
+pub fn probe_installation_at(
+    family_id: &str,
+    binary: &Path,
+    node_binary: Option<&Path>,
+    target: &ExecutionTarget,
+    settings: &RuntimeEnvironmentSettings,
+    budget: &ProbeBudget,
+) -> InstallationProbe {
+    probe_installation_at_home(
+        family_id,
+        binary,
+        node_binary,
+        target,
         None,
-    );
+        settings,
+        budget,
+    )
+}
+
+pub fn probe_installation_at_home(
+    family_id: &str,
+    binary: &Path,
+    node_binary: Option<&Path>,
+    target: &ExecutionTarget,
+    home: Option<&Path>,
+    settings: &RuntimeEnvironmentSettings,
+    budget: &ProbeBudget,
+) -> InstallationProbe {
+    probe_installation_by_stage(
+        family_id,
+        binary,
+        node_binary,
+        target,
+        home,
+        settings,
+        |_| budget.clone(),
+    )
+}
+
+pub fn probe_installation_by_stage(
+    family_id: &str,
+    binary: &Path,
+    node_binary: Option<&Path>,
+    target: &ExecutionTarget,
+    home: Option<&Path>,
+    settings: &RuntimeEnvironmentSettings,
+    budget_for: impl Fn(VersionProbeStage) -> ProbeBudget,
+) -> InstallationProbe {
+    let mut binary = Cow::Borrowed(binary);
+    let probe = VersionProbe {
+        target,
+        home,
+        settings,
+        budget_for: &budget_for,
+    };
+    let mut file = None;
+    let version = probe_version_for_binary(family_id, &mut binary, node_binary, &probe, &mut file);
     InstallationProbe {
         binary: binary.into_owned(),
         version,
+        file,
     }
 }
 
-/// Read only the public CLI version; never start an Agent session.
 pub fn probe_version(family_id: &str, binary: &Path, node_binary: Option<&Path>) -> Result<String> {
     probe_version_at(
         family_id,
@@ -459,6 +563,7 @@ pub fn probe_version(family_id: &str, binary: &Path, node_binary: Option<&Path>)
         node_binary,
         &crate::execution::ExecutionTarget::Local,
         None,
+        &RuntimeEnvironmentSettings::default(),
     )
 }
 pub fn probe_version_at(
@@ -467,13 +572,21 @@ pub fn probe_version_at(
     node_binary: Option<&Path>,
     execution: &crate::execution::ExecutionTarget,
     os_home: Option<&Path>,
+    settings: &RuntimeEnvironmentSettings,
 ) -> Result<String> {
+    let budget = version_budget();
+    let probe = VersionProbe {
+        target: execution,
+        home: os_home,
+        settings,
+        budget_for: &|_| budget.clone(),
+    };
     probe_version_for_binary(
         family_id,
         &mut Cow::Borrowed(binary),
         node_binary,
-        execution,
-        os_home,
+        &probe,
+        &mut None,
     )
 }
 
@@ -481,43 +594,50 @@ fn probe_version_for_binary(
     family_id: &str,
     binary: &mut Cow<'_, Path>,
     node_binary: Option<&Path>,
-    execution: &crate::execution::ExecutionTarget,
-    os_home: Option<&Path>,
+    probe: &VersionProbe<'_>,
+    file: &mut Option<ExecutableFile>,
 ) -> Result<String> {
-    if family_id != ANTIGRAVITY_FAMILY && !VARIANTS.iter().any(|v| v.family_id == family_id) {
+    let family = VARIANTS.iter().find(|v| v.family_id == family_id);
+    if family_id != ANTIGRAVITY_FAMILY && family.is_none() {
         return Err(Error::new("未知运行时系列"));
     }
-    if family_id == "acp" {
+    if family.is_some_and(|v| matches!(v.versions, Versions::AcpProtocol(_))) {
         return Err(Error::with_code(
-            "通用 ACP 通过 acp::Client::connect 的 initialize 握手检查协议版本，不执行 CLI 版本探测",
+            "ACP 通过 acp::Client::connect 的 initialize 握手检查协议版本，不执行 CLI 版本探测",
             "unsupported",
         ));
     }
-    if !binary.is_absolute() || node_binary.is_some_and(|p| !p.is_absolute()) {
+    if family_id == "cohub" {
+        return Ok(cohub_sdk_version().to_owned());
+    }
+    if probe.target.validate_path(binary).is_err()
+        || node_binary.is_some_and(|p| probe.target.validate_path(p).is_err())
+    {
         return Err(Error::new("运行时可执行文件必须为绝对路径"));
     }
     if family_id == "pi" {
-        *binary = Cow::Owned(resolve_pi_binary_at(
+        let (entry, stamp) = resolve_pi_installation(
             binary,
             node_binary.ok_or_else(|| Error::new("Pi 需要配置 Node 可执行文件"))?,
-            execution,
-            os_home,
-        )?);
+            probe,
+        )?;
+        *binary = Cow::Owned(entry);
+        *file = stamp;
     }
     let binary = binary.as_ref();
     let uses_node = !matches!(family_id, "codex" | "claude-code" | ANTIGRAVITY_FAMILY);
     let mut command = if !uses_node {
-        crate::process_tree::command(binary)
+        velune_process::command(binary)
     } else if let Some(node) = node_binary {
-        let mut command = crate::process_tree::command(node);
+        let mut command = velune_process::command(node);
         command.arg(binary);
         command
     } else {
         return Err(Error::new("此运行时需要配置 Node 可执行文件"));
     };
     command.arg("--version");
-    let bytes = execution
-        .output(command, None, os_home)
+    let bytes = probe
+        .output(VersionProbeStage::BinaryVersion, command, None)
         .map_err(Error::from)
         .map_err(|error| {
             tracing::warn!(
@@ -537,7 +657,11 @@ fn probe_version_for_binary(
                 error
             }
         })?;
-    let text = std::str::from_utf8(&bytes)
+    parse_cli_version(&bytes)
+}
+
+pub fn parse_cli_version(bytes: &[u8]) -> Result<String> {
+    let text = std::str::from_utf8(bytes)
         .map_err(|error| Error::new(format!("运行时版本不是有效文本：{error}")))?;
     let extractor = Regex::new(r"\b[0-9]+\.[0-9]+\.[0-9]+(?:-[A-Za-z0-9.-]+)?\b")
         .map_err(|error| Error::new(format!("运行时版本规则无效：{error}")))?;
@@ -556,4 +680,57 @@ pub fn matching_variant(family_id: &str, version: &str) -> Option<&'static Runti
     VARIANTS
         .iter()
         .find(|v| v.family_id == family_id && v.versions.contains(version))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn capability_matrix_covers_every_kind() {
+        let rows: Vec<_> = RuntimeKind::ALL
+            .into_iter()
+            .map(|kind| {
+                let v = variant(kind);
+                (
+                    kind,
+                    v.can_rename_conversations,
+                    v.can_delete_conversations,
+                    v.can_archive_conversations,
+                    v.side_chat.is_supported(),
+                    v.can_compact,
+                    v.persists_on_first_turn,
+                    v.accepts_images,
+                    v.names_conversations,
+                    v.imports_context,
+                )
+            })
+            .collect();
+        use RuntimeKind::*;
+        assert_eq!(
+            rows,
+            [
+                (
+                    Acp, false, false, false, false, false, false, true, false, false
+                ),
+                (
+                    ClaudeCode, true, false, false, true, true, true, true, false, true
+                ),
+                (Pi, true, true, false, true, true, true, true, false, true),
+                (
+                    Codex166, true, true, true, true, true, true, true, true, true
+                ),
+                (
+                    DeepSeek, false, false, false, false, false, false, false, false, false
+                ),
+                (
+                    Devin, false, false, false, false, false, false, true, false, false
+                ),
+                (
+                    Cohub, true, false, true, false, false, true, true, false, false
+                ),
+            ]
+        );
+        assert_eq!(variants().len(), RuntimeKind::ALL.len());
+    }
 }

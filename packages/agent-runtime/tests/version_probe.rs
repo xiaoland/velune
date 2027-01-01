@@ -1,4 +1,3 @@
-//! Public installation probes using a synthetic Node process.
 #![cfg(unix)]
 
 use velune_agent_runtime::version::probe_installation;

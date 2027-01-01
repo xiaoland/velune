@@ -1,5 +1,31 @@
 use super::*;
-use velune_application_api::{CommandKind, FailureKind, RuntimeUpdate};
+use velune_application_api::FailureClass;
+use velune_application_api::{
+    CommandKind, ComposerContextKey, ComposerTarget, ComposerTargetBasis, ComposerTargetChoices,
+    ComposerTargetRequest, NextTurnInput, PermissionOptions, RuntimeUpdate,
+};
+use velune_test_support::TempRoot;
+
+#[path = "application_tests/linked_file.rs"]
+mod linked_file;
+#[cfg(all(unix, feature = "external-control"))]
+#[path = "application_tests/mcp.rs"]
+mod mcp;
+#[cfg(feature = "local-runtime")]
+#[path = "application_tests/resume.rs"]
+mod resume;
+
+fn permission_read_failure() -> Failure {
+    let mut failure = Failure::new(
+        FailureClass::Unavailable,
+        "Synthetic Space runtime read failure",
+    )
+    .with_code("cohub_capabilities_space_access_denied");
+    failure.phase = "cohub_space_runtime_read".into();
+    failure
+}
+
+const HOST_RECORD: &str = "/host-only/.claude/projects/p/session.jsonl";
 
 struct Invocation {
     peer: String,
@@ -8,6 +34,8 @@ struct Invocation {
 }
 
 struct OwnerState {
+    #[cfg(feature = "local-runtime")]
+    window: Option<resume::Window>,
     revision: Revision,
     calls: Vec<Invocation>,
     mutations: usize,
@@ -18,6 +46,8 @@ struct RecordingOwner(Mutex<OwnerState>);
 impl RecordingOwner {
     fn new() -> Self {
         Self(Mutex::new(OwnerState {
+            #[cfg(feature = "local-runtime")]
+            window: None,
             revision: Revision(41),
             calls: Vec::new(),
             mutations: 0,
@@ -44,42 +74,127 @@ impl velune_remote::Handler for RecordingOwner {
         Box::pin(async move {
             let mut state = self.0.lock().unwrap();
             state.calls.push(Invocation {
-                peer: context.peer_id,
+                peer: context.peer_id.clone(),
                 kind: command.kind(),
                 expected: context.execution.expected_revision,
             });
             let response = match command {
-                // This observation predates self-hosted relay settings and does not
-                // require a native history reader or an idle authentication flow.
                 Command::ReadComposerOwner => Response::ReadComposerOwner("synthetic-owner".into()),
-                Command::ReadConfiguration => {
-                    return Err(Failure::new(
-                        FailureKind::Unavailable,
-                        "synthetic history unavailable",
-                    ));
+                Command::ReadComposerTargetBasis { request, .. } => {
+                    let owner_id = "synthetic-owner".to_owned();
+                    let context = ComposerContextKey::Conversation {
+                        owner_id: owner_id.clone(),
+                        conversation_id: request.conversation_id.clone().unwrap(),
+                    };
+                    let runtime_id = request.runtime_id.clone();
+                    Response::ReadComposerTargetBasis(ComposerTargetBasis {
+                        request,
+                        owner_id,
+                        context,
+                        default_runtime_id: runtime_id.clone(),
+                        validated_managed_effort: None,
+                        history_input: None,
+                        input: NextTurnInput {
+                            runtime_id,
+                            runtime_type: None,
+                            providers: Vec::new(),
+                            catalog: None,
+                            known_efforts: None,
+                            permission_options: Some(PermissionOptions::Unknown {
+                                cause: permission_read_failure(),
+                            }),
+                            turn_settings: Vec::new(),
+                            conversation_runtime_id: None,
+                            same_account_model_keys: Vec::new(),
+                            model_record_key: None,
+                            kept: None,
+                            runtime_choices: None,
+                            agent_permission: None,
+                            new_conversation: Default::default(),
+                            routes: vec![],
+                        },
+                    })
                 }
+                Command::ReadConfiguration => {
+                    let mut failure =
+                        Failure::new(FailureClass::Unavailable, "synthetic history unavailable")
+                            .with_code("timeout");
+                    failure.phase = "history_index".into();
+                    return Err(failure);
+                }
+                Command::ReadTranscriptFile {
+                    message,
+                    source: TranscriptFileSource::Link { href },
+                    range: Some(range),
+                    ..
+                } => Response::ReadTranscriptFile(linked_file::reply(message, &href, range)),
+                Command::ReadNativeStore { .. } => {
+                    Response::ReadNativeStore(Some(velune_application_api::NativeStore {
+                        path: HOST_RECORD.into(),
+                        bytes: Some(4096),
+                    }))
+                }
+                Command::ReadSessionInfo {
+                    conversation_id, ..
+                } => Response::ReadSessionInfo(velune_application_api::SessionInfo {
+                    conversation_id,
+                    sections: vec![velune_application_api::SessionInfoSection {
+                        id: "identity".into(),
+                        title: velune_application_api::LocalizedText::plain("标识与记录"),
+                        rows: vec![velune_application_api::SessionInfoRow {
+                            id: "identity.path".into(),
+                            label: velune_application_api::LocalizedText::plain("原生记录位置"),
+                            value: velune_application_api::SessionInfoValue::Text {
+                                text: HOST_RECORD.into(),
+                            },
+                            copy_text: Some(HOST_RECORD.into()),
+                        }],
+                    }],
+                }),
                 Command::ReadConversationActivity { .. } => {
                     Response::ReadConversationActivity(ConversationActivity {
-                        active: Vec::new(),
+                        side_chats: vec![velune_application_api::SideChatActivity {
+                            parent_conversation_id: "parent".into(),
+                            side_chat_id: "side-chat:123".into(),
+                            first_question: "Side question".into(),
+                            choice: velune_application_api::TurnChoice {
+                                effort: Some("high".into()),
+                                ..Default::default()
+                            },
+                            runtime_id: "codex".into(),
+                            unread: true,
+                        }],
+                        sessions: Vec::new(),
                         finished: Vec::new(),
-                        resumable: Vec::new(),
                         cursor: 0,
                     })
                 }
+                Command::DeleteRuntime { id } if id == "unconfirmed" => {
+                    let mut failure =
+                        Failure::new(FailureClass::OutcomeUnknown, "synthetic operation")
+                            .with_code("runtime_operation_indeterminate");
+                    failure.phase = "runtime_management".into();
+                    return Err(failure);
+                }
                 Command::DeleteRuntime { .. } => {
                     if context.execution.expected_revision != Some(state.revision) {
-                        let mut error =
-                            Failure::new(FailureKind::Conflict, "synthetic stale editor");
+                        let mut error = Failure::new(FailureClass::Stale, "synthetic stale editor");
                         error.current_revision = Some(state.revision);
                         return Err(error);
                     }
                     state.revision.0 += 1;
                     state.mutations += 1;
                     Response::DeleteRuntime(RuntimeUpdate {
+                        harness_executable_health: None,
                         runtime_instances: Vec::new(),
                         runtime_types: Vec::new(),
                         execution_invalidated: false,
+                        runtime_availability: Default::default(),
                     })
+                }
+                #[cfg(feature = "local-runtime")]
+                command if state.window.is_some() => {
+                    state.window.as_mut().unwrap().execute(context, command)
                 }
                 _ => panic!("unexpected synthetic command"),
             };
@@ -92,44 +207,40 @@ impl velune_remote::Handler for RecordingOwner {
 }
 
 struct Fixture {
-    directory: std::path::PathBuf,
     host: VeluneRemoteEndpoint,
     client: Arc<VeluneRemoteEndpoint>,
     handler: Arc<RecordingOwner>,
+    _state: TempRoot,
+}
+
+fn endpoint_options(directory: &TempRoot, name: &str) -> BindingRemoteOptions {
+    BindingRemoteOptions {
+        identity_file: directory
+            .join(format!("{name}-identity"))
+            .to_string_lossy()
+            .into_owned(),
+        state_file: directory
+            .join(format!("{name}-state.json"))
+            .to_string_lossy()
+            .into_owned(),
+        device_name: format!("Synthetic {name}"),
+        relay: RelayConfig::default(),
+        discovery: DiscoveryConfig::None,
+        path_policy: PathPolicy::Automatic,
+        bind_addresses: vec!["127.0.0.1:0".into()],
+        request_timeout_ms: 5000,
+    }
 }
 
 impl Fixture {
     fn new() -> Self {
-        let nonce = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let directory = std::env::temp_dir().join(format!(
-            "velune-remote-preparation-{}-{nonce}",
-            std::process::id()
-        ));
-        std::fs::create_dir(&directory).unwrap();
-        let options = |name: &str| BindingRemoteOptions {
-            identity_file: directory
-                .join(format!("{name}-identity"))
-                .to_string_lossy()
-                .into_owned(),
-            state_file: directory
-                .join(format!("{name}-state.json"))
-                .to_string_lossy()
-                .into_owned(),
-            device_name: format!("Synthetic {name}"),
-            relay: RelayConfig::Disabled,
-            discovery: DiscoveryConfig::None,
-            path_policy: PathPolicy::Automatic,
-            bind_addresses: vec!["127.0.0.1:0".into()],
-            request_timeout_ms: 5000,
-        };
-        let client = VeluneRemoteEndpoint::open(options("client"), None).unwrap();
+        let directory = TempRoot::new("remote-preparation");
+        let client =
+            VeluneRemoteEndpoint::open(endpoint_options(&directory, "client"), None).unwrap();
         let handler = Arc::new(RecordingOwner::new());
         let host = VeluneRemoteEndpoint {
             owner: ServiceOwner::bind(
-                options("host"),
+                endpoint_options(&directory, "host"),
                 RemoteRuntime::new().unwrap(),
                 Some(handler.clone()),
                 client.owner.telemetry.clone(),
@@ -139,10 +250,10 @@ impl Fixture {
             .unwrap(),
         };
         Self {
-            directory,
             host,
             client,
             handler,
+            _state: directory,
         }
     }
 
@@ -175,7 +286,6 @@ impl Drop for Fixture {
     fn drop(&mut self) {
         self.client.shutdown().unwrap();
         self.host.shutdown().unwrap();
-        let _ = std::fs::remove_dir_all(&self.directory);
     }
 }
 
@@ -187,10 +297,10 @@ fn preparation_does_not_read_history_and_retains_the_edit_revision_contract() {
     assert!(matches!(
         proxy.list(),
         Err(BindingError::Diagnostic {
-            kind: BindingFailureKind::Unavailable,
-            detail,
+            failure_class: FailureClass::Unavailable,
+            detail, phase, code,
             ..
-        }) if detail == "synthetic history unavailable"
+        }) if detail == "synthetic history unavailable" && code == "timeout" && phase == "history_index"
     ));
     assert_eq!(
         fixture.handler.kinds(),
@@ -201,14 +311,22 @@ fn preparation_does_not_read_history_and_retains_the_edit_revision_contract() {
     );
 
     proxy.delete_runtime("synthetic".into()).unwrap();
-    // A write by another view invalidates this editor. Ordinary observations
-    // may report the newer revision without silently rebasing stale input.
     fixture.handler.0.lock().unwrap().revision = Revision(43);
-    proxy.conversation_activity(0).unwrap();
+    let activity = proxy.conversation_activity(0).unwrap();
+    assert!(activity.sessions.is_empty());
+    let [side] = activity.side_chats.as_slice() else {
+        panic!("missing side chat across the paired connection")
+    };
+    assert_eq!(side.parent_conversation_id, "parent");
+    assert_eq!(side.side_chat_id, "side-chat:123");
+    assert_eq!(side.first_question, "Side question");
+    assert_eq!(side.runtime_id, "codex");
+    assert_eq!(side.choice.effort.as_deref(), Some("high"));
+    assert!(side.unread);
     assert!(matches!(
         proxy.delete_runtime("synthetic".into()),
         Err(BindingError::Diagnostic {
-            kind: BindingFailureKind::Conflict,
+            failure_class: FailureClass::Stale,
             detail,
             ..
         }) if detail == "synthetic stale editor"
@@ -221,6 +339,154 @@ fn preparation_does_not_read_history_and_retains_the_edit_revision_contract() {
 }
 
 #[test]
+fn remote_diagnostics_keep_the_business_phase_and_request_identity() {
+    let fixture = Fixture::new();
+    let proxy = fixture.connect();
+    assert!(matches!(
+        proxy.delete_runtime("unconfirmed".into()),
+        Err(BindingError::Diagnostic {
+            code,
+            phase,
+            request_id: Some(request),
+            operation_id,
+            failure_class: FailureClass::OutcomeUnknown,
+            ..
+        }) if code == "runtime_operation_indeterminate" && phase == "runtime_management"
+            && request.sequence > 0 && !operation_id.is_empty()
+    ));
+}
+
+#[cfg(all(unix, feature = "local-runtime"))]
+#[test]
+fn io_closed_and_unsupported_failures_include_user_facing_copy() {
+    let directory = TempRoot::new("binding-failures");
+    let client = VeluneRemoteEndpoint::open(endpoint_options(&directory, "client"), None).unwrap();
+    let local = VeluneApplication::open(BindingOptions {
+        home_directory: directory.join("app").to_string_lossy().into_owned(),
+        resources_directory: directory.to_string_lossy().into_owned(),
+    })
+    .unwrap();
+    let view = local.with_client_view("closed-view".into()).unwrap();
+    view.shutdown_stopping_work().unwrap();
+
+    let cases = [
+        (
+            FailureClass::Io,
+            client
+                .start_local_control(directory.join("missing").to_string_lossy().into_owned())
+                .unwrap_err(),
+        ),
+        (FailureClass::Closed, view.shutdown_impact().unwrap_err()),
+        (
+            FailureClass::Unsupported,
+            local.remote_backend().err().expect("local backend"),
+        ),
+    ];
+    client.shutdown().unwrap();
+    for (
+        class,
+        BindingError::Diagnostic {
+            failure_class,
+            user_facing,
+            request_id,
+            ..
+        },
+    ) in cases
+    {
+        assert_eq!(failure_class, class);
+        assert!(request_id.is_none());
+        assert!(!user_facing.title.template.trim().is_empty(), "{class:?}");
+        assert!(
+            !user_facing.explanation.template.trim().is_empty(),
+            "{class:?}"
+        );
+    }
+}
+
+/// A paired phone must show the paired host's record location. Reading it
+/// locally would show the phone's own (nonexistent) path, or none at all.
+#[test]
+fn paired_device_session_info_and_native_store_come_from_the_host() {
+    let fixture = Fixture::new();
+    let proxy = fixture.connect();
+    let info = proxy
+        .session_info("runtime".into(), "session".into())
+        .unwrap();
+    assert_eq!(info.conversation_id, "session");
+    assert_eq!(
+        info.sections[0].rows[0].copy_text.as_deref(),
+        Some(HOST_RECORD)
+    );
+    let store = proxy
+        .native_store("runtime".into(), "session".into())
+        .unwrap()
+        .expect("the host reports its record");
+    assert_eq!(store.path, HOST_RECORD);
+    assert_eq!(store.bytes, Some(4096));
+    let kinds = fixture.handler.kinds();
+    assert!(kinds.contains(&CommandKind::ReadSessionInfo), "{kinds:?}");
+    assert!(kinds.contains(&CommandKind::ReadNativeStore), "{kinds:?}");
+}
+
+#[test]
+fn observed_composer_target_only_reads_the_basis_and_checks_the_context() {
+    let fixture = Fixture::new();
+    let proxy = fixture.connect();
+    let request = ComposerTargetRequest {
+        runtime_id: "runtime".into(),
+        conversation_id: Some("session".into()),
+    };
+    let target = ComposerTarget {
+        context: ComposerContextKey::Conversation {
+            owner_id: "synthetic-owner".into(),
+            conversation_id: "session".into(),
+        },
+        revision: 1,
+        choices: ComposerTargetChoices::default(),
+    };
+    let prepared = proxy
+        .prepare_observed_composer_target(request.clone(), target.clone(), None)
+        .unwrap();
+    assert_eq!(prepared.target, target);
+    let next = velune_application_api::resolve_next_turn(prepared.basis);
+    assert_eq!(
+        next.permission_options,
+        Some(PermissionOptions::Unknown {
+            cause: permission_read_failure()
+        })
+    );
+    assert_eq!(
+        fixture.handler.kinds(),
+        [
+            CommandKind::ReadComposerOwner,
+            CommandKind::ReadComposerTargetBasis
+        ]
+    );
+    let different_owner = ComposerContextKey::Conversation {
+        owner_id: "different-owner".into(),
+        conversation_id: "session".into(),
+    };
+    assert!(matches!(
+        proxy.prepare_observed_composer_target(
+            request,
+            ComposerTarget {
+                context: different_owner,
+                ..target
+            },
+            None,
+        ),
+        Err(BindingError::Diagnostic {
+            failure_class: FailureClass::Stale,
+            code,
+            user_facing: copy,
+            ..
+        }) if code == "contract_failed"
+            && copy.recovery.contains(&velune_application_api::RecoveryAction::Refresh)
+    ));
+    assert_eq!(fixture.handler.0.lock().unwrap().mutations, 0);
+}
+
+#[test]
 fn preparation_revision_survives_network_replacement_but_not_owner_replacement() {
     let fixture = Fixture::new();
     let proxy = fixture.connect();
@@ -228,7 +494,6 @@ fn preparation_revision_survives_network_replacement_but_not_owner_replacement()
     let before = remote.context().unwrap();
     let network_before = fixture.client.owner.service.network_state().unwrap();
     let saved = network_before.saved.unwrap();
-    // Change the timeout to replace the local endpoint generation.
     let request_timeout_ms = saved.request_timeout_ms + 1;
     let applied = fixture
         .client
@@ -279,8 +544,6 @@ fn preparation_revision_survives_network_replacement_but_not_owner_replacement()
     assert_eq!(remote.state().unwrap().expected, Some(Revision(41)));
     assert_eq!(remote.state().unwrap().observed, Some(Revision(41)));
 
-    // The descriptor is learned from authenticated Hello. Make the retained
-    // descriptor older than that Hello to exercise the existing incarnation gate.
     remote.state().unwrap().descriptor.incarnation = "previous-owner".into();
     let changed = remote.context().unwrap();
     assert_eq!(changed.execution.expected_revision, None);

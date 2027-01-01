@@ -1,23 +1,38 @@
-//! Scheduler dispatch reuses the ordinary session pool, control admission,
-//! model selection, gateway and native approval flow.
+use super::owner_events::Background;
 use super::*;
 use crate::scheduled_tasks::{DispatchReceipt, next_occurrence, now, verify_source};
 use crate::{
     ScheduledRun, ScheduledRunPhase as Phase, ScheduledTarget as Target, ScheduledTask,
     ScheduledTaskStatus as Status, ScheduledTasksOperation as Operation, ScheduledTasksState,
 };
-use std::ops::ControlFlow;
+use std::time::{Duration, Instant};
+
+enum Dispatch {
+    Held,
+    HeldByExternalState,
+    Progressed,
+}
+
+pub(super) struct ScheduledHistoryRead {
+    run_id: String,
+    worker: Background<conversation_history::LoadedConversationHistory>,
+}
 
 impl CoreRuntime {
     pub(crate) fn scheduled_tasks(
         &mut self,
         operation: Operation,
     ) -> Result<ScheduledTasksState, RuntimeError> {
+        if !matches!(
+            operation,
+            Operation::List | Operation::PreviewSchedule { .. } | Operation::PreviewImport { .. }
+        ) {
+            self.signal_owner(OwnerEvent::Scheduled);
+        }
         match operation {
             Operation::List => {}
             Operation::Save { task } => {
-                self.validate_scheduled_target(&task)?;
-                self.scheduled_tasks.save(task)?;
+                self.save_scheduled_task(task)?;
             }
             Operation::SetEnabled {
                 id,
@@ -31,8 +46,6 @@ impl CoreRuntime {
                     self.check_handover(&task)?;
                     self.scheduled_tasks.save(task)?;
                 } else {
-                    // Pausing remains possible even when an execution target or
-                    // model has disappeared. A revision change also skips waits.
                     self.scheduled_tasks.pause(task)?;
                 }
             }
@@ -57,21 +70,7 @@ impl CoreRuntime {
             }
             Operation::RunNow { id, revision } => {
                 let task = self.scheduled_tasks.checked(&id, revision)?;
-                let mut active = task.clone();
-                active.status = Status::Active;
-                self.validate_scheduled_target(&active)?;
-                self.check_handover(&task)?;
-                if self
-                    .scheduled_tasks
-                    .active_runs()?
-                    .iter()
-                    .any(|run| run.task_id == id)
-                {
-                    return Err(RuntimeError::invalid("此任务已有待执行或正在运行的触发"));
-                }
-                self.scheduled_tasks
-                    .claim(&task, now(), task.next_run_at_unix_ms)?;
-                self.schedule_next_check = std::time::Instant::now();
+                self.run_scheduled_task(&task, None)?;
             }
             Operation::PreviewImport {
                 source_directory,
@@ -147,12 +146,6 @@ impl CoreRuntime {
             }
         }
         let mut state = self.scheduled_tasks.state()?;
-        let active_tasks = self
-            .scheduled_tasks
-            .active_runs()?
-            .into_iter()
-            .map(|run| run.task_id)
-            .collect::<BTreeSet<_>>();
         state.availability = state
             .tasks
             .iter()
@@ -163,24 +156,47 @@ impl CoreRuntime {
                     .validate_scheduled_target(&active)
                     .and_then(|_| self.check_handover(task))
                     .err()
-                    .map(|error| crate::Failure::from(error).message);
-                let run_issue = enable_issue.clone().or_else(|| {
-                    active_tasks
-                        .contains(&task.id)
-                        .then(|| "已有待执行或正在运行的触发".into())
-                });
+                    .map(|error| crate::Failure::from(error).into_details().message);
                 crate::ScheduledTaskAvailability {
                     task_id: task.id.clone(),
+                    run_issue: enable_issue.clone(),
                     enable_issue,
-                    run_issue,
                 }
             })
             .collect();
         Ok(state)
     }
-    fn require_codex_import_target(&self, runtime_id: &str) -> Result<(), RuntimeError> {
+    pub(super) fn save_scheduled_task(
+        &mut self,
+        task: ScheduledTask,
+    ) -> Result<ScheduledTask, RuntimeError> {
+        self.validate_scheduled_target(&task)?;
+        let saved = self.scheduled_tasks.save(task)?;
+        self.signal_owner(OwnerEvent::Scheduled);
+        Ok(saved)
+    }
+
+    pub(super) fn run_scheduled_task(
+        &mut self,
+        task: &ScheduledTask,
+        effect: Option<&str>,
+    ) -> Result<Vec<ScheduledRun>, RuntimeError> {
+        let mut active = task.clone();
+        active.status = Status::Active;
+        self.validate_scheduled_target(&active)?;
+        self.check_handover(task)?;
+        let runs = self.scheduled_tasks.claim_manual(task, now(), effect)?;
+        self.schedule_next_check = Some(Instant::now());
+        self.signal_owner(OwnerEvent::Scheduled);
+        Ok(runs)
+    }
+
+    pub(crate) fn require_codex_import_target(&self, runtime_id: &str) -> Result<(), RuntimeError> {
         if !matches!(
-            self.runtime_instance(runtime_id)?.type_id,
+            self.resolve_runtime_address(runtime_id)
+                .require_configured()?
+                .instance()
+                .type_id,
             RuntimeKind::Codex166
         ) {
             return Err(RuntimeError::invalid(
@@ -189,24 +205,24 @@ impl CoreRuntime {
         }
         Ok(())
     }
-    fn validate_scheduled_target(&self, task: &ScheduledTask) -> Result<(), RuntimeError> {
-        let runtime = self.runtime_instance(task.target.runtime_id())?;
-        if task.status == Status::Active && !runtime.enabled {
-            return Err(RuntimeError::invalid("请先启用目标运行时"));
-        }
-        self.validate_model_selection(runtime, task.model.as_ref())?;
-        if let Some(effort) = &task.effort {
-            self.validate_effort(runtime, task.model.as_ref(), effort)?;
-        }
-        if let Some(mode) = &task.permission_mode {
-            self.validate_permission_mode(runtime, mode)?;
-        }
+    fn validate_scheduled_target(
+        &self,
+        task: &ScheduledTask,
+    ) -> Result<model_selection::TurnOptions, RuntimeError> {
+        let (runtime, _) = self
+            .resolve_runtime_address(task.target.runtime_id())
+            .require_available()?
+            .into_execution();
+        let runtime = runtime.instance();
         match &task.target {
             Target::NewConversation {
                 working_directories,
                 worktree,
                 ..
             } => {
+                if *worktree {
+                    self.agent_files_for_runtime(runtime)?.native()?;
+                }
                 if working_directories.len() > 32 || (*worktree && working_directories.is_empty()) {
                     return Err(RuntimeError::invalid(
                         "工作树任务需要至少一个 Git 工作目录；最多 32 个目录",
@@ -225,7 +241,26 @@ impl CoreRuntime {
             } if conversation_id.is_empty() => return Err(RuntimeError::invalid("请选择已有会话")),
             _ => {}
         }
-        Ok(())
+        let conversation_id = match &task.target {
+            Target::ExistingConversation {
+                conversation_id, ..
+            } => conversation_id.as_str(),
+            Target::NewConversation { .. } => {
+                velune_application_api::LocalConversation::LEGACY_NEW_CONVERSATION_ID
+            }
+        };
+        self.resolve_turn_request(
+            task.target.runtime_id(),
+            conversation_id,
+            task.model.as_ref(),
+            &crate::ComposedTurn {
+                text: task.prompt.clone(),
+                effort: task.effort.clone(),
+                permission_mode: task.permission_mode.clone(),
+                attachments: vec![],
+                ignore_daily_limit: false,
+            },
+        )
     }
     fn check_handover(&self, task: &ScheduledTask) -> Result<(), RuntimeError> {
         verify_source(task)?;
@@ -236,25 +271,70 @@ impl CoreRuntime {
         }
         Ok(())
     }
-    /// A turn owns this binding once; a later manual turn cannot settle it.
     pub(super) fn settle_scheduled_turn(&mut self, outcome: crate::TurnOutcome) -> bool {
         let Some((id, failures_only)) = self.session.scheduled_run.take() else {
             return false;
         };
         self.scheduled_tasks
             .note_turn_result(id, outcome, self.session.executing());
+        self.signal_owner(OwnerEvent::Scheduled);
         failures_only && outcome == crate::TurnOutcome::Completed
     }
+    #[cfg(test)]
     pub(super) fn advance_scheduled_tasks(&mut self) {
-        if std::time::Instant::now() < self.schedule_next_check {
+        if self
+            .schedule_next_check
+            .is_some_and(|at| at > Instant::now())
+        {
             return;
         }
-        self.schedule_next_check = std::time::Instant::now() + std::time::Duration::from_secs(1);
+        self.advance_scheduled_events();
+    }
+
+    pub(crate) fn advance_scheduled_events(&mut self) -> Option<Instant> {
         let focus = self.session.key;
-        if let Err(error) = self.sweep_scheduled_tasks() {
-            tracing::warn!(target:"velune_application",event="scheduled_task_advance_failed",detail=%error);
-        }
+        let result = self.sweep_scheduled_tasks();
         self.focus_key(focus);
+        self.schedule_next_check = match result
+            .and_then(|external_hold| self.next_scheduled_deadline(external_hold))
+        {
+            Ok(deadline) => deadline,
+            Err(error) => {
+                tracing::warn!(target:"velune_application",event="scheduled_task_advance_failed",detail=%error);
+                Some(Instant::now() + Duration::from_secs(1))
+            }
+        };
+        self.schedule_next_check
+    }
+
+    fn next_scheduled_deadline(
+        &mut self,
+        external_hold: bool,
+    ) -> Result<Option<Instant>, RuntimeError> {
+        let tasks = self.scheduled_tasks.tasks()?;
+        let runs = self.scheduled_tasks.active_runs()?;
+        self.scheduled_runs_pending = runs.iter().any(|run| run.phase == Phase::Waiting);
+
+        let observed_source = tasks
+            .iter()
+            .any(|task| task.status == Status::Active && task.source.is_some());
+        let retry = self.scheduled_tasks.has_pending_updates();
+        let instant = Instant::now();
+        let wall_now = now();
+        Ok(tasks
+            .iter()
+            .filter(|task| task.status == Status::Active)
+            .filter_map(|task| task.next_run_at_unix_ms)
+            .filter_map(|at| {
+                instant.checked_add(Duration::from_millis(
+                    at.saturating_sub(wall_now).max(0) as u64
+                ))
+            })
+            .chain(
+                (observed_source || retry || external_hold)
+                    .then_some(instant + Duration::from_secs(1)),
+            )
+            .min())
     }
     fn pause_schedule(
         &mut self,
@@ -272,7 +352,7 @@ impl CoreRuntime {
         }
         self.scheduled_tasks.put_task(&task)
     }
-    fn sweep_scheduled_tasks(&mut self) -> Result<(), RuntimeError> {
+    fn sweep_scheduled_tasks(&mut self) -> Result<bool, RuntimeError> {
         self.scheduled_tasks.retry_run_updates();
         let mut runs = self.scheduled_tasks.active_runs()?;
         for run in &mut runs {
@@ -316,8 +396,6 @@ impl CoreRuntime {
                 continue;
             }
             if let Some(due) = task.next_run_at_unix_ms.filter(|due| *due <= now()) {
-                // While awake, one pending invocation waits; subsequent ticks do
-                // not pile up duplicate prompts behind a busy context.
                 let next = match next_occurrence(task, now()) {
                     Ok(next) => next,
                     Err(e) => {
@@ -328,15 +406,18 @@ impl CoreRuntime {
                 self.scheduled_tasks.claim_due(task, due, next)?;
             }
         }
-        // Dispatch at most one invocation per sweep so clients can observe and
-        // approve work between launches. The session pool owns running turns.
-        let mut waiting = self
-            .scheduled_tasks
-            .active_runs()?
-            .into_iter()
-            .filter(|r| r.phase == Phase::Waiting)
-            .collect::<Vec<_>>();
-        waiting.sort_by_key(|r| r.due_at_unix_ms);
+        if self.login_running() {
+            return Ok(false);
+        }
+        let waiting = self.scheduled_tasks.waiting_runs()?;
+        if self
+            .scheduled_history
+            .as_ref()
+            .is_some_and(|work| !waiting.iter().any(|run| run.id == work.run_id))
+        {
+            self.scheduled_history = None;
+        }
+        let mut external_hold = false;
         for mut run in waiting {
             if runs.iter().any(|r| {
                 r.task_id == run.task_id && matches!(r.phase, Phase::Dispatching | Phase::Running)
@@ -364,67 +445,129 @@ impl CoreRuntime {
                 }
                 continue;
             }
-            if let Err(error) = self
-                .validate_scheduled_target(task)
-                .and_then(|_| self.check_handover(task))
-            {
-                run.phase = Phase::Failed;
-                run.detail = Some(error.to_string());
-                self.scheduled_tasks.put_run(&run)?;
-                continue;
-            }
-            if self.dispatch_scheduled_run(task, &mut run)?.is_break() {
+            let options = match self.validate_scheduled_target(task).and_then(|options| {
+                self.check_handover(task)?;
+                Ok(options)
+            }) {
+                Ok(options) => options,
+                Err(error) => {
+                    run.phase = Phase::Failed;
+                    run.detail = Some(error.to_string());
+                    self.scheduled_tasks.put_run(&run)?;
+                    continue;
+                }
+            };
+            let dispatch = self.dispatch_scheduled_run(task, &mut run, options)?;
+            external_hold |= matches!(dispatch, Dispatch::HeldByExternalState);
+            if matches!(dispatch, Dispatch::Progressed) {
+                if self
+                    .scheduled_tasks
+                    .active_runs()?
+                    .iter()
+                    .any(|waiting| waiting.phase == Phase::Waiting && waiting.id != run.id)
+                {
+                    self.signal_owner(OwnerEvent::Scheduled);
+                }
                 break;
             }
         }
-        Ok(())
+        Ok(external_hold)
     }
+    fn prepare_scheduled_conversation(
+        &mut self,
+        runtime_id: &str,
+        conversation_id: &str,
+        run_id: &str,
+    ) -> Result<bool, RuntimeError> {
+        if self
+            .scheduled_history
+            .as_ref()
+            .is_some_and(|read| read.run_id == run_id)
+        {
+            let Some(loaded) = self
+                .scheduled_history
+                .as_ref()
+                .expect("scheduled read")
+                .worker
+                .take()
+            else {
+                return Ok(false);
+            };
+            self.scheduled_history = None;
+            let loaded = loaded.map_err(|_| RuntimeError::invalid("定时任务会话读取已中断"))?;
+            self.finish_submission_history(loaded)?;
+            return Ok(true);
+        }
+        use conversation_history::ConversationRead;
+        match self.prepare_submission_history(runtime_id, conversation_id)? {
+            ConversationRead::Present => Ok(true),
+            ConversationRead::Load(request) => {
+                if self.scheduled_history.is_none() {
+                    let worker = Background::spawn(
+                        "velune-scheduled-history",
+                        self.owner_waker(OwnerEvent::Scheduled),
+                        move || request.load(),
+                    )
+                    .map_err(|error| RuntimeError::context("定时任务会话读取", error))?;
+                    self.scheduled_history = Some(ScheduledHistoryRead {
+                        run_id: run_id.into(),
+                        worker,
+                    });
+                }
+                Ok(false)
+            }
+            _ => unreachable!("submission history either loads or is ready"),
+        }
+    }
+
     fn dispatch_scheduled_run(
         &mut self,
         task: &ScheduledTask,
         run: &mut ScheduledRun,
-    ) -> Result<ControlFlow<()>, RuntimeError> {
-        // Keep the run waiting rather than preparing it against credentials
-        // that an interactive login is about to replace.
-        if self.login_running() {
-            return Ok(ControlFlow::Break(()));
-        }
+        options: model_selection::TurnOptions,
+    ) -> Result<Dispatch, RuntimeError> {
         match &task.target {
             Target::ExistingConversation {
                 runtime_id,
                 conversation_id,
             } => {
+                if self.control_transition_pending(runtime_id, conversation_id) {
+                    return Ok(Dispatch::Held);
+                }
                 self.focus_conversation(conversation_id);
-                if self.session.projected().is_none()
-                    && let Err(error) = self.open_conversation(runtime_id, conversation_id)
-                {
-                    run.phase = Phase::Failed;
-                    let detail = format!("无法载入目标会话，请核对目标和连接后重新启用：{error}");
-                    run.detail = Some(detail.clone());
-                    self.scheduled_tasks.put_run(run)?;
-                    self.pause_schedule(task, detail, false)?;
-                    return Ok(ControlFlow::Break(()));
+                match self.prepare_scheduled_conversation(runtime_id, conversation_id, &run.id) {
+                    Ok(true) => {}
+                    Ok(false) => return Ok(Dispatch::Held),
+                    Err(error) => {
+                        run.phase = Phase::Failed;
+                        let detail =
+                            format!("无法载入目标会话，请核对目标和连接后重新启用：{error}");
+                        run.detail = Some(detail.clone());
+                        self.scheduled_tasks.put_run(run)?;
+                        self.pause_schedule(task, detail, false)?;
+                        return Ok(Dispatch::Progressed);
+                    }
                 }
                 let Some(snapshot) = self.submission_context() else {
-                    return Ok(ControlFlow::Continue(()));
+                    return Ok(Dispatch::Held);
                 };
-                if self.check_handoff_input(&snapshot).is_err() {
+                if self.check_head_handoff(&snapshot).is_err() {
                     let detail = "等待用户恢复 Velune 会话控制";
                     if run.detail.as_deref() != Some(detail) {
                         run.detail = Some(detail.into());
                         self.scheduled_tasks.put_run(run)?;
                     }
-                    return Ok(ControlFlow::Continue(()));
+                    return Ok(Dispatch::Held);
                 }
-                if snapshot.actions.input_access == crate::conversation::InputAccess::ReadOnly {
+                if snapshot.input_access == crate::conversation::InputAccess::ReadOnly {
                     run.phase = Phase::Failed;
                     let detail = "目标会话只可阅读；请选择可继续的会话".to_owned();
                     run.detail = Some(detail.clone());
                     self.scheduled_tasks.put_run(run)?;
                     self.pause_schedule(task, detail, false)?;
-                    return Ok(ControlFlow::Break(()));
+                    return Ok(Dispatch::Progressed);
                 }
-                if snapshot.actions.input_access != crate::conversation::InputAccess::Editable
+                if snapshot.input_access != crate::conversation::InputAccess::Editable
                     || self.session.executing()
                     || snapshot
                         .pending_interactions
@@ -436,7 +579,18 @@ impl CoreRuntime {
                         run.detail = Some(detail.into());
                         self.scheduled_tasks.put_run(run)?;
                     }
-                    return Ok(ControlFlow::Continue(()));
+                    let external = matches!(
+                        snapshot.input_access,
+                        crate::conversation::InputAccess::CheckingControl
+                            | crate::conversation::InputAccess::ExternalController
+                            | crate::conversation::InputAccess::ControlUnavailable
+                            | crate::conversation::InputAccess::ExternalExecution
+                    );
+                    return Ok(if external {
+                        Dispatch::HeldByExternalState
+                    } else {
+                        Dispatch::Held
+                    });
                 }
             }
             Target::NewConversation { .. } => self.focus_new(),
@@ -458,7 +612,10 @@ impl CoreRuntime {
                 };
                 run.cwd = cwd.clone();
                 self.scheduled_tasks.put_run(run)?;
-                self.create_conversation(runtime_id, cwd, task.model.clone())
+                self.create_conversation(runtime_id, cwd, options.selection().cloned())?;
+                self.record_new_conversation_initiator(
+                    velune_conversation::ConversationInitiator::Automation,
+                )
             })();
             if let Err(error) = created {
                 run.phase = Phase::Failed;
@@ -466,7 +623,7 @@ impl CoreRuntime {
                 run.detail = Some(detail.clone());
                 self.scheduled_tasks.put_run(run)?;
                 self.pause_schedule(task, detail, false)?;
-                return Ok(ControlFlow::Break(()));
+                return Ok(Dispatch::Progressed);
             }
         }
         let snapshot = self
@@ -476,27 +633,52 @@ impl CoreRuntime {
         self.scheduled_tasks.put_run(run)?;
         let request = conversations::TurnRequest {
             submission_id: None,
+            cohub_source: velune_agent_runtime::cohub::CohubPromptSource::PublicApi,
             source_runtime_id: snapshot.conversation.runtime_id.clone(),
             conversation_id: snapshot.conversation.id,
             runtime_id: task.target.runtime_id().into(),
-            selection: task.model.clone(),
+            selection: options.selection().cloned(),
             turn: crate::ComposedTurn {
+                ignore_daily_limit: false,
                 text: task.prompt.clone(),
                 attachments: Vec::new(),
-                effort: task.effort.clone(),
-                permission_mode: task.permission_mode.clone(),
+                effort: options.effort().map(str::to_owned),
+                permission_mode: options.permission_mode().map(str::to_owned),
             },
         };
         self.session.scheduled_run = Some((run.id.clone(), task.notify_only_failures));
-        let sent = self.send_turn(request);
-        self.record_scheduled_dispatch(&run.id, sent)?;
-        Ok(ControlFlow::Break(()))
+        let (sent, ticket, _) = self.dispatch_send(|core| core.send_turn(request));
+        if let Some(ticket) = ticket {
+            self.session.scheduled_submission = Some(ticket);
+        } else {
+            self.record_scheduled_dispatch(&run.id, sent.map(|_| ()))?;
+        }
+        Ok(Dispatch::Progressed)
+    }
+
+    pub(super) fn advance_scheduled_submission(&mut self) {
+        let Some(ticket) = self.session.scheduled_submission else {
+            return;
+        };
+        let Some(result) = self.execution_results.remove(&ticket) else {
+            return;
+        };
+        self.session.scheduled_submission = None;
+        if let Some((run, _)) = &self.session.scheduled_run {
+            let run = run.clone();
+            if let Err(error) = self.record_scheduled_dispatch(
+                &run,
+                result.and_then(|result| result.submission_failure().map_or(Ok(()), Err)),
+            ) {
+                tracing::warn!(target: "velune_application", event = "scheduled_dispatch_record_failed", detail = %error);
+            }
+        }
     }
 
     fn record_scheduled_dispatch(
         &mut self,
         run_id: &str,
-        sent: Result<crate::SnapshotResult, RuntimeError>,
+        sent: Result<(), RuntimeError>,
     ) -> Result<(), RuntimeError> {
         let receipt = match sent {
             Ok(_) => DispatchReceipt::Admitted,
@@ -508,10 +690,15 @@ impl CoreRuntime {
                 "派发未能确认：{error}；请检查会话，未自动重发"
             )),
         };
-        if !matches!(receipt, DispatchReceipt::Admitted) {
+        let admitted = matches!(receipt, DispatchReceipt::Admitted);
+        if !admitted {
             self.session.scheduled_run = None;
         }
-        self.scheduled_tasks.put_dispatch_result(run_id, receipt)
+        let result = self.scheduled_tasks.put_dispatch_result(run_id, receipt);
+        if !admitted || result.is_err() {
+            self.signal_owner(OwnerEvent::Scheduled);
+        }
+        result
     }
 
     fn schedule_worktree(
@@ -519,277 +706,18 @@ impl CoreRuntime {
         runtime_id: &str,
         run: &ScheduledRun,
     ) -> Result<String, RuntimeError> {
-        let runtime = self.runtime_instance(runtime_id)?;
-        let (target, os_home) = self.runtime_location(runtime)?;
+        let runtime = self
+            .resolve_runtime_address(runtime_id)
+            .require_configured()?
+            .instance();
+        let files = self.agent_files_for_runtime(runtime)?;
         let cwd = run
             .cwd
-            .as_ref()
+            .as_deref()
             .ok_or_else(|| RuntimeError::invalid("工作树任务缺少仓库目录"))?;
-        // Worktrees are durable output and do not require a Harness agentDir.
-        let root = if target.is_local() {
-            self.options.home_directory.join("scheduled-worktrees")
-        } else {
-            PathBuf::from(
-                runtime
-                    .execution()?
-                    .remote_resources_directory
-                    .ok_or_else(|| {
-                        RuntimeError::invalid("SSH 工作树需要配置执行设备上的资源目录")
-                    })?,
-            )
-            .join("scheduled-worktrees")
-        };
-        let destination = root.join(&run.id);
-        let mut command = velune_agent_runtime::process::command("git");
-        command
-            .args(["-C", cwd, "worktree", "add", "--detach"])
-            .arg(&destination)
-            .arg("HEAD");
-        target
-            .output(command, None, os_home.as_deref())
-            .map_err(|e| RuntimeError::context("创建任务工作树", e))?;
-        Ok(destination.to_string_lossy().into_owned())
+        files.native()?.worktree(self, cwd, &run.id)
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::TurnOutcome;
-    use velune_test_support::TempRoot;
-
-    fn paused_schedule(core: &mut CoreRuntime) -> ScheduledTask {
-        let task = ScheduledTask {
-            id: String::new(),
-            revision: 0,
-            name: "Synthetic previously scheduled work".into(),
-            prompt: "This fixture does not send input".into(),
-            rrule: "FREQ=DAILY".into(),
-            time_zone: "Asia/Shanghai".into(),
-            status: Status::Paused,
-            target: Target::ExistingConversation {
-                runtime_id: "synthetic".into(),
-                conversation_id: "synthetic:closed".into(),
-            },
-            model: None,
-            effort: None,
-            permission_mode: None,
-            notify_only_failures: true,
-            next_run_at_unix_ms: None,
-            source: None,
-            issue: None,
-        };
-        core.scheduled_tasks.save(task).unwrap();
-        core.scheduled_tasks.tasks().unwrap().remove(0)
-    }
-
-    fn running_schedule(core: &mut CoreRuntime, task: &ScheduledTask, due: i64) -> ScheduledRun {
-        core.scheduled_tasks.claim(task, due, None).unwrap();
-        let mut run = core
-            .scheduled_tasks
-            .runs()
-            .unwrap()
-            .into_iter()
-            .find(|run| run.due_at_unix_ms == due)
-            .unwrap();
-        run.phase = Phase::Running;
-        run.conversation_id = Some("synthetic:closed".into());
-        core.scheduled_tasks.put_run(&run).unwrap();
-        run
-    }
-
-    #[test]
-    fn known_scheduled_result_survives_a_failed_sqlite_write_without_rebinding_to_the_session() {
-        let temp = TempRoot::new("scheduled-result-retry");
-        let home = temp.dir("home");
-        let mut application = crate::Application::open(crate::Options {
-            home_directory: home.clone(),
-            resources_directory: temp.dir("resources"),
-        })
-        .unwrap();
-        let core = &mut application.runtime;
-        let task = paused_schedule(core);
-        let run = running_schedule(core, &task, now());
-
-        // Reject the terminal write only. An inadvertent OutcomeUnknown write
-        // would succeed, so the sweep assertion tests protection of the fact.
-        let fault = rusqlite::Connection::open(home.join("scheduled-tasks.sqlite3")).unwrap();
-        fault
-            .execute_batch(
-                "
-            CREATE TRIGGER reject_completed BEFORE UPDATE ON runs
-            WHEN NEW.phase = 'Completed'
-            BEGIN SELECT RAISE(FAIL, 'synthetic write failure'); END;
-        ",
-            )
-            .unwrap();
-        core.session.scheduled_run = Some((run.id.clone(), task.notify_only_failures));
-        assert!(core.settle_scheduled_turn(TurnOutcome::Completed));
-        assert!(core.session.scheduled_run.is_none());
-        assert!(
-            !core.settle_scheduled_turn(TurnOutcome::Failed),
-            "manual turn is not scheduled"
-        );
-
-        core.scheduled_tasks
-            .put_dispatch_result(&run.id, DispatchReceipt::Unconfirmed("late result".into()))
-            .unwrap();
-        core.sweep_scheduled_tasks().unwrap();
-        let during = core.scheduled_tasks.run(&run.id).unwrap().unwrap();
-        assert_eq!(during.phase, Phase::Running);
-        assert_eq!(during.turn_outcome, None);
-
-        fault
-            .execute_batch("DROP TRIGGER reject_completed")
-            .unwrap();
-        core.sweep_scheduled_tasks().unwrap();
-        let after = core.scheduled_tasks.run(&run.id).unwrap().unwrap();
-        assert_eq!(after.phase, Phase::Completed);
-        assert_eq!(after.turn_outcome, Some(TurnOutcome::Completed));
-        assert_eq!(core.scheduled_tasks.runs().unwrap().len(), 1);
-        drop(fault);
-        drop(application);
-
-        let reopened = crate::scheduled_tasks::Store::open(&home).unwrap();
-        let restored = reopened.run(&run.id).unwrap().unwrap();
-        assert_eq!(restored.phase, Phase::Completed);
-        assert_eq!(restored.turn_outcome, Some(TurnOutcome::Completed));
-    }
-
-    #[test]
-    fn known_running_results_settle_after_session_closure_or_restart() {
-        let temp = TempRoot::new("scheduled-result-orphan");
-        let home = temp.dir("home");
-        let mut application = crate::Application::open(crate::Options {
-            home_directory: home.clone(),
-            resources_directory: temp.dir("resources"),
-        })
-        .unwrap();
-        let core = &mut application.runtime;
-        let task = paused_schedule(core);
-        let expected = [
-            (Some(TurnOutcome::Completed), Phase::Completed),
-            (Some(TurnOutcome::Failed), Phase::Failed),
-            (Some(TurnOutcome::Cancelled), Phase::Failed),
-            (None, Phase::OutcomeUnknown),
-        ];
-        let mut after_restart = Vec::new();
-        let mut after_sweep = Vec::new();
-        for (index, (outcome, phase)) in expected.iter().cloned().enumerate() {
-            let due = i64::try_from(index).unwrap() * 2;
-            let run = running_schedule(core, &task, due);
-            if let Some(outcome) = outcome {
-                core.scheduled_tasks
-                    .note_turn_result(run.id.clone(), outcome, true);
-            }
-            let stored = core.scheduled_tasks.run(&run.id).unwrap().unwrap();
-            assert_eq!(stored.phase, Phase::Running);
-            assert_eq!(stored.turn_outcome, outcome);
-            after_sweep.push((run.id, phase, outcome));
-        }
-        core.sweep_scheduled_tasks().unwrap();
-        for (id, phase, outcome) in &after_sweep {
-            let stored = core.scheduled_tasks.run(id).unwrap().unwrap();
-            assert_eq!((&stored.phase, stored.turn_outcome), (phase, *outcome));
-        }
-        for (index, (outcome, phase)) in expected.iter().cloned().enumerate() {
-            let due = i64::try_from(index).unwrap() * 2 + 1;
-            let run = running_schedule(core, &task, due);
-            if let Some(outcome) = outcome {
-                core.scheduled_tasks
-                    .note_turn_result(run.id.clone(), outcome, true);
-            }
-            after_restart.push((run.id, phase, outcome));
-        }
-        drop(application);
-
-        let reopened = crate::scheduled_tasks::Store::open(&home).unwrap();
-        for (id, phase, outcome) in after_restart {
-            let stored = reopened.run(&id).unwrap().unwrap();
-            assert_eq!((stored.phase, stored.turn_outcome), (phase, outcome));
-        }
-        assert_eq!(reopened.runs().unwrap().len(), 8);
-    }
-
-    #[test]
-    fn scheduled_dispatch_retries_its_receipt_and_preserves_an_accepted_turn() {
-        for terminal_before_retry in [false, true] {
-            let temp = TempRoot::new("scheduled-dispatch-retry");
-            let home = temp.dir("home");
-            let mut application = crate::Application::open(crate::Options {
-                home_directory: home.clone(),
-                resources_directory: temp.dir("resources"),
-            })
-            .unwrap();
-            let core = &mut application.runtime;
-            let task = paused_schedule(core);
-            let mut run = running_schedule(core, &task, now());
-            run.phase = Phase::Dispatching;
-            core.scheduled_tasks.put_run(&run).unwrap();
-            let fault = rusqlite::Connection::open(home.join("scheduled-tasks.sqlite3")).unwrap();
-            fault
-                .execute_batch(
-                    "
-                CREATE TABLE applied(phase TEXT NOT NULL);
-                CREATE TRIGGER audit_update AFTER UPDATE ON runs
-                BEGIN INSERT INTO applied VALUES (NEW.phase); END;
-                CREATE TRIGGER reject_receipt BEFORE UPDATE ON runs
-                WHEN NEW.phase IN ('Running', 'Completed')
-                BEGIN SELECT RAISE(FAIL, 'synthetic write failure'); END;
-            ",
-                )
-                .unwrap();
-
-            core.session.scheduled_run = Some((run.id.clone(), task.notify_only_failures));
-            let accepted = || Err(RuntimeError::after_delivery("synthetic snapshot failure"));
-            assert!(core.record_scheduled_dispatch(&run.id, accepted()).is_err());
-            assert_eq!(
-                core.session
-                    .scheduled_run
-                    .as_ref()
-                    .map(|(id, _)| id.as_str()),
-                Some(run.id.as_str()),
-            );
-            assert_eq!(
-                core.scheduled_tasks.run(&run.id).unwrap().unwrap().phase,
-                Phase::Dispatching
-            );
-            if terminal_before_retry {
-                assert!(core.settle_scheduled_turn(TurnOutcome::Completed));
-            }
-
-            fault.execute_batch("DROP TRIGGER reject_receipt").unwrap();
-            core.scheduled_tasks.retry_run_updates();
-            if !terminal_before_retry {
-                assert_eq!(
-                    core.scheduled_tasks.run(&run.id).unwrap().unwrap().phase,
-                    Phase::Running
-                );
-                assert!(core.settle_scheduled_turn(TurnOutcome::Completed));
-            }
-            core.record_scheduled_dispatch(&run.id, accepted()).unwrap();
-            core.sweep_scheduled_tasks().unwrap();
-            let finished = core.scheduled_tasks.run(&run.id).unwrap().unwrap();
-            assert_eq!(
-                (finished.phase, finished.turn_outcome),
-                (Phase::Completed, Some(TurnOutcome::Completed))
-            );
-            assert_eq!(core.scheduled_tasks.runs().unwrap().len(), 1);
-            let writes = fault
-                .prepare("SELECT phase FROM applied ORDER BY rowid")
-                .unwrap()
-                .query_map([], |row| row.get::<_, String>(0))
-                .unwrap()
-                .collect::<Result<Vec<_>, _>>()
-                .unwrap();
-            assert_eq!(
-                writes,
-                if terminal_before_retry {
-                    vec!["Completed"]
-                } else {
-                    vec!["Running", "Completed"]
-                },
-            );
-        }
-    }
-}
+mod tests;

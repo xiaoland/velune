@@ -1,28 +1,34 @@
-//! Application-owned configuration file locking and atomic commits.
-use crate::{
-    Error as RuntimeError,
-    config::{GatewayConfig, RuntimeInstance},
-};
+use crate::{Error as RuntimeError, config::GatewayConfig};
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::BTreeMap,
     fs::{self, File, OpenOptions, TryLockError},
     io::Write,
     path::{Path, PathBuf},
 };
+use velune_application_api::{AgentHarness, AgentRuntime};
+mod assembly_overrides;
+mod assembly_rules;
 mod migration;
+mod strict_json;
+mod turn_requests;
+pub(crate) use assembly_overrides::SessionOverrides;
 pub(crate) use migration::prepare_migrations;
+pub(crate) use turn_requests::CommittedTurnRequests;
 
-pub(crate) const CURRENT_SCHEMA_VERSION: u32 = 11;
+pub(crate) const CURRENT_SCHEMA_VERSION: u32 = 13;
 const COMPOSER_CHOICES_SCHEMA: u64 = 2;
-/// 3: retains explicit acknowledgements of asynchronous agent questions.
-const ORGANIZATION_SCHEMA_VERSION: u64 = 3;
+const ORGANIZATION_SCHEMA_VERSION: u64 = 6;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct PersistedConfig {
     pub(crate) schema_version: u32,
     pub(crate) gateways: Vec<GatewayConfig>,
-    pub(crate) runtime_instances: Vec<RuntimeInstance>,
+    pub(crate) agent_runtimes: Vec<AgentRuntime>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) workspace_target_generations: BTreeMap<String, String>,
+    pub(crate) agent_harnesses: Vec<AgentHarness>,
     pub(crate) model_templates: Vec<crate::config::ModelTemplate>,
     #[serde(default = "default_conversation_browser_group_limit")]
     pub(crate) conversation_browser_group_limit: u32,
@@ -42,7 +48,8 @@ pub(crate) struct PersistedConfig {
     pub(crate) status_line: Vec<crate::config::StatusLineItem>,
 }
 
-/// The presentation defaults actually committed by a local view. It excludes execution state.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct PresentationDefaults {
     pub(crate) preferences: crate::config::ConversationBrowserPreferences,
     pub(crate) limits: crate::ConversationBrowserLimits,
@@ -52,23 +59,36 @@ pub(crate) struct PresentationDefaults {
     pub(crate) context_usage_display: crate::config::UsageDisplay,
     pub(crate) status: Vec<crate::config::StatusLineItem>,
 }
-impl PersistedConfig {
-    pub(crate) fn presentation_defaults(&self) -> PresentationDefaults {
-        PresentationDefaults {
-            preferences: self.conversation_browser_preferences.clone(),
-            limits: crate::ConversationBrowserLimits {
-                page: self.conversation_browser_group_limit,
-                total: self.conversation_browser_total_limit,
-            },
-            outline: self.outline_presentation,
-            linked_opening: self.linked_conversation_opening,
-            usage_display: self.usage_display,
-            context_usage_display: self.context_usage_display,
-            status: self.status_line.clone(),
+
+impl PresentationDefaults {
+    pub(crate) fn store(&self, home: &Path) -> Result<(), RuntimeError> {
+        commit(
+            &home.join("presentation-defaults.json"),
+            &serde_json::to_vec(self)?,
+        )
+    }
+
+    fn load(home: &Path, config: &mut PersistedConfig) -> Result<(), RuntimeError> {
+        let bytes = match fs::read(home.join("presentation-defaults.json")) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error.into()),
+        };
+        let value: Self = serde_json::from_value(strict_json::from_slice(&bytes)?)?;
+        if value.limits.page == 0 || value.limits.total == 0 {
+            return Err(RuntimeError::invalid("会话加载数量必须大于零"));
         }
+        config.conversation_browser_preferences = value.preferences;
+        config.conversation_browser_group_limit = value.limits.page;
+        config.conversation_browser_total_limit = value.limits.total;
+        config.outline_presentation = value.outline;
+        config.linked_conversation_opening = value.linked_opening;
+        config.usage_display = value.usage_display;
+        config.context_usage_display = value.context_usage_display;
+        config.status_line = value.status;
+        Ok(())
     }
 }
-
 pub(crate) fn default_conversation_browser_group_limit() -> u32 {
     20
 }
@@ -81,7 +101,9 @@ impl Default for PersistedConfig {
         Self {
             schema_version: CURRENT_SCHEMA_VERSION,
             gateways: Vec::new(),
-            runtime_instances: Vec::new(),
+            agent_runtimes: Vec::new(),
+            workspace_target_generations: BTreeMap::new(),
+            agent_harnesses: Vec::new(),
             model_templates: Vec::new(),
             conversation_browser_group_limit: default_conversation_browser_group_limit(),
             conversation_browser_total_limit: default_conversation_browser_total_limit(),
@@ -100,31 +122,41 @@ fn decode_config(raw: serde_json::Value) -> Result<PersistedConfig, RuntimeError
         .as_u64()
         .ok_or_else(|| RuntimeError::invalid("configuration schema version is required"))?;
     if version != u64::from(CURRENT_SCHEMA_VERSION) {
-        return Err(RuntimeError::Invalid(format!(
+        return Err(RuntimeError::invalid_message(format!(
             "普通配置 schema {version} 不受支持；请先执行适用的显式迁移或使用支持该格式的版本。原文件已保留。"
         )));
     }
-    if raw["runtimeInstances"].as_array().is_some_and(|instances| {
+    if raw["agentHarnesses"].as_array().is_some_and(|instances| {
         instances
             .iter()
             .any(|runtime| runtime["typeId"].as_str() == Some("codex-0.159"))
     }) {
         return Err(retired_codex());
     }
-    let value: PersistedConfig = serde_json::from_value(raw.clone())?;
+    let mut value: PersistedConfig = serde_json::from_value(raw.clone())?;
     if serde_json::to_value(&value)? != raw {
         return Err(RuntimeError::invalid(
             "普通配置含当前 schema 未知字段；原文件保留",
         ));
     }
+    for harness in &mut value.agent_harnesses {
+        harness.discard_obsolete_settings();
+    }
     if value.conversation_browser_group_limit == 0 {
         return Err(RuntimeError::invalid("每组会话加载数量必须大于零"));
     }
     for gateway in &value.gateways {
-        gateway.validate().map_err(RuntimeError::invalid)?;
+        gateway
+            .validate()
+            .map_err(|error| RuntimeError::invalid(error))?;
     }
-    for runtime in &value.runtime_instances {
+    crate::runtime_catalog::validate_runtime_catalog(
+        &value.agent_runtimes,
+        &value.agent_harnesses,
+    )?;
+    for runtime in &value.agent_harnesses {
         runtime.new_conversation_choice()?;
+        runtime.default_permission()?;
         if runtime.id.is_empty()
             || runtime.name.is_empty()
             || !value
@@ -173,7 +205,7 @@ fn decode_conversation_organization(
     match value["schemaVersion"].as_u64() {
         Some(ORGANIZATION_SCHEMA_VERSION) => {}
         Some(version) => {
-            return Err(RuntimeError::Invalid(format!(
+            return Err(RuntimeError::invalid_message(format!(
                 "conversation-organization.json schema {version} 不受支持；请先执行适用的显式迁移或使用支持该格式的版本。原文件已保留。"
             )));
         }
@@ -210,8 +242,6 @@ pub(crate) struct Repository {
     home_lock: HomeLock,
 }
 
-/// The application owner keeps this lease from initial acquisition through
-/// execution cleanup, including failed startup before a Repository exists.
 pub(crate) struct HomeLock {
     file: File,
     unlocked: std::sync::atomic::AtomicBool,
@@ -228,8 +258,6 @@ impl HomeLock {
 }
 impl Drop for HomeLock {
     fn drop(&mut self) {
-        // close alone can leave a Unix open-file-description lock held by a
-        // descriptor inherited during another thread's fork/exec window.
         if let Err(error) = self.unlock() {
             tracing::warn!(target: "velune_application", event = "application_home_unlock_failed", detail = %error);
         }
@@ -277,10 +305,9 @@ impl Repository {
     ) -> Result<(Self, PersistedConfig), RuntimeError> {
         let persisted_path = home.join("generic-config.json");
 
-        let persisted = match fs::read(&persisted_path) {
+        let mut persisted = match fs::read(&persisted_path) {
             Ok(bytes) => {
-                let raw: serde_json::Value = serde_json::from_slice(&bytes)?;
-                let value = decode_config(raw)?;
+                let value = decode_config(strict_json::from_slice(&bytes)?)?;
                 #[cfg(unix)]
                 {
                     use std::os::unix::fs::PermissionsExt;
@@ -293,6 +320,7 @@ impl Repository {
             }
             Err(error) => return Err(error.into()),
         };
+        PresentationDefaults::load(home, &mut persisted)?;
         let repository = Self {
             home: home.to_owned(),
             home_lock,
@@ -309,7 +337,6 @@ impl Repository {
         )
     }
 
-    /// Remembered choices are adapter-scoped. Start policies live with runtime configuration.
     pub(crate) fn load_composer_choices(
         &self,
     ) -> Result<crate::config::ComposerChoices, RuntimeError> {
@@ -334,74 +361,6 @@ impl Repository {
         )
     }
 
-    /// What Velune sent each turn with, by conversation; see `TurnKey`.
-    pub(crate) fn load_turn_requests(&self) -> Result<crate::local::TurnRequests, RuntimeError> {
-        let value = match self.read_versioned("turn-requests.json")? {
-            Some(value) => value,
-            None => return Ok(Default::default()),
-        };
-        let conversations: Vec<StoredTurnRequests> =
-            serde_json::from_value(value["conversations"].clone())?;
-        Ok(conversations
-            .into_iter()
-            .map(|stored| {
-                let turns = stored
-                    .turns
-                    .into_iter()
-                    .map(|turn| (turn.key, turn.settings))
-                    .collect();
-                (stored.conversation_id, turns)
-            })
-            .collect())
-    }
-
-    pub(crate) fn store_turn_requests(
-        &self,
-        requests: &crate::local::TurnRequests,
-    ) -> Result<(), RuntimeError> {
-        let conversations: Vec<_> = requests
-            .iter()
-            .map(|(id, turns)| StoredTurnRequests {
-                conversation_id: id.clone(),
-                turns: turns
-                    .iter()
-                    .map(|(key, settings)| StoredTurnRequest {
-                        key: key.clone(),
-                        settings: settings.clone(),
-                    })
-                    .collect(),
-            })
-            .collect();
-        let value = serde_json::json!({"schemaVersion":1,"conversations":conversations});
-        commit(
-            &self.home.join("turn-requests.json"),
-            &serde_json::to_vec_pretty(&value)?,
-        )
-    }
-
-    /// Read a schema 1 file. Only a missing file means there are no records;
-    /// an older or future format must never be mistaken for an empty store.
-    fn read_versioned(&self, name: &str) -> Result<Option<serde_json::Value>, RuntimeError> {
-        let bytes = match fs::read(self.home.join(name)) {
-            Ok(bytes) => bytes,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(error.into()),
-        };
-        let value: serde_json::Value = serde_json::from_slice(&bytes)?;
-        reject_unknown_envelope_fields(name, &value, &["conversations"])?;
-        match value["schemaVersion"].as_u64() {
-            Some(1) => Ok(Some(value)),
-            Some(version) => Err(RuntimeError::Invalid(format!(
-                "{name} schema {version} 不受支持；请先执行适用的显式迁移或使用支持该格式的版本。原文件已保留。"
-            ))),
-            None => Err(RuntimeError::Invalid(format!(
-                "{name} 缺少有效 schema 版本；原文件已保留。"
-            ))),
-        }
-    }
-
-    /// Reusable resource templates (with their secrets) and the managed bindings
-    /// to runtimes are application files of their own, not part of the configuration.
     pub(crate) fn load_resource_library(
         &self,
     ) -> Result<(Vec<crate::ResourceTemplate>, Vec<crate::ResourceBinding>), RuntimeError> {
@@ -415,7 +374,9 @@ impl Repository {
             };
             let value: serde_json::Value = serde_json::from_slice(&bytes)?;
             if value["schemaVersion"].as_u64() != Some(1) {
-                return Err(RuntimeError::invalid("resource library schema version"));
+                return Err(RuntimeError::invalid(
+                    "当前版本的 Velune 无法读取此资源库的格式",
+                ));
             }
             reject_unknown_envelope_fields(name, &value, &[field])?;
             Ok(value[field].clone())
@@ -430,13 +391,13 @@ impl Repository {
             .iter()
             .any(|template| template.id.is_empty() || !ids.insert(template.id.as_str()))
         {
-            return Err(RuntimeError::invalid("resource template identity"));
+            return Err(RuntimeError::invalid("资源模板的标识为空或重复"));
         }
         if bindings
             .iter()
             .any(|binding| !ids.contains(binding.template_id.as_str()))
         {
-            return Err(RuntimeError::invalid("resource binding template"));
+            return Err(RuntimeError::invalid("找不到已绑定资源所用的模板"));
         }
         Ok((templates, bindings))
     }
@@ -465,14 +426,16 @@ impl Repository {
         )
     }
 
-    /// Velune's list organization. Only a missing file starts fresh; known
-    /// older versions are backed up and upgraded before this read.
     pub(crate) fn load_conversation_organization(
         &self,
     ) -> Result<crate::config::ConversationOrganization, RuntimeError> {
-        let fresh = || crate::config::ConversationOrganization {
-            read_baseline_unix_ms: crate::local::unix_ms_now(),
-            ..Default::default()
+        let fresh = || {
+            let now = crate::local::unix_ms_now();
+            crate::config::ConversationOrganization {
+                read_baseline_unix_ms: now,
+                attention_baseline_unix_ms: Some(now),
+                ..Default::default()
+            }
         };
         let bytes = match fs::read(self.home.join("conversation-organization.json")) {
             Ok(bytes) => bytes,
@@ -509,8 +472,6 @@ impl Repository {
         &self,
         links: &[crate::config::ConversationLink],
     ) -> Result<(), RuntimeError> {
-        // Known older files are migrated with their recoverable backup at open.
-        // A legacy file introduced externally afterwards must be reopened before write.
         self.load_conversation_links()?;
         if let Some(bytes) = crate::persistence_migrations::read_optional(
             &self.home.join("conversation-links.json"),
@@ -530,35 +491,39 @@ impl Repository {
     }
 }
 
-/// Private (0600) atomic replacement of one application file.
 pub(crate) fn commit(path: &Path, bytes: &[u8]) -> Result<(), RuntimeError> {
-    let temporary = path.with_extension("json.tmp");
-    let mut options = OpenOptions::new();
-    options.create(true).truncate(true).write(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let mut file = options.open(&temporary)?;
+    let directory = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let mut staged = tempfile::NamedTempFile::new_in(directory)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        staged
+            .as_file()
+            .set_permissions(fs::Permissions::from_mode(0o600))?;
     }
-    file.write_all(bytes)?;
-    file.sync_all()?;
-    drop(file);
-    fs::rename(temporary, path)?;
+    staged.write_all(bytes)?;
+    staged.as_file().sync_all()?;
+    #[cfg(test)]
+    if commit_failure_path(path).is_dir() {
+        return Err(std::io::Error::other("synthetic repository commit failure").into());
+    }
+    staged.persist(path).map_err(|error| error.error)?;
     Ok(())
 }
 
-// The application-owned resource file keeps byte arrays; only presentation transport uses base64.
+#[cfg(test)]
+pub(crate) fn commit_failure_path(path: &Path) -> PathBuf {
+    path.with_extension("commit-failure")
+}
+
 fn resource_bytes_to_api(templates: &mut serde_json::Value) -> Result<(), RuntimeError> {
     use base64::Engine;
     for template in templates
         .as_array_mut()
-        .ok_or_else(|| RuntimeError::invalid("resource library templates"))?
+        .ok_or_else(|| RuntimeError::invalid("资源库缺少有效的资源模板列表"))?
     {
         if template["content"]["kind"] == "skill"
             && let Some(files) = template["content"]["files"].as_array_mut()
@@ -576,7 +541,7 @@ fn resource_bytes_to_storage(templates: &mut serde_json::Value) -> Result<(), Ru
     use base64::Engine;
     for template in templates
         .as_array_mut()
-        .ok_or_else(|| RuntimeError::invalid("resource library templates"))?
+        .ok_or_else(|| RuntimeError::invalid("资源库缺少有效的资源模板列表"))?
     {
         if template["content"]["kind"] == "skill"
             && let Some(files) = template["content"]["files"].as_array_mut()
@@ -584,31 +549,15 @@ fn resource_bytes_to_storage(templates: &mut serde_json::Value) -> Result<(), Ru
             for file in files {
                 let encoded = file["bytes"]
                     .as_str()
-                    .ok_or_else(|| RuntimeError::invalid("resource library bytes"))?;
+                    .ok_or_else(|| RuntimeError::invalid("资源库中的内容编码无效"))?;
                 let bytes = base64::engine::general_purpose::STANDARD
                     .decode(encoded)
-                    .map_err(|_| RuntimeError::invalid("resource library bytes"))?;
+                    .map_err(|_| RuntimeError::invalid("资源库中的内容编码无效"))?;
                 file["bytes"] = serde_json::json!(bytes);
             }
         }
     }
     Ok(())
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct StoredTurnRequests {
-    #[serde(rename = "conversationID")]
-    conversation_id: String,
-    turns: Vec<StoredTurnRequest>,
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct StoredTurnRequest {
-    #[serde(flatten)]
-    key: crate::local::TurnKey,
-    settings: crate::conversation::TurnSettings,
 }
 
 fn reject_unknown_envelope_fields(
@@ -617,14 +566,14 @@ fn reject_unknown_envelope_fields(
     payload_fields: &[&str],
 ) -> Result<(), RuntimeError> {
     let Some(fields) = value.as_object() else {
-        return Err(RuntimeError::Invalid(format!(
+        return Err(RuntimeError::invalid_message(format!(
             "{name} 外层格式无效；原文件已保留。"
         )));
     };
     if fields.keys().any(|field| {
         field != "schemaVersion" && !payload_fields.iter().any(|allowed| field == allowed)
     }) {
-        return Err(RuntimeError::Invalid(format!(
+        return Err(RuntimeError::invalid_message(format!(
             "{name} 含当前版本无法识别的字段；原文件已保留。"
         )));
     }
@@ -635,7 +584,9 @@ pub(crate) fn decode_conversation_links(
     value: serde_json::Value,
 ) -> Result<Vec<crate::config::ConversationLink>, RuntimeError> {
     if !matches!(value["schemaVersion"].as_u64(), Some(1..=3)) {
-        return Err(RuntimeError::invalid("conversation links schema version"));
+        return Err(RuntimeError::invalid(
+            "当前版本的 Velune 无法读取会话关联记录的格式",
+        ));
     }
     reject_unknown_envelope_fields("conversation-links.json", &value, &["links"])?;
     if value["links"].as_array().is_some_and(|links| {
@@ -684,14 +635,10 @@ pub(crate) fn decode_conversation_links(
         ));
     }
     for link in &links {
-        // Replacing an unsubmitted draft preserves its public ID as an alias
-        // for the first real target, including after later handoffs.
         if link.id.is_empty()
             || !ids.insert(&link.id)
             || link.segments.is_empty()
             || link.segments.first().is_none_or(|s| {
-                // A quoted fork uses an explicit public alias so its
-                // wrapper never becomes the native thread's own identity.
                 (s.handoff.is_some() && s.native_conversation_id == link.id)
                     || (link.segments.len() == 1 && s.native_conversation_id == link.id)
             })
@@ -740,186 +687,4 @@ pub(crate) fn decode_conversation_links(
 }
 
 #[cfg(test)]
-mod persistence_version_tests {
-    use super::*;
-
-    struct Home(PathBuf);
-    impl Home {
-        fn new() -> Self {
-            static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-            let nonce = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let path = std::env::temp_dir().join(format!(
-                "velune-repository-version-{}-{nonce}",
-                std::process::id()
-            ));
-            fs::create_dir(&path).unwrap();
-            Self(path)
-        }
-    }
-    impl Drop for Home {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn repository_drop_unlocks_even_while_an_inherited_description_survives() {
-        let home = Home::new();
-        let startup = Repository::lock_home(&home.0).unwrap();
-        let startup_description = startup.file.try_clone().unwrap();
-        drop(startup); // A failed startup has not constructed a Repository yet.
-        let (repository, _) = Repository::open(&home.0).unwrap();
-        drop(startup_description);
-        let inherited = repository.home_lock.file.try_clone().unwrap();
-        assert!(
-            Repository::open(&home.0).is_err(),
-            "a live owner retains its lock"
-        );
-        drop(repository);
-        let (reopened, _) = Repository::open(&home.0).unwrap();
-        // A descriptor alone does not extend the completed owner's lease.
-        drop(inherited);
-        assert!(
-            Repository::open(&home.0).is_err(),
-            "the new owner still holds the lock"
-        );
-        reopened.unlock().unwrap();
-        reopened.unlock().unwrap();
-    }
-
-    #[test]
-    fn generic_config_rejects_unsupported_unknown_and_corrupt_without_rewrite() {
-        let valid = serde_json::to_value(PersistedConfig::default()).unwrap();
-        let mut cases = Vec::new();
-        for version in [9, 12] {
-            let mut value = valid.clone();
-            value["schemaVersion"] = version.into();
-            cases.push((
-                serde_json::to_vec(&value).unwrap(),
-                format!("schema {version} 不受支持"),
-            ));
-        }
-        let mut nested = valid.clone();
-        nested["conversationBrowserPreferences"]["future"] = "retain".into();
-        cases.push((
-            serde_json::to_vec_pretty(&nested).unwrap(),
-            "普通配置含当前 schema 未知字段；原文件保留".into(),
-        ));
-        let mut unknown = valid;
-        unknown["unknown"] = "preserve".into();
-        cases.push((
-            serde_json::to_vec(&unknown).unwrap(),
-            "unknown field `unknown`".into(),
-        ));
-        cases.push((br#"{"schemaVersion":11"#.to_vec(), "EOF".into()));
-        for (bytes, diagnostic) in cases {
-            let home = Home::new();
-            let path = home.0.join("generic-config.json");
-            fs::write(&path, &bytes).unwrap();
-            let error = match Repository::open(&home.0) {
-                Ok(_) => panic!("invalid config was accepted: {diagnostic}"),
-                Err(error) => error,
-            };
-            assert!(
-                error.to_string().contains(&diagnostic),
-                "{diagnostic}: {error}"
-            );
-            assert_eq!(fs::read(path).unwrap(), bytes);
-        }
-    }
-
-    #[test]
-    fn current_and_missing_config_open_normally() {
-        let home = Home::new();
-        fs::write(
-            home.0.join("generic-config.json"),
-            serde_json::to_vec(&PersistedConfig::default()).unwrap(),
-        )
-        .unwrap();
-        assert!(Repository::open(&home.0).is_ok());
-
-        let fresh = Home::new();
-        let (repository, config) = Repository::open(&fresh.0).unwrap();
-        assert_eq!(config.schema_version, CURRENT_SCHEMA_VERSION);
-        assert!(repository.load_turn_requests().unwrap().is_empty());
-        assert!(repository.load_conversation_organization().is_ok());
-        assert!(
-            repository
-                .load_composer_choices()
-                .unwrap()
-                .conversations
-                .is_empty()
-        );
-    }
-
-    #[test]
-    fn versioned_records_reject_unknown_versions_without_rewrite() {
-        let home = Home::new();
-        let (repository, _) = Repository::open(&home.0).unwrap();
-        for (name, bytes) in [
-            (
-                "turn-requests.json",
-                br#"{"schemaVersion":0,"synthetic":"preserve"}"#.as_slice(),
-            ),
-            (
-                "turn-requests.json",
-                br#"{"schemaVersion":2,"synthetic":"preserve"}"#,
-            ),
-            (
-                "conversation-organization.json",
-                br#"{"schemaVersion":1,"synthetic":"preserve"}"#,
-            ),
-            (
-                "conversation-organization.json",
-                br#"{"schemaVersion":4,"synthetic":"preserve"}"#,
-            ),
-            (
-                "conversation-organization.json",
-                br#"{"schemaVersion":3,"organization":{"conversations":[],"projects":[],"readBaselineUnixMs":0},"future":"preserve"}"#,
-            ),
-        ] {
-            let path = home.0.join(name);
-            fs::write(&path, bytes).unwrap();
-            let result = if name == "turn-requests.json" {
-                repository.load_turn_requests().map(|_| ())
-            } else {
-                repository.load_conversation_organization().map(|_| ())
-            };
-            assert!(
-                result.is_err(),
-                "{name} should reject its unsupported schema"
-            );
-            assert_eq!(fs::read(path).unwrap(), bytes);
-        }
-
-        for (name, bytes) in [
-            (
-                "turn-requests.json",
-                br#"{"schemaVersion":1,"conversations":[{"conversationID":"synthetic","turns":[],"future":"preserve"}]}"#.as_slice(),
-            ),
-            (
-                "turn-requests.json",
-                br#"{"schemaVersion":1,"conversations":[],"future":"preserve"}"#,
-            ),
-            (
-                "composer-choices.json",
-                br#"{"schemaVersion":2,"choices":{"conversations":[],"runtimes":[],"future":"preserve"}}"#,
-            ),
-            (
-                "composer-choices.json",
-                br#"{"schemaVersion":2,"choices":{"conversations":[],"runtimes":[]},"future":"preserve"}"#,
-            ),
-        ] {
-            let path = home.0.join(name);
-            fs::write(&path, bytes).unwrap();
-            let result = if name == "turn-requests.json" {
-                repository.load_turn_requests().map(|_| ())
-            } else {
-                repository.load_composer_choices().map(|_| ())
-            };
-            assert!(result.is_err(), "{name} must reject unknown persisted fields");
-            assert_eq!(fs::read(path).unwrap(), bytes);
-        }
-    }
-}
+mod persistence_version_tests;

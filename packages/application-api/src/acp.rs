@@ -1,9 +1,8 @@
-//! Generic ACP launch data and negotiated capabilities, independent of the local executor.
 use crate::{Failure as Error, config::RuntimeInstance};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-const LAUNCH_SETTING: &str = "acpLaunch";
+pub(crate) const LAUNCH_SETTING: &str = "acpLaunch";
 
 #[derive(Clone, Default, Serialize, Deserialize, PartialEq, Eq, uniffi::Record)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]

@@ -1,79 +1,75 @@
-//! Synthetic native records only: no CLI authentication or model requests.
 use serde_json::{Value, json};
-use std::{io::Write, path::PathBuf, process::Stdio};
-use velune_agent_runtime::{history, process::command, version::RuntimeKind};
+use std::{ffi::OsStr, io::Write, path::PathBuf, process::Stdio};
+use velune_agent_runtime::{execution::ExecutionTarget, history, version::RuntimeKind};
+use velune_process::command;
 use velune_test_support::TempRoot;
 
-fn codex(records: &[Value], id: Option<&str>, omit: bool) -> std::process::Output {
-    let mut args = vec!["-c", include_str!("../resources/codex_context.py")];
-    if let Some(id) = id {
-        args.extend([
-            if omit {
-                "--without-message-id"
-            } else {
-                "--before-message-id"
-            },
-            id,
-        ]);
-    }
-    let mut child = command("python3")
+const CODEX_CONTEXT: &str = include_str!("../resources/codex_context.py");
+
+fn run_python(
+    filename: &str,
+    source: &str,
+    args: impl IntoIterator<Item = impl AsRef<OsStr>>,
+    input: &[u8],
+) -> std::process::Output {
+    let mut prepared = ExecutionTarget::Local.python_helper(filename, source);
+    let mut child = prepared
+        .command
         .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    for record in records {
-        writeln!(child.stdin.as_mut().unwrap(), "{record}").unwrap();
-    }
-    drop(child.stdin.take());
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(&prepared.input_prefix).unwrap();
+    stdin.write_all(input).unwrap();
+    drop(stdin);
     child.wait_with_output().unwrap()
 }
+
+fn codex_rollout(records: &[Value]) -> String {
+    records.iter().map(|record| format!("{record}\n")).collect()
+}
+
+fn codex(records: &[Value], id: Option<&str>, omit: bool) -> std::process::Output {
+    let args = id.into_iter().flat_map(|id| {
+        [
+            if omit {
+                "--without-message-id"
+            } else {
+                "--before-message-id"
+            },
+            id,
+        ]
+    });
+    run_python(
+        "codex_context.py",
+        CODEX_CONTEXT,
+        args,
+        codex_rollout(records).as_bytes(),
+    )
+}
+
 fn codex_summary_required(records: &[Value]) -> std::process::Output {
-    let mut child = command("python3")
-        .args([
-            "-c",
-            include_str!("../resources/codex_context.py"),
-            "--requires-portable-summary",
-        ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    for record in records {
-        writeln!(child.stdin.as_mut().unwrap(), "{record}").unwrap();
-    }
-    drop(child.stdin.take());
-    child.wait_with_output().unwrap()
+    run_python(
+        "codex_context.py",
+        CODEX_CONTEXT,
+        ["--requires-portable-summary"],
+        codex_rollout(records).as_bytes(),
+    )
 }
+
 fn codex_with_summary(records: &[Value], summary: &str) -> std::process::Output {
-    let rollout = records
-        .iter()
-        .map(Value::to_string)
-        .collect::<Vec<_>>()
-        .join("\n");
-    let request = json!({"rollout":rollout,"portableSummary":summary});
-    let mut child = command("python3")
-        .args([
-            "-c",
-            include_str!("../resources/codex_context.py"),
-            "--request-envelope",
-        ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    child
-        .stdin
-        .as_mut()
-        .unwrap()
-        .write_all(request.to_string().as_bytes())
-        .unwrap();
-    drop(child.stdin.take());
-    child.wait_with_output().unwrap()
+    let request = json!({"rollout":codex_rollout(records),"portableSummary":summary});
+    run_python(
+        "codex_context.py",
+        CODEX_CONTEXT,
+        ["--request-envelope"],
+        request.to_string().as_bytes(),
+    )
 }
+
 fn prompt(id: &str) -> Value {
     json!({"type":"response_item","payload":{"type":"message","role":"user","id":id,"content":[{"type":"input_text","text":"duplicate"}]}})
 }
@@ -304,10 +300,10 @@ with tempfile.TemporaryDirectory(prefix='velune-context-delete-') as root:
     records[-1]['parentUuid'] = None
     records.append({'type':'user','uuid':'summary','parentUuid':'compact','isCompactSummary':True,'message':{'content':'summary'}})
     save()
-    assert export_context(path, without_message_ids=['selected'])['messages'] == [{'role':'user','content':[{'type':'text','text':'summary'}]}]
+    assert export_context(path, without_message_ids=['selected'])['messages'] == [{'role':'user','purpose':'maintenance','content':[{'type':'text','text':'summary'}]}]
 "#
     );
-    let output = command("python3").args(["-c", script]).output().unwrap();
+    let output = run_python("claude_context.py", script, [] as [&str; 0], &[]);
     assert!(
         output.status.success(),
         "{}",
@@ -361,11 +357,7 @@ fn assert_assistant_first_import_roundtrip(binary: Option<PathBuf>) {
         include_str!("../resources/claude_context.py"),
         "\nimport json,sys\ndef local_command(content): return None\nprint(json.dumps(export_context(sys.argv[1])))\n"
     );
-    let output = command("python3")
-        .args(["-c", script])
-        .arg(path)
-        .output()
-        .unwrap();
+    let output = run_python("claude_context.py", script, [path], &[]);
     assert!(
         output.status.success(),
         "{}",
@@ -380,9 +372,11 @@ fn assert_assistant_first_import_roundtrip(binary: Option<PathBuf>) {
     );
     assert_eq!(restored["messages"][2]["content"][0]["text"], "reply");
     let home = root.join("codex");
-    let (ImportedConversation::Codex { thread_id }, _, _) =
-        import_codex_conversation_owned(&execution, &home, &root, &context, "0.159.3", "openai")
-            .unwrap()
+    let OwnedImport {
+        conversation: ImportedConversation::Codex { thread_id },
+        ..
+    } = import_codex_conversation_owned(&execution, &home, &root, &context, "0.159.3", "openai")
+        .unwrap()
     else {
         panic!()
     };
@@ -400,20 +394,12 @@ fn assert_assistant_first_import_roundtrip(binary: Option<PathBuf>) {
         None
     }
     let path = rollout(&home.join("sessions")).unwrap();
-    let mut child = command("python3")
-        .args(["-c", include_str!("../resources/codex_context.py")])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(&std::fs::read(&path).unwrap())
-        .unwrap();
-    let output = child.wait_with_output().unwrap();
+    let output = run_python(
+        "codex_context.py",
+        CODEX_CONTEXT,
+        [] as [&str; 0],
+        &std::fs::read(&path).unwrap(),
+    );
     assert!(
         output.status.success(),
         "{}",
@@ -427,11 +413,11 @@ fn assert_assistant_first_import_roundtrip(binary: Option<PathBuf>) {
         restored["messages"][1]["content"][0]["id"]
     );
     assert_eq!(restored["messages"][2]["content"][0]["text"], "reply");
-    // Optional installed official CLI read, never turn/start or model access.
     if let Some(binary) = binary {
         let config = history::HistoryConfig {
             kind: RuntimeKind::Codex166,
             execution,
+            environment_settings: Default::default(),
             os_home: Some(root.to_path_buf()),
             binary,
             node_binary: root.join("unused-node"),
@@ -491,12 +477,15 @@ fn assert_imported_prompt_origins(binary: Option<PathBuf>) {
         include_str!("../resources/claude_context.py"),
         "\nimport json,sys\ndef local_command(content): return None\nprint(json.dumps(export_context(sys.argv[1], without_message_ids=json.loads(sys.argv[2]))))\n"
     );
-    let output = command("python3")
-        .args(["-c", script])
-        .arg(path)
-        .arg(serde_json::to_string(&ids).unwrap())
-        .output()
-        .unwrap();
+    let output = run_python(
+        "claude_context.py",
+        script,
+        [
+            path.as_os_str(),
+            OsStr::new(&serde_json::to_string(&ids).unwrap()),
+        ],
+        &[],
+    );
     assert!(
         output.status.success(),
         "{}",
@@ -506,18 +495,22 @@ fn assert_imported_prompt_origins(binary: Option<PathBuf>) {
     assert_eq!(restored["messages"].as_array().unwrap().len(), 1);
     assert_eq!(restored["messages"][0]["role"], "assistant");
     let home = root.join("codex");
-    let (ImportedConversation::Codex { thread_id }, origins, _) =
-        import_codex_conversation_owned(&execution, &home, &root, &context, "0.166.0", "openai")
-            .unwrap()
+    let OwnedImport {
+        conversation: ImportedConversation::Codex { thread_id },
+        origins,
+        ..
+    } = import_codex_conversation_owned(&execution, &home, &root, &context, "0.166.0", "openai")
+        .unwrap()
     else {
         panic!()
     };
-    assert_eq!(origins["old-one"].len(), 2);
+    assert_eq!(origins["old-one"].len(), 1);
     assert_eq!(origins["old-two"].len(), 1);
     if let Some(binary) = binary {
         let config = history::HistoryConfig {
             kind: RuntimeKind::Codex166,
             execution,
+            environment_settings: Default::default(),
             os_home: Some(root.to_path_buf()),
             binary,
             node_binary: root.join("unused-node"),
@@ -540,6 +533,9 @@ fn assert_imported_prompt_origins(binary: Option<PathBuf>) {
             );
         }
         let exported = history::export_context(&config, &thread_id).unwrap();
+        assert_eq!(exported.messages[0].content.len(), 2);
+        assert_eq!(exported.messages[0].purpose, ContextPurpose::Conversation);
+        assert_eq!(exported.messages[1].purpose, ContextPurpose::Conversation);
         let exported_ids: Vec<&str> = exported
             .messages
             .iter()
@@ -551,16 +547,18 @@ fn assert_imported_prompt_origins(binary: Option<PathBuf>) {
         let restored = history::export_context_without_many(&config, &thread_id, &ids).unwrap();
         assert_eq!(restored.messages.len(), 1);
         assert_eq!(restored.messages[0].role, Role::Assistant);
-        let (ImportedConversation::Codex { thread_id: managed }, _, _) =
-            import_codex_conversation_owned(
-                &config.execution,
-                &config.home,
-                &root,
-                &context,
-                "0.166.0",
-                "velune",
-            )
-            .unwrap()
+        let OwnedImport {
+            conversation: ImportedConversation::Codex { thread_id: managed },
+            ..
+        } = import_codex_conversation_owned(
+            &config.execution,
+            &config.home,
+            &root,
+            &context,
+            "0.166.0",
+            "velune",
+        )
+        .unwrap()
         else {
             panic!()
         };
@@ -584,8 +582,6 @@ fn installed_claude_accepts_empty_import_identity() {
         assert_empty_claude_import(Some(binary.into()));
         return;
     }
-    // NativeSession inherits its host environment. Give the production owner
-    // a clean test process, rather than reproducing its CLI command here.
     let home = TempRoot::new("claude-native-owner");
     let output = command(std::env::current_exe().unwrap())
         .env_clear()
@@ -626,6 +622,7 @@ fn assert_empty_claude_import(binary: Option<PathBuf>) {
     let history_config = history::HistoryConfig {
         kind: velune_agent_runtime::version::RuntimeKind::ClaudeCode,
         execution: ExecutionTarget::Local,
+        environment_settings: Default::default(),
         os_home: Some(root.to_path_buf()),
         binary: root.join("unused-cli"),
         node_binary: root.join("unused-node"),
@@ -647,6 +644,7 @@ fn assert_empty_claude_import(binary: Option<PathBuf>) {
         use velune_agent_runtime::native::{NativeConfig, NativeKind, NativeSession};
         let config = NativeConfig {
             execution: ExecutionTarget::Local,
+            environment_settings: Default::default(),
             os_home: Some(root.to_path_buf()),
             kind: NativeKind::ClaudeCode,
             binary,
@@ -658,21 +656,18 @@ fn assert_empty_claude_import(binary: Option<PathBuf>) {
             auto_compaction: None,
             mcp_servers: Vec::new(),
             session_agents: Vec::new(),
+            session_resources: Default::default(),
         };
         let assert_reopens = |session_id: &str| {
-            // Both launches execute the same open → launch → initialize path as
-            // the application, including an open after native metadata exists.
             for _ in 0..2 {
                 let mut session = NativeSession::connect(config.clone()).unwrap();
+                let mut continuity = velune_agent_runtime::native::NativeResumeContext::default();
+                continuity.empty_import = history::read(&history_config, "synthetic", session_id)
+                    .unwrap()
+                    .messages
+                    .is_empty();
                 session
-                    .open(
-                        session_id,
-                        Some(&root),
-                        "synthetic",
-                        history::read(&history_config, "synthetic", session_id)
-                            .unwrap()
-                            .map(|history| history.messages),
-                    )
+                    .open(session_id, Some(&root), "synthetic", continuity)
                     .unwrap();
                 session.prepare_fork_turn().unwrap();
                 assert!(session.snapshot().unwrap().messages.is_empty());
@@ -680,15 +675,18 @@ fn assert_empty_claude_import(binary: Option<PathBuf>) {
             }
         };
         assert_reopens(&session_id);
-        let (ImportedConversation::ClaudeCode { session_id: legacy }, _, ownership) =
-            import_claude_conversation_owned(
-                &ExecutionTarget::Local,
-                &home,
-                &root,
-                &context,
-                "synthetic",
-            )
-            .unwrap()
+        let OwnedImport {
+            conversation: ImportedConversation::ClaudeCode { session_id: legacy },
+            ownership,
+            ..
+        } = import_claude_conversation_owned(
+            &ExecutionTarget::Local,
+            &home,
+            &root,
+            &context,
+            "synthetic",
+        )
+        .unwrap()
         else {
             panic!()
         };
@@ -739,26 +737,16 @@ fn legacy_steer_duplicates_use_canonical_turn_ordinals_for_many_deletion() {
         "legacy-steer-one":{"turnId":"turn","ordinal":1,"users":users},
         "legacy-steer-two":{"turnId":"turn","ordinal":2,"users":users}
     }});
-    let mut child = command("python3")
-        .args([
-            "-c",
-            include_str!("../resources/codex_context.py"),
+    let output = run_python(
+        "codex_context.py",
+        CODEX_CONTEXT,
+        [
             "--request-envelope",
             "--without-message-ids",
-            "[\"legacy-steer-one\",\"legacy-steer-two\"]",
-        ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(request.to_string().as_bytes())
-        .unwrap();
-    let output = child.wait_with_output().unwrap();
+            r#"["legacy-steer-one","legacy-steer-two"]"#,
+        ],
+        request.to_string().as_bytes(),
+    );
     assert!(
         output.status.success(),
         "{}",

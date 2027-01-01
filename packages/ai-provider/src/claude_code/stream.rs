@@ -3,7 +3,7 @@ use velune_ai::{NativeEvent, NativeSink, Payload};
 
 pub(crate) struct Segment {
     pub id: String,
-    enabled: bool,
+    pub(super) enabled: bool,
     started: bool,
     open: Option<usize>,
     model: Value,
@@ -11,7 +11,7 @@ pub(crate) struct Segment {
 impl Segment {
     pub fn new(enabled: bool, model: Value) -> Self {
         Self {
-            id: format!("msg_{}", super::token_id()),
+            id: format!("msg_{}", super::process::token_id()),
             enabled,
             started: false,
             open: None,
@@ -23,7 +23,7 @@ impl Segment {
             return Ok(());
         }
         if !self.started {
-            sink(NativeEvent::Headers(super::meta()))
+            sink(NativeEvent::Headers(super::response::meta()))
                 .await
                 .map_err(|_| ())?;
             self.started = true;

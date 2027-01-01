@@ -70,6 +70,7 @@ for line in sys.stdin:
     let config: Config=serde_json::from_value(json!({"execution":{"kind":"local"},"os_home":root,"binary":"/usr/bin/python3","node_binary":"/usr/bin/python3","rpc_entry":helper})).unwrap();
     let client = Client::spawn(config.clone()).unwrap();
     let mut projection = PiProjection::new(ConversationSummary {
+        initiator: None,
         native_read_state: None,
         id: "pi:/synthetic/session.jsonl".into(),
         runtime_id: "pi".into(),
@@ -77,9 +78,11 @@ for line in sys.stdin:
         cwd: None,
         created_at_unix_ms: None,
         updated_at_unix_ms: None,
+        native_activity: None,
         can_rename: false,
         can_delete: false,
         parent_conversation_id: None,
+        fork_parent_id: None,
     });
     projection.replace_history(
         &json!({"messages":[{"id":"native:u:0","role":"user","content":"old user"}]}),
@@ -163,6 +166,7 @@ for line in sys.stdin:
     .unwrap();
     let client = Client::spawn(config.clone()).unwrap();
     let mut projection = PiProjection::new(ConversationSummary {
+        initiator: None,
         native_read_state: None,
         id: "pi:/synthetic/session.jsonl".into(),
         runtime_id: "pi".into(),
@@ -170,9 +174,11 @@ for line in sys.stdin:
         cwd: None,
         created_at_unix_ms: None,
         updated_at_unix_ms: None,
+        native_activity: None,
         can_rename: false,
         can_delete: false,
         parent_conversation_id: None,
+        fork_parent_id: None,
     });
     projection.replace_history(&json!({"messages":[
         {"id":"pi:session:prefix-user:0","role":"user","content":"kept user"},

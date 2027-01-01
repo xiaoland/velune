@@ -1,6 +1,7 @@
 #if VELUNE_DEV_CHECKS
 import AppKit
 import VeluneBindings
+import VeluneTranscriptRendering
 
 @MainActor private final class CompactionCheckCanvas: NSView {
     override var isFlipped: Bool { true }
@@ -10,7 +11,6 @@ import VeluneBindings
     }
 }
 
-/// Production transcript cells, without creating or presenting an NSWindow.
 @MainActor func compactionTranscriptChecks(home: URL) {
     let detail = "合成摘要：保留用户目标、已完成的修改和未决事项。\n" +
         "下一步核对消息顺序；此内容只在用户展开压缩事件后出现。\n" +
@@ -42,8 +42,7 @@ import VeluneBindings
             let delegate = TranscriptTableController()
             var expanded: Set<String> = []
             func layout() -> TranscriptRowLayout {
-                TranscriptRowLayout.make(.message(compact, revision: 0, expanded: expanded,
-                    copies: false, edits: false, forks: false), rendered: rendered, width: width, measurer: TextMeasurer())
+                TranscriptRowLayout.make(.message(compact, .delivered(revision: 0, expanded: expanded, actions: nil)), rendered: rendered, width: width, measurer: TextMeasurer())
             }
             func apply() {
                 let value = layout()

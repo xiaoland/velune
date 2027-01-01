@@ -1,18 +1,28 @@
 #if VELUNE_DEV_CHECKS
 import AppKit
 import Combine
-import SwiftUI
 
-/// Real window and pane models, using only synthetic preview conversations.
 @MainActor func workspaceNavigationChecks(home: URL) {
     func note(_ text: String) { FileHandle.standardError.write(Data((text + "\n").utf8)) }
     workspaceKeyboardPaneFocusChecks()
-    let device = DeviceStore(preview: true)
-    // Per-group activation history is checked with the layout model: `swift run velune-workspace-checks`.
+    actionFeedbackButtonChecks()
+    let paneBounds = NSRect(x: 0, y: 0, width: 400, height: 400)
+    func dropZone(_ x: CGFloat, _ y: CGFloat, from previous: PaneDropZone?) -> PaneDropZone {
+        TabDrop.zone(at: NSPoint(x: x, y: y), in: paneBounds, previous: previous)
+    }
+    precondition(dropZone(99, 200, from: nil) == .edge(.leading)
+                 && dropZone(102, 200, from: .edge(.leading)) == .edge(.leading)
+                 && dropZone(108, 200, from: .edge(.leading)) == .center
+                 && dropZone(98, 200, from: .center) == .center
+                 && dropZone(90, 200, from: .center) == .edge(.leading),
+                 "拆分边界内的小幅抖动不应来回改变落点")
+    precondition(dropZone(32, 370, from: .edge(.leading)) == .edge(.leading)
+                 && dropZone(42, 370, from: .edge(.leading)) == .edge(.top),
+                 "角落保留原拆分方向，明确移向另一侧后切换")
+    let device = DeviceStore.preview()
     do {
-        // The grid's panes are native views kept per group: never ordered on screen.
         let model = ConversationWindowModel(application: device, kind: .workspace)
-        model.start(restoring: nil, seed: WindowSeed(conversationID: "sample-0"))
+        model.start(.open(WindowSeed(conversationID: "sample-0")))
         let grid = PaneGridView(window: model, previewEmpty: false)
         let host = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1200, height: 800), styleMask: [.titled], backing: .buffered, defer: true)
         host.contentView = grid
@@ -34,7 +44,6 @@ import SwiftUI
         model.resize(at: [], fractions: [3, 1])
         apply()
         guard let root = grid.subviews.first as? PaneSplitView, root.subviews.count == 2 else { fatalError("网格根应为两项的分栏") }
-        // The first group closed: the two left are stacked.
         let heights = root.subviews.map(\.frame.height)
         precondition(!root.isVertical && abs(heights[0] / (heights[0] + heights[1]) - 0.75) < 0.01, "分栏按布局比例排布：\(heights)")
         precondition(grid.paneView(second) === secondView, "调整比例不重建面板视图")
@@ -44,7 +53,6 @@ import SwiftUI
         note("PASS pane grid: group views survive splits and closes, closed groups leave, shares follow the layout")
     }
     do {
-        // Visibility is whether an area is open and which area a tool is in: an open area always shows a tool.
         var tools = ToolWindowLayout()
         precondition(tools.isOpen(.left) && !tools.isOpen(.right) && !tools.isOpen(.bottom), "默认只有左区打开")
         tools.hide(.list)
@@ -61,12 +69,13 @@ import SwiftUI
         note("PASS dock visibility: an open area always shows a tool, hiding its last tool or moving it away closes the area")
     }
     do {
-        // The bottom area opens and closes beside the same panes, keeps its height as the window resizes, and its tools keep their views.
         let model = ConversationWindowModel(application: device, kind: .workspace)
-        model.start(restoring: nil, seed: WindowSeed(conversationID: "sample-0"))
-        let column = EditorColumnView(window: model, previewEmpty: false)
+        model.start(.open(WindowSeed(conversationID: "sample-0")))
+        let controller = EditorColumnViewController(window: model, previewEmpty: false)
+        let column = controller.view as! EditorColumnView
         let host = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1200, height: 800), styleMask: [.titled], backing: .buffered, defer: true)
-        host.contentView = column
+        host.contentViewController = controller
+        host.setContentSize(NSSize(width: 1200, height: 800))
         func apply() {
             column.grid.apply(model.layout, groups: Set(model.panes.keys))
             column.apply(bottom: !model.tools.tools(in: .bottom).isEmpty, height: model.tools.bottomHeight, minimum: 100)
@@ -86,14 +95,10 @@ import SwiftUI
         precondition(abs(bottom.frame.height - 240) < 1, "窗口变矮时底区保持高度，面板让出空间：\(bottom.frame.height)")
         model.tools.move(.backgroundTasks, to: .docked(.bottom))
         apply()
-        @MainActor func toolSplit(_ view: NSView) -> ToolSplitView? {
-            if let split = view as? ToolSplitView { return split }
-            for child in view.subviews { if let found = toolSplit(child) { return found } }
-            return nil
-        }
         RunLoop.main.run(until: Date().addingTimeInterval(0.1))
         column.layoutSubtreeIfNeeded()
-        guard let tools = toolSplit(bottom), let split = tools.splitView, split.subviews.count == 2, split.isVertical else { fatalError("底区两个工具应并排于原生分栏") }
+        let tools = controller.bottom
+        guard let split = tools.splitView, split.subviews.count == 2, split.isVertical else { fatalError("底区两个工具应并排于原生分栏") }
         let outline = split.subviews[0]
         model.tools.move(.agents, to: .docked(.bottom))
         apply()
@@ -109,11 +114,11 @@ import SwiftUI
     }
 
     let window = ConversationWindowModel(application: device, kind: .workspace)
-    window.start(restoring: nil, seed: WindowSeed(conversationID: "sample-0"))
+    window.start(.open(WindowSeed(conversationID: "sample-0")))
     let first = window.focused.id
     let originalTab = window.focused
     let ordinaryDraft = window.composer(for: originalTab)
-    ordinaryDraft.restore("保留普通输入", attachments: [])
+    ordinaryDraft.fillIfEmpty("保留普通输入", attachments: [])
     guard let quickOpen = window.paletteItems(.conversations).first(where: { $0.id == "sample-1" }) else { fatalError("缺少合成会话候选") }
     quickOpen.run(false)
     precondition(window.tabCount == 2 && originalTab.store.loadedConversationID == "sample-0"
@@ -122,7 +127,7 @@ import SwiftUI
     quickOpen.run(true)
     precondition(window.tabCount == 2, "修饰键确认已有目标也复用同设备Tab")
     let middle = window.focused.id
-    window.openInNewTab("sample-2")
+    window.openInNewTab(window.application.address(of: "sample-2"))
     let last = window.focused.id
     window.selectTab(at: 1)
     precondition(window.focused.id == first, "序号从当前组左侧开始")
@@ -131,7 +136,7 @@ import SwiftUI
     window.perform(.selectTab3)
     precondition(window.focused.id == last, "命令定位组内第3个标签")
     precondition(!window.canPerform(.selectTab9))
-    window.openInNewTab("sample-0", device: device)
+    window.openInNewTab(device.address(of: "sample-0"))
     precondition(window.tabCount == 3 && window.focused.id == first, "已打开目标复用标签")
     note("PASS indexed tab commands: left-to-right, missing slot no-op, open target reused")
     window.selectTab(first)
@@ -158,16 +163,15 @@ import SwiftUI
     note("PASS closed tab recovery: original index, stable identity, removed split group")
 
     let lone = ConversationWindowModel(application: device, kind: .workspace)
-    lone.start(restoring: nil, seed: WindowSeed(conversationID: "sample-0"))
+    lone.start(.open(WindowSeed(conversationID: "sample-0")))
     final class CloseWindow: NSWindow {
         var closeCount = 0
         override func close() { closeCount += 1 }
     }
     let native = CloseWindow(contentRect: NSRect(x: 0, y: 0, width: 600, height: 400), styleMask: [.titled], backing: .buffered, defer: false)
     native.isReleasedWhenClosed = false
-    let anchor = NSView()
+    let anchor = PaneGridView(window: lone, previewEmpty: false)
     native.contentView = anchor
-    lone.register(lone.focusedPaneID, anchor: { anchor })
     lone.closeTab(lone.focused.id)
     precondition(native.closeCount == 0 && lone.tabCount == 1 && lone.focused.isBlank,
                  "关闭最后文档应留一个空白标签")
@@ -190,11 +194,10 @@ import SwiftUI
     note("PASS tab tooltip: full title and foreign tracking survive hover updates")
 
     do {
-        // Tabs past the bar's width scroll without a scrollbar; the shown one is brought into view; titles that fit are whole.
         let model = ConversationWindowModel(application: device, kind: .workspace)
-        model.start(restoring: nil, seed: WindowSeed(conversationID: "sample-0"))
-        model.openInNewTab("sample-1")
-        model.openInNewTab("sample-2")
+        model.start(.open(WindowSeed(conversationID: "sample-0")))
+        model.openInNewTab(model.application.address(of: "sample-1"))
+        model.openInNewTab(model.application.address(of: "sample-2"))
         model.insertTab(ArtifactTab(document: .mermaid(source: "flowchart LR; A-->B", conversationID: nil, sourceID: "tabbar-check")))
         for _ in 0..<8 { model.openInNewTab() }
         let bar = TabBarView(window: model, pane: model.focusedPane)
@@ -209,46 +212,54 @@ import SwiftUI
         }
         settleBar()
         func descendants(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(descendants) }
-        guard let scroll = bar.subviews.compactMap({ $0 as? TabScrollView }).first, let strip = scroll.documentView else { fatalError("标签栏缺少滚动视图") }
-        precondition(!scroll.hasHorizontalScroller && !scroll.hasVerticalScroller, "标签栏不得启用系统滚动条")
-        precondition(descendants(bar).compactMap { $0 as? NSScroller }.allSatisfy { $0.isHidden || $0.frame.isEmpty },
+        guard let scroll = bar.subviews.compactMap({ $0 as? TabScrollView }).first, let strip = scroll.documentView else { NativeCheck.fail("标签栏缺少滚动视图") }
+        NativeCheck.require(!scroll.hasHorizontalScroller && !scroll.hasVerticalScroller, "标签栏不得启用系统滚动条")
+        NativeCheck.require(descendants(bar).compactMap { $0 as? NSScroller }.allSatisfy { $0.isHidden || $0.frame.isEmpty },
                      "标签栏不得绘制可见 NSScroller（避免常驻滚动条遮挡标签标题）")
-        precondition(abs(scroll.contentSize.height - bar.bounds.height) < 0.5 && abs(strip.frame.height - bar.bounds.height) < 0.5,
+        NativeCheck.require(abs(scroll.contentSize.height - bar.bounds.height) < 0.5 && abs(strip.frame.height - bar.bounds.height) < 0.5,
                      "滚动区与标签带高度必须占满整个标签栏")
         let items = strip.subviews.compactMap { $0 as? TabItemView }
-        precondition(items.count == 12 && strip.frame.width > scroll.contentSize.width, "超出栏宽的标签可滚动：\(strip.frame.width) / \(scroll.contentSize.width)")
-        precondition(items.allSatisfy { $0.frame.width >= TabBarView.minimumTabWidth && $0.frame.width <= TabBarView.maximumTabWidth }, "标签宽度在上下限之内")
-        guard let shown = items.first(where: { $0.tab.id == model.focusedPane.selectedID }) else { fatalError("缺少显示中的标签") }
-        precondition(scroll.contentView.bounds.contains(NSRect(x: shown.frame.minX, y: 0, width: shown.frame.width, height: 1)), "显示中的标签滚入可见范围")
+        NativeCheck.require(items.count == 12 && strip.frame.width > scroll.contentSize.width, "超出栏宽的标签可滚动：\(strip.frame.width) / \(scroll.contentSize.width)")
+        NativeCheck.require(items.allSatisfy { $0.frame.width >= TabBarView.minimumTabWidth && $0.frame.width <= TabBarView.maximumTabWidth }, "标签宽度在上下限之内")
+        guard let shown = items.first(where: { $0.tab.id == model.focusedPane.selectedID }) else { NativeCheck.fail("缺少显示中的标签") }
+        NativeCheck.require(scroll.contentView.bounds.contains(NSRect(x: shown.frame.minX, y: 0, width: shown.frame.width, height: 1)), "显示中的标签滚入可见范围")
+        let overflow = bar.overflowMenu()
+        NativeCheck.require(overflow.items.count == items.count && overflow.items.filter { $0.state == .on }.count == 1)
+        let command = overflow.items[1]
+        let selectTab = NativeCheck.unwrap(command.action, "标签栏溢出菜单缺少选择操作")
+        NativeCheck.require(NSApp.sendAction(selectTab, to: command.target, from: command))
+        NativeCheck.require(model.focused.id == model.focusedPane.tabs[1].id, "溢出菜单必须激活同面板中的标签")
+        model.selectTab(shown.tab.id)
+        settleBar()
         for item in items where item.frame.width < TabBarView.maximumTabWidth {
             let title = (item.tab.title as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: 11 * AppearancePreferences.shared.values.uiScale)]).width
-            precondition(item.frame.width - 2 * TabItemView.titleInset >= title, "未达上限的标签标题完整：\(item.tab.title)")
+            NativeCheck.require(item.frame.width - 2 * TabItemView.titleInset >= title, "未达上限的标签标题完整：\(item.tab.title)")
         }
 
-        // Edge fades track scroll position at start, middle and end.
         guard let leadingFade = bar.subviews.first(where: { $0.identifier?.rawValue == "tab-bar-leading-fade" }),
               let trailingFade = bar.subviews.first(where: { $0.identifier?.rawValue == "tab-bar-trailing-fade" }) else {
-            fatalError("标签栏缺少溢出渐变提示视图")
+            NativeCheck.fail("标签栏缺少溢出渐变提示视图")
         }
         scroll.scrollHorizontally(by: -10_000)
         settleBar()
-        precondition(scroll.contentView.bounds.origin.x <= 0.5 && leadingFade.isHidden && !trailingFade.isHidden, "滚到最左端时只显示右侧溢出渐变")
-        scroll.scrollHorizontally(by: 120)
+        NativeCheck.require(scroll.contentView.bounds.origin.x <= 0.5 && leadingFade.isHidden && !trailingFade.isHidden, "滚到最左端时只显示右侧溢出渐变")
+        let wheel = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 2, wheel1: 0, wheel2: -120, wheel3: 0)!
+        scroll.scrollWheel(with: NSEvent(cgEvent: wheel)!)
         settleBar()
-        precondition(!leadingFade.isHidden && !trailingFade.isHidden, "滚到中间时两侧均显示溢出渐变")
+        NativeCheck.require(scroll.contentView.bounds.minX > 0, "隐藏系统滚动条时，横向滚动事件仍须移动标签带")
+        NativeCheck.require(!leadingFade.isHidden && !trailingFade.isHidden, "滚到中间时两侧均显示溢出渐变")
         scroll.scrollHorizontally(by: 10_000)
         settleBar()
-        precondition(!leadingFade.isHidden && trailingFade.isHidden, "滚到最右端时只显示左侧溢出渐变")
+        NativeCheck.require(!leadingFade.isHidden && trailingFade.isHidden, "滚到最右端时只显示左侧溢出渐变")
 
         @MainActor func captureBar(_ name: String) {
             settleBar()
             bar.displayIfNeeded()
-            guard let bitmap = bar.bitmapImageRepForCachingDisplay(in: bar.bounds) else { fatalError("无法绘制标签栏：\(name)") }
+            guard let bitmap = bar.bitmapImageRepForCachingDisplay(in: bar.bounds) else { NativeCheck.fail("无法绘制标签栏：\(name)") }
             bar.cacheDisplay(in: bar.bounds, to: bitmap)
             try! bitmap.representation(using: .png, properties: [:])!.write(to: home.appendingPathComponent(name + ".png"))
         }
 
-        // Visual renders: mid-scroll in Light, Dark, and 150% Zoom.
         let savedAppearance = NSApp.appearance
         let savedPreferences = AppearancePreferences.shared.values
         scroll.scrollHorizontally(by: -120)
@@ -273,15 +284,91 @@ import SwiftUI
         RunLoop.main.run(until: Date().addingTimeInterval(0.08))
         settleBar()
 
-        // Closing trailing tabs clamps clip origin so no blank trailing gap remains.
         scroll.scrollHorizontally(by: 10_000)
         settleBar()
         for tab in model.focusedPane.tabs.suffix(8) { model.closeTab(tab.id) }
         settleBar()
-        precondition(scroll.contentView.bounds.maxX <= strip.frame.width + 0.5,
+        NativeCheck.require(scroll.contentView.bounds.maxX <= strip.frame.width + 0.5,
                      "关闭尾部标签后滚动位置应贴合末尾，不得留出空白：\(scroll.contentView.bounds.maxX) vs \(strip.frame.width)")
 
-        // Narrowing the bar keeps the selected tab visible.
+        scroll.scrollHorizontally(by: -10_000)
+        settleBar()
+        let sourceTab = model.focusedPane.tabs[0]
+        let sourceItem = strip.subviews.compactMap { $0 as? TabItemView }.first { $0.tab === sourceTab }!
+        let from = sourceItem.convert(NSPoint(x: sourceItem.bounds.midX, y: sourceItem.bounds.midY), to: nil)
+        let to = NSPoint(x: from.x + sourceItem.bounds.width, y: from.y)
+        func pointer(_ type: NSEvent.EventType, at point: NSPoint) -> NSEvent {
+            NSEvent.mouseEvent(with: type, location: point, modifierFlags: [], timestamp: 0,
+                               windowNumber: host.windowNumber, context: nil, eventNumber: 1, clickCount: 1, pressure: 1)!
+        }
+        func passesConversationMenu(_ menu: NSMenu?) -> Bool {
+            let root = menu?.items.filter { !$0.isSeparatorItem } ?? []
+            let placement = root.first { $0.title == "打开方式" }?.submenu
+            return ["置顶", "重命名…", "归档", "关闭标签页", "关闭其他标签页…"].allSatisfy { title in root.contains { $0.title == title } }
+                && !root.contains { $0.title == "布局" }
+                && placement?.items.contains { $0.title == "移到右侧拆分" } == true
+        }
+        let baseline = NSMenu.workspace()
+        EditorTabMenu.populate(baseline, window: model, tabID: sourceTab.id)
+        NativeCheck.require(!passesConversationMenu(baseline), "原标签菜单必须被本回归拒绝")
+        note("RED pre-change tab controls: " + baseline.items.filter { !$0.isSeparatorItem }.map(\.title).joined(separator: " | "))
+        let previousFocus = model.focusedEditor
+        let previousResponder = host.firstResponder
+        let previousOffset = scroll.contentView.bounds.origin
+        let previousCount = model.tabCount
+        captureBar("conversation-menu-before-opening")
+        let menu = sourceItem.menu(for: pointer(.rightMouseDown, at: from))
+        NativeCheck.require(passesConversationMenu(menu), "标签菜单应在一级提供置顶、重命名、归档和关闭，拆分进入二级")
+        let root = menu!.items.filter { !$0.isSeparatorItem }
+        for item in root {
+            note("MENU " + item.title + (item.submenu.map { " → " + $0.items.map(\.title).joined(separator: " | ") } ?? ""))
+        }
+        let confirm = root.first { $0.title == "关闭其他标签页…" }!
+        NativeCheck.require(NSApp.sendAction(confirm.action!, to: confirm.target, from: confirm))
+        NativeCheck.require(model.focusedEditor === previousFocus && host.firstResponder === previousResponder
+                     && scroll.contentView.bounds.origin == previousOffset && model.tabCount == previousCount,
+                     "右击后台标签和未确认的关闭不改变焦点、滚动、标签或已打开草稿")
+        captureBar("conversation-menu-after-unconfirmed-close")
+        let attachment = strip.subviews.compactMap { $0 as? TabItemView }.first { $0.tab is ArtifactTab }!
+        let attachmentMenu = attachment.menu(for: pointer(.rightMouseDown, at: from))
+        NativeCheck.require(attachmentMenu?.items.contains { $0.title == "布局" } == true, "附件标签仍使用自身布局菜单")
+        note("GREEN native right click: everyday actions at the root, secondary placement, no unconfirmed close, artifact control retained")
+        let newButton = bar.subviews.compactMap { $0 as? NewTabButtonView }.first!
+        let plus = newButton.convert(NSPoint(x: newButton.bounds.midX, y: newButton.bounds.midY), to: nil)
+        let initialCount = model.tabCount
+        NativeCheck.require(newButton.bounds.contains(newButton.convert(plus, from: nil))
+                     && !newButton.bounds.contains(newButton.convert(from, from: nil)), "须分别命中加号和按钮外的标签")
+        newButton.mouseUp(with: pointer(.leftMouseUp, at: plus))
+        newButton.mouseDown(with: pointer(.leftMouseDown, at: plus))
+        newButton.mouseDragged(with: pointer(.leftMouseDragged, at: from))
+        newButton.mouseUp(with: pointer(.leftMouseUp, at: from))
+        NativeCheck.require(model.tabCount == initialCount, "新建标签须在同一按钮按下并松开")
+        let close = sourceItem.convert(NSPoint(x: sourceItem.closeRect.midX, y: sourceItem.closeRect.midY), to: nil)
+        sourceItem.hovering = true
+        sourceItem.mouseDown(with: pointer(.leftMouseDown, at: close))
+        NativeCheck.require(sourceItem.pressedClose)
+        sourceItem.mouseDragged(with: pointer(.leftMouseDragged, at: from))
+        sourceItem.mouseUp(with: pointer(.leftMouseUp, at: from))
+        NativeCheck.require(model.tabCount == initialCount && !sourceItem.pressedClose, "移出关闭区域后松开应取消关闭")
+        sourceItem.mouseDown(with: pointer(.leftMouseDown, at: from))
+        sourceItem.mouseDragged(with: pointer(.leftMouseDragged, at: to))
+        NativeCheck.require(sourceItem.sliding)
+        sourceItem.cancelSlide()
+        sourceItem.mouseUp(with: pointer(.leftMouseUp, at: to))
+        settleBar()
+        NativeCheck.require(!sourceItem.sliding && model.focusedPane.tabs.first === sourceTab, "取消重排后松开不能提交移动")
+        sourceItem.mouseDown(with: pointer(.leftMouseDown, at: from))
+        sourceItem.mouseDragged(with: pointer(.leftMouseDragged, at: to))
+        sourceItem.mouseUp(with: pointer(.leftMouseUp, at: to))
+        settleBar()
+        NativeCheck.require(model.focusedPane.tabs[1] === sourceTab && model.focusedEditor === sourceTab,
+                     "栏内拖动须重排原标签并保留选择")
+        newButton.mouseDown(with: pointer(.leftMouseDown, at: plus))
+        newButton.mouseUp(with: pointer(.leftMouseUp, at: plus))
+        NativeCheck.require(model.tabCount == initialCount + 1 && model.focused.isBlank && !host.isKeyWindow && !host.isVisible,
+                     "完整点击加号应只新建一个空标签，检查窗口保持后台")
+        note("PASS tab bar pointer handlers: new/close hit targets, cancellation and in-strip reorder preserve selection")
+
         for _ in 0..<8 { model.openInNewTab() }
         host.setContentSize(NSSize(width: 560, height: 28))
         settleBar()
@@ -291,9 +378,9 @@ import SwiftUI
         host.setContentSize(NSSize(width: 300, height: 28))
         settleBar()
         guard let shownNarrow = strip.subviews.compactMap({ $0 as? TabItemView }).first(where: { $0.tab.id == lastTab.id }) else {
-            fatalError("变窄后缺少选中标签")
+            NativeCheck.fail("变窄后缺少选中标签")
         }
-        precondition(scroll.contentView.bounds.intersects(shownNarrow.frame),
+        NativeCheck.require(scroll.contentView.bounds.intersects(shownNarrow.frame),
                      "窗口变窄后仍应保持当前选中标签可见")
 
         host.contentView = nil
@@ -302,17 +389,14 @@ import SwiftUI
         note("PASS tab bar: no system scroller, edge fades track scroll, overflow scrolls & clamps on close/narrow, light/dark/150% renders captured")
     }
 
-    precondition(ConversationListClicks.openDelay(pressedAt: 10, now: 10.1, interval: 0.5) > 0.39)
-    precondition(ConversationListClicks.openDelay(pressedAt: 10, now: 10.6, interval: 0.5) == 0,
-                 "原生 tracking 已等待完整双击间隔时不再追加等待")
     let start = ProcessInfo.processInfo.systemUptime
     for _ in 0..<20 {
-        window.open("sample-0", device: device)
-        window.open("sample-1", device: device)
+        window.open(device.address(of: "sample-0"))
+        window.open(device.address(of: "sample-1"))
     }
     let elapsed = ProcessInfo.processInfo.systemUptime - start
     precondition(window.focused.store.loadedConversationID == "sample-1")
-    note(String(format: "PASS existing-tab navigation: 40 synthetic switches in %.3f s; double-click delay counted once from native event", elapsed))
+    note(String(format: "PASS existing-tab navigation: 40 synthetic switches in %.3f s", elapsed))
 
     let aggregated = AggregatedListModel(local: device, hub: nil)
     var successes: [(String, Set<String>)] = []
@@ -334,38 +418,31 @@ import SwiftUI
     conversationManagementVisualChecks(home: home)
 }
 
-/// Actual AppKit responders and production composer coordinators: model-only
-/// group selection cannot prove where the next typed character will go.
 @MainActor private func workspaceKeyboardPaneFocusChecks() {
     func wait(_ condition: () -> Bool) {
         let deadline = Date().addingTimeInterval(3)
         while !condition(), Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.01)) }
         precondition(condition(), "等待原生组输入焦点超时")
     }
-    let local = DeviceStore(preview: true)
-    let peer = DeviceStore(preview: true, peerID: "synthetic-keyboard-peer")
+    let local = DeviceStore.preview()
+    let peer = DeviceStore.preview(peerID: "synthetic-keyboard-peer")
     let workspace = ConversationWindowModel(application: local, kind: .workspace)
     workspace.tools.move(.composer, to: .builtIn)
-    workspace.start(restoring: nil, seed: WindowSeed(conversationID: "sample-0"))
+    workspace.start(.open(WindowSeed(conversationID: "sample-0")))
     let leftID = workspace.focusedPaneID, leftTab = workspace.focused
     workspace.split(.vertical)
-    workspace.openInNewTab("sample-1", device: peer)
+    workspace.openInNewTab(peer.address(of: "sample-1"))
     let rightID = workspace.focusedPaneID, rightTab = workspace.focused
     let left = workspace.composer(for: leftTab), right = workspace.composer(for: rightTab)
     left.restoreSavedDraft(.init(text: "left draft", attachments: []))
     right.restoreSavedDraft(.init(text: "right draft", attachments: []))
-    let native = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 900, height: 180), styleMask: [.borderless], backing: .buffered, defer: false)
+    let native = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 900, height: 900), styleMask: [.borderless], backing: .buffered, defer: false)
     native.isReleasedWhenClosed = false
-    let host = NSStackView()
-    host.orientation = .horizontal
-    host.distribution = .fillEqually
-    native.contentView = host
-    let leftHost = NSHostingView(rootView: ComposerEditor(model: left, placeholder: "", submit: {}, steer: {}, focused: { workspace.focusConversation(leftTab) }))
-    let rightHost = NSHostingView(rootView: ComposerEditor(model: right, placeholder: "", submit: {}, steer: {}, focused: { workspace.focusConversation(rightTab) }))
-    host.addArrangedSubview(leftHost); host.addArrangedSubview(rightHost)
-    workspace.register(leftID, anchor: { leftHost })
-    workspace.register(rightID, anchor: { rightHost })
-    host.layoutSubtreeIfNeeded(); wait { left.textView != nil && right.textView != nil }
+    let host = SplitPaneContainerViewController(window: workspace, previewEmpty: false)
+    native.contentViewController = host
+    native.setContentSize(NSSize(width: 900, height: 900))
+    host.view.layoutSubtreeIfNeeded()
+    wait { left.textView?.window === native && right.textView?.window === native }
     guard let leftView = left.textView, let rightView = right.textView else { fatalError("合成双组原生输入框未挂载") }
     precondition(native.makeFirstResponder(rightView))
     workspace.focusNeighbour(forward: false)
@@ -384,7 +461,11 @@ import SwiftUI
     precondition(right.submission == "right draft typed-right" && left.submission == "left draft typed-left")
     workspace.focus(leftID)
     precondition(native.firstResponder === rightView, "鼠标驱动的组选择不能抢走所点控件的first responder")
-    let target = rightHost.convert(NSPoint(x: rightHost.bounds.midX, y: rightHost.bounds.midY), to: nil)
+    let rightHost = rightView.enclosingScrollView!
+    host.view.layoutSubtreeIfNeeded()
+    let visible = rightHost.visibleRect
+    precondition(!visible.isEmpty, "右窗格输入框须可见，容器 \(host.view.bounds)，输入框 \(rightHost.frame)")
+    let target = rightHost.convert(NSPoint(x: visible.midX, y: visible.midY), to: nil)
     func press(_ type: NSEvent.EventType, modifiers: NSEvent.ModifierFlags = []) -> NSEvent {
         NSEvent.mouseEvent(with: type, location: target, modifierFlags: modifiers,
                            timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: native.windowNumber,
@@ -398,7 +479,10 @@ import SwiftUI
                      && left.submission == "left draft typed-left" && right.submission == "right draft typed-right",
                      "非激活操作不能切换或覆盖输入状态")
     }
-    _ = workspace.handleMouseDown(press(.leftMouseDown))
+    let click = press(.leftMouseDown)
+    precondition(click.hitContentView?.isDescendant(of: rightHost) == true,
+                 "点击须落在可见的输入框内，位置 \(target)，命中 \(String(describing: click.hitContentView.map { type(of: $0) }))")
+    _ = workspace.handleMouseDown(click)
     precondition(workspace.focusedPaneID == rightID, "同位置的普通左键仍聚焦目标组，避免检查仅因未命中而通过")
     workspace.focus(leftID)
     FileHandle.standardError.write(Data("PASS contextual pane press: right/control/middle preserve active tab and draft ownership; primary click still focuses target\n".utf8))
@@ -408,16 +492,15 @@ import SwiftUI
     workspace.focusNeighbour(forward: false)
     precondition(workspace.focusedEditor === artifact && native.firstResponder !== rightView,
                  "只读Artifact组不能继续把文字写到上一组的composer")
-    workspace.register(leftID, anchor: { nil })
-    workspace.register(rightID, anchor: { nil })
-    native.contentView = nil
+    native.contentViewController = nil
     FileHandle.standardError.write(Data("PASS keyboard pane focus: native first responder and inserted text follow destination; peer input remains independent; pointer focus unchanged; Artifact clears stale editor\n".utf8))
 }
 
 @MainActor private func conversationManagementVisualChecks(home: URL) {
-    let local = DeviceStore(preview: true)
-    let peer = DeviceStore(preview: true, peerID: "synthetic-queue-peer")
-    let aggregated = AggregatedListModel(local: local, hub: nil)
+    let local = DeviceStore.preview()
+    let peer = DeviceStore.preview(peerID: "synthetic-queue-peer")
+    let workspace = ConversationWindowModel(application: local, kind: .workspace)
+    let aggregated = workspace.aggregated
     aggregated.updateDevices([
         .init(peerID: nil, store: local, name: "本机合成设备"),
         .init(peerID: "synthetic-queue-peer", store: peer, name: "远端合成设备"),
@@ -433,51 +516,91 @@ import SwiftUI
     peer.manageConversations(source: "归档会话", ids: ["waiting"], operation: { () -> Bool in
         preconditionFailure("通过原生取消按钮取消的排队项不能执行")
     }, apply: { _ in })
-    let activeID = local.conversationManagement[0].id, waitingID = peer.conversationManagement[0].id
-    let content = ConversationOperationDetails(aggregated: aggregated).applicationAppearance()
-        .frame(width: 420, height: 140).background(Color(nsColor: .windowBackgroundColor))
-    let view = NSHostingView(rootView: content)
-    let native = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 420, height: 140), styleMask: [.borderless], backing: .buffered, defer: false)
+    let activeID = local.directory.management[0].id, waitingID = peer.directory.management[0].id
+    let size = NSSize(width: 900, height: 460)
+    let native = NSWindow(contentRect: NSRect(origin: .zero, size: size), styleMask: [.titled, .fullSizeContentView],
+                          backing: .buffered, defer: true)
     native.isReleasedWhenClosed = false
-    native.contentView = view
+    let shell = WorkspaceShell(window: native, model: workspace, previewEmpty: false)
+    defer { withExtendedLifetime(shell) {} }
+    let remoteWindow = ConversationWindowModel(application: peer, kind: .single)
+    let remoteToolbar = WorkspaceToolbar(model: remoteWindow, previewEmpty: false)
+    let deviceItem = remoteToolbar.toolbar(remoteToolbar.toolbar, itemForItemIdentifier: ConversationToolbar.Item.device.identifier,
+                                           willBeInsertedIntoToolbar: false)
+    let badge = deviceItem?.view as? NSStackView
+    let refreshItem = remoteToolbar.toolbar(remoteToolbar.toolbar, itemForItemIdentifier: ConversationToolbar.Item.reload.identifier,
+                                            willBeInsertedIntoToolbar: false)
+    remoteToolbar.refresh()
+    let refresh = refreshItem?.view as? ToolbarButtonView
+    precondition(refresh?.isEnabled == false && refresh?.toolTip?.contains("预览") == true
+                 && refresh?.accessibilityHelp() == refresh?.toolTip, "禁用刷新时悬停和辅助功能都要说明原因")
+    let feedback = remoteWindow.focused.store.reloadFeedback
+    let idleSize = refresh?.fittingSize
+    feedback.begin()
+    remoteToolbar.refresh()
+    precondition(refresh?.isWorking == true && refresh?.spinner?.superview === refresh && refresh?.isEnabled == false,
+                 "刷新未完成时按钮须持续转动且不能再点")
+    precondition(refresh?.imagePosition == .imageOnly && refresh?.fittingSize == idleSize,
+                 "刷新时只显示转圈，不能露出按钮的默认标题或改变尺寸")
+    feedback.finish(succeeded: true)
+    remoteToolbar.refresh()
+    precondition(refresh?.isWorking == true, "读取瞬间完成时也要看得到刷新发生过")
+    RunLoop.main.run(until: Date().addingTimeInterval(1))
+    precondition(refresh?.isWorking == false && refresh?.spinner == nil && refresh?.toolTip?.contains("已是最新") == true,
+                 "内容没有变化时也要说明刷新已完成")
+    RunLoop.main.run(until: Date().addingTimeInterval(1.6))
+    precondition(feedback.phase == .idle, "完成提示须自行收起")
+    precondition(deviceItem?.isHidden == false
+                 && badge?.arrangedSubviews.contains { ($0 as? NSImageView)?.image != nil } == true
+                 && badge?.arrangedSubviews.contains { ($0 as? NSTextField)?.stringValue.isEmpty == false } == true,
+                 "远端工具栏须显示设备名称与图标")
+    native.setContentSize(size)
+    let view = native.contentView!.superview!
     view.layoutSubtreeIfNeeded()
     RunLoop.main.run(until: Date().addingTimeInterval(0.2))
-    view.layoutSubtreeIfNeeded(); view.displayIfNeeded()
-    guard let bitmap = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { fatalError("无法绘制整理队列") }
-    view.cacheDisplay(in: view.bounds, to: bitmap)
-    try! bitmap.representation(using: .png, properties: [:])!.write(to: home.appendingPathComponent("management-queue.png"))
-    func button(_ node: Any, id: String) -> (enabled: Bool, press: () -> Bool)? {
-        var visited = Set<ObjectIdentifier>()
-        func find(_ node: Any) -> (enabled: Bool, press: () -> Bool)? {
-            guard let object = node as? NSObject, visited.insert(ObjectIdentifier(object)).inserted else { return nil }
-            if let element = node as? NSAccessibilityProtocol {
-                if element.accessibilityIdentifier() == id { return (element.isAccessibilityEnabled(), { element.accessibilityPerformPress() }) }
-                for child in element.accessibilityChildren() ?? [] { if let found = find(child) { return found } }
-            }
-            if let view = node as? NSView {
-                for child in view.subviews { if let found = find(child) { return found } }
-            }
-            return nil
-        }
-        return find(node)
+    view.layoutSubtreeIfNeeded()
+    guard let operation = native.toolbar?.items.first(where: { $0.itemIdentifier == ConversationToolbar.Item.operations.identifier }),
+          !operation.isHidden, let status = operation.view as? WorkspaceOperationsView,
+          let progress = status.arrangedSubviews.compactMap({ $0 as? NSProgressIndicator }).first,
+          let button = status.arrangedSubviews.compactMap({ $0 as? NSButton }).first,
+          progress.style == .spinning, button.title.contains("正在重命名会话") else {
+        fatalError("工具栏须显示会话整理队列")
     }
-    if button(view, id: "cancel-management-\(activeID)") != nil { fatalError("执行项不能显示取消按钮") }
-    func descendants(_ node: NSView) -> [NSView] { [node] + node.subviews.flatMap(descendants) }
-    // SwiftUI draws this label in a child view; NSButton.title is empty.
-    // This fixture has exactly one waiting row, hence one native button.
-    let nativeButtons = descendants(view).compactMap { $0 as? NSButton }
-    let nativeCancel: (enabled: Bool, press: () -> Bool)? = nativeButtons.count == 1 ? nativeButtons.first.map { control in
-        (control.isEnabled, { control.performClick(nil); return true })
-    } : nil
-    guard let cancel = button(view, id: "cancel-management-\(waitingID)") ?? nativeCancel else {
-        for node in descendants(view) {
-            FileHandle.standardError.write(Data("UI node \(type(of: node)) id=\(node.accessibilityIdentifier()) label=\(String(describing: node.accessibilityLabel()))\n".utf8))
-        }
-        fatalError("等待项缺少可操作的原生取消按钮")
+    func render(_ view: NSView, as name: String) {
+        guard let bitmap = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { fatalError("无法绘制整理队列") }
+        view.cacheDisplay(in: view.bounds, to: bitmap)
+        try! bitmap.representation(using: .png, properties: [:])!.write(to: home.appendingPathComponent(name + ".png"))
     }
-    precondition(cancel.enabled && cancel.press(), "等待项原生取消按钮必须可操作")
-    precondition(peer.conversationManagement.isEmpty, "原生按钮必须取消对应远端设备队列")
-    precondition(!native.isVisible && !native.isKeyWindow && !NSApp.isActive)
+    render(view, as: "management-toolbar")
+    func descendants(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(descendants) }
+    let details = status.makeDetails()
+    let popoverContent = NSWindow(contentRect: NSRect(origin: .zero, size: details.fittingSize), styleMask: [.borderless],
+                                  backing: .buffered, defer: true)
+    popoverContent.isReleasedWhenClosed = false
+    popoverContent.contentView = details
+    details.layoutSubtreeIfNeeded()
+    render(details, as: "management-queue")
+    let items = descendants(details)
+    let labels = items.compactMap { $0 as? NSTextField }
+    precondition(labels.contains { $0.stringValue == "本机合成设备" } && labels.contains { $0.stringValue == "远端合成设备" })
+    precondition(labels.contains { $0.stringValue == "执行中" && $0.toolTip?.contains("不能取消") == true })
+    let states = labels.filter { ["执行中", "已排队"].contains($0.stringValue) }
+    let ends = states.map { $0.convert($0.bounds, to: details).maxX }
+    precondition(states.contains { $0.stringValue == "已排队" } && ends.max()! - ends.min()! <= 1,
+                 "可取消和执行中的操作须对齐状态列")
+    for row in details.arrangedSubviews {
+        guard let state = states.first(where: { $0.isDescendant(of: row) }) else { fatalError("整理操作缺少状态") }
+        precondition(abs(state.convert(state.bounds, to: row).midY - row.bounds.midY) <= 1,
+                     "显示设备名后，状态仍须相对整个操作居中")
+    }
+    let buttons = items.compactMap { $0 as? NSButton }
+    precondition(!buttons.contains { $0.accessibilityIdentifier() == "cancel-management-\(activeID)" })
+    guard let cancel = buttons.first(where: { $0.accessibilityIdentifier() == "cancel-management-\(waitingID)" }),
+          let action = cancel.action else { fatalError("等待项缺少可操作的原生取消命令") }
+    precondition(cancel.isEnabled && NSApp.sendAction(action, to: cancel.target, from: cancel), "等待项原生取消命令必须可操作")
+    precondition(peer.directory.management.isEmpty, "原生按钮必须取消对应远端设备队列")
+    precondition(!native.isVisible && !native.isKeyWindow && !popoverContent.isVisible && !NSApp.isActive)
+    popoverContent.close()
     releasePeer.signal(); releaseLocal.signal()
     RunLoop.main.run(until: Date().addingTimeInterval(0.1))
     native.contentView = nil
@@ -496,29 +619,27 @@ import SwiftUI
         func append(_ value: String) { lock.withLock { performed.append(value) } }
         var values: [String] { lock.withLock { performed } }
     }
-    let device = DeviceStore(preview: true)
+    let device = DeviceStore.preview()
     let effects = Effects()
     let started = DispatchSemaphore(value: 0)
     let release = DispatchSemaphore(value: 0)
     var successes: [Set<String>] = []
-    let watch = device.managedConversations.sink { successes.append($0) }
+    let watch = device.directory.managedConversations.sink { successes.append($0) }
     device.manageConversations(source: "正在执行", ids: ["active"], operation: {
         started.signal()
         _ = release.wait(timeout: .now() + 3)
         effects.append("active")
         return true
     }, apply: { _ in })
-    // Pause main-loop delivery so UI still says waiting while the native
-    // operation has already crossed its admission boundary.
     precondition(started.wait(timeout: .now() + 3) == .success)
-    let active = device.conversationManagement[0].id
+    let active = device.directory.management[0].id
     precondition(!device.cancelConversationManagement(active), "已执行但UI回报尚未到达时不能假取消")
-    precondition(device.conversationManagement[0].running)
+    precondition(device.directory.management[0].running)
     device.manageConversations(source: "将取消", ids: ["cancelled"], operation: {
         effects.append("cancelled")
         return true
     }, apply: { _ in preconditionFailure("取消项不得应用结果") })
-    let cancelled = device.conversationManagement.last!.id
+    let cancelled = device.directory.management.last!.id
     precondition(device.cancelConversationManagement(cancelled))
     precondition(!device.cancelConversationManagement(cancelled))
     device.manageConversations(source: "后续项", ids: ["next"], operation: {
@@ -526,34 +647,26 @@ import SwiftUI
         return true
     }, apply: { _ in })
     release.signal()
-    wait { device.conversationManagement.isEmpty }
+    wait { device.directory.management.isEmpty }
     precondition(effects.values == ["active", "next"], "取消等待项不得执行原生修改，也不得阻止后续操作")
     precondition(successes == [["active"], ["next"]], "取消不发送完成事件，列表保留取消项选择")
     device.manageConversations(source: "部分删除", ids: ["deleted", "failed"], deleting: true,
                                operation: { Set(["deleted"]) }, completedIDs: { $0 }, apply: { _ in })
-    wait { device.conversationManagement.isEmpty }
+    wait { device.directory.management.isEmpty }
     precondition(successes.last == ["deleted"], "部分删除成功不能清除失败项选择")
     withExtendedLifetime(watch) {}
     FileHandle.standardError.write(Data("PASS management cancellation: waiting effects skipped, active race rejected, later work proceeds, cancelled selection retained\n".utf8))
 }
 
-/// The whole window shell, as a new tab opens and closes. Run after the
-/// timed checks: a full window's views keep the main thread busy a while.
 @MainActor func workspaceShellChecks() {
     func note(_ text: String) { FileHandle.standardError.write(Data((text + "\n").utf8)) }
-    let device = DeviceStore(preview: true)
-    // The whole window shell, as a new tab opens and closes. Commands and
-    // menu validation ask every responder up the chain whether it handles
-    // an action; a split view that is its own delegate answers by asking
-    // itself again, without end.
+    let device = DeviceStore.preview()
     let model = ConversationWindowModel(application: device, kind: .workspace)
-    model.start(restoring: nil, seed: WindowSeed(conversationID: "sample-0"))
-    let root = VeluneRootView(window: model, store: model.list, tab: model.focused,
-                              focused: model.focused.store, previewEmpty: false, previewSettings: false)
+    model.start(.open(WindowSeed(conversationID: "sample-0")))
     let host = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1200, height: 800),
                         styleMask: [.titled, .closable, .resizable, .fullSizeContentView], backing: .buffered, defer: true)
     host.isReleasedWhenClosed = false; host.isRestorable = false
-    let shell = WorkspaceShell(window: host, model: model, content: root, previewEmpty: false)
+    let shell = WorkspaceShell(window: host, model: model, previewEmpty: false)
     model.tools.move(.outline, to: .docked(.bottom))
     func settle() { for _ in 0..<5 { shell.split.view.layoutSubtreeIfNeeded(); RunLoop.main.run(until: Date().addingTimeInterval(0.05)) } }
     settle()
@@ -577,17 +690,15 @@ import SwiftUI
     settle()
     precondition(model.tabCount == tabs, "关闭新建的标签")
     let asked = askResponders()
-    // 在新窗口中新建会话 asks for a conversation window on the focused
-    // tab's device, with no conversation: that window starts a new one.
     var requested: [(ConversationWindowKind, WindowSeed)] = []
-    model.openWindow = { requested.append(($0, $1)) }
+    model.openWorkspaceWindow = { kind, seed, _ in requested.append((kind, seed)) }
     precondition(device.enabledRuntimeInstances.isEmpty || model.canPerform(.newConversationWindow), "有运行时时可在新窗口中新建会话")
     model.perform(.newConversationWindow)
     if !device.enabledRuntimeInstances.isEmpty {
         precondition(requested.count == 1 && requested[0].0 == .single && requested[0].1.conversationID == nil
                      && requested[0].1.device == nil && requested[0].1.tab == nil, "在新窗口中新建会话：本机的会话窗口，不带会话")
         let single = ConversationWindowModel(application: device, kind: .single)
-        single.start(restoring: nil, seed: requested[0].1)
+        single.start(.open(requested[0].1))
         settle()
         precondition(single.focused.store.isUnsentConversation, "新的会话窗口以未发送的新会话开始")
         for tab in single.allTabs { tab.close() }
@@ -595,7 +706,6 @@ import SwiftUI
     }
     precondition(descendants(host.contentView!).allSatisfy { ($0 as? NSSplitView).map { $0.delegate !== $0 } ?? true },
                  "分栏视图不能是自己的代理：AppKit 会把响应链询问转给代理而无限递归")
-    // Nothing of this window outlives it into the checks that follow.
     host.toolbar = nil
     host.contentViewController = nil
     host.close()

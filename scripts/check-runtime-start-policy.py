@@ -1,16 +1,14 @@
 #!/usr/bin/env python3
-"""运行时新建策略的合成迁移与提交中断检查。"""
-from contextlib import redirect_stderr
 import importlib.util
-from io import StringIO
 import json
-from pathlib import Path
 import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import redirect_stderr
+from io import StringIO
+from pathlib import Path
 from unittest.mock import patch
-
 
 SCRIPT = Path(__file__).resolve().parent / "migrations/runtime-start-policy.py"
 spec = importlib.util.spec_from_file_location("runtime_start_migration", SCRIPT)

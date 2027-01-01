@@ -1,4 +1,3 @@
-//! Data-only receive ownership. Keys name actual native payload owners, not events.
 use super::*;
 use std::collections::{BTreeMap, HashSet, VecDeque};
 
@@ -9,6 +8,7 @@ pub(super) enum DataOwner {
     Interaction(String),
     ResolvedQuestions,
     Metadata,
+    ReadState,
     Identity,
     Selection,
     Provider,
@@ -38,11 +38,8 @@ pub(super) struct NativeData {
     owners: BTreeMap<DataOwner, DataRetention>,
 }
 impl NativeData {
-    // Split only pieces of one bounded projection. Deep copies escaping that
-    // projection must call try_clone before allocating their payload instead.
     pub(super) fn branch(&mut self) -> DataRetention {
         let Some(current) = self.current.take() else {
-            // Native file imports and local commands do not originate in RPC.
             return DataRetention::default();
         };
         let (current, piece) = current.split();
@@ -75,7 +72,12 @@ impl NativeData {
         let mut result = DataRetention::default();
         for (owner, retention) in &self.owners {
             if include(owner) {
-                result = result.merge(retention.try_clone().map_err(retention_error)?);
+                let retention = if *owner == DataOwner::ReadState {
+                    retention.shared()
+                } else {
+                    retention.try_clone().map_err(retention_error)?
+                };
+                result = result.merge(retention);
             }
         }
         Ok(result)
@@ -94,6 +96,7 @@ fn snapshot_owner(owner: &DataOwner) -> bool {
             | DataOwner::Message(_)
             | DataOwner::Interaction(_)
             | DataOwner::Metadata
+            | DataOwner::ReadState
             | DataOwner::Identity
             | DataOwner::SubAgents
     )
@@ -120,9 +123,6 @@ impl NativeSession {
         let interactions = &self.interactions;
         let codex = &self.codex;
         let claude = &self.claude;
-        // Each record may leave thousands of message owners live. Index the
-        // borrowed IDs once per prune, and skip building either index when
-        // there is no corresponding owner (e.g. cold paginated history).
         let mut message_ids = None;
         let mut pending_ids = None;
         self.data.owners.retain(|owner, _| match owner {
@@ -153,12 +153,13 @@ impl NativeSession {
             }
             DataOwner::History
             | DataOwner::Metadata
+            | DataOwner::ReadState
             | DataOwner::Identity
             | DataOwner::SubAgents => snapshot.is_some(),
             DataOwner::ResolvedQuestions => !codex.resolved_async_questions.is_empty(),
             DataOwner::Turn => self.turn_id.is_some(),
             DataOwner::TurnError => codex.turn_error.is_some(),
-            DataOwner::Thread(id) => codex.threads.contains_key(id),
+            DataOwner::Thread(id) => codex.activity.threads.contains_key(id),
             DataOwner::Task(id) => {
                 claude.task_infos.contains_key(id) || codex.terminals.contains(id)
             }
@@ -177,10 +178,9 @@ impl NativeSession {
 
     pub(super) fn clear_snapshot_data(&mut self) {
         self.data.owners.retain(|owner, _| !snapshot_owner(owner));
+        self.codex.read_state_written = false;
     }
 
-    /// Guard-aware deep snapshot copy for Rust live consumers. Reserve before
-    /// cloning; borrowed snapshot() is for inspection, not a cache boundary.
     pub fn owned_snapshot(&self) -> Result<Retained<ConversationSnapshot>> {
         self.retained_snapshot()?
             .ok_or_else(|| Error::new("没有活动会话"))
@@ -193,18 +193,49 @@ impl NativeSession {
         Ok(Some(Retained::from_parts(snapshot.clone(), retention)))
     }
 
+    pub fn take_mutation_transcript(&mut self) -> Option<Retained<ConversationSnapshot>> {
+        let snapshot = self.snapshot.as_mut()?;
+        let messages = std::mem::take(&mut snapshot.messages);
+        let records = std::mem::take(&mut snapshot.executions.records);
+        self.resumed_user = messages
+            .iter()
+            .rev()
+            .find(|message| message.role == crate::conversation::MessageRole::User)
+            .map(|message| (message.id.clone(), message.turn_usage.clone()));
+        let mut history = snapshot.clone();
+        history.messages = messages;
+        history.executions.records = records;
+        history.work_notification_ids = std::mem::take(&mut snapshot.work_notification_ids);
+        history.retained_reply_ids = std::mem::take(&mut snapshot.retained_reply_ids);
+        snapshot
+            .executions
+            .records
+            .extend(history.executions.latest_work().cloned());
+        self.resumed_execution_members = snapshot
+            .executions
+            .records
+            .last()
+            .map(|record| record.message_ids.clone())
+            .unwrap_or_default();
+        let mut retention = DataRetention::default();
+        self.data.owners.retain(|owner, credit| {
+            if matches!(owner, DataOwner::History | DataOwner::Message(_)) {
+                retention = std::mem::take(&mut retention).merge(std::mem::take(credit));
+                false
+            } else {
+                true
+            }
+        });
+        Some(Retained::from_parts(history, retention))
+    }
+
     pub(super) fn install_history_data(&mut self, retention: DataRetention) {
         if self.snapshot.is_some() {
-            // A cold projection derives messages, interactions and metadata from
-            // the same pages. Keep their reservation once for this history base.
-            // Per-message owners account only for data acquired after installation.
             self.data.insert(DataOwner::History, retention);
         }
     }
 }
 
-// Preserve DeferredRecords' existing count/byte gates; the parallel deque has
-// only guards, never another copy of the JSON bodies.
 #[derive(Default)]
 pub(super) struct RetainedRecords {
     values: crate::transport::DeferredRecords,

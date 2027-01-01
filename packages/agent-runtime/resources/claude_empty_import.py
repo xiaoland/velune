@@ -1,4 +1,3 @@
-"""Make one recognized legacy empty import resumable, preserving its bytes."""
 import json
 import os
 import stat
@@ -13,8 +12,6 @@ def upgrade(path, expected, record):
     if not stat.S_ISREG(original.st_mode) or original.st_nlink != 1:
         raise ValueError("empty import is not a single regular source")
     with os.fdopen(os.open(path, flags), "r+b", buffering=0) as source:
-        # Serialize only upgrades of this source. The OS releases the lock if
-        # the helper exits; native writers need not cooperate for append safety.
         if os.name == "nt":
             import msvcrt
             msvcrt.locking(source.fileno(), msvcrt.LK_LOCK, 1)
@@ -34,8 +31,6 @@ def upgrade(path, expected, record):
             raise ValueError("empty import changed before open; source retained")
         actual = source.read()
         if actual.startswith(expected) and actual != expected:
-            # A concurrent upgrader may already have completed while this
-            # process waited. Reuse its UUID, never append a second root.
             suffix = actual[len(expected):].splitlines()
             if len(suffix) == 1:
                 try:
@@ -76,8 +71,6 @@ def upgrade(path, expected, record):
             finally:
                 os.close(directory)
         verify()
-        # One append preserves a native writer's new records even if it wins
-        # the race after verification. Never truncate, replace or unlink it.
         addition = (json.dumps(record, separators=(",", ":")) + "\n").encode()
         if source.write(addition) != len(addition):
             raise OSError("incomplete empty import append; recover from " + backup)

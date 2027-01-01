@@ -1,10 +1,16 @@
-//! Installation-local settings; never routed through the selected application backend.
-use crate::{BindingError, BindingFailureKind};
+use crate::BindingError;
 use std::{path::Path, sync::Arc};
+use velune_application_api::{
+    ComposerCatalog, ComposerPlan, ComposerRuntimeChoice, ComposerTargetBasis,
+    ComposerTargetChoices, Failure, FailureClass, PreparedComposerTarget, RuntimeComposerChoices,
+};
 use velune_telemetry::{
     TelemetryExportHealth, TelemetryPreference, TelemetryPreparation, TelemetryProfile,
     TelemetrySnapshot, TelemetryTestResult,
 };
+
+#[cfg(test)]
+mod composer_tests;
 
 #[derive(Clone, uniffi::Record)]
 pub struct BindingTelemetryOptions {
@@ -17,22 +23,33 @@ pub struct BindingTelemetryOptions {
 }
 impl From<velune_telemetry::Error> for BindingError {
     fn from(error: velune_telemetry::Error) -> Self {
-        if matches!(error, velune_telemetry::Error::Closed) {
-            return BindingError::Closed;
-        }
-        if matches!(error, velune_telemetry::Error::Conflict) {
-            return BindingError::Diagnostic {
-                kind: BindingFailureKind::Conflict,
-                detail: error.to_string(),
-                code: "telemetry_revision_conflict".into(),
-                phase: "telemetry_config".into(),
-                operation_id: String::new(),
-            };
-        }
-        BindingError::Invalid {
-            detail: error.to_string(),
-        }
+        use velune_telemetry::Error::*;
+        let (code, class) = match error {
+            Closed => return BindingError::closed(),
+            Conflict => ("telemetry_revision_conflict", FailureClass::Stale),
+            NoPreparation => ("invalid_operation", FailureClass::Stale),
+            Transport | Unavailable => ("invalid_operation", FailureClass::Unavailable),
+            Io(_) => ("invalid_operation", FailureClass::Io),
+            _ => ("invalid_operation", FailureClass::Defect),
+        };
+        let mut failure = Failure::new(class, error.to_string()).with_code(code);
+        failure.phase = "telemetry_config".into();
+        failure.into()
     }
+}
+
+fn preference_failure(error: velune_telemetry::Error) -> BindingError {
+    use velune_telemetry::Error::*;
+    let field = match error {
+        InvalidEndpoint => "遥测地址",
+        InvalidSampling => "遥测采样率",
+        InvalidHeaders => "遥测认证头",
+        TooLarge => "遥测配置",
+        MissingProfile => "遥测接收端",
+        _ => return error.into(),
+    };
+    let failure = Failure::rejected_input(field, error.to_string());
+    BindingError::from(failure).with_title("bindings.telemetry.save")
 }
 
 #[derive(uniffi::Object)]
@@ -41,6 +58,57 @@ pub struct VeluneTelemetry {
 }
 #[uniffi::export]
 impl VeluneTelemetry {
+    /// Resolve locally under this client's diagnostic dispatcher, even for a remote conversation.
+    pub fn prepare_composer_plan(
+        &self,
+        prepared: PreparedComposerTarget,
+        choices: Option<ComposerTargetChoices>,
+        catalog: ComposerCatalog,
+        reuse_preference: bool,
+    ) -> Option<ComposerPlan> {
+        tracing::dispatcher::with_default(&self.owner.dispatch(), || {
+            velune_application_api::prepare_composer_plan(
+                prepared,
+                choices,
+                catalog,
+                reuse_preference,
+            )
+        })
+    }
+
+    pub fn prepare_window_composer_plan(
+        &self,
+        prepared: PreparedComposerTarget,
+        choices: Option<ComposerTargetChoices>,
+        catalog: ComposerCatalog,
+        window: Option<ComposerRuntimeChoice>,
+        application: Option<RuntimeComposerChoices>,
+        reuse_preference: bool,
+    ) -> Option<ComposerPlan> {
+        tracing::dispatcher::with_default(&self.owner.dispatch(), || {
+            velune_application_api::prepare_window_composer_plan(
+                prepared,
+                choices,
+                catalog,
+                window,
+                application,
+                reuse_preference,
+            )
+        })
+    }
+
+    pub fn resolve_composer_plan(
+        &self,
+        basis: ComposerTargetBasis,
+        choices: ComposerTargetChoices,
+        catalog: ComposerCatalog,
+        reuse_preference: bool,
+    ) -> Option<ComposerPlan> {
+        tracing::dispatcher::with_default(&self.owner.dispatch(), || {
+            velune_application_api::resolve_composer_plan(basis, choices, catalog, reuse_preference)
+        })
+    }
+
     pub fn problems(
         &self,
         scope: String,
@@ -67,9 +135,7 @@ impl VeluneTelemetry {
         if options.run_id.as_ref().is_some_and(|id| {
             id.len() > 128 || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
         }) {
-            return Err(BindingError::Invalid {
-                detail: "开发运行编号无效".into(),
-            });
+            return Err(BindingError::invalid("开发运行编号无效"));
         }
         identity.run_id = options.run_id;
         let owner = velune_telemetry::ClientTelemetry::open(
@@ -83,9 +149,20 @@ impl VeluneTelemetry {
     pub fn snapshot(&self) -> Result<TelemetrySnapshot, BindingError> {
         Ok(self.owner.snapshot()?)
     }
-    /// Returns credentials only for the local editor/SDK or an independently authorized sharing RPC.
+    pub fn observe_status(&self) -> Arc<VeluneTelemetryStatusObserver> {
+        Arc::new(VeluneTelemetryStatusObserver(self.owner.observe_status()))
+    }
     pub fn profile_for_editing(&self) -> Result<Option<TelemetryProfile>, BindingError> {
         Ok(self.owner.saved_profile()?)
+    }
+    pub fn saved_settings(&self) -> Result<velune_telemetry::TelemetrySettings, BindingError> {
+        Ok(self.owner.saved_settings()?)
+    }
+    pub fn pending_activation(
+        &self,
+        revision: u64,
+    ) -> Result<Option<TelemetryPreparation>, BindingError> {
+        Ok(self.owner.pending_activation(revision)?)
     }
     pub fn prepare_saved(&self) -> Result<TelemetryPreparation, BindingError> {
         Ok(self.owner.prepare_saved()?)
@@ -96,7 +173,9 @@ impl VeluneTelemetry {
         preference: TelemetryPreference,
         profile: Option<TelemetryProfile>,
     ) -> Result<TelemetryPreparation, BindingError> {
-        Ok(self.owner.prepare(expected_revision, preference, profile)?)
+        self.owner
+            .prepare(expected_revision, preference, profile)
+            .map_err(preference_failure)
     }
     pub fn commit(&self, preparation_id: String) -> Result<u64, BindingError> {
         Ok(self.owner.commit(&preparation_id)?)
@@ -133,5 +212,18 @@ impl VeluneTelemetry {
     }
     pub fn shutdown(&self) -> Result<(), BindingError> {
         Ok(self.owner.shutdown()?)
+    }
+}
+
+#[derive(uniffi::Object)]
+pub struct VeluneTelemetryStatusObserver(velune_telemetry::StatusObserver);
+
+#[uniffi::export]
+impl VeluneTelemetryStatusObserver {
+    pub fn cancel(&self) {
+        self.0.cancel();
+    }
+    pub fn next_change(&self) -> Result<TelemetrySnapshot, BindingError> {
+        Ok(self.0.next_change()?)
     }
 }

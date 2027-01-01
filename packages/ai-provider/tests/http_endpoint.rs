@@ -1,4 +1,3 @@
-//! The public endpoint boundary must produce usable request URLs for DNS and IP hosts.
 use velune_ai_provider::config::{HttpEndpoint, Transport};
 
 const CASES: [(&str, Transport, &str, u16, &str); 4] = [

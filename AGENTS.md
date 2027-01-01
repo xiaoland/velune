@@ -1,45 +1,25 @@
-# Velune Agent 指引
+用中文沟通。保护真实数据、凭据和现有会话，验收只操作隔离实例。
 
-本文件是仓库内代码 Agent 的入口，只保留知识导航与跨仓库约束。产品事实、平台细节和任务状态由各自的权威文件维护。
+[Mac](docs/development/mac-interfaces.md)、[iPad](docs/development/ipad-interfaces.md)、[Android](docs/development/android-interfaces.md) 和 [Rust](docs/development/rust-interfaces.md) 的接口实例按设计问题列出参考代码和回归检查。
 
-## 按需查阅
+优化界面可参考[界面评审方法](docs/design/interface-review.md)和[设置与详情](DESIGN.md#mac-设置与详情)。引入手势或收起按钮时，检查[不用鼠标怎样发现并完成同一操作](docs/design/interface-review.md#不用鼠标也能调整顺序)。
 
-- **产品行为与范围**：[`docs/prd/index.md`](docs/prd/index.md)，按其中“能力”索引进入对应分册。
-- **核心与平台分工、跨 unit 契约**：[`docs/product-tdd/index.md`](docs/product-tdd/index.md)，索引与主题正文统一放在该目录。
-- **界面原则与平台约束**：[`DESIGN.md`](DESIGN.md)；平台实现细节见对应子树的 `AGENTS.md`、README 或 TDD。
-- **开发构建复用与缓存**：[`docs/development/builds.md`](docs/development/builds.md)。同工作树用具名SVC入口共享在途构建，按影响层验收并复用最终证据。
-- **构建、运行与验证**：[`docs/development.md`](docs/development.md) 和对应 unit 的说明。
-- 测试归属与验收证据见[验证方针](docs/development/validation.md#测试分层)。移除重复覆盖时，先核对正常调用者，并在保留的入口验证原用例独有的协议、落盘或平台行为。
-- **Android ADB 操作**：[`app/android/AGENTS.md`](app/android/AGENTS.md)，面向 Agent 的设备选择、文本粘贴、排障验收与临时资源恢复。
-- **Mac 自动验收与焦点**：[`app/mac/AGENTS.md`](app/mac/AGENTS.md)，开发进程范围、前台操作与视觉证据要求。
-- **当前任务、临时证据与未决事项**：任务对应的 `tasks/<name>/packet.md`。
-- **需要追溯用户决定时**：[`docs/sources.md`](docs/sources.md)。
+用 Artideck 对照方案时，分开页面、方案选择和外观参数，使用画板自带的控件。原型内只放产品本身的操作，交付前从画板入口验证能否选择和试用。
 
-## 仓库约束
+业务判断只写在 Rust 核心：分类、排序、合并、资格、失败原因、去重和跨端同步都由核心给出结论。客户端只负责显示、系统能力和转发操作。两个客户端需要同一条判断，或客户端开始解读错误码和回执时，把规则移进核心并删掉旧实现。改动客户端后运行 `python3 -B scripts/check-client-judgments.py`。
 
-- 主工作树检出 `develop`，用于集成和串行小改。并行改代码或需要隔离源码的任务，各从本地 `develop` 建任务分支，在 `~/Development/.worktrees/velune/<task>` 创建独立工作树，验收后逐项合回。任务结束时，确认改动和验收记录已保留、工作树无人使用，再移除工作树及已合入的本地任务分支，并删除该任务在主检出 `target/`、`tmp/` 下且任务包未引用的输出；任务不自建 Cargo target-dir，也不把源码或编译树复制成证据（[构建空间](docs/development/builds.md#空间报告与维护)）。
-- `main` 只通过 PR 合入，不直接推送、强推或覆盖。
-- 不得通过 hard-reset／hard-cutoff 丢弃已有用户数据；首次启动自动备份并迁移已知旧格式，格式变化须完成可恢复备份与核验，未知／损坏格式不得被空状态覆盖。现行迁移入口见[数据迁移与恢复](docs/development.md#数据迁移与恢复)。
-- Mac 开发实例使用 `svc run start-macos-dev`／`status-macos-dev`／`stop-macos-dev`；不得按名称批量终止 Velune、用裸执行启动普通 GUI 或使用日常状态目录；既有程序化检查入口须用私有合成目录和本次启动的准确子进程句柄。用途、目录与进程控制见[开发实例隔离](docs/development/environment.md#mac-开发实例)。
-- 运行时端到端验收使用经授权的真实场景数据。合成回归、UI 验收及真实凭据与会话记录的处理边界见[隔离验证与敏感数据](docs/development.md#隔离验证与敏感数据)。
-- 项目文档和任务包直接用 Markdown 维护。开发资源和构建／重装命令归 `svc.json`，使用 `svc dev` 与 `svc run`；见 [开发环境](docs/development.md#开发环境)。重装日常应用会退出当前 Velune，由用户在应用外执行。
-- 修改文档后检查相对链接与标题锚点，并运行 `git diff --check`。
+调整布局、焦点或事件分发时，按[单一事实来源](DESIGN.md#界面状态的单一事实来源)区分平台已经决定的状态与应用要保留的意图，在两者容易错开的操作顺序下做[界面状态验收](docs/development/validation.md#界面状态)。
 
-## 文档归属
+回归测试要能指出它拦下的具体故障。删除只约束私有实现的检查。可参考[续跑中拒收附件](packages/application/src/local/restart_resume/tests.rs)和[排队回执](app/android/app/src/test/kotlin/app/velune/android/QueueActionsTest.kt)。
 
-修改文档前区分产品使用者、人类开发者和代码 Agent，按[贡献指南的受众表](CONTRIBUTING.md#documentation-audiences)选择归属。用户步骤不夹带内部验证或协作指令，工程机制不因用于 Agent 验收就搬入 `AGENTS.md`；PRD/TDD 仍分别维护产品规则和技术契约。来源中的“本轮”“当前切片”和操作授权只属于历史上下文，不能推定为当前任务授权或交付状态。
+自有源码按职责拆分，单文件最多 800 行，Rust 函数从签名到结束最多 300 行。测试和夹具同样适用。安装 `ast-grep` 后运行 `python3 -B scripts/check-source-size.py`。
 
-## 构建与验收协作
+图标优先复用[平台控件和项目组件](DESIGN.md#图标对齐)，让图标定义主体范围，控件负责排版。引入新图形、改动对齐或尺寸规则时，在源头做[图标验收](docs/development/validation.md#图标对齐)。
 
-多 Agent 各验证自己影响的层；稳定集成后由一个负责人取得共同构建，其它 Agent 复用证据。仅改 UI 先验证对应 App，共享 ABI 改变才编译受影响消费者，不把每个 Agent 的完成都变成一次全平台完整构建。构建请求、输入身份与回执机制见[并行构建](docs/development/builds.md#并行构建与结果来源)。
+直接运行 `cargo fmt`、`rustfmt`、`swiftc -frontend -parse` 和客户端文案检查。Cargo 的 `test`、`check`、`clippy` 用裸 Cargo 或 `scripts/admit cargo`。Cargo 验证和 Android 构建按工作树的 `VELUNE_REMOTE_BUILD_HOST` 有序列表选用空闲的远端主机。远端忙时排队，全部不可达时停止并等恢复。Agent 不得为免排队设 `VELUNE_REMOTE_BUILD_HOST=local`，只有必须在 macOS 上运行的测试可以这样补测。[禁止 agent 在本机构建](docs/deployment/development.md#禁止-agent-在本机构建)期间命令以 75 退出，不要绕过，把需要 Mac 的验证列为待验。[远端构建与缓存回收](docs/deployment/development.md#linux-远端构建)。
 
-<!-- svc:begin -->
-## SVC
+只给直接启动的本机重型构建加 `agent-build`。项目的 `svc run` 构建入口按主机资源自行准入，外层不要重复申请资源。共享构建锁仅用于与旧入口互操作。见[构建产物与缓存](docs/deployment/development.md#构建产物与缓存)。
 
-Use `svc --help` or `svc <command> --help`.
+`--user-priority` 只供用户手动发起日常版重装。Agent 不得使用该选项或借用带该选项的重装任务。
 
-- `svc status`: inspect project state
-- `svc dev`: manage declared development targets
-
-If `AGENTS.local.md` exists, read it after this file. It is ignored local guidance; shared rules belong here.
-<!-- svc:end -->
+构建、测试和验收的临时数据放 WorkSSD：构建闸门已把 TMPDIR 指向 `工作树隔离的临时目录`，闸门外自建临时目录也放那里，只有 GUI helper 留在内置盘。

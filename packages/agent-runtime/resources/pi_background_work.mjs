@@ -1,6 +1,4 @@
-// Structured bridge to pi-background-tasks' public Host EventBus API v1.
-// The RPC stdin stream stays owned by Pi's SDK; requests cross it only as
-// ordinary Velune extension commands and versioned setStatus frames.
+import { piMetadataEntries } from "./pi_transcript.mjs";
 import { randomUUID } from "node:crypto";
 import {indexSubagentRuns, subagentSessions, subagentTitle, readSubagentMetadata} from "./pi_subagents.mjs";
 import { readdir, open, lstat } from "node:fs/promises";
@@ -27,6 +25,53 @@ const compactError = (error) => {
   return text.replace(/\s+/gu, " ").trim().slice(0, 512) || "unknown host API error";
 };
 
+export function attachBackgroundNotificationCancellation(session) {
+  const { agent } = session;
+  let cancelling = false;
+  let aborting = false;
+  const sendCustomMessage = session.sendCustomMessage.bind(session);
+  session.sendCustomMessage = (message, options) => sendCustomMessage(message,
+    cancelling && message.customType === "background-task-notification" && options?.deliverAs === "followUp"
+      ? {...options,triggerTurn:false} : options);
+  const abort = session.abort.bind(session);
+  session.abort = async () => {
+    cancelling = aborting = true;
+    try { return await abort(); }
+    finally { cancelling = aborting = false; }
+  };
+  const clearQueue = session.clearQueue.bind(session);
+  session.clearQueue = () => {
+    const cancelled = new Set();
+    const collect = () => {
+      const { steeringMode, followUpMode } = agent;
+      try {
+        agent.steeringMode = agent.followUpMode = "all";
+        for (const message of agent.peekQueuedMessages()) {
+          const id = message.details?.id;
+          if (message.role === "custom" && message.customType === "background-task-notification"
+              && typeof id === "string" && id.length > 0) cancelled.add(id);
+        }
+      } finally {
+        agent.steeringMode = steeringMode;
+        agent.followUpMode = followUpMode;
+      }
+    };
+    const clearSteeringQueue = agent.clearSteeringQueue;
+    agent.clearSteeringQueue = function () {
+      collect();
+      clearSteeringQueue.call(this);
+      collect();
+    };
+    try {
+      const cleared = clearQueue();
+      cancelling = true;
+      return {...cleared, cancelledBackgroundNotificationIds:[...cancelled]};
+    } finally {
+      agent.clearSteeringQueue = clearSteeringQueue;
+    }
+  };
+  return () => aborting;
+}
 export default function installPiBackgroundWork(pi) {
   const pending = new Map();
   let latestContext;
@@ -41,9 +86,11 @@ export default function installPiBackgroundWork(pi) {
   let refreshFailures = 0;
   let retryTimer;
   let children = [];
+  let childStopIds = [];
   let childrenUnknown = false;
   let subagentSupported;
   let subagentObserved = false;
+  let childCheck;
   let childReadSequence = 0;
   let metadataKey;
   let archivedRuns = new Map();
@@ -57,11 +104,10 @@ export default function installPiBackgroundWork(pi) {
     archivedRuns = new Map();
     subAgents = [];
     children = [];
+    childStopIds = [];
     childrenUnknown = false;
     lastFrame = {version:FRAME_VERSION,kind:"uninitialized",tasks:[]};
   };
-  // Public registries distinguish a silent installed extension from a missing
-  // responder. Disabled tools are still returned by getAllTools.
   const registeredSubagents = () => {
     try {
       const tools = pi.getAllTools?.();
@@ -88,23 +134,22 @@ export default function installPiBackgroundWork(pi) {
     pi.events.emit("subagents:rpc:v1:request", {version:1, requestId, method, params});
   });
   const readChildren = async ctx => {
-    if (subagentSupported === false) return;
     const parent = ctx.sessionManager.getSessionFile();
     if (latestContext && parent !== latestContext.sessionManager.getSessionFile()) return;
     useChildParent(parent);
     const request = ++childReadSequence;
     try {
-      const entries = ctx.sessionManager.getEntries?.() ?? [];
-      const key = JSON.stringify([parent, entries.length, entries.at(-1)?.id]);
+      const branch = ctx.sessionManager.getBranch?.() ?? [];
+      const key = JSON.stringify([parent, branch.length, branch.at(-1)?.id]);
       if (parent && key !== metadataKey) {
+        const entries = piMetadataEntries(branch);
         const metadata = await readSubagentMetadata(parent, entries);
         if (request !== childReadSequence || disposed) return;
         archivedRuns = indexSubagentRuns(entries);
-        const names = new Map(subAgents.map(child => [child.sessionFile, child]));
-        for (const child of metadata) names.set(child.sessionFile, child);
-        subAgents = [...names.values()];
+        subAgents = metadata;
         metadataKey = key;
       }
+      if (subagentSupported === false) return;
       if (subagentSupported === undefined) {
         const caps = await subagentRpc("ping");
         if (caps?.capabilities?.asyncStatusSnapshot?.version !== 1 || !Array.isArray(caps.methods) || !caps.methods.includes("stop")) {
@@ -116,19 +161,17 @@ export default function installPiBackgroundWork(pi) {
       const snapshot = response.asyncSnapshot;
       if (snapshot?.version !== 1 || !Array.isArray(snapshot.runs)) throw new Error("Unknown Pi subagent snapshot");
       if (snapshot.omitted?.runs > 0 || snapshot.omitted?.children > 0 || snapshot.omitted?.byteLimitExceeded) throw new Error("Pi subagent snapshot is incomplete");
-      const next = [], activeRuns = new Set();
+      const next = [], activeRuns = new Set(), stopIds = [];
       let unmapped = false;
       for (const run of snapshot.runs) {
         if (!["running", "queued"].includes(run.state)) continue;
+        if (typeof run.id === "string" && /^[a-zA-Z0-9_-]+$/.test(run.id)) stopIds.push(run.id);
         const states = (run.children ?? []).map(child => child.state);
-        // A run can still monitor/report after all of its child executions end.
         if (states.length && states.every(state => ["complete", "completed", "failed", "partial", "paused", "stopped", "rejected"].includes(state))) continue;
         activeRuns.add(run.id);
         if (!parent || !/^[a-zA-Z0-9_-]+$/.test(run.id)) { unmapped = true; continue; }
         const sessions = await subagentSessions(parent, run.id, archivedRuns);
         if (!sessions.length) { unmapped = true; continue; }
-        // Mixed workflow steps cannot be matched from opaque snapshot node IDs.
-        // Preserve uncertainty rather than marking terminal siblings as running.
         if (states.some(state => ["complete", "completed", "failed", "partial", "paused", "stopped", "rejected"].includes(state))) {
           unmapped = true;
           continue;
@@ -140,11 +183,11 @@ export default function installPiBackgroundWork(pi) {
         }
       }
       if (request !== childReadSequence || disposed || parent !== ctx.sessionManager.getSessionFile()) return;
-      // An older slow snapshot must not resurrect work after a newer completion.
       children = unmapped
         ? [...next, ...children.filter(child => activeRuns.has(child.runId) && !next.some(known => known.sessionFile === child.sessionFile))]
         : next;
       childrenUnknown = unmapped;
+      childStopIds = stopIds;
       const claims = new Map();
       for (const child of children) {
         if (!claims.has(child.sessionFile)) claims.set(child.sessionFile, new Set());
@@ -161,8 +204,11 @@ export default function installPiBackgroundWork(pi) {
         subagentSupported = false;
       } else {
         childrenUnknown = true;
+        childStopIds = [];
         children = children.map(child => ({...child, canStop:false}));
       }
+    } finally {
+      if (request === childReadSequence && !disposed) scheduleChildCheck();
     }
   };
   let lastFrame = { version: FRAME_VERSION, kind: "uninitialized", tasks: [] };
@@ -172,22 +218,23 @@ export default function installPiBackgroundWork(pi) {
   let removeShutdownListener = () => {};
 
   const publish = (ctx, frame) => {
-    // Child refreshes can finish before the first host observation.
     if (disposed || frame.kind === "uninitialized") return;
     if (ctx && latestContext && ctx.sessionManager.getSessionFile() !== latestContext.sessionManager.getSessionFile()) return;
     if (ctx) latestContext = ctx;
     if (!latestContext) return;
     const parentSessionFile = latestContext.sessionManager.getSessionFile();
     useChildParent(parentSessionFile);
-    // Delivery is a fact of the session archive, not the current LLM context.
-    // Compaction may remove an already-delivered notification from get_messages.
-    const persistedNotificationIds = [...new Set((latestContext.sessionManager.getEntries?.() ?? [])
+    const persistedNotificationIds = [...new Set(piMetadataEntries(latestContext.sessionManager.getBranch?.() ?? [])
       .filter(entry => entry.type === "custom_message" && entry.customType === "background-task-notification")
       .map(entry => entry.details?.id)
       .filter(id => typeof id === "string" && id.length > 0))];
-    frame = {...frame, parentSessionFile, children, subAgents, childrenUnknown, persistedNotificationIds};
-    // Results are one-shot deliveries, not part of the periodically
-    // republished metadata snapshot (which can otherwise repeat 64 KiB logs).
+    const stopTargets = {
+      taskIds: frame.kind === "snapshot" && hostOperations.has("stop_all")
+        ? frame.tasks.filter(task => task.status === "running").map(task => task.id)
+        : [],
+      childRunIds: childStopIds,
+    };
+    frame = {...frame, parentSessionFile, children, subAgents:metadataKey ? subAgents : undefined, childrenUnknown, persistedNotificationIds, stopTargets};
     const {taskOutput, taskOperation, ...metadata} = frame;
     lastFrame = metadata;
     latestContext.ui.setStatus(STATUS_KEY, JSON.stringify(frame));
@@ -408,8 +455,6 @@ export default function installPiBackgroundWork(pi) {
       } catch (error) {
         if (disposed) return false;
         if (!hostObserved && error?.code === "background_host_timeout") {
-          // No responder was observed. A missing optional plugin is a stable
-          // capability result; an actual host rejection remains unknown.
           host = "unsupported";
           publish(ctx, { version: FRAME_VERSION, kind: "unsupported", supported: false, tasks: [] });
           return false;
@@ -464,8 +509,6 @@ export default function installPiBackgroundWork(pi) {
         throw new Error("Invalid Velune background host command");
       }
       try {
-      // These are independent optional extension protocols. Serial cold
-      // discovery takes two 1.5s absence timeouts and races the 3s RPC deadline.
       const [, supported] = await Promise.all([
         readChildren(ctx),
         command.operation === "stop_child" ? false : ensureSubscribed(ctx),
@@ -476,15 +519,50 @@ export default function installPiBackgroundWork(pi) {
           publish(ctx, lastFrame);
           throw new Error("Pi child cannot be stopped independently");
         }
-        await subagentRpc("stop", {id:matches[0].runId});
+        const {runId} = matches[0];
+        await subagentRpc("stop", {id:runId});
+        childStopIds = childStopIds.filter(id => id !== runId);
         children = children.map(child => child.sessionFile === command.sessionFile ? {...child, state:"stopping", canStop:false} : child);
         publish(ctx, lastFrame);
         return;
       }
       if (command.operation === "stop_all") {
-        if (childrenUnknown) throw new Error("Pi subagent state is unknown");
-        for (const id of new Set(children.map(child => child.runId))) await subagentRpc("stop", {id});
-        children = children.map(child => ({...child, state:"stopping", canStop:false}));
+        const taskIds = [...new Set(command.taskIds ?? [])];
+        const childRunIds = [...new Set(command.childRunIds ?? [])];
+        if (!taskIds.length && !childRunIds.length) throw new Error("No stoppable Pi background targets");
+        const results = [];
+        const recordFailure = (target, error) => ({...target,outcome:"failed",error:compactError(error)});
+        const acceptedChildren = new Set();
+        for (const runId of childRunIds) {
+          try {
+            if (!childStopIds.includes(runId)) throw new Error("Pi subagent run is no longer stoppable");
+            const receipt = await subagentRpc("stop", {id:runId});
+            if (receipt?.runId !== runId) throw new Error("Pi subagent stop identity mismatch");
+            acceptedChildren.add(runId);
+            results.push({runId,outcome:"accepted",status:receipt.state});
+          } catch (error) { results.push(recordFailure({runId},error)); }
+        }
+        childStopIds = childStopIds.filter(id => !acceptedChildren.has(id));
+        children = children.map(child => acceptedChildren.has(child.runId)
+          ? {...child,state:"stopping",canStop:false} : child);
+        for (let index = 0; index < taskIds.length; index += 1000) {
+          const batch = taskIds.slice(index, index + 1000);
+          try {
+            if (!supported || !lease) throw new Error("Pi background task host is unavailable");
+            const stopped = await leasedRequest("stop_all", {taskIds:batch});
+            const receipts = new Map((stopped.results ?? []).map(result => [result.taskId,result]));
+            for (const taskId of batch) {
+              const result = receipts.get(taskId);
+              results.push(result ? {taskId,outcome:result.outcome,status:result.status}
+                : recordFailure({taskId},"Missing Pi task stop result"));
+            }
+          } catch (error) {
+            results.push(...batch.map(taskId => recordFailure({taskId},error)));
+          }
+        }
+        if (taskIds.length && supported && lease) await refresh(ctx,true);
+        publish(ctx,{...lastFrame,stopResults:results});
+        return;
       }
       if (disposed) return;
       if (!supported) return publish(ctx, lastFrame);
@@ -529,22 +607,7 @@ export default function installPiBackgroundWork(pi) {
         }
         return;
       }
-      if (command.operation === "stop_all") {
-        const taskIds = [...new Set(command.taskIds ?? [])].filter((id) => typeof id === "string" && id.length > 0);
-        if (taskIds.length > 0) {
-          const results = [];
-          for (let index = 0; index < taskIds.length; index += 1000) {
-            const stopped = await leasedRequest("stop_all", { taskIds: taskIds.slice(index, index + 1000) });
-            if (Array.isArray(stopped.results)) results.push(...stopped.results);
-          }
-          await refresh(ctx, true);
-          const stopResults = results.map(({ taskId, outcome, status }) => ({ taskId, outcome, status }));
-          publish(ctx, { ...lastFrame, stopResults });
-        }
-      } else {
-        await refresh(ctx, true);
-      }
-      publish(ctx, lastFrame);
+      await refresh(ctx, true);
       } catch (error) {
         if (!disposed) throw error;
       }
@@ -559,8 +622,13 @@ export default function installPiBackgroundWork(pi) {
       if (!disposed && sequence === childReadSequence && parent === latestContext?.sessionManager.getSessionFile()) publish(ctx, lastFrame);
     });
   };
-  const childPoll = setInterval(refreshChildren, 2000);
-  childPoll.unref?.();
+  const scheduleChildCheck = () => {
+    clearTimeout(childCheck);
+    const probing = subagentSupported === undefined && childrenUnknown;
+    if (!probing && !children.length && !childStopIds.length) return;
+    childCheck = setTimeout(refreshChildren, probing ? 1000 : 10_000);
+    childCheck.unref?.();
+  };
   const removeStartedListener = pi.events.on("subagent:async-started", () => {
     refreshChildren();
   });
@@ -592,15 +660,13 @@ export default function installPiBackgroundWork(pi) {
     removeChildListener();
     removeCompleteListener();
     removeStartedListener();
-    clearInterval(childPoll);
+    clearTimeout(childCheck);
     removeSessionStartListener();
     for (const item of pending.values()) {
       clearTimeout(item.timer);
       item.reject(new Error("Pi background host activation is closed"));
     }
     pending.clear();
-    // This handler is already running; removing it prevents retention by the
-    // Pi event runner if it keeps the old extension object through teardown.
     removeShutdownListener();
   });
 }

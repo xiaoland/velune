@@ -1,17 +1,14 @@
-//! Disposable views of the Velune transcript. HAPI positions, watermarks and
-//! optimistic-send correlation never change the application history.
-
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use velune_application_api::conversation::{
-    ApprovalOptionKind, ConversationSummary, InteractionKind, MessageRole, RunState,
+    ApprovalOptionKind, ConversationSummary, MessageRole, RunState,
 };
 use velune_application_api::{DeliveredBlock, DeliveredMessage, DeliveredSnapshot};
 
-use super::super::session_control::one_shot_options;
+use super::super::session_control::{compact_approval, one_shot_options};
 
 const SESSION_CACHE_LIMIT: usize = 32;
 const SEND_CACHE_LIMIT: usize = 1000;
@@ -124,14 +121,7 @@ impl History {
             .pending_interactions
             .iter()
             .filter_map(|interaction| {
-                let InteractionKind::Approval {
-                    title,
-                    detail,
-                    options,
-                } = &interaction.kind
-                else {
-                    return None;
-                };
+                let (title, detail, options) = compact_approval(interaction)?;
                 let allows = one_shot_options(options)
                     .any(|option| option.approval_kind == Some(ApprovalOptionKind::AllowOnce));
                 let denies = one_shot_options(options)
@@ -259,8 +249,6 @@ fn times(row: &ConversationSummary) -> (i64, i64) {
 }
 
 fn metadata(row: &ConversationSummary) -> Value {
-    // HAPI uses path as a project grouping key. Share the project label
-    // without disclosing the host's absolute directory.
     let project = row
         .cwd
         .as_deref()
@@ -528,8 +516,6 @@ pub(super) fn list_changes(
         .iter()
         .find(|row| previous_by_id.get(&row.id) != Some(row))
     {
-        // Without data, the official clients re-fetch the list. One frame
-        // suffices even when multiple rows changed in this poll.
         changes.push(json!({"type": "session-updated", "sessionId": row.id}));
     }
     changes
@@ -539,12 +525,17 @@ pub(super) fn list_changes(
 mod tests {
     use super::*;
     use velune_application_api::conversation::{
-        ConversationActions, ConversationTitle, FollowUp, InteractionOption, RuntimeInteraction,
+        ConversationActions, ConversationTitle, FollowUp, InteractionKind, InteractionOption,
+        RuntimeInteraction,
     };
     use velune_application_api::{ConversationUsage, TranscriptCursor};
 
     fn snapshot(ids: &[&str]) -> DeliveredSnapshot {
         DeliveredSnapshot {
+            agents_uri: None,
+            agent_uri_unavailable: None,
+            stop_target: None,
+            older_cursor: None,
             cursor: TranscriptCursor {
                 generation: 1,
                 sequence: 1,
@@ -555,6 +546,7 @@ mod tests {
                 .iter()
                 .map(|id| DeliveredMessage {
                     stamp: 1,
+                    delivery: None,
                     completed: true,
                     id: (*id).to_owned(),
                     role: MessageRole::User,
@@ -564,7 +556,6 @@ mod tests {
                     }],
                 })
                 .collect(),
-            revision: 1,
             conversation: ConversationSummary {
                 id: "runtime:session".into(),
                 title: ConversationTitle::Native("Shared conversation".into()),
@@ -572,12 +563,16 @@ mod tests {
                 created_at_unix_ms: Some(99),
                 runtime_id: "runtime".into(),
                 cwd: Some("/private/host/project".into()),
+                native_activity: None,
                 can_rename: false,
                 can_delete: false,
                 parent_conversation_id: None,
+                fork_parent_id: None,
+                initiator: None,
                 native_read_state: None,
             },
             context_runtime_id: "runtime".into(),
+            can_read_working_changes: false,
             resource_id: None,
             model_record_key: None,
             run_state: RunState::Idle,
@@ -653,8 +648,11 @@ mod tests {
             ),
         ] {
             snapshot.pending_interactions.push(RuntimeInteraction {
+                source: None,
+                tool_id: None,
                 id: id.into(),
                 kind: InteractionKind::Approval {
+                    mode: Default::default(),
                     title: "Approve command".into(),
                     detail: "fixture command".into(),
                     options: choices

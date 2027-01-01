@@ -1,7 +1,9 @@
-//! DeepSeek Harness 0.2.0-rc.2 ACP v1 control. huihua supplies historical projection.
 use super::*;
 use serde_yaml_ng::{Mapping, Value as Yaml};
 use velune_conversation::AutoCompactionSetting;
+
+mod events;
+mod models;
 
 const COMPACTION_PLUGIN: &str = "@deepseek-ai/dsh-compaction-basic";
 const COMPACTION_ID: &str = "compaction-basic";
@@ -25,24 +27,38 @@ impl NativeSession {
             let mut nonce = [0; 16];
             getrandom::fill(&mut nonce)
                 .map_err(|error| Error::new(format!("DeepSeek 临时配置身份生成失败：{error}")))?;
-            Some(config.projection_directory.join(format!(
-                "dsh-compaction-{:032x}",
-                u128::from_le_bytes(nonce)
-            )))
+            Some(config.execution.join_path(
+                &config.projection_directory,
+                Path::new(&format!(
+                    "dsh-compaction-{:032x}",
+                    u128::from_le_bytes(nonce)
+                )),
+            ))
         } else {
             None
         };
         let outcome = (|| {
             if let (Some(directory), Some(patch)) = (&directory, patch) {
-                let path = directory.join("compaction.patch.yml");
+                let path = config
+                    .execution
+                    .join_path(directory, Path::new("compaction.patch.yml"));
                 config.execution.create_dir_all(directory)?;
                 config.execution.write_file_atomic(&path, &patch)?;
                 command.arg("--patch").arg(path);
             }
-            let mut rpc =
-                rpc::RpcClient::spawn_at(command, &config.execution, config.os_home.as_deref())?;
-            // The ACP handshake proves the child has consumed its startup patch.
-            initialize(&mut rpc, !config.mcp_servers.is_empty())?;
+            let mut rpc = rpc::RpcClient::spawn_with_settings(
+                config.session_resources.launch(&config.execution, command),
+                &config.execution,
+                config.os_home.as_deref(),
+                &config.environment_settings,
+            )?;
+            let needs_http = !config.mcp_servers.is_empty()
+                || config
+                    .session_resources
+                    .acp_servers
+                    .iter()
+                    .any(|server| server["type"] == "http");
+            initialize(&mut rpc, needs_http)?;
             Ok((rpc, history_overlay))
         })();
         if let Some(directory) = directory {
@@ -72,23 +88,25 @@ impl NativeSession {
         } else {
             selection.and_then(|model| Some((model.provider_id.as_deref()?, model.id.as_str())))
         };
-        // A catalog-only launch has no model and never claims a turn policy.
         let Some((provider, model)) = target else {
             return Ok(None);
         };
         if !(1..=100).contains(threshold_percent) {
             return Err(Error::new("DeepSeek 自动压缩比例须为 1–100%"));
         }
-        let mut dump = crate::process_tree::command(command.get_program());
+        let mut dump = velune_process::command(command.get_program());
         dump.args(command.get_args())
             .arg("--dump-config")
             .env("DSH_HOME", &config.agent_dir)
             .env_remove("VELUNE_GATEWAY_TOKEN");
-        // The composed profile can contain unrelated secrets. Never persist it
-        // or include native dump output in a diagnostic.
         let composed = config
             .execution
-            .output(dump, None, config.os_home.as_deref())
+            .output_with_settings(
+                dump,
+                None,
+                config.os_home.as_deref(),
+                &config.environment_settings,
+            )
             .map_err(|_| Error::new("DeepSeek 无法读取有效的 ACP 配置以应用自动压缩策略"))?;
         dsh_override_compaction(&composed, provider, model, *threshold_percent).map(Some)
     }
@@ -108,14 +126,13 @@ impl NativeSession {
             if let Some(value) = gateway.context_window {
                 model["contextWindow"] = json!(value);
             }
-            // An explicit maxTokens is an upstream request default, not just catalog metadata.
-            // Only pass the authoritative capability configured by the selected provider.
             if let Some(value) = gateway.max_output_tokens {
                 model["maxTokens"] = json!(value);
             }
-            let path = config
-                .projection_directory
-                .join("deepseek-gateway.patch.yml");
+            let path = config.execution.join_path(
+                &config.projection_directory,
+                Path::new("deepseek-gateway.patch.yml"),
+            );
             let mut models = if config.execution.path_exists(&path)? {
                 let previous: Value = serde_json::from_slice(&config.execution.read_file(&path)?)
                     .map_err(|error| {
@@ -130,7 +147,6 @@ impl NativeSession {
             };
             models.retain(|old| old["id"] != model["id"]);
             models.push(model);
-            // Historical request headers need their model metadata to resume; no credential is stored here.
             let patch = json!([
                 {"id":"llm-pi-ai","config":{"providers":{"velune-gateway":{
                     "api":api,"baseURL":gateway.endpoint,"apiKeyEnv":"VELUNE_GATEWAY_TOKEN","models":models
@@ -143,9 +159,10 @@ impl NativeSession {
             )?;
             Some(path)
         } else {
-            let path = config
-                .projection_directory
-                .join("deepseek-gateway.patch.yml");
+            let path = config.execution.join_path(
+                &config.projection_directory,
+                Path::new("deepseek-gateway.patch.yml"),
+            );
             if config.execution.path_exists(&path)? {
                 let mut metadata: Value = serde_json::from_slice(
                     &config.execution.read_file(&path)?,
@@ -154,11 +171,11 @@ impl NativeSession {
                 let provider = metadata[0]["config"]["providers"]["velune-gateway"]
                     .as_object_mut()
                     .ok_or_else(|| Error::new("应用的 DeepSeek 模型投影缺少提供商"))?;
-                // Port zero cannot address a listening service; old gateway ports may have been reused.
                 provider.insert("baseURL".into(), json!("http://127.0.0.1:0"));
-                let path = config
-                    .projection_directory
-                    .join("deepseek-native-history.patch.yml");
+                let path = config.execution.join_path(
+                    &config.projection_directory,
+                    Path::new("deepseek-native-history.patch.yml"),
+                );
                 config.execution.write_file_atomic(
                     &path,
                     &serde_json::to_vec(&metadata)
@@ -170,14 +187,14 @@ impl NativeSession {
             }
         };
         let mut command = if let Some(node) = &config.node_binary {
-            if !node.is_absolute() {
+            if config.execution.validate_path(node).is_err() {
                 return Err(Error::new("Node 可执行文件必须为绝对路径"));
             }
-            let mut command = crate::process_tree::command(node);
+            let mut command = velune_process::command(node);
             command.arg(&config.binary);
             command
         } else {
-            crate::process_tree::command(&config.binary)
+            velune_process::command(&config.binary)
         };
         command.args(["--profile", "acp"]);
         let has_overlay = path.is_some();
@@ -200,7 +217,7 @@ impl NativeSession {
         let cwd = cwd
             .map(Path::to_path_buf)
             .unwrap_or_else(|| self.default_cwd.clone());
-        self.validate_cwd(Some(&cwd))?;
+        self.validate_creation_cwd(Some(&cwd))?;
         self.dsh_close_active()?;
         let result = self.rpc.request(
             "session/new",
@@ -210,6 +227,9 @@ impl NativeSession {
             .as_str()
             .ok_or_else(|| Error::new("DeepSeek 未返回原生会话身份"))?;
         self.replace_snapshot(id, Some(&cwd), runtime_id, Vec::new());
+        if let Some(snapshot) = &mut self.snapshot {
+            snapshot.conversation.created_at_unix_ms = Some(crate::creation::unix_ms_now());
+        }
         self.receive_native_record(result, |session, result| {
             session.data.replace(DataOwner::Identity);
             session.dsh_configure_model(&result)
@@ -221,7 +241,6 @@ impl NativeSession {
         id: &str,
         cwd: Option<&Path>,
         runtime_id: &str,
-        history: Vec<Message>,
     ) -> Result<()> {
         let cwd = cwd
             .map(Path::to_path_buf)
@@ -231,7 +250,7 @@ impl NativeSession {
             "session/resume",
             &json!({"sessionId":id,"cwd":cwd,"mcpServers":self.dsh_mcp_servers()}),
         )?;
-        self.replace_snapshot(id, Some(&cwd), runtime_id, history);
+        self.replace_snapshot(id, Some(&cwd), runtime_id, Vec::new());
         self.receive_native_record(result, |session, result| {
             session.data.replace(DataOwner::Identity);
             session.dsh_configure_model(&result)
@@ -243,6 +262,7 @@ impl NativeSession {
             .mcp_servers
             .iter()
             .map(crate::mcp::Server::acp_http)
+            .chain(self.config.session_resources.acp_servers.iter().cloned())
             .collect()
     }
 
@@ -256,119 +276,91 @@ impl NativeSession {
         outcome
     }
 
-    /// The native provider and model actually advertised by the loaded DSH
-    /// session, including the model DSH chose when the caller left it unset.
-    pub fn dsh_current_model(&self) -> Option<(String, String)> {
-        if self.config.kind != NativeKind::DeepSeek {
-            return None;
-        }
-        let current = self
-            .available_models
-            .iter()
-            .find(|option| option["id"] == "model")?["currentValue"]
-            .as_str()?;
-        let [provider, model] = serde_json::from_str::<[String; 2]>(current).ok()?;
-        (!provider.is_empty() && !model.is_empty() && provider != "velune-gateway")
-            .then_some((provider, model))
+    pub(super) fn dsh_send_after_model(
+        &mut self,
+        text: String,
+        provider: String,
+        model: String,
+    ) -> Result<()> {
+        use crate::acp::PromptConfirmation;
+        let mut chain = Dependencies::new(move |session: &mut Self, setting| {
+            let result = setting.and_then(|()| {
+                if session.has_pending_requests() {
+                    return Err(Error::with_code("请先处理当前运行时请求", "send_held"));
+                }
+                session.dsh_send(&text)
+            });
+            if let Err(error) = result {
+                if session.deepseek_prompt_confirmation.is_some() {
+                    PromptConfirmation::reject(&mut session.deepseek_prompt_confirmation, &error);
+                } else {
+                    session.notice(&error.to_string());
+                }
+            }
+            Ok(())
+        });
+        chain.then(move |session| session.dsh_model_setting(provider, model));
+        chain.start(self)
     }
 
-    fn dsh_apply_model(&mut self, result: &Value) -> Result<()> {
-        self.data.replace(DataOwner::Catalog);
-        self.available_models = result["configOptions"]
-            .as_array()
-            .cloned()
-            .unwrap_or_default();
-        let option = self
-            .available_models
-            .iter()
-            .find(|option| option["id"] == "model")
-            .ok_or_else(|| Error::new("DeepSeek 未提供模型选择能力"))?;
-        let values = option["options"]
-            .as_array()
-            .ok_or_else(|| Error::new("DeepSeek 模型目录无效"))?;
-        if self.config.gateway.is_none()
-            && self.native_selection.is_none()
-            && let Some(current) = option["currentValue"].as_str()
-            && let Ok(pair) = serde_json::from_str::<Vec<String>>(current)
-            && pair.len() == 2
-            && pair[0] != "velune-gateway"
-        {
-            let selection_retention = self
-                .data
-                .try_clone(|owner| matches!(owner, DataOwner::Catalog))?;
-            self.data.insert(DataOwner::Selection, selection_retention);
-            self.native_selection = Some(RuntimeModel {
-                provider_id: Some(pair[0].clone()),
-                id: pair[1].clone(),
-                name: pair[1].clone(),
-            });
+    fn dsh_set_model(&mut self, provider: &str, model: &str) -> Result<()> {
+        let provider = provider.to_owned();
+        let model = model.to_owned();
+        Dependencies::wait(
+            self,
+            |chain| {
+                chain.then(move |session| session.dsh_model_setting(provider, model));
+            },
+            Self::dsh_receive_record,
+        )
+    }
+
+    pub fn send_deepseek_with_confirmation(
+        &mut self,
+        input: &crate::TurnInput,
+        plan: SendPlan,
+    ) -> Result<crate::acp::PromptReceipt> {
+        if self.config.kind != NativeKind::DeepSeek {
+            return Err(Error::new("当前连接不是 DeepSeek"));
         }
-        let (provider, alias) = if let Some(gateway) = &self.config.gateway {
-            ("velune-gateway", gateway.model_alias.as_str())
-        } else if let Some(model) = &self.native_selection {
-            (
-                model
-                    .provider_id
-                    .as_deref()
-                    .expect("DeepSeek native selections include their provider identity"),
-                model.id.as_str(),
-            )
-        } else {
-            return Ok(());
-        };
-        // Decode upstream's advertised opaque value solely to identify our route.
-        // Send that exact advertised string back, never construct a replacement value.
-        let advertised = values
-            .iter()
-            .flat_map(|group| group["options"].as_array().into_iter().flatten())
-            .filter_map(|value| value["value"].as_str())
-            .find(|value| {
-                serde_json::from_str::<Vec<String>>(value)
-                    .is_ok_and(|pair| pair.len() == 2 && pair[0] == provider && pair[1] == alias)
-            })
-            .ok_or_else(|| Error::new(format!("DeepSeek 未公布所选模型（{provider}/{alias}）")))?
-            .to_owned();
-        let response = self.rpc.request(
-            "session/set_config_option",
-            &json!({
-                "sessionId":self.native_id,"configId":"model","value":advertised
-            }),
-        )?;
-        let (models, retention) = response
-            .map(|mut value| {
-                value["configOptions"]
-                    .take()
-                    .as_array_mut()
-                    .map(std::mem::take)
-                    .unwrap_or_default()
-            })
-            .into_parts();
-        self.available_models = models;
-        self.data.insert(DataOwner::Catalog, retention);
-        Ok(())
+        self.ensure_idle()?;
+        let receipt = crate::acp::PromptConfirmation::start(&mut self.deepseek_prompt_confirmation);
+        self.send_planned(input, plan, None).inspect_err(|_| {
+            self.deepseek_prompt_confirmation = None;
+        })?;
+        Ok(receipt)
     }
 
     pub(super) fn dsh_send(&mut self, text: &str) -> Result<()> {
-        if self.config.gateway.is_none()
-            && self
-                .native_selection
-                .as_ref()
-                .is_none_or(|model| model.provider_id.as_deref() == Some("velune-gateway"))
-        {
-            return Err(Error::new("请先选择运行时既有提供商的模型"));
+        if self.config.gateway.is_none() && self.dsh_current_model().is_none() {
+            return Err(Error::with_code(
+                "请先确认 DeepSeek 会话模型",
+                "settings_not_applied",
+            ));
         }
-        let id = self.rpc.begin(
+        let id = self.rpc.enqueue_request(
             "session/prompt",
             &json!({"sessionId":self.native_id,"prompt":[{"type":"text","text":text}]}),
+            std::time::Instant::now() + rpc::CONTROL_TIMEOUT,
         )?;
-        self.pending_rpc.insert(id, "prompt".into());
         self.turn_id = Some(id.to_string());
+        if let Some(snapshot) = &mut self.snapshot {
+            snapshot.executions.begin(ExecutionKind::UserTurn, false);
+        }
+        let message_id = format!("{}:user:{id}", self.epoch);
+        crate::acp::PromptConfirmation::dispatched(
+            &mut self.deepseek_prompt_confirmation,
+            &message_id,
+        );
         self.message(Message {
             turn_settings: None,
             turn_usage: None,
             branch_point: None,
+            agent_source: None,
+            phase: None,
+            delivery: Default::default(),
             completed: true,
-            id: format!("{}:user:{id}", self.epoch),
+            id: message_id,
             role: crate::conversation::MessageRole::User,
             timestamp_unix_ms: None,
             blocks: vec![MessageBlock::Text { text: text.into() }],
@@ -378,386 +370,19 @@ impl NativeSession {
     }
 
     pub(super) fn dsh_cancel(&mut self) -> Result<()> {
-        self.rpc.notify_with_class(
-            "session/cancel",
-            &json!({"sessionId":self.native_id}),
-            crate::transport::WriteClass::ProtocolReplyCancel,
-        )?;
-        if let Some(snapshot) = &mut self.snapshot {
-            snapshot.run_state = RunState::Stopping;
-            snapshot.revision += 1;
-        }
-        Ok(())
-    }
-
-    pub(super) fn dsh_models(&mut self) -> Result<Retained<Vec<ModelOption>>> {
-        if self.native_id.is_none() {
-            let (models, retention) = self.dsh_discover_models()?.into_parts();
-            self.available_models = models;
-            self.data.insert(DataOwner::Catalog, retention);
-        }
-        let retention = self
-            .data
-            .try_clone(|owner| matches!(owner, DataOwner::Catalog))?;
-        let models = self
-            .available_models
-            .iter()
-            .find(|option| option["id"] == "model")
-            .and_then(|option| option["options"].as_array());
-        let mut result = Vec::new();
-        for value in models
-            .into_iter()
-            .flatten()
-            .flat_map(|group| group["options"].as_array().into_iter().flatten())
+        if self
+            .snapshot
+            .as_ref()
+            .is_some_and(|snapshot| snapshot.run_state == RunState::Stopping)
         {
-            let Some(value_id) = value["value"].as_str() else {
-                continue;
-            };
-            let Ok(pair) = serde_json::from_str::<Vec<String>>(value_id) else {
-                continue;
-            };
-            if pair.len() == 2 && pair[0] != "velune-gateway" {
-                result.push(ModelOption {
-                    model: RuntimeModel {
-                        provider_id: Some(pair[0].clone()),
-                        id: pair[1].clone(),
-                        name: value["name"].as_str().unwrap_or(&pair[1]).into(),
-                    },
-                    reasoning_efforts: Vec::new(),
-                });
-            }
-        }
-        Ok(Retained::from_parts(result, retention))
-    }
-
-    fn dsh_discover_models(&self) -> Result<Retained<Vec<Value>>> {
-        // ACP exposes the catalog only on a session. DSH flushes even an empty
-        // session, so discovery must use a private persistence root, then remove it.
-        let directory = self
-            .config
-            .projection_directory
-            .join(format!("dsh-catalog-{}", self.epoch));
-        self.config.execution.create_dir_all(&directory)?;
-        let outcome = (|| {
-            let patch = directory.join("catalog.patch.json");
-            self.config.execution.write_file_atomic(
-                &patch,
-                &serde_json::to_vec(&json!([
-                    {"id":"session-persistence-jsonl","config":{"root":directory.join("sessions")}},
-                    {"id":"storage-json","config":{"root":directory.join("storages")}},
-                    {"id":"session-query-sqlite","config":{"path":":memory:","openAt":"never"}}
-                ]))
-                .map_err(|error| Error::new(error.to_string()))?,
-            )?;
-            let mut config = self.config.clone();
-            config.gateway = None;
-            let (mut command, _) = Self::dsh_command(&config)?;
-            command
-                .arg("--patch")
-                .arg(&patch)
-                .env("DSH_HOME", &config.agent_dir)
-                .env_remove("VELUNE_GATEWAY_TOKEN");
-            let mut rpc =
-                rpc::RpcClient::spawn_at(command, &config.execution, config.os_home.as_deref())?;
-            let result = (|| {
-                initialize(&mut rpc, false)?;
-                let response = rpc.request(
-                    "session/new",
-                    &json!({"cwd":self.default_cwd,"mcpServers":[]}),
-                )?;
-                let id = response["sessionId"]
-                    .as_str()
-                    .ok_or_else(|| Error::new("DeepSeek 模型目录未返回临时会话身份"))?;
-                rpc.request("session/close", &json!({"sessionId":id}))?;
-                response.try_map(|mut value| {
-                    value["configOptions"]
-                        .take()
-                        .as_array_mut()
-                        .map(std::mem::take)
-                        .ok_or_else(|| Error::new("DeepSeek 模型目录格式无效"))
-                })
-            })();
-            rpc.finish();
-            result
-        })();
-        let cleanup = self.config.execution.remove_dir_all(&directory);
-        match (outcome, cleanup) {
-            (Ok(models), Ok(())) => Ok(models),
-            (Err(error), Ok(())) => Err(error),
-            (Ok(_), Err(error)) => Err(error.into()),
-            (Err(error), Err(cleanup)) => Err(Error::new(format!(
-                "{error}；DeepSeek 临时模型目录清理失败：{cleanup}"
-            ))),
-        }
-    }
-    pub(super) fn dsh_receive_record(&mut self, record: Retained<Value>) -> Result<()> {
-        self.receive_native_record(record, Self::dsh_handle_record)
-    }
-    pub(super) fn dsh_handle_record(&mut self, record: Value) -> Result<()> {
-        if let Some(method) = record["method"].as_str() {
-            let params = &record["params"];
-            if method == "session/request_permission" {
-                let request_id = record
-                    .get("id")
-                    .cloned()
-                    .ok_or_else(|| Error::new("ACP 权限请求缺少身份"))?;
-                if params["sessionId"].as_str() != self.native_id.as_deref() {
-                    return self.dsh_auto_reply(
-                        &request_id,
-                        &json!({"outcome":{"outcome":"cancelled"}}),
-                        None,
-                    );
-                }
-                let options = params["options"]
-                    .as_array()
-                    .ok_or_else(|| Error::new("ACP 权限选项无效"))?;
-                let mut options = options
-                    .iter()
-                    .map(|option| {
-                        let approval_kind = serde_json::from_value(option["kind"].clone())
-                            .ok()
-                            .and_then(crate::acp::approval_option_kind);
-                        Ok(InteractionOption {
-                            id: option["optionId"]
-                                .as_str()
-                                .ok_or_else(|| Error::new("ACP 权限选项缺少身份"))?
-                                .into(),
-                            label: option["name"].as_str().unwrap_or("权限选项").into(),
-                            approval_kind,
-                        })
-                    })
-                    .collect::<Result<Vec<_>>>()?;
-                if options.is_empty() {
-                    return Err(Error::new("ACP 权限请求没有可用选项"));
-                }
-                let mut seen = std::collections::BTreeSet::new();
-                if !options.iter().all(|option| seen.insert(&option.id)) {
-                    for option in &mut options {
-                        option.approval_kind = None;
-                    }
-                }
-                self.add_interaction(
-                    PendingRequest {
-                        background: false,
-                        id: request_id,
-                        method: method.into(),
-                        options: options.iter().map(|o| o.id.clone()).collect(),
-                        question_ids: Vec::new(),
-                        payload: params.clone(),
-                    },
-                    InteractionKind::Approval {
-                        title: "运行时请求权限".into(),
-                        detail: params["toolCall"]["title"]
-                            .as_str()
-                            .unwrap_or("请决定是否允许此工具操作")
-                            .into(),
-                        options,
-                    },
-                );
-            } else if method == "session/update" {
-                if params["sessionId"].as_str() == self.native_id.as_deref() {
-                    self.dsh_update(&params["update"])?;
-                }
-            } else if let Some(id) = record.get("id") {
-                self.dsh_auto_reply(id, &Value::Null, Some("Unsupported client capability"))?;
-            }
+            self.shutdown()?;
+            self.notice(crate::acp::FORCE_END_NOTICE);
             return Ok(());
         }
-        if let Some(id) = record["id"].as_u64()
-            && self.pending_rpc.remove(&id).as_deref() == Some("prompt")
-        {
-            self.dsh_prompt_completed(&record)?;
-        }
+        let id = self.native_id.as_deref().expect("DeepSeek active session");
+        crate::acp::cancel_prompt(&mut self.rpc, id)?;
+        self.stopping(true);
         Ok(())
-    }
-
-    pub(super) fn dsh_prompt_completed(&mut self, record: &Value) -> Result<()> {
-        if let Some(error) = record.get("error") {
-            let error: agent_client_protocol_schema::v1::Error =
-                serde_json::from_value(error.clone())
-                    .map_err(|error| Error::new(format!("DeepSeek ACP 错误响应无效：{error}")))?;
-            self.notice(&format!(
-                "DeepSeek 请求失败（{}）：{error}",
-                i32::from(error.code)
-            ));
-            self.finish_turn(RunState::Failed)?;
-        } else {
-            let response: agent_client_protocol_schema::v1::PromptResponse =
-                serde_json::from_value(record["result"].clone())
-                    .map_err(|error| Error::new(format!("DeepSeek prompt 响应无效：{error}")))?;
-            use agent_client_protocol_schema::v1::StopReason;
-            match response.stop_reason {
-                StopReason::EndTurn => {}
-                StopReason::Cancelled => self.notice("DeepSeek 本轮已取消。"),
-                StopReason::MaxTokens => self.notice("DeepSeek 达到本轮输出上限。"),
-                StopReason::MaxTurnRequests => self.notice("DeepSeek 达到本轮请求次数上限。"),
-                StopReason::Refusal => self.notice("DeepSeek 拒绝本轮请求。"),
-                _ => return Err(Error::new("DeepSeek prompt 响应缺少可识别的结束原因")),
-            }
-            if let Some(snapshot) = &mut self.snapshot {
-                snapshot
-                    .executions
-                    .finish(crate::acp::prompt_outcome(&response.stop_reason));
-            }
-            self.finish_turn(if self.failed {
-                RunState::Failed
-            } else {
-                RunState::Idle
-            })?;
-        }
-        Ok(())
-    }
-
-    fn dsh_update(&mut self, update: &Value) -> Result<()> {
-        match update["sessionUpdate"].as_str() {
-            Some("agent_message_chunk" | "agent_thought_chunk") => {
-                let Some(text) = update["content"]["text"].as_str() else {
-                    self.notice("运行时返回了非文本内容");
-                    return Ok(());
-                };
-                let native = update["messageId"].as_str().unwrap_or("assistant");
-                let thought = update["sessionUpdate"] == "agent_thought_chunk";
-                let id = format!(
-                    "{}:{}:{native}:{}",
-                    self.epoch,
-                    self.turn_id.as_deref().unwrap_or("idle"),
-                    if thought { "thought" } else { "message" }
-                );
-                let (position, previous) = self.take_message(&id);
-                let mut message = previous.unwrap_or(Message {
-                    turn_settings: None,
-                    turn_usage: None,
-                    branch_point: None,
-                    completed: false,
-                    id,
-                    role: crate::conversation::MessageRole::Assistant,
-                    timestamp_unix_ms: None,
-                    blocks: Vec::new(),
-                });
-                if thought {
-                    message
-                        .blocks
-                        .push(MessageBlock::Reasoning { text: text.into() });
-                } else {
-                    message
-                        .blocks
-                        .push(MessageBlock::Text { text: text.into() });
-                }
-                self.message_at(message, position);
-            }
-            Some("tool_call" | "tool_call_update") => {
-                let native = update["toolCallId"]
-                    .as_str()
-                    .ok_or_else(|| Error::new("ACP 工具更新缺少身份"))?;
-                let id = format!("{}:tool:{native}", self.epoch);
-                let (position, previous) = self.take_message(&id);
-                let mut message = previous.unwrap_or(Message {
-                    turn_settings: None,
-                    turn_usage: None,
-                    branch_point: None,
-                    completed: true,
-                    id,
-                    role: MessageRole::Tool,
-                    timestamp_unix_ms: None,
-                    blocks: Vec::new(),
-                });
-                let (old_title, old_state, old_output) = std::mem::take(&mut message.blocks)
-                    .into_iter()
-                    .find_map(|block| match block {
-                        MessageBlock::Tool {
-                            title,
-                            state,
-                            output,
-                            ..
-                        } => Some((Some(title), state, output)),
-                        _ => None,
-                    })
-                    .unwrap_or((None, ToolState::Pending, None));
-                let title = update["title"]
-                    .as_str()
-                    .map(str::to_owned)
-                    .or(old_title)
-                    .unwrap_or_else(|| "工具操作".into());
-                let state = match update["status"].as_str() {
-                    Some("completed") => ToolState::Completed,
-                    Some("failed") => ToolState::Failed,
-                    Some("in_progress") => ToolState::Running,
-                    Some("pending") => ToolState::Pending,
-                    _ => old_state,
-                };
-                let output = update["content"]
-                    .as_array()
-                    .map(|parts| {
-                        parts
-                            .iter()
-                            .filter_map(|part| part["content"]["text"].as_str())
-                            .collect::<Vec<_>>()
-                            .join("\n")
-                    })
-                    .or(old_output);
-                message.blocks = vec![MessageBlock::Tool {
-                    tool_id: Some(native.into()),
-                    title,
-                    state,
-                    output,
-                    conversation_id: None,
-                }];
-                self.message_at(message, position);
-            }
-            Some("config_option_update") => {
-                self.data.replace(DataOwner::Catalog);
-                self.available_models = update["configOptions"]
-                    .as_array()
-                    .cloned()
-                    .unwrap_or_default();
-            }
-            Some("usage_update") => {} // Context occupancy isn't a transcript message.
-            _ => {}                    // No guessing of unsupported ACP presentation payloads.
-        }
-        Ok(())
-    }
-
-    fn dsh_auto_reply(
-        &mut self,
-        id: &Value,
-        result: &Value,
-        rejection: Option<&str>,
-    ) -> Result<()> {
-        if let Some(message) = rejection {
-            self.rpc.reject(id, message)
-        } else {
-            self.rpc.respond(id, result)
-        }
-    }
-
-    pub(super) fn dsh_reply(
-        &mut self,
-        pending: &PendingRequest,
-        reply: RuntimeInteractionReply,
-    ) -> Result<()> {
-        let result = self.dsh_permission_result(pending, reply)?;
-        self.rpc.respond(&pending.id, &result)
-    }
-    pub(super) fn dsh_permission_result(
-        &self,
-        pending: &PendingRequest,
-        reply: RuntimeInteractionReply,
-    ) -> Result<Value> {
-        if pending.method != "session/request_permission"
-            || pending.payload["sessionId"].as_str() != self.native_id.as_deref()
-        {
-            return Err(Error::new("此权限请求不属于当前原生会话"));
-        }
-        let outcome = match reply {
-            RuntimeInteractionReply::Cancel => json!({"outcome":"cancelled"}),
-            RuntimeInteractionReply::Decision { option_id }
-                if pending.options.contains(&option_id) =>
-            {
-                json!({"outcome":"selected","optionId":option_id})
-            }
-            _ => return Err(Error::new("此权限请求不接受该回复")),
-        };
-        Ok(json!({"outcome":outcome}))
     }
 }
 
@@ -767,8 +392,6 @@ fn dsh_override_compaction(
     model: &str,
     percent: u8,
 ) -> Result<Vec<u8>> {
-    // The CLI emits Cordis expressions as YAML's !!js tag. serde_yaml_ng
-    // discards YAML-core tags, so give this one a local tag while editing.
     const LOCAL_EXPRESSION: &str = "!velune-dsh-compaction-expression";
     let composed =
         std::str::from_utf8(composed).map_err(|_| Error::new("DeepSeek ACP 配置不是 UTF-8"))?;
@@ -809,9 +432,6 @@ fn dsh_override_compaction(
             .ok_or_else(|| Error::new("DeepSeek 压缩配置须为可合并的映射"))?
             .clone()
     };
-    // DSH rejects a threshold at or below the retained fraction when its
-    // compaction plugin mounts. Fail before launching the child for known
-    // conflicts; dynamic Cordis values remain DSH's authority.
     let inherited_retention = dsh_retain_ratio(&config, Some(0.16));
     let policies = config
         .entry(Yaml::from("modelPolicies"))
@@ -885,7 +505,6 @@ fn initialize(rpc: &mut rpc::RpcClient, require_http_mcp: bool) -> Result<()> {
     if require_http_mcp && result["agentCapabilities"]["mcpCapabilities"]["http"] != true {
         return Err(Error::new("DeepSeek ACP 未公布 HTTP MCP 能力"));
     }
-    // agentInfo.version is the ACP plugin version, not the CLI release gate.
     Ok(())
 }
 

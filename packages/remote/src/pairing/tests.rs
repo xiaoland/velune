@@ -12,6 +12,7 @@ fn compact_invitation_preserves_binary_tokens_and_pairing_scope() {
         version: PROTOCOL_VERSION,
         purpose: "velunePairing".into(),
         permission: PairingPermission::Control,
+        no_executor: false,
         issuer: iroh::SecretKey::from_bytes(&[0x33; 32])
             .public()
             .to_string(),
@@ -29,7 +30,6 @@ fn compact_invitation_preserves_binary_tokens_and_pairing_scope() {
         let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes);
         format!("{OFFER_URL_PREFIX}{encoded}")
     };
-    // The original Control layout has no permission byte.
     let mut legacy = format!("{}\0{}\0", offer.issuer, offer.invite_id).into_bytes();
     legacy.extend_from_slice(&token);
     let token_separator = legacy.len();
@@ -53,9 +53,31 @@ fn compact_invitation_preserves_binary_tokens_and_pairing_scope() {
     offer.permission = PairingPermission::TelemetryProfileRead;
     let mut telemetry = legacy.clone();
     telemetry.push(2);
-    assert_eq!(offer.encode_url().unwrap(), url(&telemetry));
-    let decoded = PairingOffer::decode(&url(&telemetry)).unwrap();
-    assert_eq!(decoded.encode().unwrap(), offer.encode().unwrap());
+    let retired_json = serde_json::to_string(&offer).unwrap();
+    for input in [url(&telemetry), retired_json] {
+        assert!(matches!(
+            PairingOffer::decode(&input),
+            Err(RemoteError::IncompatibleVersion)
+        ));
+    }
+    assert!(matches!(
+        offer.encode(),
+        Err(RemoteError::IncompatibleVersion)
+    ));
+    assert!(matches!(
+        offer.encode_url(),
+        Err(RemoteError::IncompatibleVersion)
+    ));
+
+    offer.permission = PairingPermission::Control;
+    assert!(!json.contains("no_executor"));
+    offer.no_executor = true;
+    let mut non_executing = legacy.clone();
+    non_executing.push(NO_EXECUTOR_SUFFIX);
+    assert_eq!(offer.encode_url().unwrap(), url(&non_executing));
+    for input in [offer.encode_url().unwrap(), offer.encode().unwrap()] {
+        assert!(PairingOffer::decode(&input).unwrap().no_executor);
+    }
 
     for separator in [token_separator, locator_terminator] {
         let mut invalid = legacy.clone();
@@ -69,7 +91,7 @@ fn compact_invitation_preserves_binary_tokens_and_pairing_scope() {
         PairingOffer::decode(&url(&legacy[..legacy.len() - 1])),
         Err(RemoteError::InvalidInvitation)
     ));
-    for tail in [&[1][..], &[2, 0][..], &[3][..]] {
+    for tail in [&[1][..], &[2, 0][..], &[4][..]] {
         let mut invalid = legacy.clone();
         invalid.extend_from_slice(tail);
         assert!(matches!(
@@ -98,7 +120,7 @@ impl crate::Handler for PairingTestHandler {
     ) -> crate::HandlerFuture<'_> {
         Box::pin(async {
             Err(velune_application_api::Failure::new(
-                velune_application_api::FailureKind::Unsupported,
+                velune_application_api::FailureClass::Unsupported,
                 "配对夹具不执行业务",
             ))
         })
@@ -113,7 +135,7 @@ async fn device_with_execution(name: &str, executable: bool) -> Arc<RemoteAccess
     let service = RemoteAccessService::bind(
         DeviceIdentity::generate(name.into()).unwrap(),
         EndpointConfig {
-            relay: RelayConfig::Disabled,
+            relay: RelayConfig::default(),
             discovery: DiscoveryConfig::None,
             local_discovery: false,
             bind_addresses: vec!["127.0.0.1:0".parse().unwrap()],
@@ -143,206 +165,243 @@ async fn wait_phase(controller: &Controller, phase: ControllerPhase) {
     });
 }
 
-fn telemetry(home: &std::path::Path, endpoint: &str) -> Arc<velune_telemetry::ClientTelemetry> {
-    let owner = velune_telemetry::ClientTelemetry::open(
-        home,
-        velune_telemetry::TelemetryIdentity::new("test", "test").unwrap(),
-        false,
-        None,
-    )
-    .unwrap();
-    let profile = velune_telemetry::TelemetryProfile {
-        endpoint: endpoint.into(),
-        headers: [("authorization".into(), "SYNTHETIC-SECRET".into())].into(),
-        sample_ratio: 0.5,
-    };
-    let p = owner
-        .prepare(0, velune_telemetry::TelemetryPreference::Off, Some(profile))
-        .unwrap();
-    owner.commit(&p.id).unwrap();
-    owner.confirm_native(p.revision, true).unwrap();
-    owner
-}
-
 #[test]
-fn mobile_profile_pairing_has_its_own_consent_ingress_and_revocation() {
+fn pairing_exchanges_addresses_and_execution_capabilities_in_both_directions() {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .unwrap()
         .block_on(async {
-            let source = device_with_execution("source-phone", false).await;
-            let destination = device_with_execution("destination-phone", false).await;
-            source.set_control_ingress(false).unwrap();
-            destination.set_control_ingress(false).unwrap();
-            let source_home = tempfile::tempdir().unwrap();
-            let destination_home = tempfile::tempdir().unwrap();
-            let owner = telemetry(source_home.path(), "http://127.0.0.1:4317");
-            let destination_owner = telemetry(destination_home.path(), "http://127.0.0.1:4318");
-            source.attach_telemetry(owner.clone()).unwrap();
-            destination
-                .attach_telemetry(destination_owner.clone())
-                .unwrap();
-            let source_id = source.descriptor().unwrap().endpoint_id;
-            let destination_id = destination.descriptor().unwrap().endpoint_id;
-            let offer = source
-                .create_telemetry_invitation(Duration::from_secs(60))
-                .unwrap();
-            let mut tampered = offer.clone();
-            tampered.permission = PairingPermission::Control;
-            assert!(destination.begin_pairing(&tampered).await.is_err());
-            let pending = destination.begin_pairing(&offer).await.unwrap();
-            assert_eq!(pending.permission, PairingPermission::TelemetryProfileRead);
-            assert_eq!(
-                pending.verification_code,
-                source.read_state().unwrap().incoming_pairings[0].verification_code
-            );
-            assert!(matches!(
-                destination.read_telemetry_profile(&source_id).await,
-                Err(RemoteError::Unauthorized)
-            ));
-            source
-                .approve_pairing(&pending.attempt_id, &destination_id)
-                .unwrap();
-            destination.pairing_status(&source_id).await.unwrap();
-            assert!(source.read_state().unwrap().incoming_grants.is_empty());
-            assert!(!destination.read_state().unwrap().contacts[0].control_authorized);
-            assert!(matches!(
-                destination.controller(&source_id).unwrap().connect().await,
-                Err(RemoteError::Unauthorized)
-            ));
-            let copied = destination
-                .read_telemetry_profile(&source_id)
-                .await
-                .unwrap()
-                .unwrap();
-            assert_eq!(copied.headers["authorization"], "SYNTHETIC-SECRET");
-            let raw = destination
+            for (host_executes, scanner_executes) in
+                [(false, false), (false, true), (true, false), (true, true)]
+            {
+                let host = device_with_execution("host", host_executes).await;
+                let scanner = device_with_execution("scanner", scanner_executes).await;
+                let host_id = host.descriptor().unwrap().endpoint_id;
+                let scanner_id = scanner.descriptor().unwrap().endpoint_id;
+                let offer = host.create_invitation(Duration::from_secs(60)).unwrap();
+                assert_eq!(offer.no_executor, !host_executes);
+                if !host_executes {
+                    let mut stripped = offer.clone();
+                    stripped.no_executor = false;
+                    assert!(matches!(
+                        scanner.begin_pairing(&stripped).await,
+                        Err(RemoteError::Protocol)
+                    ));
+                    assert!(!scanner.state.store.is_pinned(&host_id).unwrap());
+                }
+                let pending = scanner
+                    .begin_pairing(&PairingOffer::decode(&offer.encode_url().unwrap()).unwrap())
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    pending.verification_code,
+                    host.read_state()
+                        .unwrap()
+                        .incoming_pairings
+                        .iter()
+                        .find(|candidate| candidate.attempt_id == pending.attempt_id)
+                        .unwrap()
+                        .verification_code
+                );
+                assert!(!scanner.state.store.active_member(&host_id).unwrap());
+                assert!(!host.state.store.active_member(&scanner_id).unwrap());
+                assert!(matches!(
+                    scanner.finish_pairing_status(
+                        &host_id,
+                        PairingWireState {
+                            permission: PairingPermission::TelemetryProfileRead,
+                            can_execute: Some(true),
+                            attempt_id: pending.attempt_id.clone(),
+                            phase: PairingPhase::Granted,
+                            challenge: None,
+                            expires_at_unix_seconds: 0,
+                        }
+                    ),
+                    Err(RemoteError::PairingUnavailable)
+                ));
+                assert!(!scanner.state.store.active_member(&host_id).unwrap());
+                host.approve_pairing(&pending.attempt_id, &scanner_id)
+                    .unwrap();
+                scanner.pairing_status(&host_id).await.unwrap();
+
+                for (local, remote, can_execute) in [
+                    (&scanner, &host, host_executes),
+                    (&host, &scanner, scanner_executes),
+                ] {
+                    let descriptor = remote.descriptor().unwrap();
+                    let peer = descriptor.endpoint_id;
+                    let contact = local.state.store.contact(&peer).unwrap();
+                    assert!(matches!(
+                        contact.confirmation,
+                        ContactConfirmation::Confirmed { .. }
+                    ));
+                    assert_eq!(contact.hosts_sessions, can_execute);
+                    assert_eq!(
+                        local.read_state().unwrap().members[0].can_execute,
+                        Some(can_execute)
+                    );
+                    assert!(!contact.locator.direct_addresses.is_empty());
+                    assert_eq!(
+                        contact.locator.direct_addresses,
+                        descriptor.direct_addresses
+                    );
+                    assert!(local.state.store.active_member(&peer).unwrap());
+                    local.set_device_enabled(&peer, false).unwrap();
+                    assert!(local.state.store.is_member(&peer).unwrap());
+                    assert!(!local.state.store.active_member(&peer).unwrap());
+                    assert!(
+                        !local
+                            .state
+                            .store
+                            .allows_control(&local.state.identity.id(), &peer)
+                            .unwrap()
+                    );
+                    assert_eq!(
+                        local
+                            .state
+                            .store
+                            .merge_trust_bundle(&peer, &TrustBundle::default()),
+                        Err(RemoteError::Unauthorized)
+                    );
+                    local.set_device_enabled(&peer, true).unwrap();
+                    assert!(local.state.store.active_member(&peer).unwrap());
+                    assert_eq!(
+                        local.state.store.contact(&peer).unwrap().hosts_sessions,
+                        can_execute
+                    );
+                }
+                host.set_controller_activity(&scanner_id, true, false)
+                    .unwrap();
+                host.forget_device(&scanner_id).unwrap();
+                assert!(!host.state.store.is_member(&scanner_id).unwrap());
+                assert!(!host.state.store.is_pinned(&scanner_id).unwrap());
+                assert!(host.read_state().unwrap().incoming_pairings.is_empty());
+                assert!(
+                    host.approve_pairing(&pending.attempt_id, &scanner_id)
+                        .is_err()
+                );
+                // Windows still let go of the forgotten device afterwards.
+                host.set_controller_activity(&scanner_id, false, false)
+                    .unwrap();
+                assert_eq!(
+                    host.set_controller_activity(&scanner_id, true, true),
+                    Err(RemoteError::Unauthorized)
+                );
+                let host_id = host.state.identity.id();
+                scanner
+                    .set_controller_activity(&host_id, true, false)
+                    .unwrap();
+                scanner.close().await.unwrap();
+                scanner
+                    .set_controller_activity(&host_id, false, false)
+                    .unwrap();
+                host.close().await.unwrap();
+            }
+        });
+}
+
+#[test]
+fn legacy_pairing_is_available_only_for_control_on_an_execution_host() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        for executable in [false, true] {
+            let host = device_with_execution("host", executable).await;
+            let scanner = device("scanner").await;
+            let scanner_id = scanner.state.identity.id();
+            let offer = host.create_invitation(Duration::from_secs(60)).unwrap();
+            let raw = scanner
                 .dial_locator(
-                    &source_id,
+                    &offer.issuer,
                     offer.name.clone(),
                     &offer.locator,
                     ClientSession::new().unwrap(),
-                    true,
+                    false,
                 )
                 .await
                 .unwrap();
+            let begin = |permission| Request::PairBegin {
+                invite_id: offer.invite_id.clone(),
+                token: offer.token,
+                name: scanner.state.identity.name.clone(),
+                permission,
+            };
             assert!(matches!(
-                raw.rpc(Request::Submit {
-                    id: raw.next_request_id().unwrap(),
-                    view: velune_application_api::ClientViewId("test".into()),
-                    execution: Default::default(),
-                    command: Box::new(velune_application_api::Command::ReadConfiguration),
-                    trace_context: None
+                raw.rpc(begin(PairingPermission::TelemetryProfileRead))
+                    .await,
+                Err(RemoteError::IncompatibleVersion)
+            ));
+            assert!(host.read_state().unwrap().incoming_pairings.is_empty());
+            let Reply::Pairing(challenge) =
+                raw.rpc(begin(PairingPermission::Control)).await.unwrap()
+            else {
+                panic!("expected pairing challenge")
+            };
+            assert_eq!(challenge.can_execute, Some(executable));
+            for (peer_id, can_execute) in [
+                (offer.issuer.clone(), Some(true)),
+                (scanner_id.clone(), None),
+            ] {
+                let invalid = TrustContact {
+                    peer_id,
+                    name: scanner.state.identity.name.clone(),
+                    locator: DeviceLocator::default(),
+                    can_execute,
+                };
+                assert!(matches!(
+                    raw.rpc(Request::PairReady {
+                        attempt_id: challenge.attempt_id.clone(),
+                        contact: Some(invalid),
+                    })
+                    .await,
+                    Err(RemoteError::Protocol)
+                ));
+            }
+            let ready = Request::PairReady {
+                attempt_id: challenge.attempt_id.clone(),
+                contact: None,
+            };
+            assert_eq!(
+                serde_json::to_value(&ready).unwrap(),
+                serde_json::json!({
+                    "operation": "pairReady", "attempt_id": challenge.attempt_id,
                 })
-                .await,
-                Err(RemoteError::Unauthorized)
-            ));
-            assert_eq!(
-                source.set_control_ingress(true),
-                Err(RemoteError::NoHandler)
             );
-            source.revoke_control(&destination_id).unwrap();
-            assert!(
-                destination
-                    .read_telemetry_profile(&source_id)
-                    .await
-                    .unwrap()
-                    .is_some()
-            );
-            let state = destination_owner.snapshot().unwrap();
-            let candidate = destination_owner
-                .prepare(state.revision, state.preference, Some(copied))
-                .unwrap();
-            destination_owner.commit(&candidate.id).unwrap();
-            destination_owner
-                .confirm_native(candidate.revision, true)
-                .unwrap();
-            assert_eq!(
-                destination_owner.snapshot().unwrap().preference,
-                velune_telemetry::TelemetryPreference::Off
-            );
-            assert!(
-                destination_owner
-                    .snapshot()
-                    .unwrap()
-                    .rust_active_revision
-                    .is_none()
-            );
-            source.revoke_telemetry_profile(&destination_id).unwrap();
+            let result = raw.rpc(ready).await;
+            if executable {
+                assert!(matches!(result,
+                    Ok(Reply::Pairing(state)) if state.phase == PairingPhase::AwaitingApproval
+                ));
+                host.approve_pairing(&challenge.attempt_id, &scanner_id)
+                    .unwrap();
+                assert!(host.state.store.active_member(&scanner_id).unwrap());
+                assert!(!host.state.store.is_pinned(&scanner_id).unwrap());
+                host.forget_device(&scanner_id).unwrap();
+                assert!(!host.state.store.is_member(&scanner_id).unwrap());
+            } else {
+                assert!(matches!(result, Err(RemoteError::IncompatibleVersion)));
+                assert!(
+                    host.approve_pairing(&challenge.attempt_id, &scanner_id)
+                        .is_err()
+                );
+                assert!(!host.state.store.is_member(&scanner_id).unwrap());
+            }
+            host.set_control_ingress(false).unwrap();
             assert!(matches!(
-                destination.read_telemetry_profile(&source_id).await,
-                Err(RemoteError::Unauthorized)
+                host.create_invitation(Duration::from_secs(60)),
+                Err(RemoteError::Closed)
             ));
-            assert!(
-                source
-                    .approve_pairing(&pending.attempt_id, &destination_id)
-                    .is_err()
-            );
-            // The same two handler-free clients work in the opposite direction with separate consent.
-            let reverse = destination
-                .create_telemetry_invitation(Duration::from_secs(60))
-                .unwrap();
-            let pending = source.begin_pairing(&reverse).await.unwrap();
-            destination
-                .approve_pairing(&pending.attempt_id, &source_id)
-                .unwrap();
-            source.pairing_status(&destination_id).await.unwrap();
-            assert!(
-                source
-                    .read_telemetry_profile(&destination_id)
-                    .await
-                    .unwrap()
-                    .is_some()
-            );
-            destination.close().await.unwrap();
-            source.close().await.unwrap();
-        });
+            scanner.close().await.unwrap();
+            host.close().await.unwrap();
+        }
+    });
 }
 
 #[test]
-fn existing_control_consent_does_not_share_credentials() {
-    tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap()
-        .block_on(async {
-            let source = device("source").await;
-            let destination = device("destination").await;
-            let home = tempfile::tempdir().unwrap();
-            source
-                .attach_telemetry(telemetry(home.path(), "http://127.0.0.1:4317"))
-                .unwrap();
-            let source_id = source.descriptor().unwrap().endpoint_id;
-            let destination_id = destination.descriptor().unwrap().endpoint_id;
-            let pending = destination
-                .begin_pairing(&source.create_invitation(Duration::from_secs(60)).unwrap())
-                .await
-                .unwrap();
-            source
-                .approve_pairing(&pending.attempt_id, &destination_id)
-                .unwrap();
-            destination.pairing_status(&source_id).await.unwrap();
-            assert!(matches!(
-                destination.read_telemetry_profile(&source_id).await,
-                Err(RemoteError::Unauthorized)
-            ));
-            source.allow_telemetry_profile(&destination_id).unwrap();
-            source.set_control_ingress(false).unwrap();
-            assert!(
-                destination
-                    .read_telemetry_profile(&source_id)
-                    .await
-                    .unwrap()
-                    .is_some()
-            );
-            destination.close().await.unwrap();
-            source.close().await.unwrap();
-        });
-}
-
-#[test]
-fn rejected_additional_scope_keeps_confirmed_control_and_original_request_identity() {
+fn rejected_repeat_pairing_keeps_confirmed_control_and_original_request_identity() {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -350,9 +409,6 @@ fn rejected_additional_scope_keeps_confirmed_control_and_original_request_identi
         .block_on(async {
             let host = device("host").await;
             let phone = device("phone").await;
-            let home = tempfile::tempdir().unwrap();
-            host.attach_telemetry(telemetry(home.path(), "http://127.0.0.1:4317"))
-                .unwrap();
             let host_id = host.descriptor().unwrap().endpoint_id;
             let phone_id = phone.descriptor().unwrap().endpoint_id;
             let control = phone
@@ -365,19 +421,15 @@ fn rejected_additional_scope_keeps_confirmed_control_and_original_request_identi
             let controller = phone.controller(&host_id).unwrap();
             controller.connect().await.unwrap();
             let original = controller.client().unwrap().next_request_id().unwrap();
-            let sharing = phone
-                .begin_pairing(
-                    &host
-                        .create_telemetry_invitation(Duration::from_secs(60))
-                        .unwrap(),
-                )
+            let retry = phone
+                .begin_pairing(&host.create_invitation(Duration::from_secs(60)).unwrap())
                 .await
                 .unwrap();
             assert!(matches!(
                 phone.read_state().unwrap().contacts[0].confirmation,
                 ContactConfirmation::Confirmed { .. }
             ));
-            host.reject_pairing(&sharing.attempt_id, &phone_id).unwrap();
+            host.reject_pairing(&retry.attempt_id, &phone_id).unwrap();
             phone.pairing_status(&host_id).await.unwrap();
             controller.client().unwrap().close();
             controller.connect().await.unwrap();
@@ -386,10 +438,7 @@ fn rejected_additional_scope_keeps_confirmed_control_and_original_request_identi
                 RequestStatus::Unknown
             ));
             assert_eq!(original.incarnation, host.descriptor().unwrap().incarnation);
-            assert!(matches!(
-                phone.read_telemetry_profile(&host_id).await,
-                Err(RemoteError::Unauthorized)
-            ));
+            assert!(phone.state.store.active_member(&host_id).unwrap());
             phone.close().await.unwrap();
             host.close().await.unwrap();
         });
@@ -440,6 +489,7 @@ fn re_pairing_recovers_the_existing_controller() {
                     phone.finish_pairing_status(
                         &host_id,
                         PairingWireState {
+                            can_execute: Some(true),
                             permission: PairingPermission::Control,
                             attempt_id: first.attempt_id.clone(),
                             phase,
@@ -465,16 +515,11 @@ fn re_pairing_recovers_the_existing_controller() {
             host.approve_pairing(&second.attempt_id, &phone_id).unwrap();
             phone.pairing_status(&host_id).await.unwrap();
             assert!(controller.status().unwrap().intent_revision > revision);
-            assert!(Arc::ptr_eq(
-                &controller,
-                &phone.controller(&host_id).unwrap()
-            ));
             wait_phase(&controller, ControllerPhase::Connected).await;
             assert!(controller.status().unwrap().connection_epoch > epoch);
+            let paired = phone.controller(&host_id).unwrap();
             assert!(matches!(
-                controller
-                    .query(controller.next_request_id().unwrap())
-                    .await,
+                paired.query(controller.next_request_id().unwrap()).await,
                 Ok(RequestStatus::Unknown)
             ));
 
@@ -520,12 +565,72 @@ fn re_pairing_recovers_the_existing_controller() {
                 assert_eq!(controller.status().unwrap().connection_epoch, epoch);
                 assert!(controller.connection_info().is_err());
                 if paused {
-                    controller.connect().await.unwrap();
+                    phone.set_device_enabled(&host_id, true).unwrap();
                 } else {
                     controller.set_activity(true, true).unwrap();
                 }
                 wait_phase(&controller, ControllerPhase::Connected).await;
             }
+            phone.close().await.unwrap();
+            host.close().await.unwrap();
+        });
+}
+
+#[test]
+fn device_enablement_is_independent_from_pairing() {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let host = device("host").await;
+            let phone = device("phone").await;
+            let host_id = host.descriptor().unwrap().endpoint_id;
+            let phone_id = phone.descriptor().unwrap().endpoint_id;
+            let pending = phone
+                .begin_pairing(&host.create_invitation(Duration::from_secs(60)).unwrap())
+                .await
+                .unwrap();
+            host.approve_pairing(&pending.attempt_id, &phone_id)
+                .unwrap();
+            phone.pairing_status(&host_id).await.unwrap();
+
+            let controller = phone.controller(&host_id).unwrap();
+            controller.connect().await.unwrap();
+            phone.set_device_enabled(&host_id, false).unwrap();
+
+            let disabled = phone.read_state().unwrap();
+            assert!(disabled.contacts[0].paused);
+            assert!(
+                disabled
+                    .members
+                    .iter()
+                    .any(|member| member.peer_id == host_id)
+            );
+            assert!(
+                host.read_state()
+                    .unwrap()
+                    .members
+                    .iter()
+                    .any(|member| member.peer_id == phone_id)
+            );
+            let status = controller.status().unwrap();
+            assert!(status.paused);
+            assert!(status.phase == ControllerPhase::Disconnected);
+
+            controller.set_activity(true, true).unwrap();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert!(controller.status().unwrap().phase == ControllerPhase::Disconnected);
+            assert!(matches!(
+                controller.connect().await,
+                Err(RemoteError::Closed)
+            ));
+            assert!(phone.read_state().unwrap().contacts[0].paused);
+
+            phone.set_device_enabled(&host_id, true).unwrap();
+            assert!(!phone.read_state().unwrap().contacts[0].paused);
+            wait_phase(&controller, ControllerPhase::Connected).await;
+
             phone.close().await.unwrap();
             host.close().await.unwrap();
         });

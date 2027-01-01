@@ -5,16 +5,12 @@ using System.Text;
 
 namespace Velune;
 
-// Velune for Windows: a full device that runs agents on this PC and controls
-// paired devices through the same interface.
 public partial class App : Application
 {
     Shell? shell;
 
     public App()
     {
-        // WinUI ends the process on an unhandled exception with only a stowed
-        // exception code, so keep its trace where a report can find it.
         AppDomain.CurrentDomain.UnhandledException += (_, e) => Record(e.ExceptionObject);
         UnhandledException += (_, e) => Record(e.Exception);
         InitializeComponent();
@@ -42,8 +38,9 @@ public partial class App : Application
         {
             var dispatcher = Microsoft.UI.Dispatching.DispatcherQueue.GetForCurrentThread();
             var activation = AppInstance.GetCurrent().GetActivatedEventArgs();
-            var home = Path.GetFullPath(Core.ApplicationHome()).TrimEnd(Path.DirectorySeparatorChar).ToUpperInvariant();
-            var key = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(home)));
+            var home = Core.ApplicationHome();
+            var normalized = Path.GetFullPath(home).TrimEnd(Path.DirectorySeparatorChar).ToUpperInvariant();
+            var key = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(normalized)));
             var instance = AppInstance.FindOrRegisterForKey("velune-" + key);
             if (!instance.IsCurrent)
             {
@@ -56,14 +53,14 @@ public partial class App : Application
             {
                 if (shell == null) pending.Enqueue(incoming); else Activate(incoming);
             });
+            LanguagePreference.Load(home);
             var core = await Task.Run(Core.Open);
             shell = new Shell(core, dispatcher);
             shell.Start();
-            // An isolated home must not replace the user's system URL handler.
             if (string.IsNullOrEmpty(Environment.GetEnvironmentVariable("VELUNE_HOME")))
             {
                 try { ActivationRegistrationManager.RegisterForProtocolActivation("agents", "", "Velune", Updates.LaunchPath()); }
-                catch (Exception failure) { Problems.Report("注册 xURL 地址", failure); }
+                catch (Exception failure) { Problems.Report(L10n.Text("注册 xURL 地址"), failure); }
             }
             Activate(activation);
             while (pending.TryDequeue(out var incoming)) Activate(incoming);
@@ -71,7 +68,7 @@ public partial class App : Application
         catch (Exception failure)
         {
             var message = failure is BindingException binding ? Core.Describe(binding) : failure.Message;
-            new FailureWindow("Velune 无法启动：" + message).Activate();
+            new FailureWindow(L10n.Text("Velune 无法启动：{value}", message)).Activate();
             return;
         }
     }
@@ -79,6 +76,6 @@ public partial class App : Application
     void Activate(AppActivationArguments activation)
     {
         try { shell?.Activate(activation); }
-        catch (Exception failure) { Problems.Report("打开外部请求", failure); }
+        catch (Exception failure) { Problems.Report(L10n.Text("打开外部请求"), failure); }
     }
 }

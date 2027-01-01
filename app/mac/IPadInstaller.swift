@@ -62,13 +62,13 @@ enum IPadInstaller {
 
         var errorDescription: String? {
             switch self {
-            case .invalidRepository: return "所选目录不是Velune仓库，缺少 iPad 工程或 Rust 构建脚本。"
-            case .invalidTeam: return "Team ID 应为 10 位大写字母或数字。"
-            case .unavailableDevice: return "所选 iPad 已断开或不再处于可安装状态，请重新选择设备。"
+            case .invalidRepository: return L10n.text("所选目录不是Velune仓库，缺少 iPad 工程或 Rust 构建脚本。")
+            case .invalidTeam: return L10n.text("Team ID 应为 10 位大写字母或数字。")
+            case .unavailableDevice: return L10n.text("所选 iPad 已断开或不再处于可安装状态，请重新选择设备。")
             case let .commandFailed(step, status, details):
-                return details.isEmpty ? "\(step)失败（退出码 \(status)）。" : "\(step)失败（退出码 \(status)）：\(details)"
-            case let .invalidOutput(step): return "\(step)返回了无法识别的结果。"
-            case let .signingMismatch(reason): return "签名校验失败：\(reason)"
+                return details.isEmpty ? L10n.text("{0}失败（退出码 {1}）。", step, status) : L10n.text("{0}失败（退出码 {1}）：{2}", step, status, details)
+            case let .invalidOutput(step): return L10n.text("{value}返回了无法识别的结果。", step)
+            case let .signingMismatch(reason): return L10n.text("签名校验失败：{value}", reason)
             }
         }
     }
@@ -79,7 +79,7 @@ enum IPadInstaller {
         try FileManager.default.createDirectory(at: temporary, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: temporary) }
         let json = temporary.appendingPathComponent("devices.json")
-        _ = try run("列出已配对设备", executable: "/usr/bin/xcrun", arguments: [
+        _ = try run(L10n.text("列出已配对设备"), executable: "/usr/bin/xcrun", arguments: [
             "devicectl", "list", "devices", "--json-output", json.path, "--timeout", "30"
         ])
         return try parseDevices(Data(contentsOf: json))
@@ -88,9 +88,9 @@ enum IPadInstaller {
     static func parseDevices(_ data: Data) throws -> [Device] {
         let response: DeviceList
         do { response = try JSONDecoder().decode(DeviceList.self, from: data) }
-        catch { throw InstallerError.invalidOutput("devicectl 设备列表") }
+        catch { throw InstallerError.invalidOutput(L10n.text("devicectl 设备列表")) }
         guard response.info.commandType == "devicectl.list.devices", response.info.outcome == "success" else {
-            throw InstallerError.invalidOutput("devicectl 设备列表")
+            throw InstallerError.invalidOutput(L10n.text("devicectl 设备列表"))
         }
         return response.result.devices.compactMap { device in
             guard device.hardwareProperties.platform == "iOS",
@@ -115,7 +115,7 @@ enum IPadInstaller {
             throw InstallerError.unavailableDevice
         }
 
-        let artifactRoot = repository.appendingPathComponent("target/IPadInstall.noindex", isDirectory: true)
+        let artifactRoot = repository.appendingPathComponent("build-output/IPadInstall.noindex", isDirectory: true)
         let runDirectory = artifactRoot.appendingPathComponent(UUID().uuidString + ".noindex", isDirectory: true)
         try FileManager.default.createDirectory(at: runDirectory, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: runDirectory) }
@@ -126,7 +126,6 @@ enum IPadInstaller {
             .appendingPathComponent(".cargo/bin").path]
         environment["PATH"] = ([path] + additions).joined(separator: ":")
 
-        // GUI launches do not inherit the shell's Cargo PATH or registry symlink workaround.
         let cargoHome = environment["CARGO_HOME"].map { URL(fileURLWithPath: $0) }
             ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".cargo")
         let registry = cargoHome.appendingPathComponent("registry").resolvingSymlinksInPath()
@@ -136,7 +135,7 @@ enum IPadInstaller {
         let derivedData = runDirectory.appendingPathComponent("DerivedData.noindex", isDirectory: true)
         environment["VELUNE_IOS_DERIVED_DATA"] = derivedData.path
         environment["VELUNE_IOS_DEVICE_ID"] = device.xcodeDestinationID
-        _ = try run("构建并签名 iPad App", executable: "/bin/bash", arguments: [
+        _ = try run(L10n.text("构建并签名 iPad App"), executable: "/bin/bash", arguments: [
             repository.appendingPathComponent("scripts/build-ios.sh").path, "iphoneos",
             "DEVELOPMENT_TEAM=\(teamID)", "-allowProvisioningUpdates", "-allowProvisioningDeviceRegistration"
         ], directory: repository, environment: environment, redacting: device.xcodeDestinationID)
@@ -146,7 +145,7 @@ enum IPadInstaller {
 
         guard try devices().contains(where: { $0.id == deviceID }) else { throw InstallerError.unavailableDevice }
         let resultURL = runDirectory.appendingPathComponent("install.json")
-        _ = try run("安装到 iPad", executable: "/usr/bin/xcrun", arguments: [
+        _ = try run(L10n.text("安装到 iPad"), executable: "/usr/bin/xcrun", arguments: [
             "devicectl", "device", "install", "app", "--device", deviceID, app.path,
             "--json-output", resultURL.path, "--timeout", "300"
         ], directory: repository, environment: environment, redacting: deviceID)
@@ -156,12 +155,12 @@ enum IPadInstaller {
     static func validateInstallResult(_ data: Data, deviceID: String) throws {
         let response: InstallResult
         do { response = try JSONDecoder().decode(InstallResult.self, from: data) }
-        catch { throw InstallerError.invalidOutput("devicectl 安装") }
+        catch { throw InstallerError.invalidOutput(L10n.text("devicectl 安装")) }
         guard response.info.commandType == "devicectl.device.install.app",
               response.info.outcome == "success",
               response.result.deviceIdentifier == deviceID,
               response.result.installedApplications.contains(where: { $0.bundleID == "app.velune.ios" })
-        else { throw InstallerError.invalidOutput("devicectl 安装") }
+        else { throw InstallerError.invalidOutput(L10n.text("devicectl 安装")) }
     }
 
     private static func verifySignedApp(_ app: URL, teamID: String, deviceID: String, redacting: String) throws {
@@ -169,24 +168,24 @@ enum IPadInstaller {
         guard let info = NSDictionary(contentsOf: infoURL),
               info["CFBundleIdentifier"] as? String == "app.velune.ios",
               FileManager.default.fileExists(atPath: app.appendingPathComponent("Velune").path)
-        else { throw InstallerError.signingMismatch("应用标识或构建产物不正确") }
+        else { throw InstallerError.signingMismatch(L10n.text("应用标识或构建产物不正确")) }
 
-        _ = try run("验证 App 签名", executable: "/usr/bin/codesign",
+        _ = try run(L10n.text("验证 App 签名"), executable: "/usr/bin/codesign",
                 arguments: ["--verify", "--deep", "--strict", app.path], redacting: redacting)
-        let display = try run("读取签名团队", executable: "/usr/bin/codesign",
+        let display = try run(L10n.text("读取签名团队"), executable: "/usr/bin/codesign",
                               arguments: ["--display", "--verbose=4", app.path], redacting: redacting)
         let signingDetails = String(decoding: display.stderr, as: UTF8.self)
         guard signingDetails.split(separator: "\n").contains(where: { $0 == "TeamIdentifier=\(teamID)" }) else {
-            throw InstallerError.signingMismatch("构建签名与所选 Team ID 不一致")
+            throw InstallerError.signingMismatch(L10n.text("构建签名与所选 Team ID 不一致"))
         }
 
         let profileURL = app.appendingPathComponent("embedded.mobileprovision")
-        let profileData = try run("验证开发配置文件", executable: "/usr/bin/security",
+        let profileData = try run(L10n.text("验证开发配置文件"), executable: "/usr/bin/security",
                                   arguments: ["cms", "-D", "-i", profileURL.path], redacting: redacting).stdout
         let profile = try decodeProfile(profileData)
         guard profile.teams.contains(teamID), profile.devices.contains(deviceID),
               profile.applicationIdentifier.hasSuffix(".app.velune.ios"), profile.expiration > Date()
-        else { throw InstallerError.signingMismatch("开发配置文件未授权所选团队、iPad 或应用标识，或已过期") }
+        else { throw InstallerError.signingMismatch(L10n.text("开发配置文件未授权所选团队、iPad 或应用标识，或已过期")) }
     }
 
     private static func decodeProfile(_ data: Data) throws -> ProvisioningProfile {
@@ -196,7 +195,7 @@ enum IPadInstaller {
               let entitlements = plist["Entitlements"] as? [String: Any],
               let appID = entitlements["application-identifier"] as? String,
               let expiration = plist["ExpirationDate"] as? Date
-        else { throw InstallerError.invalidOutput("开发配置文件") }
+        else { throw InstallerError.invalidOutput(L10n.text("开发配置文件")) }
         return ProvisioningProfile(teams: teams, devices: devices,
                                    applicationIdentifier: appID, expiration: expiration)
     }
@@ -228,7 +227,7 @@ enum IPadInstaller {
         readers.wait()
         if process.terminationStatus != 0 {
             var detail = [output.text, errors.text].filter { !$0.isEmpty }.joined(separator: "\n")
-            if let value, !value.isEmpty { detail = detail.replacingOccurrences(of: value, with: "<设备>") }
+            if let value, !value.isEmpty { detail = detail.replacingOccurrences(of: value, with: L10n.text("<设备>")) }
             if detail.count > 6000 { detail = String(detail.suffix(6000)) }
             throw InstallerError.commandFailed(step, process.terminationStatus, detail)
         }

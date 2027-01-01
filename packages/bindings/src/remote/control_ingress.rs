@@ -1,4 +1,3 @@
-//! Loopback-only HTTP ingress owned by the live application. HTTPS terminates at the chosen proxy.
 use super::{
     hapi,
     session_control::{SessionControl, SessionGrant},

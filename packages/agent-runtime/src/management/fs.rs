@@ -12,6 +12,9 @@ const REMOTE: &str = include_str!("../../resources/manage_resources.py");
 pub(super) struct NodeInfo {
     pub path: String,
     pub node: Node,
+    // Only meaningful within a scan on the same execution target.
+    #[serde(default, skip_serializing)]
+    pub identity: Option<(u64, u64)>,
     pub revision: Option<String>,
     pub state: EntryState,
     pub access: Access,
@@ -23,12 +26,13 @@ fn invalid(message: &str) -> Error {
     Error::new(ErrorCode::Invalid, message)
 }
 
-fn validate(root: &Path, path: &str) -> Result<()> {
-    if !root.is_absolute() {
+fn validate(target: &ExecutionTarget, root: &Path, path: &str) -> Result<()> {
+    if target.validate_path(root).is_err() {
         return Err(invalid("资源根目录必须是绝对路径"));
     }
     if path.contains('\0')
-        || Path::new(path).is_absolute()
+        || path.starts_with('/')
+        || (target.is_local() && Path::new(path).is_absolute())
         || (!path.is_empty() && path.split('/').any(|part| matches!(part, "" | "." | "..")))
     {
         return Err(invalid("资源路径必须是不含空段、. 或 .. 的相对路径"));
@@ -51,8 +55,7 @@ fn remote<T: DeserializeOwned>(
         .ok_or_else(|| invalid("远程资源根目录必须是有效 UTF-8 路径"))?;
     request["root"] = json!(root);
     request["path"] = json!(path);
-    let mut command = target.python();
-    command.args(["-c", REMOTE]);
+    let command = target.python_helper("manage_resources.py", REMOTE);
     let bytes = serde_json::to_vec(&request).map_err(|_| invalid("资源请求无法编码"))?;
     let result = target
         .output(command, Some(bytes), None)
@@ -71,7 +74,7 @@ fn remote<T: DeserializeOwned>(
 }
 
 pub(super) fn inspect(target: &ExecutionTarget, root: &Path, path: &str) -> Result<NodeInfo> {
-    validate(root, path)?;
+    validate(target, root, path)?;
     if target.is_local() {
         local::inspect(root, path)
     } else {
@@ -85,7 +88,7 @@ pub(super) fn list(
     path: &str,
     recursive: bool,
 ) -> Result<Vec<NodeInfo>> {
-    validate(root, path)?;
+    validate(target, root, path)?;
     if target.is_local() {
         local::list(root, path, recursive)
     } else {
@@ -103,7 +106,7 @@ pub(super) fn read(
     root: &Path,
     path: &str,
 ) -> Result<(NodeInfo, Vec<u8>)> {
-    validate(root, path)?;
+    validate(target, root, path)?;
     if target.is_local() {
         local::read(root, path)
     } else {
@@ -126,7 +129,7 @@ pub(super) fn write(
     bytes: &[u8],
     executable: Option<bool>,
 ) -> Result<NodeInfo> {
-    validate(root, path)?;
+    validate(target, root, path)?;
     if path.is_empty() {
         return Err(invalid("不能替换资源根目录"));
     }
@@ -151,7 +154,7 @@ pub(super) fn delete(
     path: &str,
     expected: &ExpectedRevision,
 ) -> Result<()> {
-    validate(root, path)?;
+    validate(target, root, path)?;
     if path.is_empty() {
         return Err(invalid("不能删除资源根目录"));
     }

@@ -1,35 +1,27 @@
-# Operating system and editor metadata, anywhere in the tree.
 .DS_Store
 ._*
 *.swp
 *~
-
-# Workspace build outputs (Cargo workspace, SwiftPM package at the root).
-/target/
+/target
+/target-legacy/
+/build-output/
 /.build/
 /.swiftpm/
-
-# Task scratch files and verification snapshots.
 /tmp/
-
-# Local state and secrets.
 /.pi/
 /.ryugi/
+/.artideck/
 *.sqlite*
 .env
 __pycache__/
-
-# Android Gradle outputs.
 /app/android/.gradle/
 /app/android/build/
 /app/android/app/build/
 /app/android/local.properties
 /app/android/.kotlin/
-
-# Xcode per-user state.
 /app/ios/**/xcuserdata/
 
-# svc:begin local-config sha256=0cb2591848c4e5675766aa516f16dfb9981fc52e1dcbadd8cec89b6982db927d
-svc.local.json
+# svc:begin local-config sha256=ff388c4026f1b8c1ff81592f0421f0bbd3e457d2535fff8cefa5ed81201d449c
+.svc.env.local
 AGENTS.local.md
 # svc:end local-config

@@ -2,79 +2,99 @@ import Foundation
 import UniformTypeIdentifiers
 import VeluneBindings
 
-/// Browsing choices only shape the sidebar. They never select an execution
-/// runtime or rewrite the authoritative conversation snapshot. The core
-/// groups, orders, and pages the list by them; this mirrors the choices and
-/// arranges the rows the core returned into its groups.
 struct ConversationBrowser {
     enum Grouping: String, CaseIterable, Identifiable {
-        case none, runtime, project
+        case none, runtime, project, status
         var id: Self { self }
-        var title: String { switch self { case .none: "不分组"; case .runtime: "Agent 运行时"; case .project: "项目" } }
+        var title: String { switch self { case .none: L10n.text("不分组"); case .runtime: L10n.text("代理"); case .project: L10n.text("项目"); case .status: L10n.text("状态") } }
+        var binding: ConversationBrowserGrouping {
+            switch self { case .none: .none; case .runtime: .runtime; case .project: .project; case .status: .status }
+        }
+        init(_ value: ConversationBrowserGrouping) {
+            self = switch value { case .none: .none; case .runtime: .runtime; case .project: .project; case .status: .status }
+        }
     }
-    enum Sort: String, CaseIterable, Identifiable {
-        case updated, created
-        var id: Self { self }
-        var title: String { self == .updated ? "最近更新" : "创建时间" }
-        func timestamp(_ conversation: Conversation) -> Int64? { self == .updated ? conversation.updatedAtUnixMs : conversation.createdAtUnixMs }
-    }
-    /// How groups follow each other; `Sort` orders the rows within them.
     enum GroupSort: String, CaseIterable, Identifiable {
         case activity, manual
         var id: Self { self }
-        var title: String { self == .activity ? "最近活动" : "手动" }
+        var title: String { self == .activity ? L10n.text("创建时间") : L10n.text("手动") }
+    }
+    enum InitiatorFilter: String, CaseIterable, Identifiable {
+        case human, all, agent, automation
+        var id: Self { self }
+        var title: String {
+            switch self { case .human: L10n.text("我发起的"); case .all: L10n.text("全部"); case .agent: L10n.text("代理发起的"); case .automation: L10n.text("自动化") }
+        }
+        var binding: ConversationInitiatorFilter? {
+            switch self { case .human: nil; case .all: .all; case .agent: .agent; case .automation: .automation }
+        }
+        init(_ value: ConversationInitiatorFilter?) {
+            self = switch value ?? .human { case .human: .human; case .all: .all; case .agent: .agent; case .automation: .automation }
+        }
     }
     enum ProjectFilter: Hashable {
         case all, unspecified, path(String)
     }
-    struct Section: Identifiable {
-        let group: ConversationGroup
-        let conversations: [Conversation]
-        var id: ConversationGroupKey { group.key }
-        var hasMore: Bool { group.loaded < group.total }
+    private(set) var preferences = ConversationBrowserPreferences(
+        grouping: .none, runtimeId: nil,
+        project: .all, collapsed: [], groupSort: .activity, groupOrder: [], initiator: nil
+    )
+    var grouping: Grouping {
+        get { Grouping(preferences.grouping) }
+        set { preferences.grouping = newValue.binding }
     }
-    var grouping = Grouping.none
-    var sort = Sort.updated
-    var oldestFirst = false
-    var runtimeID: String?
-    var project = ProjectFilter.all
-    var collapsed: [ConversationGroupKey] = []
-    var groupSort = GroupSort.activity
-    /// Groups in the order the user put them, each grouping's own; kept while
-    /// they follow recent activity.
-    var groupOrder: [ConversationGroupKey] = []
-    var preferences: ConversationBrowserPreferences {
-        let value: ConversationBrowserProject
-        switch project { case .all: value = .all; case .unspecified: value = .unspecified; case .path(let path): value = .path(path: path) }
-        return ConversationBrowserPreferences(grouping: grouping == .none ? .none : grouping == .runtime ? .runtime : .project, sort: sort == .updated ? .updated : .created, oldestFirst: oldestFirst, runtimeId: runtimeID, project: value, collapsed: collapsed, groupSort: groupSort == .manual ? .manual : .activity, groupOrder: groupOrder)
+    var runtimeID: String? {
+        get { preferences.runtimeId }
+        set { preferences.runtimeId = newValue }
     }
-    mutating func restore(_ value: ConversationBrowserPreferences) {
-        grouping = value.grouping == .none ? .none : value.grouping == .runtime ? .runtime : .project
-        sort = value.sort == .updated ? .updated : .created
-        oldestFirst = value.oldestFirst; runtimeID = value.runtimeId
-        switch value.project { case .all: project = .all; case .unspecified: project = .unspecified; case .path(let path): project = .path(path) }
-        collapsed = value.collapsed
-        groupSort = value.groupSort == .manual ? .manual : .activity
-        groupOrder = value.groupOrder
+    var project: ProjectFilter {
+        get {
+            switch preferences.project {
+            case .all: .all
+            case .unspecified: .unspecified
+            case .path(let path): .path(path)
+            }
+        }
+        set {
+            preferences.project = switch newValue {
+            case .all: .all
+            case .unspecified: .unspecified
+            case .path(let path): .path(path: path)
+            }
+        }
     }
-    var hasFilters: Bool { runtimeID != nil || project != .all }
+    var initiator: InitiatorFilter {
+        get { InitiatorFilter(preferences.initiator) }
+        set { preferences.initiator = newValue.binding }
+    }
+    var collapsed: [ConversationGroupKey] {
+        get { preferences.collapsed }
+        set { preferences.collapsed = newValue }
+    }
+    var groupSort: GroupSort {
+        get { preferences.groupSort == .manual ? .manual : .activity }
+        set { preferences.groupSort = newValue == .manual ? .manual : .activity }
+    }
+    var groupOrder: [ConversationGroupKey] {
+        get { preferences.groupOrder }
+        set { preferences.groupOrder = newValue }
+    }
+    mutating func restore(_ value: ConversationBrowserPreferences) { preferences = value }
+    var hasFilters: Bool { runtimeID != nil || project != .all || initiator != .human }
+
     func isCollapsed(_ key: ConversationGroupKey) -> Bool { collapsed.contains(key) }
     mutating func setCollapsed(_ key: ConversationGroupKey, _ value: Bool) {
         if value { if !collapsed.contains(key) { collapsed.append(key) } } else { collapsed.removeAll { $0 == key } }
     }
 
-    /// Groups the user may put in order: the pinned one stays first.
-    static func orderable(_ key: ConversationGroupKey) -> Bool { key != .pinned && key != .all }
-    /// Turning to the user's order keeps the one given before and holds the
-    /// shown groups not in it where they are, after it.
+    static func orderable(_ key: ConversationGroupKey) -> Bool {
+        switch key { case .project, .runtime: true; case .pinned, .all, .status: false }
+    }
     mutating func setGroupSort(_ value: GroupSort, shown: [ConversationGroupKey]) {
         if value == .manual { groupOrder += shown.filter { Self.orderable($0) && !groupOrder.contains($0) } }
         groupSort = value
     }
 
-    /// Put `key` before `target` (last when nil) among `shown`, the groups as
-    /// the list shows them, and keep the groups in the user's order. Groups
-    /// not shown now, filtered out or of another grouping, keep their places.
     mutating func move(_ key: ConversationGroupKey, before target: ConversationGroupKey?, shown: [ConversationGroupKey]) {
         let shown = shown.filter(Self.orderable)
         guard shown.contains(key), key != target else { return }
@@ -82,35 +102,33 @@ struct ConversationBrowser {
         moved.insert(key, at: target.flatMap { moved.firstIndex(of: $0) } ?? moved.count)
         guard moved != shown else { return }
         if groupSort == .manual {
-            // The list shows groups new since after the ordered ones.
             let order = groupOrder + shown.filter { !groupOrder.contains($0) }
             var next = moved.makeIterator()
             groupOrder = order.map { shown.contains($0) ? next.next()! : $0 }
         } else {
-            // Out of recent activity the order starts from the list as shown.
             groupOrder = moved + groupOrder.filter { !shown.contains($0) }
         }
         groupSort = .manual
     }
 
-    /// The core's groups in its order, each with the rows it loaded.
-    static func sections(conversations: [Conversation], groups: [ConversationGroup]) -> [Section] {
-        let rows = Dictionary(grouping: conversations.filter { $0.group != nil }) { $0.group! }
-        return groups.map { Section(group: $0, conversations: rows[$0.key] ?? []) }
+
+    /// The user-owned project's display name; `id` is a project library id, never a path.
+    static func projectName(_ id: String, projects: [ConversationProject]) -> String {
+        projects.first { $0.path == id }?.name ?? L10n.text("未知项目")
     }
 
-    /// A project's name in the list: the user's, else its primary folder's
-    /// name, with the enclosing folder when another project shares the name.
-    static func projectName(_ path: String, projects: [ConversationProject]) -> String {
-        if let name = projects.first(where: { $0.path == path })?.name { return name }
-        let url = URL(fileURLWithPath: path)
-        let name = url.lastPathComponent
-        let shared = projects.contains { $0.path != path && $0.name == nil && URL(fileURLWithPath: $0.path).lastPathComponent == name }
-        return shared ? "\(name)（\(url.deletingLastPathComponent().lastPathComponent)）" : name
+    struct ProjectNames {
+        private let known: [String: String]
+
+        init(_ projects: [ConversationProject] = []) {
+            known = Dictionary(projects.map { ($0.path, $0.name ?? L10n.text("未知项目")) }, uniquingKeysWith: { first, _ in first })
+        }
+
+        subscript(id: String) -> String { known[id] ?? L10n.text("未知项目") }
+        func contains(_ id: String) -> Bool { known[id] != nil }
     }
 }
 
-/// A conversation link belongs to this application purpose and development scope.
 enum ConversationLink {
     static var scheme: String { MacExecutionContext.admitted.conversationScheme }
     static func url(runtimeID: String, conversationID: String) -> URL {
@@ -119,7 +137,6 @@ enum ConversationLink {
         components.queryItems = [URLQueryItem(name: "runtime", value: runtimeID), URLQueryItem(name: "id", value: conversationID)]
         return components.url!
     }
-    /// The conversation a link names; nil for any other URL.
     static func conversation(in url: URL) -> (runtimeID: String, conversationID: String)? {
         guard url.scheme == scheme, url.host == "conversation",
               let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems,
@@ -128,22 +145,14 @@ enum ConversationLink {
         return (runtime, id)
     }
 
-    /// What a drag from the list carries: Velune's own type (declared in the
-    /// app's Info.plist) and no URL, since the desktop would keep a URL as an
-    /// internet location file, and another app as a link or text.
     static let dragType = UTType(exportedAs: "local.velune.conversation-link")
-    /// A group header dragged within the list, to put the group elsewhere;
-    /// only this process takes it (declared in the app's Info.plist).
     static let groupDragType = UTType(exportedAs: "local.velune.conversation-group")
-    /// What a pane or tab bar takes: the list's drag, or a tab's link.
     static let dropTypes: [UTType] = [dragType, .url]
 
     static func itemProvider(runtimeID: String, conversationID: String) -> NSItemProvider {
         let data = url(runtimeID: runtimeID, conversationID: conversationID).dataRepresentation
         let provider = NSItemProvider()
         provider.registerDataRepresentation(forTypeIdentifier: dragType.identifier, visibility: .ownProcess) { (done: @escaping @Sendable (Foundation.Data?, Swift.Error?) -> Void) -> Progress? in
-            // AppKit resolves outstanding drag data synchronously on quit.
-            // The captured payload must be available without the main run loop.
             done(data, nil)
             return nil
         }
@@ -159,7 +168,6 @@ enum ConversationLink {
         return provider
     }
 
-    /// The link a dropped item carries, as `dropTypes` take it.
     static func load(_ provider: NSItemProvider, then handle: @escaping @Sendable (URL) -> Void) {
         if provider.hasItemConformingToTypeIdentifier(dragType.identifier) {
             _ = provider.loadDataRepresentation(forTypeIdentifier: dragType.identifier) { data, _ in

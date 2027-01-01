@@ -1,31 +1,35 @@
-//! Encrypted, explicitly paired device control over the shared application contract.
-//!
-//! Hosts supply identity paths, trust storage, relay/discovery choices, and the single business
-//! handler. Dropping clients or stopping this network endpoint never shuts down that handler.
 mod client;
-mod compatibility;
 mod controller;
 mod endpoint;
 mod error;
+mod hello;
 mod identity;
 mod ledger;
 mod lookup;
+mod mcp;
+mod mcp_gateway;
 mod mesh;
 #[cfg(test)]
 mod mesh_acceptance;
 mod network;
 mod pairing;
 mod paths;
+mod port_forward;
+pub use port_forward::{PortForward, PortForwardDirection};
 #[cfg(feature = "diagnostics")]
 mod probe;
+pub use mcp_gateway::*;
 mod protocol;
 mod service;
+mod session_share;
+pub use mcp::{McpContext, McpEventStream, McpFuture};
 mod settings;
 mod store;
 mod trust;
 mod tunnel_tls;
 mod wire;
 pub(crate) use client::RemoteClient;
+pub use wire::RetainedMessages;
 pub fn ensure_debug_subscriber() {
     use std::sync::Once;
     static ONCE: Once = Once::new();
@@ -60,13 +64,17 @@ pub use protocol::{
     PROTOCOL_VERSION, PathPolicy, RelayConfig, RequestContext, RequestId, RequestStatus,
 };
 pub use service::{Handler, HandlerFuture, RemoteAccessService};
+pub use session_share::{
+    DeviceGrant, McpGatewayAuthorization, SendTarget, SessionShareClient, SharedActions,
+    SharedControlHandler, SharedError, SharedFuture, SharedGrant, SharedReply, SharedRequest,
+    SharedSession, SharedSessionHandler, permits_session_control,
+};
 pub use settings::*;
 pub use store::*;
 pub use trust::{MembershipProof, MembershipStatement, TrustBundle, TrustContact, TrustStatement};
 
 uniffi::setup_scaffolding!();
 
-/// Addresses cross the foreign boundary as text.
 pub type SocketAddr = std::net::SocketAddr;
 uniffi::custom_type!(SocketAddr, String, {
     remote,

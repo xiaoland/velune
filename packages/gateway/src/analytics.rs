@@ -1,9 +1,9 @@
-//! Request analytics emitted after the upstream response is observed.
-//!
-//! The gateway only defines the transport-neutral record. Persistence belongs
-//! to the application composition root; the callback must be non-blocking.
-
 use std::sync::Arc;
+
+mod payload;
+mod prompt;
+pub use payload::ContextPayloadBytes;
+pub use prompt::{Measure, Piece, PromptMeasure};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum AnalyticsOutcome {
@@ -16,9 +16,31 @@ pub enum AnalyticsOutcome {
 
 pub use velune_ai_provider::metrics::TokenUsage;
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AnalyticsContext {
+    pub runtime_id: Option<String>,
+    pub runtime_name: Option<String>,
+    pub runtime_kind: Option<String>,
+    pub conversation_id: Option<String>,
+    pub turn_id: Option<String>,
+    pub execution_location: Option<String>,
+    pub correlation_gap: Option<String>,
+    pub project_id: Option<String>,
+}
+
 #[derive(Debug, Clone)]
 pub struct AnalyticsRecord {
     pub request_id: String,
+    pub root_request_id: String,
+    pub attempt_index: u32,
+    pub runtime_id: Option<String>,
+    pub runtime_name: Option<String>,
+    pub runtime_kind: Option<String>,
+    pub conversation_id: Option<String>,
+    pub turn_id: Option<String>,
+    pub execution_location: Option<String>,
+    pub correlation_gap: Option<String>,
+    pub project_id: Option<String>,
     pub provider_id: String,
     pub provider_name: String,
     pub model_record_key: String,
@@ -34,6 +56,9 @@ pub struct AnalyticsRecord {
     pub usage: TokenUsage,
     pub usage_reported: bool,
     pub usage_complete: bool,
+    pub payload_bytes: Option<ContextPayloadBytes>,
+    pub prompt: Option<PromptMeasure>,
+    pub timed_out: Option<bool>,
 }
 
 pub trait AnalyticsSink: Send + Sync {
@@ -59,6 +84,9 @@ pub(crate) struct Tracker {
     terminal_elapsed_ms: Option<u64>,
     status: Option<u16>,
     transport_outcome: Option<AnalyticsOutcome>,
+    payload_bytes: Option<ContextPayloadBytes>,
+    prompt: Option<PromptMeasure>,
+    timed_out: bool,
 }
 impl Tracker {
     pub(crate) fn new(protocol: velune_ai::Protocol) -> SharedTracker {
@@ -70,6 +98,9 @@ impl Tracker {
             terminal_elapsed_ms: None,
             status: None,
             transport_outcome: None,
+            payload_bytes: None,
+            prompt: None,
+            timed_out: false,
         }))
     }
     pub(crate) fn completed(&self) -> bool {
@@ -79,15 +110,21 @@ impl Tracker {
                 .status
                 .is_some_and(|status| (200..300).contains(&status))
     }
+    pub(crate) fn measure_payload(&mut self, body: &serde_json::Value, window: Option<u32>) {
+        self.prompt = prompt::measure(self.protocol, body, window);
+        self.payload_bytes = Some(payload::measure(self.protocol, body));
+    }
+    pub(crate) fn mark_timeout(&mut self) {
+        self.timed_out = true;
+    }
     pub(crate) fn begin(&mut self) {
-        // A rejected authentication attempt has no model output. Its recovery
-        // records the final exchange without reusing a closed SSE parser.
         if self.started.is_some() {
             self.metrics = ResponseMetrics::new(self.protocol);
             self.first_output_ms = None;
             self.terminal_elapsed_ms = None;
             self.status = None;
             self.transport_outcome = None;
+            self.timed_out = false;
         }
         self.started = Some(Instant::now());
     }
@@ -101,7 +138,6 @@ impl Tracker {
     pub(crate) fn json(&mut self, status: u16, bytes: &[u8]) {
         self.headers(status);
         self.metrics.json(bytes);
-        // A non-streaming response does not expose a first-output instant.
         self.update_times();
     }
     fn update_times(&mut self) {
@@ -117,6 +153,18 @@ impl Tracker {
         self.update_times();
         self.transport_outcome = Some(outcome);
     }
+    pub(crate) fn sample(&self) -> (TokenUsage, f64) {
+        let usage = self.metrics.usage();
+        let elapsed = self.elapsed();
+        let first = self.first_output_ms.unwrap_or(elapsed);
+        let tail = elapsed.saturating_sub(first) as f64;
+        let predicted = first as f64
+            + usage
+                .output
+                .filter(|n| *n > 0)
+                .map_or(tail, |n| tail * 256.0 / n as f64);
+        (usage, predicted)
+    }
     fn elapsed(&self) -> u64 {
         self.started.map_or(0, |s| {
             u64::try_from(s.elapsed().as_millis()).unwrap_or(u64::MAX)
@@ -124,7 +172,6 @@ impl Tracker {
     }
 }
 pub(crate) type SharedTracker = Arc<Mutex<Tracker>>;
-/// Kept in the dispatch future so aborting delivery records partial known usage.
 pub(crate) struct RequestAnalytics {
     sink: SharedAnalyticsSink,
     record: AnalyticsRecord,
@@ -147,13 +194,16 @@ impl RequestAnalytics {
 }
 impl Drop for RequestAnalytics {
     fn drop(&mut self) {
-        let tracker = self.tracker.lock().expect("owned analytics tracker");
+        let mut tracker = self.tracker.lock().expect("owned analytics tracker");
         self.record.terminal_at_ms = now_ms();
         self.record.elapsed_ms = tracker.elapsed();
         self.record.first_output_ms = tracker.first_output_ms;
         self.record.terminal_elapsed_ms = tracker.terminal_elapsed_ms;
         self.record.status = tracker.status;
         self.record.usage = tracker.metrics.usage();
+        self.record.payload_bytes = tracker.payload_bytes;
+        self.record.prompt = tracker.prompt.take();
+        self.record.timed_out = Some(tracker.timed_out);
         self.record.usage_reported = tracker.metrics.reported;
         self.record.usage_complete =
             self.record.usage.input.is_some() && self.record.usage.output.is_some();

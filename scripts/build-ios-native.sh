@@ -18,11 +18,11 @@ case "$profile" in
   *) echo '--profile 需要 dev 或 release。' >&2; exit 1 ;;
 esac
 if [[ "${VELUNE_BUILD_MANAGED:-}" != ios ]]; then
-  exec python3 scripts/build-support.py run --platform ios --profile "$profile" -- bash "$0" "$sdk" --profile "$profile"
+  exec python3 scripts/build-support.py run --platform ios --profile "$profile" --ios-sdk "$sdk" --ios-native-only -- bash "$0" "$sdk" --profile "$profile"
 fi
 IFS=$'\t' read -r rust_target features < <(python3 scripts/build-support.py mobile-bindings-config ios "$sdk")
 IFS=$'\t' read -r product_version version_core build_number < <(python3 scripts/version.py --format build-info)
-output="$PWD/target/ios-generated"
+output="$PWD/build-output/ios-generated"
 mkdir -p "$output"
 python3 - "$output/Info.plist" "$product_version" "$version_core" "$build_number" <<'PY' | python3 scripts/build-support.py write "$output/Info.plist"
 import plistlib,sys
@@ -35,13 +35,11 @@ plist['VeluneDisplayVersion']=version
 sys.stdout.buffer.write(plistlib.dumps(plist))
 PY
 export IPHONEOS_DEPLOYMENT_TARGET=18.0
-cargo rustc --locked --target-dir target/cross-rust -p velune-bindings --lib \
+cargo rustc --locked --target-dir build-output/cross-rust -p velune-bindings --lib \
   --target "$rust_target" --no-default-features --features "$features" --profile "$profile" \
   -j "${VELUNE_BUILD_JOBS:-2}" --crate-type staticlib
-python3 scripts/build-support.py bindgen --library "target/cross-rust/$rust_target/$output_profile/libvelune_bindings.a" \
+python3 scripts/build-support.py bindgen --library "build-output/cross-rust/$rust_target/$output_profile/libvelune_bindings.a" \
   --language swift --out-dir "$output"
-# Each contract crate generates a Swift file and header. One module owns all
-# headers; individual generator modulemaps remain unreferenced in this folder.
 {
   echo 'module VeluneBindingsFFI {'
   for header in "$output"/*.h; do echo "    header \"$(basename "$header")\""; done

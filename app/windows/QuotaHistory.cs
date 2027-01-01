@@ -5,24 +5,19 @@ using Microsoft.UI.Xaml.Shapes;
 
 namespace Velune;
 
-// QuotaHistory shows a provider's retained quota over time: a window's used
-// share or an amount, in 96 bins that each read as their latest observation.
-// Only observations Velune made are shown; a bin without one stays empty
-// rather than carrying a value forward.
 sealed class QuotaHistory
 {
     const int Bins = 96;
     const double ChartHeight = 180;
-    static readonly (string Label, TimeSpan Span)[] Ranges = [("24 小时", TimeSpan.FromDays(1)), ("7 天", TimeSpan.FromDays(7)), ("30 天", TimeSpan.FromDays(30))];
+    static readonly (string Label, TimeSpan Span)[] Ranges = [(L10n.Text("24 小时"), TimeSpan.FromDays(1)), (L10n.Text("7 天"), TimeSpan.FromDays(7)), (L10n.Text("30 天"), TimeSpan.FromDays(30))];
 
-    // A series: a window's used share, or an amount in its unit.
     sealed record Metric(bool Window, string Id, string[]? Models, string Unit)
     {
         static string Scope(string[]? models) => models == null ? "-" : "+" + string.Concat(models.Select(model => $"{model.Length}:{model}"));
         public string Key => (Window ? "w" : "b") + "\n" + Id + "\n" + Scope(Models) + "\n" + Unit;
         public string Title(bool antigravity) => Window
-            ? (antigravity ? Quota.AntigravityName(Id) : Quota.Name(Id)) + (Models is { Length: > 0 } scoped ? "（仅 " + string.Join("、", scoped) + "）" : "")
-            : Quota.BalanceName(Id) + "（" + Unit + "）";
+            ? (antigravity ? Quota.AntigravityName(Id) : Quota.Name(Id)) + (Models is { Length: > 0 } scoped ? L10n.Text("（仅 {value}）", string.Join(L10n.Text("、"), scoped)) : "")
+            : L10n.Text("{0}（{1}）", Quota.BalanceName(Id), Unit);
         public bool Matches(QuotaHistoryWindow window) => window.Id == Id && Scope(window.ModelIds) == Scope(Models);
     }
 
@@ -45,7 +40,6 @@ sealed class QuotaHistory
     readonly ContentDialog dialog;
     List<Metric> metrics = [];
     QuotaHistoryPoint[] points = [];
-    // Set while the metric list refills, whose selection changes mean nothing.
     bool open = true, clearing, filling;
 
     QuotaHistory(Core core, ProviderSummary provider, QuotaObservation? status, UsageDisplay usage)
@@ -73,7 +67,7 @@ sealed class QuotaHistory
         choices.Children.Add(rangeBox);
         var ends = new Grid();
         ends.Children.Add(from);
-        ends.Children.Add(new TextBlock { Text = "现在", Style = Ui.Style("MutedTextStyle"), HorizontalAlignment = HorizontalAlignment.Right });
+        ends.Children.Add(new TextBlock { Text = L10n.Text("现在"), Style = Ui.Style("MutedTextStyle"), HorizontalAlignment = HorizontalAlignment.Right });
         var panel = new StackPanel { Spacing = 8, Width = 600 };
         panel.Children.Add(choices);
         panel.Children.Add(scale);
@@ -82,27 +76,26 @@ sealed class QuotaHistory
         panel.Children.Add(summary);
         panel.Children.Add(state);
         panel.Children.Add(Ui.Muted(provider.AuthenticationSource == ProviderAuthenticationSource.AntigravityCli
-            ? "按当前执行目标保留最近 30 天的额度观测。空白时段表示没有观测。在 agy 中换号后，可以刷新额度并清除旧历史。"
-            : "只记录 Velune 读取到的额度：查看额度或经网关使用这个提供商时才会读取。空白时段表示没有观测，不代表额度没有变化。悬停柱条查看观测时间。保留 30 天；更换认证后从新的记录开始。"));
+            ? L10n.Text("按当前执行目标保留最近 30 天的额度观测。空白时段表示没有观测。在 agy 中换号后，可以刷新额度并清除旧历史。")
+            : L10n.Text("只记录 Velune 读取到的额度：查看额度或经网关使用这个提供商时才会读取。空白时段表示没有观测，不代表额度没有变化。悬停柱条查看观测时间。保留 30 天；更换认证后从新的记录开始。")));
         dialog = new ContentDialog
         {
-            Title = "额度历史 · " + provider.Name,
+            Title = L10n.Text("额度历史 · {value}", provider.Name),
             Content = panel,
-            SecondaryButtonText = "清除历史…",
+            SecondaryButtonText = L10n.Text("清除历史…"),
             IsSecondaryButtonEnabled = false,
-            CloseButtonText = "完成",
+            CloseButtonText = L10n.Text("完成"),
             DefaultButton = ContentDialogButton.Close,
         };
         dialog.Resources["ContentDialogMaxWidth"] = 720.0;
         dialog.SecondaryButtonClick += (_, e) =>
         {
-            // The dialog stays open: the first press asks, the second clears.
             e.Cancel = true;
             if (!clearing)
             {
                 clearing = true;
-                dialog.SecondaryButtonText = "确认清除";
-                state.Text = "再按“确认清除”删除保留的观测记录；当前额度、认证和使用上限不受影响。";
+                dialog.SecondaryButtonText = L10n.Text("确认清除");
+                state.Text = L10n.Text("再按“确认清除”删除保留的观测记录；当前额度、认证和使用上限不受影响。");
                 return;
             }
             Clear();
@@ -120,7 +113,7 @@ sealed class QuotaHistory
     async void Load()
     {
         var span = Ranges[Math.Max(0, rangeBox.SelectedIndex)].Span;
-        state.Text = "正在读取…";
+        state.Text = L10n.Text("正在读取…");
         try
         {
             var since = DateTimeOffset.UtcNow.Subtract(span).ToUnixTimeMilliseconds();
@@ -137,7 +130,7 @@ sealed class QuotaHistory
         {
             if (open)
             {
-                state.Text = "额度历史无法读取：" + Core.Describe(problem);
+                state.Text = L10n.Text("额度历史无法读取：{value}", Core.Describe(problem));
             }
         }
     }
@@ -153,21 +146,19 @@ sealed class QuotaHistory
                 return;
             }
             clearing = false;
-            dialog.SecondaryButtonText = "清除历史…";
+            dialog.SecondaryButtonText = L10n.Text("清除历史…");
             Load();
         }
         catch (Exception problem)
         {
             if (open)
             {
-                state.Text = "清除失败：" + Core.Describe(problem);
+                state.Text = L10n.Text("清除失败：{value}", Core.Describe(problem));
                 dialog.IsSecondaryButtonEnabled = true;
             }
         }
     }
 
-    // ShowMetrics lists the current series in the order the provider reports
-    // them, then those only history has, and keeps the chosen one.
     void ShowMetrics()
     {
         var chosen = metricBox.SelectedIndex >= 0 && metricBox.SelectedIndex < metrics.Count ? metrics[metricBox.SelectedIndex].Key : null;
@@ -223,9 +214,8 @@ sealed class QuotaHistory
         return point.Balances.FirstOrDefault(kept => kept.Id == metric.Id && kept.Unit == metric.Unit)?.Amount;
     }
 
-    string Format(Metric metric, double value) => metric.Window ? (remaining ? "剩余 " : "已用 ") + value.ToString("0") + "%" : Quota.Amount(value, metric.Unit);
+    string Format(Metric metric, double value) => metric.Window ? (remaining ? L10n.Text("剩余 {value}%", value.ToString("0")) : L10n.Text("已用 {value}%", value.ToString("0"))) : Quota.Amount(value, metric.Unit);
 
-    // Render draws the chosen series anew; elements are never moved between parents.
     void Render()
     {
         chart.Children.Clear();
@@ -234,8 +224,7 @@ sealed class QuotaHistory
         var span = Ranges[Math.Max(0, rangeBox.SelectedIndex)].Span;
         var end = DateTimeOffset.Now;
         var start = end - span;
-        from.Text = start.ToString("M月d日 HH:mm");
-        // A pending clear keeps its prompt; otherwise the state is the chart's.
+        from.Text = start.ToString(L10n.Text("M月d日 HH:mm"));
         void Note(string text)
         {
             if (!clearing)
@@ -247,7 +236,7 @@ sealed class QuotaHistory
         if (metricBox.SelectedIndex < 0 || metricBox.SelectedIndex >= metrics.Count)
         {
             scale.Text = "";
-            Note(status?.Freshness == QuotaFreshness.Unsupported ? "这个提供商不报告额度。" : "还没有记录到额度。");
+            Note(status?.Freshness == QuotaFreshness.Unsupported ? L10n.Text("这个提供商不报告额度。") : L10n.Text("还没有记录到额度。"));
             return;
         }
         var metric = metrics[metricBox.SelectedIndex];
@@ -281,11 +270,11 @@ sealed class QuotaHistory
         if (shown.Count == 0)
         {
             scale.Text = "";
-            Note("所选时间范围内没有观测。");
+            Note(L10n.Text("所选时间范围内没有观测。"));
             return;
         }
         var top = metric.Window ? 100 : Math.Max(1, shown.Max(bin => bin.High) * 1.1);
-        scale.Text = metric.Window ? (remaining ? "剩余 %，最高 100" : "已用 %，最高 100") : metric.Unit + "，最高 " + top.ToString("N2");
+        scale.Text = metric.Window ? (remaining ? L10n.Text("剩余 %，最高 100") : L10n.Text("已用 %，最高 100")) : L10n.Text("{0}，最高 {1}", metric.Unit, top.ToString("N2"));
         var bar = Ui.Style("ChartInputStyle");
         for (var index = 0; index < Bins; index++)
         {
@@ -296,30 +285,30 @@ sealed class QuotaHistory
             }
             var column = new Grid { Background = new SolidColorBrush(Microsoft.UI.Colors.Transparent) };
             column.Children.Add(new Rectangle { Style = bar, VerticalAlignment = VerticalAlignment.Bottom, Height = Math.Max(1, bin.Latest / top * ChartHeight) });
-            var tip = Format(metric, bin.Latest) + "\n观测于 " + bin.LatestAt.ToString("M月d日 HH:mm");
+            var tip = Format(metric, bin.Latest) + "\n" + L10n.Text("观测于 {value}", bin.LatestAt.ToString(L10n.Text("M月d日 HH:mm")));
             if (bin.Count > 1)
             {
-                tip += "\n此区间 " + bin.Count + " 次观测，" + Format(metric, bin.Low) + " 至 " + Format(metric, bin.High);
+                tip += "\n" + L10n.Text("此区间 {0} 次观测，{1} 至 {2}", bin.Count, Format(metric, bin.Low), Format(metric, bin.High));
             }
             ToolTipService.SetToolTip(column, tip);
             Grid.SetColumn(column, index);
             chart.Children.Add(column);
         }
         var last = shown[^1];
-        var parts = new List<string> { "最近一次 " + Format(metric, last.Latest) + " · " + last.LatestAt.ToString("M月d日 HH:mm") };
+        var parts = new List<string> { L10n.Text("最近一次 {0} · {1}", Format(metric, last.Latest), last.LatestAt.ToString(L10n.Text("M月d日 HH:mm"))) };
         if (metric.Window && !remaining)
         {
-            parts.Add("观测到的最高 " + Format(metric, shown.Max(bin => bin.High)));
+            parts.Add(L10n.Text("观测到的最高 {value}", Format(metric, shown.Max(bin => bin.High))));
         }
         else
         {
-            parts.Add("观测到的最低 " + Format(metric, shown.Min(bin => bin.Low)));
+            parts.Add(L10n.Text("观测到的最低 {value}", Format(metric, shown.Min(bin => bin.Low))));
         }
         var models = string.Join(",", metric.Models ?? []);
         if (metric.Window && status?.Windows.FirstOrDefault(current => current.Id == metric.Id && string.Join(",", current.ModelIds ?? []) == models)?.ResetAtMs is { } reset
             && reset > DateTimeOffset.UtcNow.ToUnixTimeMilliseconds())
         {
-            parts.Add("下次重置 " + Quota.Time(reset));
+            parts.Add(L10n.Text("下次重置 {value}", Quota.Time(reset)));
         }
         summary.Text = string.Join("    ", parts);
     }

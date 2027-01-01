@@ -54,17 +54,93 @@
 +#[derive(derive_more::Debug)]
 @@ -139,0 +140 @@
 +    #[debug(skip)]
-@@ -199 +200 @@
+@@ -153,0 +155 @@
++    local_route_ips: BTreeSet<IpAddr>,
+@@ -181,0 +184,6 @@
++}
++
++enum RelayBackoffWake {
++    Elapsed,
++    NewRoute,
++    Shutdown,
+@@ -199 +207 @@
 -#[derive(Debug, Clone)]
 +#[derive(derive_more::Debug, Clone)]
-@@ -206,0 +208 @@
+@@ -206,0 +215 @@
 +    #[debug(skip)]
-@@ -912,0 +915 @@
+@@ -279,0 +289 @@
++            local_route_ips: BTreeSet::new(),
+@@ -339,2 +349,4 @@
+-                if !self.sleep_backoff(delay).await {
+-                    break;
++                match self.sleep_backoff(delay).await {
++                    RelayBackoffWake::Elapsed => {}
++                    RelayBackoffWake::NewRoute => backoff = Self::build_backoff(),
++                    RelayBackoffWake::Shutdown => break,
+@@ -359,2 +371,2 @@
+-    /// Returns `false` if the actor should shut down instead of retrying.
+-    async fn sleep_backoff(&mut self, delay: Duration) -> bool {
++    /// A new usable local address makes an earlier dial failure stale.
++    async fn sleep_backoff(&mut self, delay: Duration) -> RelayBackoffWake {
+@@ -368 +380 @@
+-                    return false;
++                    return RelayBackoffWake::Shutdown;
+@@ -373 +385 @@
+-                        return false;
++                        return RelayBackoffWake::Shutdown;
+@@ -381,3 +393,32 @@
+-                _ = &mut sleep => return true,
+-            }
+-        }
++                msg = self.inbox.recv() => {
++                    let Some(msg) = msg else {
++                        debug!("Inbox closed, shutdown.");
++                        return RelayBackoffWake::Shutdown;
++                    };
++                    match msg {
++                        ActiveRelayMessage::SetHomeRelay(is_home) => self.set_home_relay(is_home),
++                        ActiveRelayMessage::CheckConnection { local_ips } => {
++                            if self.update_local_route(&local_ips) {
++                                return RelayBackoffWake::NewRoute;
++                            }
++                        }
++                    }
++                }
++                _ = &mut sleep => return RelayBackoffWake::Elapsed,
++            }
++        }
++    }
++
++    fn update_local_route(&mut self, local_ips: &[IpAddr]) -> bool {
++        let current = local_ips
++            .iter()
++            .copied()
++            .filter(|ip| !ip.is_loopback() && !ip.is_unspecified())
++            .filter(|ip| match ip {
++                IpAddr::V4(ip) => !ip.is_link_local(),
++                IpAddr::V6(ip) => !ip.is_unicast_link_local(),
++            })
++            .collect::<BTreeSet<_>>();
++        let available = !current.is_empty() && current != self.local_route_ips;
++        self.local_route_ips = current;
++        available
+@@ -497,3 +538,5 @@
+-                        ActiveRelayMessage::CheckConnection { .. } => {}
+-
+-
++                        ActiveRelayMessage::CheckConnection { local_ips } => {
++                            if self.update_local_route(&local_ips) {
++                                dialing_fut.as_mut().set(self.dial_relay());
++                            }
++                        }
+@@ -625,0 +669 @@
++                            self.update_local_route(&local_ips);
+@@ -912,0 +957 @@
 +    pub relay_auth_tokens: crate::endpoint::RelayAuthTokens,
-@@ -1310 +1313 @@
+@@ -1310 +1355 @@
 -            .relay_map
 +            .relay_auth_tokens
-@@ -1312 +1315,7 @@
+@@ -1312 +1357,7 @@
 -            .and_then(|cfg| cfg.auth_token.clone());
 +            .cloned()
 +            .or_else(|| {
@@ -75,18 +151,36 @@
 +            });
 --- a/src/socket.rs
 +++ b/src/socket.rs
-@@ -164,0 +165 @@
+@@ -138,0 +139,6 @@
++/// How long [`Socket::close`] waits for closed connections to report draining.
++///
++/// A connection normally drains within three probe timeouts; a peer that keeps sending
++/// can keep one from ever reporting it, which held endpoint close (and app quit) open.
++pub(crate) const CLOSE_DRAIN_LIMIT: Duration = Duration::from_secs(5);
++
+@@ -164,0 +171 @@
 +    pub(crate) relay_auth_tokens: crate::endpoint::RelayAuthTokens,
-@@ -876,0 +878 @@
+@@ -876,0 +884 @@
 +            relay_auth_tokens,
-@@ -929,0 +932 @@
+@@ -929,0 +938 @@
 +            relay_auth_tokens,
+@@ -1160 +1169,9 @@
+-        self.noq_endpoint().wait_all_draining().await;
++        // A peer that keeps sending can keep a closed connection from ever reporting
++        // draining. Past this bound, the runtime shutdown below still cancels and joins
++        // every connection driver, so the close remains a resource barrier.
++        if time::timeout(CLOSE_DRAIN_LIMIT, self.noq_endpoint().wait_all_draining())
++            .await
++            .is_err()
++        {
++            warn!("connections still draining after {CLOSE_DRAIN_LIMIT:?}; shutting down");
++        }
 --- a/src/runtime.rs
 +++ b/src/runtime.rs
-@@ -85 +85 @@ impl noq::Runtime for Runtime {
+@@ -85 +85 @@
 -        use tracing::{Instrument, trace_span};
 +        use tracing::{Instrument, instrument::WithSubscriber, trace_span};
-@@ -90,6 +90,11 @@ impl noq::Runtime for Runtime {
+@@ -90,6 +90,11 @@
 -        self.tasks.spawn(async move {
 -            // wrapping the future in a cancellation token is what allows
 -            // us to "abort" tasks in the event the runtime is meant to
@@ -104,3 +198,14 @@
 +            // cancellation and the inner future's drop, not only its poll.
 +            .with_current_subscriber(),
 +        );
+--- a/src/endpoint/connection.rs
++++ b/src/endpoint/connection.rs
+@@ -1132,0 +1133,8 @@ impl<T: ConnectionState> Connection<T> {
++    /// Sets the maximum number of unacknowledged stream bytes on this connection.
++    ///
++    /// See [`QuicTransportConfigBuilder::send_window`](super::QuicTransportConfigBuilder::send_window).
++    #[inline]
++    pub fn set_send_window(&self, bytes: u64) {
++        self.inner.set_send_window(bytes)
++    }
++

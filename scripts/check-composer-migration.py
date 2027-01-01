@@ -1,13 +1,11 @@
 #!/usr/bin/env python3
-"""合成输入迁移中断恢复检查，不访问日常状态目录。"""
 import importlib.util
 import json
-from pathlib import Path
 import sys
 import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import patch
-
 
 SCRIPT = Path(__file__).resolve().parent / "migrations/composer-state.py"
 spec = importlib.util.spec_from_file_location("composer_migration", SCRIPT)

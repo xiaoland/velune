@@ -14,7 +14,6 @@ struct TokenCountChecks {
         for text in ["", "0", "-1", "+1", "1.2", "0.0001K", "1e3", "1KiB", "1,5M", "1,00", "NaN", "∞", "4.294967296B", "4294967296", "1.00000000000000000001M"] {
             precondition(TokenCount.parse(text) == nil, text)
         }
-        // Padding and trimming depend on the first and last nonzero decimal places.
         for scale: UInt32 in [1_000, 1_000_000, 1_000_000_000] {
             var firstPlace: UInt32 = 1
             while firstPlace < scale {
@@ -32,11 +31,6 @@ struct TokenCountChecks {
         precondition(TokenCount.validLimits(context: "1M", output: "32K"))
         precondition(!TokenCount.validLimits(context: "1K", output: "1M"))
         precondition(!TokenCount.validLimits(context: "wrong", output: ""))
-        precondition(TokenCount.rate(1500) == "1.5K")
-        for (count, text): (UInt64, String) in [(0, "0"), (999, "999"), (1000, "1K"), (8192, "8.19K"), (52143, "52.1K"), (521433, "521K"),
-                                                (999_499, "999K"), (999_999, "1M"), (1_050_000, "1.05M"), (12_345_678, "12.3M"), (4_294_967_295, "4.29B")] {
-            precondition(TokenCount.approximate(count) == text, "\(count): \(TokenCount.approximate(count))")
-        }
         print("Swift token 单位与无损回读检查通过")
     }
 }

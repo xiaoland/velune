@@ -1,4 +1,3 @@
-//! Query credentials are provider-private and bound to a confirmed model revision.
 pub(crate) use crate::query_credential::AccessKey;
 use crate::query_credential::{QueryCredential, valid_secret};
 use crate::{Error, QuotaAuthenticationDescription, QuotaAuthenticationEdit};
@@ -95,7 +94,7 @@ impl QuotaAuthentication {
             self.generation = before
                 .generation
                 .checked_add(1)
-                .ok_or_else(|| Error::invalid("quota authentication revision overflow"))?;
+                .ok_or_else(|| Error::invalid("无法记录这次额度认证状态更新"))?;
         }
         Ok(())
     }

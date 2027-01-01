@@ -15,23 +15,26 @@ while [[ $# -gt 0 ]]; do
 done
 [[ "$(uname -s)" == Darwin ]] || { echo '重装需要 macOS 与 Xcode 工具链。' >&2; exit 1; }
 
-# Validate the daily launch environment before building or quitting the old app.
 python3 scripts/macos_identity.py daily-home >/dev/null
 
-# Keep the current app available throughout the build. A failed build or
-# signature check must not interrupt the conversation it is hosting.
 if "$build"; then
   echo '重装阶段：构建新版'
   bash scripts/build-macos.sh --profile release --purpose daily
 fi
-app="$PWD/target/macos/Velune.app"
+app="$PWD/build-output/macos/Velune.app"
+quit="$app/Contents/Helpers/velune-quit"
+[[ -x "$quit" ]] || { echo '待安装产物缺少退出助手，请不带 --skip-build 重新运行。' >&2; exit 1; }
 echo '重装阶段：验证日常安装准入与新版签名'
 python3 scripts/install-macos.py "$app" --destination "$destination" --validate-only
 identifier=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$app/Contents/Info.plist")
 echo '重装阶段：请求旧版正常退出'
-xcrun swift scripts/quit-macos.swift "$identifier" "$destination"
+"$quit" "$identifier" "$destination"
 echo '重装阶段：安装新版'
 python3 scripts/install-macos.py "$app" --destination "$destination"
 echo '重装阶段：请求后台启动新版'
 open -g "$destination"
-printf '已安装新版并请求后台启动：%s\n' "$destination"
+if "$destination/Contents/Helpers/velune" mcp --check > /dev/null; then
+  printf '已安装新版，后台宿主和本机 MCP 已就绪：%s\n' "$destination"
+else
+  printf '已安装新版，暂时无法确认本机 MCP 就绪：%s\n' "$destination" >&2
+fi

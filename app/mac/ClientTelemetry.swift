@@ -10,13 +10,17 @@ import OpenTelemetryProtocolExporterCommon
 import VeluneBindings
 #endif
 
-/// Shared source for macOS and iOS. One coordinator belongs to the current installation.
+struct TelemetryClientError: LocalizedError {
+    let errorDescription: String?
+    init(_ detail: String) { errorDescription = detail }
+}
+
 final class ClientTelemetry: @unchecked Sendable {
     let binding: VeluneTelemetry
     private let transition = NSRecursiveLock()
     private let lock = NSLock()
     private var generation: NativeTelemetryGeneration?
-    private var started = false
+    private var activationObserver: VeluneTelemetryStatusObserver?
     @TaskLocal static var parent: SpanContext?
 
     init(home: URL, platform: String, localLogs: Bool, developmentProfile: String? = nil, runID: String? = nil) throws {
@@ -26,60 +30,110 @@ final class ClientTelemetry: @unchecked Sendable {
     }
 
     static func message(_ error: Error) -> String {
-        guard let error = error as? BindingError else { return error.localizedDescription }
-        switch error {
-        case .Diagnostic(_, let detail, _, _, let id): return id.isEmpty ? detail : "\(detail)（诊断编号：\(id)）"
-        case .RemoteRequest(_, let detail, _, _, let id): return id.isEmpty ? detail : "\(detail)（诊断编号：\(id)）"
-        case .Invalid(let detail), .Io(let detail), .Contract(let detail), .Unsupported(let detail): return detail
-        case .Closed: return "客户端已关闭"
-        case .Unavailable: return "遥测服务不可用"
+        guard case .Diagnostic(let detail, _, _, let id, _, _, _)? = error as? BindingError else {
+            return error.localizedDescription
+        }
+        let message = L10n.diagnostic(detail)
+        return id.isEmpty ? message : L10n.text("{0}（诊断编号：{1}）", message, id)
+    }
+
+    struct ActivationFailed: Error {
+        let revision: UInt64
+    }
+
+    func start() throws {
+        try transition.withLock {
+            guard activationObserver == nil else { return }
+            let state = try binding.snapshot()
+            guard state.status != "stopped" else { throw TelemetryClientError(L10n.text("客户端已关闭")) }
+            if state.configurationAvailable && state.status != "development_configuration_unavailable" && state.status != "awaiting_native" {
+                do {
+                    if state.preference == .on || (state.preference == .unset && state.developmentOverride) {
+                        try commit(try binding.prepareSaved())
+                    } else { try binding.confirmNative(revision: state.revision, active: true) }
+                } catch {
+                    // Never mark a newer configuration failed if it arrived during startup.
+                    try? binding.confirmNative(revision: state.revision, active: false)
+                }
+            }
+            observeActivations()
         }
     }
 
-    /// Called on a worker executor. Default/unconfigured launch creates no native SDK or channel.
-    func start() throws {
-        try transition.withLock {
-            guard !started else { return }
-            let state = try binding.snapshot()
-            if state.configurationAvailable && state.status != "development_configuration_unavailable" {
-                if state.preference == .on || (state.preference == .unset && state.developmentOverride) {
-                    do { try apply(try binding.prepareSaved()) }
-                    catch { if let current = try? binding.snapshot() { try? binding.confirmNative(revision: current.revision, active: false) } }
-                }
-                else { try binding.confirmNative(revision: state.revision, active: true) }
+    private func observeActivations() {
+        let observer = binding.observeStatus()
+        activationObserver = observer
+        let thread = Thread { [weak self] in
+            while let state = try? observer.nextChange(), state.status != "stopped" {
+                if state.status == "awaiting_native" { self?.activatePending(state.revision) }
             }
-            started = true
+            self?.observerEnded(observer)
+        }
+        thread.name = "velune-telemetry-activation"
+        thread.start()
+    }
+
+    private func observerEnded(_ observer: VeluneTelemetryStatusObserver) {
+        transition.withLock {
+            guard activationObserver === observer else { return }
+            activationObserver = nil
+            retireGeneration()
         }
     }
-    func save(revision: UInt64, preference: TelemetryPreference, profile: TelemetryProfile?) throws {
-        try transition.withLock { try apply(try binding.prepare(expectedRevision: revision, preference: preference, profile: profile)); started = true }
+
+    private func activatePending(_ revision: UInt64) {
+        transition.withLock {
+            guard activationObserver != nil else { return }
+            do {
+                // A local save may have confirmed this notification while we waited for the lock.
+                guard let candidate = try binding.pendingActivation(revision: revision) else { return }
+                try? activate(candidate) { try candidate.profile.map { try NativeTelemetryTransport(profile: $0) } }
+            } catch {
+                retireGeneration()
+                try? binding.confirmNative(revision: revision, active: false)
+            }
+        }
     }
-    private func apply(_ candidate: TelemetryPreparation) throws {
+
+    func save(revision: UInt64, preference: TelemetryPreference, profile: TelemetryProfile?) throws {
+        try transition.withLock {
+            try commit(try binding.prepare(expectedRevision: revision, preference: preference, profile: profile))
+            if activationObserver == nil { observeActivations() }
+        }
+    }
+
+    private func commit(_ candidate: TelemetryPreparation) throws {
         let prepared: NativeTelemetryTransport?
         do { prepared = try candidate.profile.map { try NativeTelemetryTransport(profile: $0) } }
         catch { try? binding.cancelPreparation(preparationId: candidate.id); throw error }
-        let revision: UInt64
-        do { revision = try binding.commit(preparationId: candidate.id) }
+        do { _ = try binding.commit(preparationId: candidate.id) }
         catch { prepared?.revoke(); try? binding.cancelPreparation(preparationId: candidate.id); throw error }
-        // Commit has succeeded. Both retired transports are revoked before either new SDK can collect.
-        let old = lock.withLock { let old = generation; generation = nil; return old }
-        old?.revoke()
-        if let old { DispatchQueue.global(qos: .utility).async { old.shutdown() } }
-        do {
-            let next = prepared.map { NativeTelemetryGeneration(transport: $0, candidate: candidate, binding: binding) }
-            lock.withLock { generation = next }
-            try binding.confirmNative(revision: revision, active: true)
-            operation(.activation) { _ in }
-        } catch {
-            let failed = lock.withLock { let failed = generation; generation = nil; return failed }
-            failed?.revoke(); failed?.shutdown()
-            prepared?.revoke()
-            try? binding.confirmNative(revision: revision, active: false)
-            throw error
-        }
+        try activate(candidate) { prepared }
     }
 
-    /// Only fixed operation classes and outcomes are exported; errors and arguments stay local.
+    private func retireGeneration() {
+        guard let old = lock.withLock({ let old = generation; generation = nil; return old }) else { return }
+        // Stop accepting events and start closing the old channel immediately. Waiting for
+        // network shutdown here would delay confirmation of the new settings on both devices.
+        old.finish(flush: false)
+    }
+
+    private func activate(_ candidate: TelemetryPreparation, transport: () throws -> NativeTelemetryTransport?) throws {
+        // Remote changes are already committed. Retire the old destination even if native setup fails.
+        retireGeneration()
+        var next: NativeTelemetryGeneration?
+        do {
+            next = try transport().map { NativeTelemetryGeneration(transport: $0, candidate: candidate, binding: binding) }
+            try binding.confirmNative(revision: candidate.revision, active: true)
+        } catch {
+            next?.shutdown()
+            try? binding.confirmNative(revision: candidate.revision, active: false)
+            throw ActivationFailed(revision: candidate.revision)
+        }
+        lock.withLock { generation = next }
+        operation(.activation) { _ in }
+    }
+
     private func begin(_ operation: NativeOperation) -> NativeObservation? {
         guard let current = lock.withLock({ generation }) else { return nil }
         let builder = current.traces.get(instrumentationName: "velune.client.native").spanBuilder(spanName: operation.rawValue)
@@ -106,13 +160,7 @@ final class ClientTelemetry: @unchecked Sendable {
     }
     private static func outcome(_ error: Error) -> String {
         if error is CancellationError { return "cancelled" }
-        if let error = error as? BindingError {
-            switch error {
-            case .Diagnostic(let kind, _, _, _, _), .RemoteRequest(let kind, _, _, _, _):
-                if kind == .outcomeUnknown { return "unknown" }
-            default: break
-            }
-        }
+        if case .Diagnostic(_, _, _, _, _, .outcomeUnknown, _)? = error as? BindingError { return "unknown" }
         return "failure"
     }
     func recordQueueWait(_ elapsed: TimeInterval) {
@@ -120,17 +168,20 @@ final class ClientTelemetry: @unchecked Sendable {
     }
     func shutdown() throws {
         try transition.withLock {
+            activationObserver?.cancel()
+            activationObserver = nil
             let old = lock.withLock { let old = generation; generation = nil; return old }
-            old?.finishForExit()
+            if let old { old.finish(flush: (try? binding.snapshot().nativeActiveRevision) == old.revision) }
             try binding.shutdown()
         }
     }
     deinit {
+        activationObserver?.cancel()
         if let old = generation {
             old.revoke()
             let binding = binding
             DispatchQueue.global(qos: .utility).async {
-                if let state = try? binding.snapshot() { try? binding.confirmNative(revision: state.revision, active: false) }
+                try? binding.confirmNative(revision: old.revision, active: false)
                 old.shutdown()
             }
         }
@@ -171,11 +222,11 @@ private final class NativeTelemetryTransport {
     private let lock = NSLock()
     private var closing: EventLoopFuture<Void>?
     init(profile: TelemetryProfile) throws {
-        guard let url = URL(string: profile.endpoint), let host = url.host else { throw BindingError.Invalid(detail: "遥测地址无效") }
-        // Network.framework applies the OS trust policy, including device-managed roots.
+        guard let url = URL(string: profile.endpoint), let host = url.host else { throw TelemetryClientError(L10n.text("遥测地址无效")) }
+        let useTLS = url.scheme?.lowercased() == "https"
         group = NIOTSEventLoopGroup(loopCount: 1)
-        channel = (url.scheme == "https" ? ClientConnection.usingPlatformAppropriateTLS(for: group) : ClientConnection.insecure(group: group))
-            .connect(host: host.trimmingCharacters(in: CharacterSet(charactersIn: "[]")), port: url.port ?? (url.scheme == "https" ? 443 : 80))
+        channel = (useTLS ? ClientConnection.usingPlatformAppropriateTLS(for: group) : ClientConnection.insecure(group: group))
+            .connect(host: host.trimmingCharacters(in: CharacterSet(charactersIn: "[]")), port: url.port ?? (useTLS ? 443 : 80))
         config = OtlpConfiguration(timeout: 3, compression: .none, headers: profile.headers.map { ($0.key, $0.value) })
     }
     @discardableResult
@@ -187,12 +238,12 @@ private final class NativeTelemetryTransport {
             return future
         }
     }
-    // Live configuration changes must finish revoking the old transport before activating another.
     func revoke() { _ = try? beginClose().wait() }
     deinit { revoke(); group.shutdownGracefully { _ in } }
 }
 
 private final class NativeTelemetryGeneration {
+    let revision: UInt64
     let traces: TracerProviderSdk
     private let logs: LoggerProviderSdk
     private let logProcessor: BatchLogRecordProcessor
@@ -206,6 +257,7 @@ private final class NativeTelemetryGeneration {
     private var stopped = false
     init(transport: NativeTelemetryTransport, candidate: TelemetryPreparation, binding: VeluneTelemetry) {
         self.transport = transport
+        revision = candidate.revision
         sdkDiagnostics = NativeDropDiagnostics(binding: binding, revision: candidate.revision)
         let identity = candidate.identity
         var attributes: [String: AttributeValue] = ["velune.telemetry.schema.version": .string("2"), "service.name": .string(identity.serviceName), "service.version": .string(identity.version),
@@ -248,8 +300,13 @@ private final class NativeTelemetryGeneration {
         }
     }
     func revoke() { lock.withLock { stopped = true }; transport.revoke() }
-    func finishForExit() {
+    func finish(flush: Bool) {
         lock.withLock { stopped = true }
+        guard flush else {
+            transport.beginClose()
+            DispatchQueue.global(qos: .utility).async { self.shutdown() }
+            return
+        }
         let flushed = DispatchSemaphore(value: 0)
         DispatchQueue.global(qos: .utility).async {
             self.traces.forceFlush(timeout: 2)
@@ -258,14 +315,12 @@ private final class NativeTelemetryGeneration {
             flushed.signal()
             self.shutdown()
         }
-        // The SDK's timeouts depend on exporter progress. App exit has its own budget.
         _ = flushed.wait(timeout: .now() + .seconds(2))
         transport.beginClose()
     }
     func shutdown() { revoke(); traces.shutdown(); _ = logProcessor.shutdown(explicitTimeout: 2); sdkDiagnostics.capture(); _ = sdkDiagnostics.provider.shutdown(); _ = metrics.shutdown() }
 }
 
-/// SDK-owned counters are read locally; the Swift SDK has no equivalent log-drop counter.
 private final class NativeDropDiagnostics {
     let provider: MeterProviderSdk
     let reader = SdkMetricSnapshot()
@@ -295,9 +350,8 @@ private final class SdkMetricSnapshot: MetricReader, @unchecked Sendable {
 
 #if VELUNE_DEV_CHECKS
 extension ClientTelemetry {
-    /// Reproduces a native channel that cannot acknowledge shutdown until the check releases it.
     func holdNativeTelemetryEventLoopForCheck() throws -> DispatchSemaphore {
-        guard let eventLoop = lock.withLock({ generation?.eventLoopForCheck }) else { throw BindingError.Unavailable }
+        guard let eventLoop = lock.withLock({ generation?.eventLoopForCheck }) else { throw TelemetryClientError(L10n.text("遥测服务不可用")) }
         let entered = DispatchSemaphore(value: 0)
         let release = DispatchSemaphore(value: 0)
         eventLoop.execute {
@@ -306,7 +360,7 @@ extension ClientTelemetry {
         }
         guard entered.wait(timeout: .now() + .seconds(2)) == .success else {
             release.signal()
-            throw BindingError.Unavailable
+            throw TelemetryClientError(L10n.text("遥测服务不可用"))
         }
         return release
     }

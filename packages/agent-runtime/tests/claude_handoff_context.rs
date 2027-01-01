@@ -1,5 +1,3 @@
-//! Claude source export through the production validator and native writers.
-//! Everything lives in an owned temporary directory; no runtime or model runs.
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use velune_agent_runtime::{
@@ -21,6 +19,7 @@ impl Fixture {
         HistoryConfig {
             kind: RuntimeKind::ClaudeCode,
             execution: ExecutionTarget::Local,
+            environment_settings: Default::default(),
             os_home: Some(self.0.to_path_buf()),
             binary: self.0.join("unused-cli"),
             node_binary: self.0.join("unused-node"),
@@ -103,7 +102,9 @@ fn sibling_claude_results_export_and_write_all_native_targets() {
         .collect();
     assert_eq!(results, [("t1", false), ("t2", true)]);
     let execution = ExecutionTarget::Local;
-    let (_, _, claude) = import_claude_conversation_owned(
+    let OwnedImport {
+        ownership: claude, ..
+    } = import_claude_conversation_owned(
         &execution,
         &f.0.join("claude-target"),
         &f.0,
@@ -111,7 +112,9 @@ fn sibling_claude_results_export_and_write_all_native_targets() {
         "synthetic",
     )
     .unwrap();
-    let (_, _, codex) = import_codex_conversation_owned(
+    let OwnedImport {
+        ownership: codex, ..
+    } = import_codex_conversation_owned(
         &execution,
         &f.0.join("codex-target"),
         &f.0,
@@ -292,4 +295,146 @@ fn recovered_results_do_not_revive_off_branch_human_text() {
             .iter()
             .any(|m| m.source_message_id.as_deref() == Some("r1"))
     );
+}
+
+fn transferred_context() -> Context {
+    serde_json::from_value(json!({"messages":[
+        {"role":"user","purpose":"maintenance","content":[{"type":"text","text":"previous summary"}]},
+        {"role":"user","source_message_id":"a","content":[{"type":"text","text":"actual prompt"}]},
+        {"role":"user","purpose":"runtime","content":[{"type":"text","text":"internal event"}]},
+        {"role":"user","purpose":"steer","source_message_id":"b","content":[{"type":"text","text":"more input"}]},
+        {"role":"assistant","content":[{"type":"text","text":"actual answer"}]}
+    ]})).unwrap()
+}
+
+#[test]
+fn handoff_preserves_non_human_context_without_manufacturing_users_or_turns() {
+    use velune_agent_runtime::history::read;
+    let f = Fixture::new();
+    let context = transferred_context();
+    let execution = ExecutionTarget::Local;
+    let claude =
+        import_claude_conversation_owned(&execution, &f.0, &f.0, &context, "2.1.327").unwrap();
+    let ImportedConversation::ClaudeCode { session_id } = claude.conversation else {
+        panic!()
+    };
+    let cold = read(&f.config(), "claude", &session_id).unwrap();
+    assert_eq!(cold.executions.records.len(), 1);
+    assert_eq!(cold.messages.len(), 3);
+    let restored = export_context(&f.config(), &session_id).unwrap();
+    assert_eq!(
+        restored
+            .messages
+            .iter()
+            .map(|m| m.purpose)
+            .collect::<Vec<_>>(),
+        context
+            .messages
+            .iter()
+            .map(|m| m.purpose)
+            .collect::<Vec<_>>()
+    );
+    let codex = import_codex_conversation_owned(
+        &execution,
+        &f.0.join("codex"),
+        &f.0,
+        &context,
+        "0.166.0",
+        "test",
+    )
+    .unwrap();
+    for origins in [&claude.origins, &codex.origins] {
+        assert_eq!(origins.len(), 2);
+        for id in ["a", "b"] {
+            assert_eq!(origins[id].len(), 1);
+        }
+    }
+    let rows = |path: &std::path::Path| -> Vec<Value> {
+        std::fs::read_to_string(path)
+            .unwrap()
+            .lines()
+            .map(|row| serde_json::from_str(row).unwrap())
+            .collect()
+    };
+    let rollout = rows(codex.ownership.source_path());
+    assert_eq!(
+        rollout
+            .iter()
+            .filter(|row| row["payload"]["type"] == "task_started")
+            .count(),
+        1
+    );
+    assert_eq!(
+        rollout
+            .iter()
+            .filter(|row| row["payload"]["item"]["type"] == "UserMessage")
+            .count(),
+        2
+    );
+    let ImportedConversation::Pi { path } =
+        import_pi_conversation(&execution, &f.0.join("pi"), None, &f.0, &context).unwrap()
+    else {
+        panic!()
+    };
+    let pi = rows(&path);
+    assert_eq!(
+        pi.iter()
+            .filter(|row| row["message"]["role"] == "user")
+            .count(),
+        2
+    );
+    assert_eq!(
+        pi.iter()
+            .filter(|row| row["type"] == "custom_message" && row["display"] == false)
+            .count(),
+        2
+    );
+}
+
+#[cfg(unix)]
+#[test]
+#[ignore = "requires VELUNE_TEST_PI_BINARY and VELUNE_TEST_NODE_BINARY"]
+fn real_pi_sdk_keeps_runtime_events_out_of_a_second_handoff() {
+    let f = Fixture::new();
+    let binary = std::env::var("VELUNE_TEST_PI_BINARY").unwrap();
+    let node = std::env::var("VELUNE_TEST_NODE_BINARY").unwrap();
+    let resources = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("resources");
+    let config: velune_agent_runtime::Config = serde_json::from_value(json!({
+        "execution":{"kind":"local"},"os_home":f.0.path(),"binary":binary,"node_binary":node,
+        "sdk_helper":resources.join("pi_sessions.mjs"),"agent_dir":f.0.path(),"session_dir":f.0.join("sessions")
+    })).unwrap();
+    let mut context = transferred_context();
+    // An interrupted prompt can be followed by an ordinary prompt with identical text.
+    context.messages.insert(
+        1,
+        serde_json::from_value(json!({
+            "role":"user","source_message_id":"interrupted",
+            "content":[{"type":"text","text":"actual prompt"}]
+        }))
+        .unwrap(),
+    );
+    let ImportedConversation::Pi { path } = import_pi_conversation(
+        &ExecutionTarget::Local,
+        &f.0,
+        Some(&f.0.join("sessions")),
+        &f.0,
+        &context,
+    )
+    .unwrap() else {
+        panic!()
+    };
+    let exported = velune_agent_runtime::history::export_pi_context(&config, &path).unwrap();
+    assert_eq!(exported.messages.len(), context.messages.len());
+    let mut origins = BTreeSet::new();
+    for (actual, source) in exported.messages.iter().zip(&context.messages) {
+        assert_eq!(actual.source_message_id.is_some(), source.user_input());
+        if let Some(id) = &actual.source_message_id {
+            assert!(
+                origins.insert(id),
+                "Repeated inputs need distinct native IDs"
+            );
+        }
+        assert_eq!(actual.purpose, source.purpose);
+        assert_eq!(actual.content, source.content);
+    }
 }

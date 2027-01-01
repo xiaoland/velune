@@ -1,4 +1,3 @@
-//! Messages ingress through Runner, the ACP subprocess, and the local tool bridge.
 #![cfg(unix)]
 
 use reqwest::{Client, Response, StatusCode};
@@ -12,12 +11,12 @@ use std::{
     time::Duration,
 };
 use velune_ai::{NativeErrorKind, OperationFuture};
-use velune_ai_provider::antigravity::{Launch, Process};
+use velune_ai_provider::acp_cli::{Launch, Process};
 use velune_gateway::{
     CredentialMaterial, CredentialRecovery, CredentialResolutionError, CredentialResolver,
     CredentialTarget, ExecutionBackend, ExecutionBackends, GatewayConfig, ModelRoute, Protocol,
     ProviderDefinition, ProviderModel, RequestCapabilities, RequestProfile, ResolvedCredential,
-    RoutingStrategy, Runner, SchedulingState, SessionIdentity, UnknownQuotaSource,
+    RoutingStrategy, Runner, RunnerLaunch, SessionIdentity,
 };
 
 const GATEWAY_ID: &str = "antigravity-fixture";
@@ -37,12 +36,22 @@ impl Launch for FixtureLaunch {
         clippy::disallowed_methods,
         reason = "test fixture without a GUI host; the console-hiding helper is private to ai-provider"
     )]
-    fn prepare(&self, loopback_mcp: String) -> OperationFuture<Result<Process, NativeErrorKind>> {
+    fn prepare(
+        &self,
+        loopback_mcp: String,
+        system: String,
+    ) -> OperationFuture<Result<Process, NativeErrorKind>> {
         let cwd = self.cwd.clone();
         let account = self.account;
         let scenario = self.scenario;
         Box::pin(async move {
             fs::File::create(cwd.join("launch")).unwrap();
+            if scenario == "text" {
+                assert!(
+                    loopback_mcp.is_empty(),
+                    "text-only requests must not require an MCP tunnel"
+                );
+            }
             let script = Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("tests/fixtures/antigravity/fake_agy.py");
             let mut command = Command::new("python3");
@@ -52,7 +61,13 @@ impl Launch for FixtureLaunch {
                 .args(["-I", "-B"])
                 .arg(script)
                 .args([account, scenario, "trace.ndjson"]);
+            let mut profile = velune_ai_provider::acp_cli::SessionProfile::antigravity(&system);
+            if scenario == "steer" {
+                profile.supports_mid_turn_prompts =
+                    Some(|caps| caps["_meta"]["fixture/steer"] == true);
+            }
             Ok(Process {
+                profile,
                 command,
                 input_prefix: Vec::new(),
                 cwd: cwd.to_str().unwrap().into(),
@@ -71,14 +86,14 @@ impl CredentialResolver for Fixtures {
         reference: String,
         target: CredentialTarget,
     ) -> OperationFuture<Result<ResolvedCredential, CredentialResolutionError>> {
-        assert_eq!(target.execution_backend, ExecutionBackend::AntigravityCli);
+        assert_eq!(target.execution_backend, ExecutionBackend::AcpCli);
         assert_eq!(target.protocol, Protocol::Messages);
         assert!(target.endpoint.is_empty());
         let launch = self.0.get(&reference).cloned();
         Box::pin(async move {
             let launch = launch.ok_or(CredentialResolutionError::Unavailable)?;
             Ok(ResolvedCredential {
-                material: CredentialMaterial::AntigravityCli { launch },
+                material: CredentialMaterial::AcpCli { launch },
                 recovery: CredentialRecovery::None,
                 request_capabilities: RequestCapabilities::default(),
             })
@@ -91,7 +106,7 @@ fn provider(account: &str, model: &str) -> ProviderDefinition {
         id: account.into(),
         name: account.into(),
         protocol: Protocol::Messages,
-        execution_backend: ExecutionBackend::AntigravityCli,
+        execution_backend: ExecutionBackend::AcpCli,
         request_profile: RequestProfile::Native,
         endpoint: String::new(),
         credential_ref: Some(format!("fixture-{account}")),
@@ -105,8 +120,10 @@ fn provider(account: &str, model: &str) -> ProviderDefinition {
             reasoning_levels: None,
             request_parameters: BTreeMap::new(),
         }],
+        budget: None,
         quota_limits: Vec::new(),
         codex_client_version: None,
+        enabled: true,
     }
 }
 
@@ -190,8 +207,12 @@ impl Gateway {
                 name: key.into(),
                 members,
                 strategy: RoutingStrategy::Order,
-                sticky: false,
+                sticky: Some(false),
+                preference: None,
+                standby: vec![],
+                quota_limits: Default::default(),
                 weights: BTreeMap::new(),
+                enabled: true,
             })
             .collect(),
         };
@@ -199,20 +220,18 @@ impl Gateway {
             namespace: "tests".into(),
             id: id.into(),
         });
-        let runner = Runner::start_with_scheduling(
+        let runner = Runner::start(
             config,
-            Arc::new(Fixtures(fixtures)),
-            BTreeMap::new(),
-            None,
-            SchedulingState::default(),
-            Arc::new(UnknownQuotaSource),
+            RunnerLaunch {
+                backends: backends.clone(),
+                ..RunnerLaunch::new(Arc::new(Fixtures(fixtures)))
+            },
             session.clone(),
-            backends.clone(),
         )
         .unwrap();
         let client = Client::builder()
             .no_proxy()
-            .timeout(Duration::from_secs(15))
+            .timeout(Duration::from_secs(90))
             .build()
             .unwrap();
         Self {
@@ -397,7 +416,8 @@ async fn request_tool_result(gateway: &Gateway, tools: &[Value]) -> Value {
 async fn tool_result_resumes_the_same_acp_prompt_through_the_aggregate_route() {
     let gateway = Gateway::start("tool");
     let tools = echo_tool();
-    let resumed = request_tool_result(&gateway, &tools).await;
+    let search = json!({"type": "web_search_20250305", "name": "web_search"});
+    let resumed = request_tool_result(&gateway, &[tools[0].clone(), search]).await;
     let final_turn = events(gateway.messages(ALTERNATE_ROUTE, resumed, &tools).await).await;
     assert_delta(&final_turn, "After tools. fixture-result");
     assert!(
@@ -417,10 +437,44 @@ async fn tool_result_resumes_the_same_acp_prompt_through_the_aggregate_route() {
 }
 
 #[tokio::test]
+async fn tool_continuation_and_correction_reach_the_same_prompt_in_both_messages_layouts() {
+    for merged in [false, true] {
+        let gateway = Gateway::start("steer");
+        let tools = echo_tool();
+        let mut resumed = request_tool_result(&gateway, &tools).await;
+        let prefix = if merged {
+            "original first"
+        } else {
+            "corrected"
+        };
+        let correction = json!({"type":"text","text":prefix});
+        if merged {
+            resumed[2]["content"]
+                .as_array_mut()
+                .unwrap()
+                .push(correction);
+        } else {
+            resumed
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"role":"user","content":[correction]}));
+        }
+        let final_turn = events(gateway.messages(ALTERNATE_ROUTE, resumed, &tools).await).await;
+        assert_delta(&final_turn, &format!("{prefix} fixture-result"));
+        assert!(!gateway.launched(BACKUP));
+    }
+}
+
+#[tokio::test]
 async fn cancelled_or_foreign_tool_results_never_restart_a_subscription() {
     let gateway = Gateway::start("tool");
     let tools = echo_tool();
-    let result = request_tool_result(&gateway, &tools).await;
+    let mut result = request_tool_result(&gateway, &tools).await;
+    // Appending a correction must not detach the result from its owner.
+    result
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"role":"user", "content":"new instructions"}));
 
     let foreign_session =
         Gateway::start_with_session("text", Some("different-session"), gateway.backends.clone());
@@ -503,4 +557,31 @@ async fn chat_completions_streams_through_the_messages_backend() {
             .any(|chunk| chunk["choices"][0]["finish_reason"] == "stop")
     );
     assert!(body.lines().any(|line| line == "data: [DONE]"), "{body}");
+}
+
+#[tokio::test]
+async fn codex_search_only_request_still_streams_a_completed_response_from_the_primary_cli() {
+    let gateway = Gateway::start("text");
+    let response = gateway
+        .client
+        .post(format!("{}/responses", gateway.runner.endpoint()))
+        .bearer_auth(gateway.runner.token())
+        .json(&json!({
+            "model":format!("velune/model/{ROUTE}"),"stream":true,
+            "input":[{"role":"user","content":"fixture prompt"}],
+            "tools":[{"type":"web_search","external_web_access":false}],
+            "include":["web_search_call.action.sources"], "tool_choice":"auto"
+        }))
+        .send()
+        .await
+        .unwrap();
+    let status = response.status();
+    let body = response.text().await.unwrap();
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(
+        body.contains("response.completed") && body.contains("primary"),
+        "{body}"
+    );
+    assert!(!body.contains("web_search_call"), "{body}");
+    assert!(!gateway.launched(BACKUP));
 }

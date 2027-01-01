@@ -1,7 +1,4 @@
-//! A shared connection pool with explicit, consumer-owned retry boundaries.
 use reqwest::{Client, ClientBuilder};
-/// Never redirects credentials or silently repeats model requests. Builder TLS,
-/// proxy and timeout settings are retained; redirect/retry policy is enforced last.
 #[derive(Clone)]
 pub struct HttpClient {
     pub(crate) inner: Client,

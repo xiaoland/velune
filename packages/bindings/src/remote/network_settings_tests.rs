@@ -29,7 +29,7 @@ fn relay_editor_preserves_other_settings_and_private_credentials_across_reopen()
         identity_file: directory.0.join("identity").to_str().unwrap().into(),
         state_file: directory.0.join("state.json").to_str().unwrap().into(),
         device_name: "Synthetic relay editor".into(),
-        relay: RelayConfig::Disabled,
+        relay: RelayConfig::default(),
         discovery: DiscoveryConfig::CustomPkarr {
             urls: vec!["https://lookup.invalid/".into()],
         },
@@ -46,7 +46,7 @@ fn relay_editor_preserves_other_settings_and_private_credentials_across_reopen()
         .block_on(endpoint.owner.service.apply_network(NetworkSettingsUpdate {
             expected_revision: initial.revision,
             config: EndpointConfig {
-                relay: RelayConfig::Disabled,
+                relay: RelayConfig::default(),
                 relay_credentials: Vec::new(),
                 discovery: DiscoveryConfig::None,
                 local_discovery: false,
@@ -65,7 +65,8 @@ fn relay_editor_preserves_other_settings_and_private_credentials_across_reopen()
     let applied = endpoint
         .apply_relay_settings(
             prepared.revision,
-            RelayConfig::Custom {
+            RelayConfig {
+                built_in: false,
                 urls: vec![relay_url.into()],
             },
             vec![RelayCredentialEdit {
@@ -89,13 +90,13 @@ fn relay_editor_preserves_other_settings_and_private_credentials_across_reopen()
     assert_eq!(saved.credentials.len(), 1);
     assert!(saved.credentials[0].configured);
 
-    // A stale editor cannot retire the active generation or replace its credentials.
     let generation = endpoint.read_network_state().unwrap().generation;
-    let stale = endpoint.apply_relay_settings(prepared.revision, RelayConfig::Disabled, Vec::new());
+    let stale =
+        endpoint.apply_relay_settings(prepared.revision, RelayConfig::default(), Vec::new());
     assert!(matches!(
         stale,
         Err(BindingError::Diagnostic {
-            kind: BindingFailureKind::Conflict,
+            failure_class: velune_application_api::FailureClass::Stale,
             ..
         })
     ));
@@ -104,22 +105,35 @@ fn relay_editor_preserves_other_settings_and_private_credentials_across_reopen()
         generation
     );
 
-    // Keep is resolved inside Rust; the editor never needs to read the bearer back.
-    endpoint
-        .apply_relay_settings(
-            saved.revision,
-            saved.relay,
-            vec![RelayCredentialEdit {
-                url: relay_url.into(),
-                credential: CredentialEdit::Keep,
-            }],
-        )
-        .unwrap();
+    // 两种保存都可能来自刚打开的中继编辑器。不能让已连接的设备因此掉线。
+    for credential in [
+        CredentialEdit::Keep,
+        CredentialEdit::Set {
+            value: token.into(),
+        },
+    ] {
+        let unchanged = endpoint
+            .apply_relay_settings(
+                saved.revision,
+                saved.relay.clone(),
+                vec![RelayCredentialEdit {
+                    url: relay_url.into(),
+                    credential,
+                }],
+            )
+            .unwrap();
+        assert_eq!(unchanged.generation, generation);
+        assert_eq!(unchanged.applied_revision, Some(saved.revision));
+    }
+    // 显式重试仍然需要真正重建相同的网络。
+    let retry = endpoint.retry_network().unwrap();
+    assert_ne!(retry.generation, generation);
+    assert_eq!(retry.applied_revision, Some(saved.revision));
     endpoint.shutdown().unwrap();
     drop(endpoint);
     let reopened = VeluneRemoteEndpoint::open(options, None).unwrap();
     let restored = reopened.read_network_state().unwrap().saved.unwrap();
-    assert!(matches!(restored.relay, RelayConfig::Custom { .. }));
+    assert!(!restored.relay.built_in && !restored.relay.urls.is_empty());
     assert!(matches!(restored.discovery, DiscoveryConfig::None));
     assert!(!restored.local_discovery);
     assert_eq!(restored.revision, saved.revision);

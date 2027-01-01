@@ -1,17 +1,19 @@
-//! API services whose own account metadata Velune reads with the provider's
-//! key. Only an exact official HTTPS origin qualifies, so the key reaches no
-//! host beyond the one its model requests already go to.
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ApiAccountService {
     DeepSeek,
-    /// The mainland open platform; balances in CNY.
     MoonshotCn,
-    /// The international open platform; balances in USD.
     MoonshotGlobal,
     OpenRouter,
 }
 impl ApiAccountService {
+    /// A key's spending limit and an account's CNY balance cannot back a USD reserve.
+    fn can_report_usd_balance(self) -> bool {
+        match self {
+            Self::DeepSeek | Self::MoonshotGlobal => true,
+            Self::MoonshotCn | Self::OpenRouter => false,
+        }
+    }
+
     pub fn name(self) -> &'static str {
         match self {
             Self::DeepSeek => "DeepSeek",
@@ -28,8 +30,11 @@ impl ApiAccountService {
         }
     }
 }
-/// The service a provider address belongs to. The authority must be the
-/// official host itself: no user info, port or other host.
+pub fn can_report_usd_balance(source: crate::config::ProviderQuotaSource, endpoint: &str) -> bool {
+    source == crate::config::ProviderQuotaSource::ApiAccount
+        && api_account_service(endpoint).is_some_and(ApiAccountService::can_report_usd_balance)
+}
+
 pub fn api_account_service(endpoint: &str) -> Option<ApiAccountService> {
     let rest = endpoint.strip_prefix("https://")?;
     let authority = rest.split(['/', '?', '#']).next()?.to_ascii_lowercase();
@@ -46,8 +51,20 @@ pub fn api_account_service(endpoint: &str) -> Option<ApiAccountService> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    /// The key reaches only the official host itself; any other authority,
-    /// scheme or lookalike name is not an account source.
+    #[test]
+    fn a_key_limit_or_cny_account_cannot_back_a_usd_reserve() {
+        use crate::config::ProviderQuotaSource::{ApiAccount, None};
+        let global = "https://api.moonshot.ai/v1";
+        assert!(can_report_usd_balance(ApiAccount, global));
+        assert!(!can_report_usd_balance(None, global));
+        for endpoint in [
+            "https://api.openai.com/v1",
+            "https://api.moonshot.cn/v1",
+            "https://openrouter.ai/api/v1",
+        ] {
+            assert!(!can_report_usd_balance(ApiAccount, endpoint));
+        }
+    }
     #[test]
     fn only_exact_official_origins() {
         assert_eq!(

@@ -1,10 +1,3 @@
-//! End-to-end device authentication over an arbitrary (possibly relayed) byte stream.
-//!
-//! RFC 7250 carries the existing iroh Ed25519 public key as a standard DER SPKI.
-//! Both endpoints prove possession in a fresh TLS 1.3 handshake. The acceptor
-//! authenticates any valid device key; the caller must authorize the returned
-//! identity separately, before processing business requests.
-
 use std::{sync::Arc, time::Duration};
 
 use iroh::{PublicKey, SecretKey};
@@ -22,15 +15,12 @@ use tokio_rustls::{TlsAcceptor, TlsConnector};
 use crate::{RemoteError, Result};
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
-// The pin, rather than a DNS name or the relay's identity, authenticates the server.
 const SERVER_NAME: &str = "velune-tunnel.invalid";
 const SIGNATURE_ALGORITHMS: WebPkiSupportedAlgorithms = WebPkiSupportedAlgorithms {
     all: &[&IrohEd25519],
     mapping: &[(SignatureScheme::ED25519, &[&IrohEd25519])],
 };
 
-/// Authenticate the destination key, independently of every forwarding device.
-/// Dropping this future or reaching the handshake deadline drops the owned IO.
 pub(crate) async fn connect<T>(
     key: &SecretKey,
     expected_peer: &str,
@@ -50,8 +40,6 @@ where
         .map_err(handshake_error)
 }
 
-/// Authenticate the caller and return its canonical iroh device ID from TLS.
-/// This establishes identity only; it does not grant business authorization.
 pub(crate) async fn accept<T>(
     key: &SecretKey,
     io: T,
@@ -64,7 +52,6 @@ where
         .await
         .map_err(|_| RemoteError::Timeout)?
         .map_err(handshake_error)?;
-    // Read only the identity retained by the completed, mandatory-auth handshake.
     let certificates = stream
         .get_ref()
         .1
@@ -104,7 +91,6 @@ fn server_config(key: &SecretKey) -> Result<rustls::ServerConfig> {
     config.send_half_rtt_data = false;
     config.send_tls13_tickets = 0;
     config.session_storage = Arc::new(rustls::server::NoServerSessionStorage {});
-    // The builder's default ticketer is disabled; do not install a ticket producer.
     Ok(config)
 }
 
@@ -132,8 +118,6 @@ fn public_key(certificate: &CertificateDer<'_>) -> std::result::Result<PublicKey
     let bytes = certificate.as_ref();
     let raw = bytes.last_chunk::<32>().ok_or_else(invalid_key)?;
     let key = PublicKey::from_bytes(raw).map_err(|_| invalid_key())?;
-    // Re-encoding with rustls validates the entire standard Ed25519 SPKI, including
-    // algorithm, lengths and padding. No unchecked fixed-offset DER decoding.
     if spki(&key).as_ref() != bytes {
         return Err(invalid_key());
     }
@@ -237,7 +221,6 @@ impl ClientCertVerifier for AuthenticatedClient {
         _now: UnixTime,
     ) -> std::result::Result<ClientCertVerified, rustls::Error> {
         check_certificate(end_entity, intermediates)?;
-        // Proof of possession follows in verify_tls13_signature, before accept returns.
         Ok(ClientCertVerified::assertion())
     }
 
@@ -313,7 +296,6 @@ impl rustls::server::ResolvesServerCert for RawPublicKeyResolver {
     }
 }
 
-// iroh's SecretKey Debug implementation redacts its contents.
 #[derive(Debug, Clone)]
 struct IrohSigningKey(SecretKey);
 
@@ -343,7 +325,6 @@ impl Signer for IrohSigningKey {
     }
 }
 
-/// The same rustls/webpki adapter as iroh: delegate Ed25519 to the device key API.
 #[derive(Debug)]
 struct IrohEd25519;
 
@@ -413,7 +394,6 @@ mod tests {
                         public_key(&session.peer_certificates().unwrap()[0]).unwrap(),
                         target.public()
                     );
-                    // A self-reported identity in the body cannot change the TLS caller.
                     tls.write_all(b"claimed caller: B").await.unwrap();
                     tls.flush().await.unwrap();
                     let mut response = [0; 2];
@@ -469,7 +449,6 @@ mod tests {
         });
     }
 
-    // An attacker can copy a public SPKI, but cannot sign its CertificateVerify.
     fn forged_resolver(claimed: &SecretKey, signer: &SecretKey) -> Arc<RawPublicKeyResolver> {
         Arc::new(RawPublicKeyResolver(Arc::new(CertifiedKey::new(
             vec![CertificateDer::from(
@@ -505,7 +484,6 @@ mod tests {
             let connector = TlsConnector::from(Arc::new(config));
             let (a, c) = duplex(4096);
             let client = async {
-                // TLS 1.3 clients can finish locally before the server rejects client auth.
                 if let Ok(mut tls) = connector
                     .connect(ServerName::try_from(SERVER_NAME).unwrap(), a)
                     .await
@@ -583,8 +561,6 @@ mod tests {
 
     #[test]
     fn only_canonical_ed25519_spki_is_accepted() {
-        // RFC 8410 Ed25519 SubjectPublicKeyInfo with the RFC 8032 test-1 key.
-        // Neither the expected DER nor the public key is made by our encoder.
         let bytes = [
             0xd7, 0x5a, 0x98, 0x01, 0x82, 0xb1, 0x0a, 0xb7, 0xd5, 0x4b, 0xfe, 0xd3, 0xc9, 0x64,
             0x07, 0x3a, 0x0e, 0xe1, 0x72, 0xf3, 0xda, 0xa6, 0x23, 0x25, 0xaf, 0x02, 0x1a, 0x68,
@@ -645,7 +621,6 @@ mod tests {
                 );
                 assert!(!client.get_ref().1.is_early_data_accepted());
                 assert!(server.get_mut().1.early_data().is_none());
-                // Process all post-handshake traffic, including any erroneously issued tickets.
                 let (client_close, server_close) = join(client.shutdown(), server.shutdown()).await;
                 client_close.unwrap();
                 server_close.unwrap();
@@ -662,7 +637,6 @@ mod tests {
             let caller = key(1);
             let target = key(3);
             let target_id = target.public().to_string();
-            // Even ClientHello cannot drain when the destination stops reading.
             let (a, mut silent_server) = duplex(1);
             let (mut silent_client, c) = duplex(4096);
             let (client, server) = join(connect(&caller, &target_id, a), accept(&target, c)).await;
@@ -670,7 +644,7 @@ mod tests {
             assert!(matches!(server, Err(RemoteError::Timeout)));
             let mut data = Vec::new();
             silent_server.read_to_end(&mut data).await.unwrap();
-            assert!(!data.is_empty()); // ClientHello was sent, but no server replied.
+            assert!(!data.is_empty());
             data.clear();
             silent_client.read_to_end(&mut data).await.unwrap();
             assert!(data.is_empty());

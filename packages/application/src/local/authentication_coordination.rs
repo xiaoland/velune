@@ -1,10 +1,7 @@
-//! Interactive authentication stays in its provider context; private source coordinates never reach the UI.
 use super::*;
 use crate::provider_authentication::*;
 use velune_conversation::authentication::{AuthenticationEvent, LoginProgress};
 impl CoreRuntime {
-    /// A runtime-backed login writes the source runtime's credentials as well
-    /// as the provider's metadata, so native sessions using that source matter too.
     fn authentication_source_runtime(&self, gateway_id: &str, provider_id: &str) -> Option<String> {
         match &self
             .provider(gateway_id, provider_id)
@@ -66,8 +63,6 @@ impl CoreRuntime {
         Ok(invalidated)
     }
 
-    /// Re-reads a referenced Claude Code login, which may have been signed in,
-    /// switched or moved with its runtime since, and saves what changed.
     fn inspect_linked_claude(
         &mut self,
         gateway_id: &str,
@@ -79,11 +74,14 @@ impl CoreRuntime {
         let provider = pending
             .iter_mut()
             .find(|g| g.id == gateway_id)
-            .and_then(|g| g.providers.iter_mut().find(|p| p.id == provider_id))
-            .ok_or_else(|| RuntimeError::invalid("provider id"))?;
+            .ok_or_else(|| RuntimeError::not_found("网关", gateway_id))?
+            .providers
+            .iter_mut()
+            .find(|p| p.id == provider_id)
+            .ok_or_else(|| RuntimeError::not_found("提供商", provider_id))?;
         let crate::config::ExecutionBackend::ClaudeCli { binary } = &provider.execution_backend
         else {
-            return Err(RuntimeError::invalid("CLI backend missing"));
+            return Err(RuntimeError::invalid("此提供商未配置可用的 CLI 认证后端"));
         };
         let binary = binary.clone();
         if let AuthenticationMaterial::ClaudeCliLinked {
@@ -102,7 +100,7 @@ impl CoreRuntime {
                 .authentication
                 .generation
                 .checked_add(1)
-                .ok_or_else(|| RuntimeError::invalid("authentication revision overflow"))?;
+                .ok_or_else(|| RuntimeError::invalid("无法记录这次认证状态更新"))?;
         }
         let description = provider.authentication.description();
         let metadata = crate::AuthenticationMetadata {
@@ -127,19 +125,23 @@ impl CoreRuntime {
         let login = self
             .subscription_login
             .as_mut()
-            .ok_or_else(|| RuntimeError::invalid("subscription login missing"))?
+            .ok_or_else(|| RuntimeError::invalid("未找到订阅登录流程，请重新登录"))?
             .poll();
         let mut progress = progress(login);
+        if !self.login_running() {
+            self.signal_owner(OwnerEvent::Scheduled);
+            self.signal_owner(OwnerEvent::Mcp);
+        }
         if progress.events.iter().any(AuthenticationEvent::succeeded) {
             let staged_id = self
                 .subscription_login
                 .as_ref()
-                .ok_or_else(|| RuntimeError::invalid("subscription login missing"))?
+                .ok_or_else(|| RuntimeError::invalid("未找到订阅登录流程，请重新登录"))?
                 .credential_id();
             let owner = self
                 .authentication_provider
                 .as_ref()
-                .ok_or_else(|| RuntimeError::invalid("login provider missing"))?;
+                .ok_or_else(|| RuntimeError::invalid("登录流程关联的提供商已不存在"))?;
             let claude_status = self
                 .subscription_login
                 .as_ref()
@@ -184,13 +186,16 @@ impl CoreRuntime {
             let (gateway_id, provider_id) = self
                 .authentication_provider
                 .take()
-                .ok_or_else(|| RuntimeError::invalid("login provider missing"))?;
+                .ok_or_else(|| RuntimeError::invalid("登录流程关联的提供商已不存在"))?;
             let provider = self
                 .gateways
                 .iter_mut()
                 .find(|g| g.id == gateway_id)
-                .and_then(|g| g.providers.iter_mut().find(|p| p.id == provider_id))
-                .ok_or_else(|| RuntimeError::invalid("login provider missing"))?;
+                .ok_or_else(|| RuntimeError::not_found("网关", &gateway_id))?
+                .providers
+                .iter_mut()
+                .find(|p| p.id == provider_id)
+                .ok_or_else(|| RuntimeError::not_found("提供商", &provider_id))?;
             match &mut provider.authentication.material {
                 AuthenticationMaterial::CodexSubscription {
                     credential_id,
@@ -199,7 +204,7 @@ impl CoreRuntime {
                     *credential_id = self
                         .subscription_login
                         .as_ref()
-                        .ok_or_else(|| RuntimeError::invalid("login missing"))?
+                        .ok_or_else(|| RuntimeError::invalid("登录流程已不存在，请重新开始登录"))?
                         .credential_id()
                         .to_owned();
                     *configured = true;
@@ -212,7 +217,7 @@ impl CoreRuntime {
                 } => {
                     let status = claude_status
                         .as_ref()
-                        .ok_or_else(|| RuntimeError::invalid("CLI login status missing"))?;
+                        .ok_or_else(|| RuntimeError::invalid("CLI 未返回登录状态"))?;
                     *credential_id = staged_id.to_owned();
                     *configured = status.configured;
                     *account_label = status.label.clone();
@@ -224,7 +229,7 @@ impl CoreRuntime {
                 .authentication
                 .generation
                 .checked_add(1)
-                .ok_or_else(|| RuntimeError::invalid("authentication revision overflow"))?;
+                .ok_or_else(|| RuntimeError::invalid("无法记录这次认证状态更新"))?;
             if let Err(error) = self.persist() {
                 self.gateways = previous;
                 self.subscription_login = None;
@@ -234,8 +239,6 @@ impl CoreRuntime {
             if let Some(login) = self.subscription_login.as_mut() {
                 login.commit();
             }
-            // sync_scheduling retains the old credential until every execution
-            // that captured it has ended, then performs the owned cleanup.
             let invalidated =
                 self.invalidate_authentication_execution(&gateway_id, &provider_id)?;
             progress.gateways = Some(self.public_gateways());
@@ -258,7 +261,7 @@ impl CoreRuntime {
                 .is_some_and(authentication::Login::is_running)
     }
 
-    fn provider(
+    pub(super) fn provider(
         &self,
         gateway_id: &str,
         provider_id: &str,
@@ -266,8 +269,11 @@ impl CoreRuntime {
         self.gateways
             .iter()
             .find(|g| g.id == gateway_id)
-            .and_then(|g| g.providers.iter().find(|p| p.id == provider_id))
-            .ok_or_else(|| RuntimeError::invalid("provider id"))
+            .ok_or_else(|| RuntimeError::not_found("网关", gateway_id))?
+            .providers
+            .iter()
+            .find(|p| p.id == provider_id)
+            .ok_or_else(|| RuntimeError::not_found("提供商", provider_id))
     }
 
     pub(crate) fn authentication_inspect(
@@ -316,7 +322,7 @@ impl CoreRuntime {
                 let crate::config::ExecutionBackend::ClaudeCli { binary } =
                     &provider.execution_backend
                 else {
-                    return Err(RuntimeError::invalid("CLI backend missing"));
+                    return Err(RuntimeError::invalid("此提供商未配置可用的 CLI 认证后端"));
                 };
                 let runtime = tokio::runtime::Builder::new_current_thread()
                     .enable_all()
@@ -338,15 +344,17 @@ impl CoreRuntime {
             AuthenticationMaterial::ClaudeCliLinked { .. } => {
                 self.inspect_linked_claude(&gateway_id, &provider_id)
             }
-            AuthenticationMaterial::AntigravityCli => Ok(crate::AuthenticationMetadata {
-                configured: true,
-                account_label: None,
-                capabilities: capabilities(provider, true),
-                actions: Some(Vec::new()),
-            }),
+            AuthenticationMaterial::DevinCli | AuthenticationMaterial::AntigravityCli => {
+                Ok(crate::AuthenticationMetadata {
+                    configured: true,
+                    account_label: None,
+                    capabilities: capabilities(provider, true),
+                    actions: Some(Vec::new()),
+                })
+            }
             AuthenticationMaterial::RuntimeProvider { source, .. } => {
                 let metadata = authentication::inspect(&self.options.resources_directory, source)
-                    .map_err(RuntimeError::Invalid)?;
+                    .map_err(|error| RuntimeError::invalid_message(error))?;
                 serde_json::from_value(metadata)
                     .map_err(|error| RuntimeError::context("运行时来源返回的认证描述无效", error))
             }
@@ -372,6 +380,11 @@ impl CoreRuntime {
                     "此提供商沿用既有的 Claude Code 登录；请在 Claude Code 中登录，再检查登录状态。",
                 ));
             }
+            AuthenticationMaterial::DevinCli => {
+                return Err(RuntimeError::invalid(
+                    "请在执行环境中运行 devin auth login。",
+                ));
+            }
             AuthenticationMaterial::AntigravityCli => {
                 return Err(RuntimeError::invalid(
                     "请在绑定的执行环境中使用官方 agy 登录 Antigravity",
@@ -382,7 +395,7 @@ impl CoreRuntime {
                     .authentication
                     .generation
                     .checked_add(1)
-                    .ok_or_else(|| RuntimeError::invalid("authentication revision overflow"))?;
+                    .ok_or_else(|| RuntimeError::invalid("无法记录这次认证状态更新"))?;
                 crate::provider_login::Login::Codex(crate::subscription_auth::Login::start(
                     self.options.home_directory.clone(),
                     crate::new_record_key(),
@@ -393,7 +406,7 @@ impl CoreRuntime {
                 let crate::config::ExecutionBackend::ClaudeCli { binary } =
                     &provider.execution_backend
                 else {
-                    return Err(RuntimeError::invalid("CLI backend missing"));
+                    return Err(RuntimeError::invalid("此提供商未配置可用的 CLI 认证后端"));
                 };
                 crate::provider_login::Login::Claude(crate::claude_cli::Login::start(
                     self.options.home_directory.clone(),
@@ -409,7 +422,7 @@ impl CoreRuntime {
                     &self.options.home_directory,
                     source,
                 )
-                .map_err(RuntimeError::Invalid)?;
+                .map_err(|error| RuntimeError::invalid_message(error))?;
                 return self.finish_source_login(started);
             }
         };
@@ -424,8 +437,8 @@ impl CoreRuntime {
         if self.subscription_login.is_some() {
             return self.poll_subscription_login();
         }
-        let polled =
-            authentication::poll(&mut self.authentication).map_err(RuntimeError::Invalid)?;
+        let polled = authentication::poll(&mut self.authentication)
+            .map_err(|error| RuntimeError::invalid_message(error))?;
         self.finish_source_login(polled)
     }
 
@@ -435,7 +448,7 @@ impl CoreRuntime {
         value: String,
     ) -> Result<crate::AuthenticationProgress, RuntimeError> {
         let replied = authentication::reply(&mut self.authentication, &prompt_id, &value)
-            .map_err(RuntimeError::Invalid)?;
+            .map_err(|error| RuntimeError::invalid_message(error))?;
         self.finish_source_login(replied)
     }
 
@@ -456,8 +469,6 @@ impl CoreRuntime {
         provider_id: String,
     ) -> Result<crate::GatewayUpdate, RuntimeError> {
         self.ensure_authentication_idle(&gateway_id, &provider_id)?;
-        // CLI logout mutates the captured directory itself, so it cannot be
-        // staged beside an execution that still needs those credentials.
         if self.provider_in_use(&gateway_id, &provider_id) {
             return Err(RuntimeError::invalid(
                 "此订阅仍有会话或后台任务正在使用，请停止后再退出登录",
@@ -479,8 +490,11 @@ impl CoreRuntime {
             .gateways
             .iter_mut()
             .find(|g| g.id == gateway_id)
-            .and_then(|g| g.providers.iter_mut().find(|p| p.id == provider_id))
-            .ok_or_else(|| RuntimeError::invalid("provider id"))?;
+            .ok_or_else(|| RuntimeError::not_found("网关", &gateway_id))?
+            .providers
+            .iter_mut()
+            .find(|p| p.id == provider_id)
+            .ok_or_else(|| RuntimeError::not_found("提供商", &provider_id))?;
         let (
             crate::config::ExecutionBackend::ClaudeCli { binary },
             AuthenticationMaterial::ClaudeCli {
@@ -509,7 +523,7 @@ impl CoreRuntime {
             .authentication
             .generation
             .checked_add(1)
-            .ok_or_else(|| RuntimeError::invalid("authentication revision overflow"))?;
+            .ok_or_else(|| RuntimeError::invalid("无法记录这次认证状态更新"))?;
         let persisted = self.persist();
         self.sync_scheduling(&previous);
         let invalidated = self.invalidate_authentication_execution(&gateway_id, &provider_id)?;
@@ -520,13 +534,15 @@ impl CoreRuntime {
         })
     }
 
-    /// A runtime source's login that finished writes its credential to the
-    /// source; the provider then uses it as an OAuth login.
     fn finish_source_login(
         &mut self,
         login: LoginProgress,
     ) -> Result<crate::AuthenticationProgress, RuntimeError> {
         let mut progress = progress(login);
+        if !self.login_running() {
+            self.signal_owner(OwnerEvent::Scheduled);
+            self.signal_owner(OwnerEvent::Mcp);
+        }
         if !progress.events.iter().any(AuthenticationEvent::succeeded) {
             return Ok(progress);
         }
@@ -534,13 +550,16 @@ impl CoreRuntime {
         let (gateway_id, provider_id) = self
             .authentication_provider
             .take()
-            .ok_or_else(|| RuntimeError::invalid("login provider missing"))?;
+            .ok_or_else(|| RuntimeError::invalid("登录流程关联的提供商已不存在"))?;
         let provider = self
             .gateways
             .iter_mut()
             .find(|g| g.id == gateway_id)
-            .and_then(|g| g.providers.iter_mut().find(|p| p.id == provider_id))
-            .ok_or_else(|| RuntimeError::invalid("login provider missing"))?;
+            .ok_or_else(|| RuntimeError::not_found("网关", &gateway_id))?
+            .providers
+            .iter_mut()
+            .find(|p| p.id == provider_id)
+            .ok_or_else(|| RuntimeError::not_found("提供商", &provider_id))?;
         if let AuthenticationMaterial::RuntimeProvider {
             source,
             method,
@@ -558,7 +577,7 @@ impl CoreRuntime {
             .authentication
             .generation
             .checked_add(1)
-            .ok_or_else(|| RuntimeError::invalid("authentication revision overflow"))?;
+            .ok_or_else(|| RuntimeError::invalid("无法记录这次认证状态更新"))?;
         if self.persist().is_err() {
             self.gateways = previous;
             return Err(RuntimeError::invalid(

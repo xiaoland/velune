@@ -6,22 +6,24 @@ function fitDiagram() {
   svg.style.height = Math.max(1, box.height * fit) + 'px';
 }
 addEventListener('resize', fitDiagram);
-window.renderArtifact = async function (source) {
+window.renderArtifact = async function (source, labels) {
   const dark = matchMedia('(prefers-color-scheme: dark)').matches;
   const diagram = document.getElementById('diagram'), error = document.getElementById('error');
+  document.documentElement.lang = labels.language;
+  document.title = labels.title;
+  diagram.setAttribute('aria-label', labels.title);
   try {
-  mermaid.initialize({ startOnLoad: false, securityLevel: 'strict', theme: dark ? 'dark' : 'default',
-    suppressErrorRendering: true, flowchart: { htmlLabels: false },
-    secure: ['secure', 'securityLevel', 'startOnLoad', 'maxTextSize', 'maxEdges', 'suppressErrorRendering'] });
+    mermaid.initialize({ startOnLoad: false, securityLevel: 'strict', theme: dark ? 'dark' : 'default',
+      suppressErrorRendering: true, flowchart: { htmlLabels: false },
+      secure: ['secure', 'securityLevel', 'startOnLoad', 'maxTextSize', 'maxEdges', 'suppressErrorRendering'] });
     const result = await mermaid.render('artifact-diagram', source);
     diagram.innerHTML = result.svg;
     fitDiagram();
-    // No Mermaid interactions, links or externally loaded resources.
     for (const node of diagram.querySelectorAll('script,iframe,object,embed,img,image')) node.remove();
     for (const node of diagram.querySelectorAll('a')) node.replaceWith(...node.childNodes);
     diagram.hidden = false; error.hidden = true;
   } catch (failure) {
     diagram.replaceChildren(); diagram.hidden = true; error.hidden = false;
-    error.textContent = '无法渲染图表\n\n' + String(failure.message || failure);
+    error.textContent = labels.failure + '\n\n' + String(failure.message || failure);
   }
 };

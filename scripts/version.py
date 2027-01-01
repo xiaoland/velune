@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-"""Read the product SemVer and platform release build number."""
 
 from __future__ import annotations
 
@@ -8,7 +7,6 @@ import os
 import re
 import sys
 from pathlib import Path
-
 
 SEMVER = re.compile(
     r"^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)"
@@ -45,7 +43,7 @@ def read_build_number(argument: str | None) -> int:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description='Read the product SemVer and platform release build number.')
     parser.add_argument(
         "--format",
         choices=("full", "core", "build-number", "build-info"),

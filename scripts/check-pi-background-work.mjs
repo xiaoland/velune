@@ -2,7 +2,22 @@ import assert from 'node:assert/strict';
 import {mkdtemp,mkdir,writeFile,rm,rename} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join,resolve} from 'node:path';
-import install from '../packages/agent-runtime/resources/pi_background_work.mjs';
+import install, {attachBackgroundNotificationCancellation} from '../packages/agent-runtime/resources/pi_background_work.mjs';
+{
+  const calls = [];
+  const agent = {peekQueuedMessages:()=>[],clearSteeringQueue(){}};
+  const session = {agent,clearQueue:()=>({steering:[],followUp:[]}),async abort(){},
+    sendCustomMessage:(message,options)=>calls.push([message.customType,options.triggerTurn])};
+  attachBackgroundNotificationCancellation(session);
+  const notice = {customType:"background-task-notification"};
+  const wake = {deliverAs:"followUp",triggerTurn:true};
+  session.clearQueue();
+  session.sendCustomMessage(notice,wake);
+  session.sendCustomMessage({customType:"other"},wake);
+  await session.abort();
+  session.sendCustomMessage(notice,wake);
+  assert.deepEqual(calls,[[notice.customType,false],["other",true],[notice.customType,true]]);
+}
 const root=await mkdtemp(join(tmpdir(),'velune-pi-rpc-'));
 const parent=join(root,'parent.jsonl');const child=join(root,'parent','forks','run-one','child.jsonl');
 await mkdir(join(root,'parent','forks','run-one'),{recursive:true});
@@ -15,18 +30,20 @@ let backgroundTasks=[{task:{id:'shell',status:'running'}}];
 const archiveEntries=[];
 events.on('subagents:rpc:v1:request', req=>{
  calls.push({method:req.method,params:req.params});
- const data=req.method==='ping'?{capabilities:{asyncStatusSnapshot:{version:1}},methods:['stop']}:req.method==='status'?{asyncSnapshot:unknown?{version:99}:{version:1,runs:[{id:runID,kind:'subagent',state:completed?'completed':'running',children:multiple?[{},{}]:[{}]}]}}:{state:'stopping'};
+ const data=req.method==='ping'?{capabilities:{asyncStatusSnapshot:{version:1}},methods:['stop']}:req.method==='status'?{asyncSnapshot:unknown?{version:99}:{version:1,runs:[{id:runID,kind:'subagent',state:completed?'completed':'running',children:multiple?[{},{}]:[{}]}]}}:{runId:req.params.id,state:'stopping'};
  events.emit(`subagents:rpc:v1:reply:${req.requestId}`,{version:1,requestId:req.requestId,method:req.method,success:!(stopFailed && req.method==='stop'),data,error:{message:'synthetic stop rejected'}});
  if (req.method === 'status') reportStartupStatus?.();
 });
 events.on('pi-background-tasks:host:request:v1', req=>{
- const result=req.operation==='capabilities'?{api_version:1,operations:['subscribe','list']}:req.operation==='subscribe'?{leaseId:'lease',activationId:'activation'}:{activationId:'activation',revision:1,tasks:backgroundTasks};
+ const result=req.operation==='capabilities'?{api_version:1,operations:['subscribe','list','stop_all']}
+   :req.operation==='subscribe'?{leaseId:'lease',activationId:'activation'}
+   :req.operation==='stop_all'?{results:req.payload.taskIds.map(taskId=>({taskId,outcome:'stopped',status:'killed'}))}
+   :{activationId:'activation',revision:1,tasks:backgroundTasks};
  events.emit('pi-background-tasks:host:response:v1',{schema_version:'pi-background-tasks.host-response.v1',request_id:req.request_id,operation:req.operation,ok:true,result});
 });
 install({events,registerCommand:(name,value)=>commands.set(name,value),on:(name,fn)=>{hooks.set(name,fn);return()=>hooks.delete(name)}});
-const ctx={sessionManager:{getSessionFile:()=>parent,getEntries:()=>archiveEntries},ui:{setStatus:(_key,text)=>frames.push(JSON.parse(text))}};
+const ctx={sessionManager:{getSessionFile:()=>parent,getBranch:()=>archiveEntries},ui:{setStatus:(_key,text)=>frames.push(JSON.parse(text))}};
 const send=async value=>commands.get('velune-background-work').handler(Buffer.from(JSON.stringify(value)).toString('base64url'),ctx);
-// A child event can arrive before Core requests the initial host snapshot.
 completed = true;
 hooks.get('session_start')({}, ctx);
 const startupStatus = new Promise(resolve => { reportStartupStatus = resolve; });
@@ -37,7 +54,25 @@ assert.deepEqual(frames, [], 'child discovery must not publish an uninitialized 
 reportStartupStatus = undefined;
 completed = false;
 await send({operation:'snapshot'});assert.equal(frames.at(-1).children[0].canStop,true);assert.equal(frames.at(-1).tasks[0].id,'shell');
+backgroundTasks=[];
+await send({operation:'snapshot'});
+assert.deepEqual(frames.at(-1).stopTargets,{taskIds:[],childRunIds:['run-one']});
+await send({operation:'stop_all',taskIds:[],childRunIds:['run-one']});
+assert.deepEqual(frames.findLast(frame=>frame.stopResults)?.stopResults,
+  [{runId:'run-one',outcome:'accepted',status:'stopping'}]);
+calls.length=0;
+backgroundTasks=[{task:{id:'shell',status:'running'}}];
+await send({operation:'snapshot'});
 await send({operation:'stop_child',sessionFile:child});assert.deepEqual(calls.filter(call=>call.method==='stop'),[{method:'stop',params:{id:'run-one'}}]);assert.equal(frames.at(-1).children[0].state,'stopping');assert.equal(frames.at(-1).tasks[0].id,'shell');
+await assert.rejects(send({operation:'stop_all',taskIds:[],childRunIds:[]}),/No stoppable/);
+stopFailed=true;
+await send({operation:'stop_all',taskIds:['shell'],childRunIds:['run-one']});
+assert.deepEqual(frames.findLast(frame=>frame.stopResults)?.stopResults,[
+  {runId:'run-one',outcome:'failed',error:'synthetic stop rejected'},
+  {taskId:'shell',outcome:'stopped',status:'killed'},
+]);
+calls.splice(calls.findLastIndex(call=>call.method==='stop'),1);
+stopFailed=false;
 await rename(child,child+'.hold');await send({operation:'snapshot'});assert.equal(frames.at(-1).childrenUnknown,true);assert.equal(frames.at(-1).children[0].sessionFile,child);assert.equal(frames.at(-1).children[0].canStop,false);await assert.rejects(send({operation:'stop_child',sessionFile:child}),{message:'Pi child cannot be stopped independently'});await rename(child+'.hold',child);await send({operation:'snapshot'});assert.equal(frames.at(-1).childrenUnknown,false);
 stopFailed=true;await assert.rejects(send({operation:'stop_child',sessionFile:child}),{message:'synthetic stop rejected'});stopFailed=false;
 multiple=true;await send({operation:'snapshot'});assert.equal(frames.at(-1).children[0].canStop,false);await assert.rejects(send({operation:'stop_child',sessionFile:child}),{message:'Pi child cannot be stopped independently'});
@@ -66,8 +101,6 @@ hooks.get('session_shutdown')();await rm(root,{recursive:true});console.log('PAS
 console.log('PASS pi-subagents run/step layout: exact parent header required; legacy forks layout retained');
 console.log('PASS delivery receipts: SDK archive survives compaction; notified without a persisted message is not acknowledged');
 
-// Initial failures from an installed responder must remain unknown and retry;
-// only a silent, unregistered extension is classified as absent.
 for (const initial of ['rejected', 'malformed', 'silent-installed', 'silent-registry-error', 'absent']) {
   const listeners = new Map(), commands = new Map(), hooks = new Map(), frames = [];
   let recovered = false, pings = 0;
@@ -91,7 +124,7 @@ for (const initial of ['rejected', 'malformed', 'silent-installed', 'silent-regi
     });
   });
   bus.on('pi-background-tasks:host:request:v1', request => {
-    const result = request.operation === 'capabilities' ? {api_version:1,operations:['subscribe','list']}
+    const result = request.operation === 'capabilities' ? {api_version:1,operations:['subscribe','list','stop_all']}
       : request.operation === 'subscribe' ? {leaseId:'lease',activationId:'activation'}
       : {activationId:'activation',revision:1,tasks:[]};
     bus.emit('pi-background-tasks:host:response:v1', {schema_version:'pi-background-tasks.host-response.v1',
@@ -104,8 +137,6 @@ for (const initial of ['rejected', 'malformed', 'silent-installed', 'silent-regi
   await snapshot();
   assert.equal(frames.at(-1).childrenUnknown, initial !== 'absent', initial);
   recovered = true;
-  // Recovery must happen without a new turn, explicit snapshot command or
-  // plugin event. Also prove an absent plugin is not repeatedly probed.
   const deadline = Date.now() + 2600;
   while (Date.now() < deadline && (initial === 'absent' || frames.at(-1).childrenUnknown)) {
     await new Promise(resolve => setTimeout(resolve, 25));

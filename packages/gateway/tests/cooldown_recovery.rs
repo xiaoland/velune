@@ -1,4 +1,3 @@
-//! A committed stream and provider-wide admission have independent lifetimes.
 use axum::{Router, body::Body, extract::State, http::Response};
 use futures_util::stream;
 use serde_json::json;
@@ -13,7 +12,7 @@ use std::{
 use velune_gateway::{
     CredentialMaterial, CredentialRecovery, CredentialResolutionError, CredentialResolver,
     CredentialTarget, GatewayConfig, HttpAuthorization, RequestCapabilities, ResolvedCredential,
-    Runner, SchedulingState,
+    Runner, RunnerLaunch, SchedulingState,
 };
 
 struct Keys;
@@ -51,8 +50,6 @@ async fn a_broken_accepted_stream_does_not_cool_down_other_sessions() {
                 ))
                 .unwrap(),
             1 => {
-                // The accepted response has no model output yet. Keep the
-                // probe alive so neither progress nor completion can heal it.
                 let body = stream::once(async move {
                     disconnect.notified().await;
                     Err::<&'static str, _>(std::io::Error::new(
@@ -98,8 +95,6 @@ async fn a_broken_accepted_stream_does_not_cool_down_other_sessions() {
                 "maxOutputTokens":null, "reasoningLevels":null}]}]
     }))
     .unwrap();
-    // The probe uses an aggregate route with another available provider, so
-    // hit counts also detect a forbidden replay after its response is delivered.
     let mut fallback = config.providers[0].clone();
     fallback.id = "fallback".into();
     fallback.models[0].record_key = "fallback-model".into();
@@ -109,21 +104,32 @@ async fn a_broken_accepted_stream_does_not_cool_down_other_sessions() {
         name: "synthetic route".into(),
         members: vec!["model".into(), "fallback-model".into()],
         strategy: velune_gateway::RoutingStrategy::Order,
-        sticky: false,
+        sticky: Some(false),
+        preference: None,
+        standby: vec![],
+        quota_limits: Default::default(),
         weights: BTreeMap::new(),
+        enabled: true,
     });
     let health = SchedulingState::default();
-    let first = Runner::start_with_analytics(
+    let first = Runner::start(
         config.clone(),
-        Arc::new(Keys),
-        BTreeMap::new(),
+        RunnerLaunch {
+            health: health.clone(),
+            ..RunnerLaunch::new(Arc::new(Keys))
+        },
         None,
-        health.clone(),
     )
     .unwrap();
-    let second =
-        Runner::start_with_analytics(config, Arc::new(Keys), BTreeMap::new(), None, health)
-            .unwrap();
+    let second = Runner::start(
+        config,
+        RunnerLaunch {
+            health,
+            ..RunnerLaunch::new(Arc::new(Keys))
+        },
+        None,
+    )
+    .unwrap();
     let client = reqwest::Client::new();
     let request = |runner: &Runner, streaming, model: &str| {
         client
@@ -142,7 +148,6 @@ async fn a_broken_accepted_stream_does_not_cool_down_other_sessions() {
         .await
         .unwrap();
     assert_eq!(probe.status(), 200);
-    // Keep its body alive: neither model completion nor cancellation has happened.
     let other = tokio::time::timeout(
         Duration::from_secs(2),
         request(&second, false, "velune/model/model").send(),
@@ -152,8 +157,6 @@ async fn a_broken_accepted_stream_does_not_cool_down_other_sessions() {
     .unwrap();
     assert_eq!(other.status(), 200, "{}", other.text().await.unwrap());
     assert_eq!(hits.load(Ordering::SeqCst), 3);
-    // The accepted probe now loses its upstream transport. Consuming the
-    // interrupted downstream body waits until relay/dispatch has classified it.
     disconnect.notify_one();
     let interrupted = tokio::time::timeout(Duration::from_secs(2), probe.bytes())
         .await

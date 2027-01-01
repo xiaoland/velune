@@ -9,7 +9,6 @@ use std::{
 
 const MAX_STORE_BYTES: u64 = 1024 * 1024;
 
-/// The secret key has no Debug/Serialize implementation in this public wrapper.
 pub struct DeviceIdentity {
     pub(crate) key: SecretKey,
     pub(crate) name: String,
@@ -32,21 +31,10 @@ impl DeviceIdentity {
         })
     }
 
-    /// Only the explicit host-owned path is accessed. Existing identity files are never reset.
     pub fn load_or_create(path: &Path, name: String) -> Result<Self> {
         validate_name(&name)?;
         match read_private(path) {
-            Ok(bytes) => {
-                let stored: IdentityFile =
-                    serde_json::from_slice(&bytes).map_err(|_| RemoteError::IdentityStorage)?;
-                if stored.version != 1 || validate_name(&stored.name).is_err() {
-                    return Err(RemoteError::IdentityStorage);
-                }
-                Ok(Self {
-                    key: SecretKey::from_bytes(&stored.secret_key),
-                    name: stored.name,
-                })
-            }
+            Ok(bytes) => Self::decode(&bytes),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 let identity = Self::generate(name)?;
                 let stored = IdentityFile {
@@ -56,11 +44,28 @@ impl DeviceIdentity {
                 };
                 let bytes =
                     serde_json::to_vec(&stored).map_err(|_| RemoteError::IdentityStorage)?;
-                publish_new_private(path, &bytes).map_err(|_| RemoteError::IdentityStorage)?;
-                Ok(identity)
+                match publish_new_private(path, &bytes) {
+                    Ok(()) => Ok(identity),
+                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                        Self::decode(&read_private(path).map_err(|_| RemoteError::IdentityStorage)?)
+                    }
+                    Err(_) => Err(RemoteError::IdentityStorage),
+                }
             }
             Err(_) => Err(RemoteError::IdentityStorage),
         }
+    }
+
+    fn decode(bytes: &[u8]) -> Result<Self> {
+        let stored: IdentityFile =
+            serde_json::from_slice(bytes).map_err(|_| RemoteError::IdentityStorage)?;
+        if stored.version != 1 || validate_name(&stored.name).is_err() {
+            return Err(RemoteError::IdentityStorage);
+        }
+        Ok(Self {
+            key: SecretKey::from_bytes(&stored.secret_key),
+            name: stored.name,
+        })
     }
 
     pub fn id(&self) -> String {
@@ -71,8 +76,6 @@ impl DeviceIdentity {
     }
 }
 
-/// Validate these three host-owned files before creating an identity or resetting ordinary state.
-/// Resolving existing parents prevents aliases such as a symlinked configuration directory.
 pub fn validate_device_storage_paths(identity: &Path, state: &Path) -> Result<()> {
     fn target(path: &Path) -> Result<std::path::PathBuf> {
         if !path.is_absolute() {
@@ -184,7 +187,6 @@ pub(crate) fn publish_new_private(path: &Path, bytes: &[u8]) -> std::io::Result<
         created = true;
         file.write_all(bytes)?;
         file.sync_all()?;
-        // Android sandboxes deny hard links; NOREPLACE keeps publication atomic without replacement.
         #[cfg(target_os = "android")]
         rustix::fs::renameat_with(
             rustix::fs::CWD,

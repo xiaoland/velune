@@ -1,15 +1,13 @@
 use super::*;
-use velune_agent_runtime::{execution::ExecutionTarget, version::RuntimeKind};
+use velune_agent_runtime::{control::Probe, execution::ExecutionTarget};
 
 fn target() -> Target {
     Target {
         execution: ExecutionTarget::Local,
         os_home: None,
-        kind: RuntimeKind::Codex166,
         agent_dir: "/synthetic/codex".into(),
         native_id: "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa".into(),
-        node_binary: "/synthetic/node".into(),
-        resources: "/synthetic/resources".into(),
+        probe: Probe::Codex,
     }
 }
 
@@ -72,13 +70,11 @@ fn invalidation_keeps_slot_and_rejects_late_results_even_after_native_rejection(
 
     state.suspend(&target, now);
     let suspended_generation = state.entries[&target].generation;
-    state.suspend(&target, now + TICK);
+    state.suspend(&target, now + Duration::from_millis(1));
     assert_eq!(state.entries[&target].generation, suspended_generation);
     state.schedule(&sender, now + RETRY);
     assert!(receiver.try_recv().is_err(), "local ownership stops demand");
     assert!(state.entries[&target].cached.is_none());
-    // The first cache access after losing the handle restarts checking; it
-    // must not reuse Available from before native ownership was acquired.
     let service = ControlObservations {
         shared: Arc::new(Shared {
             state: Mutex::new(state),
@@ -158,7 +154,7 @@ fn cache_and_worker_admission_are_bounded_without_evicting_in_flight_work() {
         .filter(|(_, entry)| entry.flight.is_some())
         .map(|(target, _)| target.clone())
         .collect();
-    assert!(state.admit(&target(), now + TICK));
+    assert!(state.admit(&target(), now + Duration::from_millis(1)));
     assert_eq!(state.entries.len(), CACHE);
     assert!(
         pinned

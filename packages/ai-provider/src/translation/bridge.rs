@@ -1,5 +1,4 @@
-//! Private synchronous C boundary; no Go pointers or callbacks cross it.
-#![allow(unsafe_code)]
+#![allow(unsafe_code, reason = "This module owns the RelayKit C ABI")]
 use super::{TranslationError, TranslationErrorKind, invalid};
 use serde_json::Value;
 use std::{
@@ -7,7 +6,6 @@ use std::{
     ffi::{CStr, c_char},
     marker::PhantomData,
 };
-// Windows loads the bridge as a MinGW-built DLL; raw-dylib needs no MSVC import library.
 #[cfg_attr(windows, link(name = "velune_relaykit", kind = "raw-dylib"))]
 unsafe extern "C" {
     fn velune_relaykit_call(handle: usize, data: *const c_char, size: usize) -> *mut c_char;
@@ -17,7 +15,6 @@ unsafe extern "C" {
 
 pub(super) fn call(handle: usize, command: Value) -> Result<Value, TranslationError> {
     let bytes = command.to_string();
-    // The synchronous bridge copies input and returns a C allocation, never a Go pointer.
     let output = unsafe { velune_relaykit_call(handle, bytes.as_ptr().cast(), bytes.len()) };
     if output.is_null() {
         return Err(invalid("relaykit.allocation"));
@@ -46,7 +43,6 @@ pub(super) struct Session {
 }
 impl Drop for Session {
     fn drop(&mut self) {
-        // One owned handle moves from PreparedTranslation to StreamTranslator.
         unsafe {
             velune_relaykit_release(self.handle);
         }

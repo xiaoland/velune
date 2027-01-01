@@ -1,4 +1,3 @@
-//! Synthetic child protocols exercise the same NativeSession entry points as application.
 use super::*;
 use std::time::{Duration, Instant};
 
@@ -25,6 +24,7 @@ impl Fixture {
         std::fs::write(&binary, script).unwrap();
         let session = NativeSession::connect(NativeConfig {
             execution: crate::execution::ExecutionTarget::Local,
+            environment_settings: Default::default(),
             os_home: Some(root.clone()),
             kind: NativeKind::DeepSeek,
             binary,
@@ -36,6 +36,7 @@ impl Fixture {
             auto_compaction: None,
             mcp_servers: vec![],
             session_agents: vec![],
+            session_resources: Default::default(),
         })
         .unwrap();
         Self { root, session }
@@ -258,26 +259,15 @@ fn deepseek_normal_rejected_creation_has_no_active_identity_or_replay() {
 }
 
 #[test]
-fn deepseek_normal_resume_preserves_history_and_rejection_cannot_send() {
+fn deepseek_normal_resume_keeps_recent_events_and_rejection_cannot_send() {
     for mode in ["early", "resume-reject"] {
         let mut f = Fixture::new(mode);
-        let history = vec![Message {
-            turn_settings: None,
-            turn_usage: None,
-            branch_point: None,
-            completed: true,
-            id: "saved-history".into(),
-            role: MessageRole::User,
-            timestamp_unix_ms: None,
-            blocks: vec![MessageBlock::Text {
-                text: "Caller history".into(),
-            }],
-        }];
+        let saved_cwd = f.root.join("removed-worktree");
         let result = f.session.open(
             "session",
-            Some(&f.root),
+            Some(&saved_cwd),
             "runtime",
-            Retained::from_parts(history.clone(), DataRetention::default()),
+            crate::native::NativeResumeContext::default(),
         );
         if mode == "resume-reject" {
             assert!(
@@ -307,9 +297,11 @@ fn deepseek_normal_resume_preserves_history_and_rejection_cannot_send() {
             assert!(!wire.iter().any(|r| r["method"] == "session/prompt"));
             assert!(f.session.snapshot().is_none());
         } else {
-            assert_eq!(result.unwrap().messages, history);
+            result.unwrap();
+            let resumed = f.session.snapshot().unwrap();
+            assert!(resumed.messages.is_empty());
+            assert_eq!(resumed.conversation.cwd.as_deref(), saved_cwd.to_str());
             f.until(|session| session.has_pending_requests());
-            assert!(text_seen(&f.session, "Caller history"));
             assert!(text_seen(&f.session, "Before identity response"));
             assert!(!text_seen(&f.session, "Wrong session must stay invisible"));
         }
@@ -365,9 +357,6 @@ fn deepseek_normal_send_preserves_a_legal_prompt_larger_than_eight_mib() {
 #[test]
 fn deepseek_connect_validates_protocol_resume_and_required_http_not_plugin_release() {
     let f = Fixture::new("normal");
-    // connect prepares optional MCP endpoints before the ACP handshake. Port
-    // zero is rejected there and silently omitted, so it cannot make HTTP
-    // capability mandatory. Hold a real private endpoint for this matrix.
     let mcp = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let endpoint = format!("http://{}", mcp.local_addr().unwrap());
     for (protocol, resume, http, require_http, error) in [
@@ -425,11 +414,12 @@ fn deepseek_overlay_preserves_model_metadata_disables_old_endpoint_and_gates_han
     let target = crate::control::Target {
         execution: f.session.config.execution.clone(),
         os_home: f.session.config.os_home.clone(),
-        kind: crate::version::RuntimeKind::DeepSeek,
         agent_dir: f.root.clone(),
         native_id: "session".into(),
-        node_binary: PathBuf::from("/usr/bin/python3"),
-        resources: f.root.clone(),
+        probe: crate::control::Probe::DeepSeek {
+            node_binary: PathBuf::from("/usr/bin/python3"),
+            resources: f.root.clone(),
+        },
     };
     assert!(f.session.can_handoff_control(Some(&target)));
     let mut config = f.session.config.clone();
@@ -665,4 +655,64 @@ fn deepseek_blocking_catalog_keeps_private_persistence_lifecycle_and_removes_fai
             usize::from(mode == "normal")
         );
     }
+}
+
+#[test]
+#[ignore = "requires staged Huihua runtime support and a Node 24 test binary"]
+fn deepseek_settlement_reconnect_and_cold_share_journal_usage() {
+    let mut f = Fixture::new("usage");
+    f.establish();
+    let config = f.session.config.clone();
+    f.session.config.node_binary = Some(PathBuf::from(
+        std::env::var_os("VELUNE_TEST_NODE_BINARY")
+            .or_else(|| std::env::var_os("VELUNE_TEST_NODE"))
+            .expect("absolute Node binary for the history helper"),
+    ));
+    let support = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../build-output/runtime-support/node_modules")
+        .canonicalize()
+        .unwrap();
+    let resources = f.root.join("resources");
+    std::fs::create_dir(&resources).unwrap();
+    std::os::unix::fs::symlink(support, resources.join("node_modules")).unwrap();
+    std::fs::write(
+        resources.join("huihua_sessions.mts"),
+        include_str!("../../../resources/huihua_sessions.mts"),
+    )
+    .unwrap();
+    f.session.config.resources_directory = resources;
+    f.session.send(&input("Prompt")).unwrap();
+    f.until(|session| !session.turn_running() && !session.usage_reads.pending());
+
+    let usage = f.session.snapshot().unwrap().messages[0]
+        .turn_usage
+        .clone()
+        .unwrap();
+    assert_eq!(usage.inclusive_input(), Some(44));
+    assert_eq!(usage.output_tokens, Some(12));
+    assert_eq!(usage.cache_read_tokens, None);
+    assert_eq!(usage.cache_write_tokens, Some(9));
+    assert_eq!(usage.reasoning_tokens, Some(2));
+
+    f.session.shutdown().unwrap();
+    let history_config = f.session.history_configuration();
+    let cold = crate::history::read(&history_config, "runtime", "session").unwrap();
+    assert_eq!(cold.messages[0].id, "deepseek-user:prompt");
+    assert_eq!(
+        cold.messages[0].id,
+        f.session.snapshot().unwrap().messages[0].id
+    );
+    assert_eq!(cold.messages[0].turn_usage.as_ref(), Some(&usage));
+
+    let mut reconnected = NativeSession::connect(config).unwrap();
+    reconnected
+        .open(
+            "session",
+            Some(&f.root),
+            "runtime",
+            crate::native::NativeResumeContext::default(),
+        )
+        .unwrap();
+    assert!(reconnected.snapshot().unwrap().messages.is_empty());
+    reconnected.shutdown().unwrap();
 }

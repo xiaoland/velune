@@ -1,10 +1,12 @@
-//! Reuse Codex's active index after an authoritative read of unchanged rollouts.
 use super::super::{
-    Result,
-    codex_history::{pages, thread_list_params},
+    Error, Result,
+    codex_history::{pages, rollout_metadata, thread_list_params, unlisted_child_updated_at},
     rpc::RpcClient,
 };
-use crate::{creation::Retained, history::HistoryConfig};
+use crate::{
+    creation::{DataRetention, Retained},
+    history::HistoryConfig,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -14,26 +16,38 @@ use std::{
     io::{self, Write},
     path::{Path, PathBuf},
     sync::{
-        Mutex, MutexGuard,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicU64, Ordering},
     },
     time::{SystemTime, UNIX_EPOCH},
 };
 
-const PROOF_SCHEMA_VERSION: u32 = 1;
+#[path = "codex_coverage.rs"]
+mod coverage;
+use coverage::{CoveredFile, VerifiedList};
+
+const PROOF_SCHEMA_VERSION: u32 = 2;
 static TEMP_FILE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
-/// Shared by startup prewarming and list requests for one native source.
 pub struct ActiveListIndex {
     state: Mutex<IndexState>,
     storage: Option<PathBuf>,
 }
 
+type Repair = Arc<OnceLock<Result<RepairedList>>>;
+
 #[derive(Default)]
 struct IndexState {
     loaded: bool,
     writable: bool,
+    revision: u64,
     verified: Option<VerifiedList>,
+    repair: Option<Repair>,
+}
+
+struct RepairedList {
+    threads: Arc<Vec<Value>>,
+    retention: DataRetention,
 }
 
 impl Default for ActiveListIndex {
@@ -41,8 +55,7 @@ impl Default for ActiveListIndex {
         Self {
             state: Mutex::new(IndexState {
                 loaded: true,
-                writable: false,
-                verified: None,
+                ..Default::default()
             }),
             storage: None,
         }
@@ -53,9 +66,8 @@ impl ActiveListIndex {
     pub fn with_storage(path: PathBuf) -> Self {
         Self {
             state: Mutex::new(IndexState {
-                loaded: false,
                 writable: true,
-                verified: None,
+                ..Default::default()
             }),
             storage: Some(path),
         }
@@ -91,87 +103,226 @@ impl ActiveListIndex {
                 }
             }
         }
+        let (revision, verified) = (state.revision, state.verified.clone());
+        drop(state);
         Some(ActiveRead {
-            state,
-            storage: self.storage.as_deref(),
+            index: self,
+            revision,
+            verified,
             config,
             config_hash: config_digest(config),
-            before: Rollouts::capture(config)
-                .ok()
-                .map(|rollouts| rollouts.digest()),
+            before: Rollouts::capture(config).ok(),
         })
+    }
+
+    fn finish_repair(&self, verified: Option<VerifiedList>) -> Result<()> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| Error::new("Codex 活跃索引不可用"))?;
+        state.revision = state.revision.wrapping_add(1);
+        state.verified = verified;
+        state.repair = None;
+        if state.writable
+            && let (Some(path), Some(verified)) = (&self.storage, &state.verified)
+        {
+            save_persisted(path, verified);
+        }
+        Ok(())
     }
 }
 
 pub(super) struct ActiveRead<'a> {
-    state: MutexGuard<'a, IndexState>,
-    storage: Option<&'a Path>,
+    index: &'a ActiveListIndex,
+    revision: u64,
+    verified: Option<VerifiedList>,
     config: &'a HistoryConfig,
     config_hash: [u8; 32],
-    before: Option<[u8; 32]>,
+    before: Option<Rollouts>,
 }
 
 impl ActiveRead<'_> {
     pub(super) fn matches_verified(&self) -> bool {
-        matches!(
-            self.state.verified,
-            Some(verified)
-                if verified.config == self.config_hash && self.before == Some(verified.rollouts)
+        self.verified.as_ref().is_some_and(|proof| {
+            proof.config == self.config_hash
+                && self
+                    .before
+                    .as_ref()
+                    .is_some_and(|before| proof.matches_files(before))
+        })
+    }
+
+    fn can_check_index(&self) -> bool {
+        self.matches_verified()
+            || self.verified.as_ref().is_some_and(|proof| {
+                proof.config == self.config_hash
+                    && !proof.indexed.is_empty()
+                    && self.before.is_some()
+            })
+    }
+
+    pub(super) fn warm(&mut self, spawn: impl FnOnce() -> Result<RpcClient>) -> Result<()> {
+        loop {
+            if self.can_check_index() {
+                tracing::debug!(event = "codex_active_index", mode = "persisted");
+                return Ok(());
+            }
+            if let Some(repair) = self.repair_slot()? {
+                self.join_repair(&repair, || {
+                    pages(&mut spawn()?, "thread/list", thread_list_params(false))
+                })?;
+                return Ok(());
+            }
+        }
+    }
+
+    pub(super) fn list_threads(
+        &mut self,
+        rpc: &mut RpcClient,
+    ) -> Result<Retained<Arc<Vec<Value>>>> {
+        loop {
+            if self.can_check_index()
+                && let Some((threads, current)) = self.indexed_threads(rpc)
+                && self
+                    .verified
+                    .as_ref()
+                    .is_some_and(|prior| prior.covers(&current))
+            {
+                let mut state = self
+                    .index
+                    .state
+                    .lock()
+                    .map_err(|_| Error::new("Codex 活跃索引不可用"))?;
+                // A concurrent repair takes precedence over this read.
+                if state.revision == self.revision && state.repair.is_none() {
+                    if state.verified.as_ref() != Some(&current) {
+                        if state.writable
+                            && let Some(path) = &self.index.storage
+                        {
+                            save_persisted(path, &current);
+                        }
+                        state.verified = Some(current);
+                        state.revision = state.revision.wrapping_add(1);
+                    }
+                    tracing::debug!(event = "codex_active_index", mode = "indexed");
+                    return Ok(threads.map(Arc::new));
+                }
+            }
+            if let Some(repair) = self.repair_slot()? {
+                return self.join_repair(&repair, || {
+                    pages(rpc, "thread/list", thread_list_params(false))
+                });
+            }
+        }
+    }
+
+    fn indexed_threads(
+        &mut self,
+        rpc: &mut RpcClient,
+    ) -> Option<(Retained<Vec<Value>>, VerifiedList)> {
+        // A file notification may arrive before Codex publishes the corresponding
+        // DB row. Only a change during this read warrants a second DB snapshot.
+        // A stable gap still goes straight to the shared native repair.
+        for _ in 0..2 {
+            let mut params = thread_list_params(false);
+            params["useStateDbOnly"] = json!(true);
+            let threads = pages(rpc, "thread/list", params).ok()?;
+            let proof = self.candidate(&threads, |id, parent| {
+                unlisted_child_updated_at(rpc, id, parent).is_some()
+            })?;
+            let after = Rollouts::capture(self.config).ok()?;
+            if proof.matches_files(&after) {
+                return Some((threads, proof));
+            }
+            self.before = Some(after);
+            // A missing previously published row is evidence of loss, even
+            // when that same file is still being appended to.
+            if !self.verified.as_ref()?.keeps_indexed_rows(&proof) {
+                return None;
+            }
+        }
+        None
+    }
+
+    fn repair_slot(&mut self) -> Result<Option<Repair>> {
+        let mut state = self
+            .index
+            .state
+            .lock()
+            .map_err(|_| Error::new("Codex 活跃索引不可用"))?;
+        if state.revision != self.revision {
+            drop(state);
+            *self = self
+                .index
+                .prepare(self.config)
+                .ok_or_else(|| Error::new("Codex 活跃索引不可用"))?;
+            return Ok(None);
+        }
+        state.verified = None;
+        Ok(Some(
+            state
+                .repair
+                .get_or_insert_with(|| Arc::new(OnceLock::new()))
+                .clone(),
+        ))
+    }
+
+    fn join_repair(
+        &self,
+        repair: &Repair,
+        scan: impl FnOnce() -> Result<Retained<Vec<Value>>>,
+    ) -> Result<Retained<Arc<Vec<Value>>>> {
+        // The state lock is released before the scan or any wait on its result.
+        match repair.get_or_init(|| self.finish_repair(scan())) {
+            Ok(list) => Ok(Retained::from_parts(
+                list.threads.clone(),
+                list.retention.shared(),
+            )),
+            Err(error) => Err(Error {
+                detail: error.detail.clone(),
+                code: error.code,
+                user_message: error.user_message.clone(),
+                version_out_of_range: error.version_out_of_range.clone(),
+            }),
+        }
+    }
+
+    fn prove(&self, threads: &[Value]) -> Option<VerifiedList> {
+        // A full native scan has already reconciled all child threads.
+        let proof = self.candidate(threads, |_, _| true)?;
+        proof
+            .matches_files(&Rollouts::capture(self.config).ok()?)
+            .then_some(proof)
+    }
+
+    fn candidate(
+        &self,
+        threads: &[Value],
+        confirm_child: impl FnMut(&str, &str) -> bool,
+    ) -> Option<VerifiedList> {
+        // Keep the pre-read baseline even when a covered rollout continues growing.
+        VerifiedList::from_list(
+            self.config_hash,
+            self.before.as_ref()?,
+            threads,
+            self.verified.as_ref(),
+            confirm_child,
         )
     }
 
-    pub(super) fn list_threads(&mut self, rpc: &mut RpcClient) -> Result<Retained<Vec<Value>>> {
-        let params = thread_list_params(false);
-        if let Some(verified) = self.state.verified
-            && verified.config == self.config_hash
-            && self.before == Some(verified.rollouts)
-        {
-            let mut indexed = params.clone();
-            indexed["useStateDbOnly"] = json!(true);
-            if let Ok(threads) = pages(rpc, "thread/list", indexed)
-                // A replaced or partially rebuilt database can return a successful short list.
-                && result_digest(&threads) == Some(verified.result)
-                && Rollouts::capture(self.config)
-                    .ok()
-                    .map(|rollouts| rollouts.digest())
-                    == Some(verified.rollouts)
-            {
-                tracing::debug!(event = "codex_active_index", mode = "indexed");
-                return Ok(threads);
-            }
-        }
-
-        self.state.verified = None;
-        let threads = pages(rpc, "thread/list", params)?;
-        if let Some(before) = self.before.take()
-            && Rollouts::capture(self.config)
-                .ok()
-                .map(|rollouts| rollouts.digest())
-                == Some(before)
-            && let Some(result) = result_digest(&threads)
-        {
-            let verified = VerifiedList {
-                config: self.config_hash,
-                rollouts: before,
-                result,
-            };
-            self.state.verified = Some(verified);
-            if self.state.writable
-                && let Some(path) = self.storage
-            {
-                save_persisted(path, &verified);
-            }
-        }
+    fn finish_repair(&self, threads: Result<Retained<Vec<Value>>>) -> Result<RepairedList> {
+        let verified = threads
+            .as_ref()
+            .ok()
+            .and_then(|threads| self.prove(threads));
+        self.index.finish_repair(verified)?;
+        let (threads, retention) = threads?.into_parts();
         tracing::debug!(event = "codex_active_index", mode = "repaired");
-        Ok(threads)
+        Ok(RepairedList {
+            threads: Arc::new(threads),
+            retention,
+        })
     }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct VerifiedList {
-    config: [u8; 32],
-    rollouts: [u8; 32],
-    result: [u8; 32],
 }
 
 #[derive(Serialize, Deserialize)]
@@ -181,6 +332,8 @@ struct PersistedProof {
     config_sha256: String,
     rollouts_sha256: String,
     result_sha256: String,
+    #[serde(default)]
+    indexed: BTreeMap<String, CoveredFile>,
 }
 
 enum LoadOutcome {
@@ -215,6 +368,9 @@ fn load_persisted(path: &Path) -> LoadOutcome {
             return LoadOutcome::PreservedInvalid;
         }
     };
+    if proof.schema_version == 1 {
+        return LoadOutcome::Missing;
+    }
     if proof.schema_version != PROOF_SCHEMA_VERSION {
         tracing::warn!(
             target: "velune_agent_runtime",
@@ -242,6 +398,7 @@ fn load_persisted(path: &Path) -> LoadOutcome {
         config,
         rollouts,
         result,
+        indexed: proof.indexed,
     })
 }
 
@@ -270,6 +427,7 @@ fn write_persisted(path: &Path, verified: &VerifiedList) -> io::Result<()> {
         config_sha256: hex_encode(&verified.config),
         rollouts_sha256: hex_encode(&verified.rollouts),
         result_sha256: hex_encode(&verified.result),
+        indexed: verified.indexed.clone(),
     };
     let encoded = serde_json::to_vec(&proof).map_err(io::Error::other)?;
     let seq = TEMP_FILE_SEQUENCE.fetch_add(1, Ordering::Relaxed);
@@ -330,12 +488,6 @@ fn hex_nibble(byte: u8) -> Option<u8> {
     }
 }
 
-fn result_digest(threads: &[Value]) -> Option<[u8; 32]> {
-    let mut digest = Sha256::new();
-    serde_json::to_writer(&mut digest, threads).ok()?;
-    Some(digest.finalize().into())
-}
-
 fn hash_bytes(digest: &mut Sha256, bytes: &[u8]) {
     digest.update((bytes.len() as u64).to_le_bytes());
     digest.update(bytes);
@@ -357,7 +509,10 @@ fn config_digest(config: &HistoryConfig) -> [u8; 32] {
     let mut digest = Sha256::new();
     digest.update(b"velune.codex_active_index.config.v1\0");
     hash_bytes(&mut digest, config.kind.id().as_bytes());
-    digest.update([u8::from(config.execution.is_local())]);
+    hash_bytes(
+        &mut digest,
+        config.execution.target_identity_key().as_bytes(),
+    );
     hash_path(&mut digest, &config.binary);
     hash_path(&mut digest, &config.node_binary);
     hash_path(&mut digest, &config.resources_directory);
@@ -381,23 +536,9 @@ struct Rollouts {
 }
 
 impl Rollouts {
+    #[cfg(test)]
     fn digest(&self) -> [u8; 32] {
-        let mut digest = Sha256::new();
-        digest.update(b"velune.codex_active_index.rollouts.v1\0");
-        self.binary.hash_into(&mut digest);
-        match &self.config {
-            Some(config) => {
-                digest.update([1]);
-                config.hash_into(&mut digest);
-            }
-            None => digest.update([0]),
-        }
-        digest.update((self.files.len() as u64).to_le_bytes());
-        for (path, version) in &self.files {
-            hash_path(&mut digest, path);
-            version.hash_into(&mut digest);
-        }
-        digest.finalize().into()
+        self.uncovered_digest(&BTreeMap::new()).unwrap()
     }
 
     fn capture(config: &HistoryConfig) -> io::Result<Self> {
@@ -421,8 +562,6 @@ impl Rollouts {
                     if kind.is_dir() {
                         directories.push(path);
                     } else {
-                        // Codex decides which files are rollouts. Include compressed and
-                        // migrated files without interpreting their names or contents.
                         files.insert(path, FileVersion::from_metadata(entry.metadata()?)?);
                     }
                 }
@@ -502,147 +641,5 @@ impl FileVersion {
 }
 
 #[cfg(all(test, unix))]
-mod tests {
-    use super::*;
-    use std::os::unix::fs::{PermissionsExt, symlink};
-
-    struct Cleanup(PathBuf);
-    impl Drop for Cleanup {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
-
-    fn temp_home(label: &str) -> (PathBuf, Cleanup) {
-        let mut key = [0; 16];
-        getrandom::fill(&mut key).unwrap();
-        let home =
-            std::env::temp_dir().join(format!("velune-{label}-{:032x}", u128::from_ne_bytes(key)));
-        fs::create_dir(&home).unwrap();
-        let cleanup = Cleanup(home.clone());
-        (home, cleanup)
-    }
-
-    fn sample_config(home: &Path) -> HistoryConfig {
-        let binary = home.join("codex");
-        fs::write(&binary, []).unwrap();
-        HistoryConfig {
-            kind: crate::version::RuntimeKind::Codex166,
-            execution: crate::execution::ExecutionTarget::Local,
-            os_home: None,
-            binary,
-            node_binary: PathBuf::new(),
-            resources_directory: home.to_path_buf(),
-            root: home.to_path_buf(),
-            home: home.to_path_buf(),
-        }
-    }
-
-    #[test]
-    fn rollout_versions_detect_compression_replacement_and_unknown_links() {
-        let (home, _cleanup) = temp_home("rollout-versions");
-        let config = sample_config(&home);
-
-        let original = Rollouts::capture(&config).unwrap();
-        let day = home.join("sessions/2025/01/01");
-        fs::create_dir_all(&day).unwrap();
-        let path = day.join("rollout-history.jsonl.zst");
-        fs::write(&path, b"one").unwrap();
-        let compressed = Rollouts::capture(&config).unwrap();
-        assert!(original != compressed);
-        assert_ne!(original.digest(), compressed.digest());
-
-        let replacement = home.join("replacement");
-        fs::write(&replacement, b"two").unwrap();
-        // An atomic rewrite can preserve both the size and modification time.
-        let times = fs::FileTimes::new().set_modified(path.metadata().unwrap().modified().unwrap());
-        fs::File::open(&replacement)
-            .unwrap()
-            .set_times(times)
-            .unwrap();
-        fs::rename(replacement, &path).unwrap();
-        let replaced = Rollouts::capture(&config).unwrap();
-        assert!(compressed != replaced);
-        assert_ne!(compressed.digest(), replaced.digest());
-
-        fs::remove_file(&path).unwrap();
-        assert!(original == Rollouts::capture(&config).unwrap());
-        assert_eq!(
-            original.digest(),
-            Rollouts::capture(&config).unwrap().digest()
-        );
-        symlink(&home, &path).unwrap();
-        assert!(Rollouts::capture(&config).is_err());
-    }
-
-    #[test]
-    fn persisted_proof_round_trips_and_detects_rollout_and_config_changes() {
-        let (home, _cleanup) = temp_home("codex-proof");
-        let config = sample_config(&home);
-        let day = home.join("sessions/2026/11/26");
-        fs::create_dir_all(&day).unwrap();
-        let rollout = day.join("rollout-1.jsonl");
-        fs::write(&rollout, b"{}\n").unwrap();
-
-        let proof_path = home.join("state/codex-active-index/runtime.json");
-        let verified = VerifiedList {
-            config: config_digest(&config),
-            rollouts: Rollouts::capture(&config).unwrap().digest(),
-            result: [0x5a; 32],
-        };
-        write_persisted(&proof_path, &verified).unwrap();
-        assert_eq!(
-            fs::metadata(&proof_path).unwrap().permissions().mode() & 0o777,
-            0o600
-        );
-
-        let reloaded = ActiveListIndex::with_storage(proof_path.clone());
-        {
-            let read = reloaded.prepare(&config).unwrap();
-            assert!(read.matches_verified());
-            assert_eq!(read.state.verified, Some(verified));
-        }
-
-        // Changing a rollout invalidates matches_verified on the next prepare.
-        fs::write(&rollout, b"{\"changed\":true}\n").unwrap();
-        assert!(!reloaded.prepare(&config).unwrap().matches_verified());
-
-        // Changing config.toml or binary invalidates matches_verified.
-        let reloaded_again = ActiveListIndex::with_storage(proof_path.clone());
-        let verified_after = VerifiedList {
-            config: config_digest(&config),
-            rollouts: Rollouts::capture(&config).unwrap().digest(),
-            result: [0x3c; 32],
-        };
-        write_persisted(&proof_path, &verified_after).unwrap();
-        let mut other_config = config.clone();
-        other_config.node_binary = home.join("different-node");
-        let third = ActiveListIndex::with_storage(proof_path);
-        assert!(!third.prepare(&other_config).unwrap().matches_verified());
-
-        fs::write(home.join("config.toml"), "model = 'gpt-5'\n").unwrap();
-        assert!(!reloaded_again.prepare(&config).unwrap().matches_verified());
-    }
-
-    #[test]
-    fn unknown_and_corrupt_persisted_proofs_are_preserved_without_overwrite() {
-        let (home, _cleanup) = temp_home("codex-proof-preserve");
-        let config = sample_config(&home);
-
-        for (name, bytes) in [
-            (
-                "unknown-schema.json",
-                br#"{"schemaVersion":99,"future":true}"#.as_slice(),
-            ),
-            ("corrupt.json", br#"{"schemaVersion":1"#.as_slice()),
-        ] {
-            let path = home.join(name);
-            fs::write(&path, bytes).unwrap();
-            let index = ActiveListIndex::with_storage(path.clone());
-            let read = index.prepare(&config).unwrap();
-            assert!(!read.matches_verified());
-            assert!(!read.state.writable);
-            assert_eq!(fs::read(&path).unwrap(), bytes);
-        }
-    }
-}
+#[path = "codex_active_index_tests.rs"]
+mod tests;

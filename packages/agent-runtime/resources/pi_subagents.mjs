@@ -1,5 +1,3 @@
-// Native pi-subagents launch identities. A resumed async run has a new run ID
-// while retaining the old transcript; directory names alone are not run IDs.
 import {lstat, open, readdir} from "node:fs/promises";
 import {basename, dirname, isAbsolute, join, relative, sep} from "node:path";
 
@@ -135,8 +133,6 @@ export async function subagentSessions(parent, id, runs, seen = new Set()) {
   const source = sourceRun(run, runs);
   if (!source) return [];
   const inherited = await subagentSessions(parent, source.id, runs, seen);
-  // Without an exact step selector, a resume of a multi-session run cannot
-  // turn its idle siblings into active children or be stopped as one child.
   if (run.sourceIndex !== undefined) return inherited.filter(path => basename(dirname(path)) === `run-${run.sourceIndex}`);
   return inherited.length === 1 ? inherited : [];
 }
@@ -148,7 +144,7 @@ export async function readSubagentMetadata(parent, entries) {
       for (const sessionFile of await subagentSessions(parent, run.id, runs)) {
         found.set(sessionFile, {sessionFile, title:subagentTitle(run, runs, "子 Agent", sessionFile), failed:run.descriptions.get(sessionFile)?.failed ?? run.failed === true});
       }
-    } catch { /* Missing optional child metadata must not hide parent history. */ }
+    } catch {   }
   }
   return [...found.values()];
 }

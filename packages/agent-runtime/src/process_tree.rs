@@ -1,122 +1,108 @@
-//! Child processes that stop together with everything they started.
-//!
-//! Unix places the child in its own process group and kills the group.
-//! Windows assigns the child to a Job Object that kills its members when it is
-//! terminated or closed. The assignment happens right after the child is
-//! created, so a grandchild started before it would escape; Harness entry
-//! points do not start one that early.
 use std::{
     io,
     process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, ExitStatus},
+    time::{Duration, Instant},
 };
+use velune_process::Group;
 
-/// A command that does not open a console window when the host is a GUI app.
-/// Every child process starts here; clippy refuses `Command::new` elsewhere.
-pub fn command(program: impl AsRef<std::ffi::OsStr>) -> Command {
-    #[allow(clippy::disallowed_methods)]
-    let mut command = Command::new(program);
-    hide_console(&mut command);
-    command
+#[cfg(feature = "receive-budget-test-support")]
+type ReapGate = (std::time::Duration, std::sync::mpsc::Sender<()>);
+
+#[cfg(feature = "receive-budget-test-support")]
+static REAP_GATES: std::sync::Mutex<std::collections::BTreeMap<u32, ReapGate>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+#[cfg(feature = "receive-budget-test-support")]
+pub fn hold_process_reap_for_test(
+    pid: u32,
+    delay: std::time::Duration,
+) -> std::sync::mpsc::Receiver<()> {
+    let (entered, receive) = std::sync::mpsc::channel();
+    REAP_GATES.lock().unwrap().insert(pid, (delay, entered));
+    receive
 }
 
-pub fn hide_console(command: &mut Command) {
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        command.creation_flags(CREATE_NO_WINDOW);
-    }
-    #[cfg(not(windows))]
-    let _ = command;
-}
+/// How long a stopping runtime may finish its own cleanup (hooks, its tool
+/// processes, transcript flush) after SIGTERM before the group is killed.
+const STOP_GRACE: Duration = Duration::from_secs(3);
 
+#[derive(Default)]
 pub(crate) struct ProcessTree {
-    child: Child,
-    group_owned: bool,
-    #[cfg(windows)]
-    job: windows::Job,
+    child: Option<Child>,
+    group: Option<Group>,
+    status: Option<ExitStatus>,
+    /// Also end descendants that left the process group (their own session).
+    sweep_escaped: bool,
 }
 
 impl ProcessTree {
     pub(crate) fn spawn(command: &mut Command) -> io::Result<Self> {
-        hide_console(command);
-        #[cfg(unix)]
-        {
-            use std::os::unix::process::CommandExt;
-            command.process_group(0);
-        }
-        let child = command.spawn()?;
-        #[cfg(windows)]
-        {
-            let job = match windows::Job::containing(&child) {
-                Ok(job) => job,
-                Err(error) => {
-                    let mut child = child;
+        velune_process::prepare_group(command);
+        let mut child = command.spawn()?;
+        match Group::containing(&child) {
+            Ok(group) => Ok(Self {
+                child: Some(child),
+                group: Some(group),
+                status: None,
+                sweep_escaped: false,
+            }),
+            Err(error) => {
+                crate::reaping::defer(move || {
                     let _ = child.kill();
                     let _ = child.wait();
-                    return Err(error);
-                }
-            };
-            Ok(Self {
-                child,
-                group_owned: true,
-                job,
-            })
+                });
+                Err(error)
+            }
         }
-        #[cfg(not(windows))]
-        Ok(Self {
-            child,
-            group_owned: true,
-        })
+    }
+
+    pub(crate) fn sweep_escaped_on_stop(&mut self) {
+        self.sweep_escaped = true;
     }
 
     pub(crate) fn take_stdin(&mut self) -> Option<ChildStdin> {
-        self.child.stdin.take()
+        self.child.as_mut()?.stdin.take()
     }
     pub(crate) fn take_stdout(&mut self) -> Option<ChildStdout> {
-        self.child.stdout.take()
+        self.child.as_mut()?.stdout.take()
     }
     pub(crate) fn take_stderr(&mut self) -> Option<ChildStderr> {
-        self.child.stderr.take()
+        self.child.as_mut()?.stderr.take()
     }
 
-    /// Observe exit without releasing the leader's PID until its group is stopped.
-    /// Exposing the raw Child would let a caller reap it before this cleanup.
+    pub(crate) fn status(&self) -> Option<ExitStatus> {
+        self.status
+    }
+
     pub(crate) fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
-        if !self.group_owned {
-            return self.child.try_wait();
-        }
+        let Some(child) = &mut self.child else {
+            return Ok(self.status);
+        };
+        let Some(group) = &mut self.group else {
+            return child.try_wait();
+        };
         #[cfg(unix)]
         {
-            // SAFETY: waitid fills this plain C struct. WNOWAIT keeps our child
-            // unreaped, pinning its PID/PGID until stop has signalled the group.
-            let exited = unsafe {
-                let mut info: libc::siginfo_t = std::mem::zeroed();
-                loop {
-                    if libc::waitid(
-                        libc::P_PID,
-                        self.child.id() as libc::id_t,
-                        &mut info,
-                        libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
-                    ) == 0
-                    {
-                        break info.si_pid() != 0;
-                    }
-                    let error = io::Error::last_os_error();
-                    if error.kind() != io::ErrorKind::Interrupted {
-                        return Err(error);
-                    }
-                }
-            };
-            if !exited {
+            if !group.leader_exited()? {
                 return Ok(None);
             }
-            self.stop();
-            self.child.try_wait()
+            if crate::reaping::collecting() {
+                // The leader is still waitable here. End its group before reaping
+                // the leader so its pid cannot be reused during group termination.
+                group.kill();
+                self.group = None;
+                let status = child.try_wait()?;
+                self.status = status;
+                Ok(status)
+            } else {
+                self.stop();
+                Ok(self.status)
+            }
         }
         #[cfg(not(unix))]
         {
-            let status = self.child.try_wait()?;
+            let _ = group;
+            let status = child.try_wait()?;
             if status.is_some() {
                 self.stop();
             }
@@ -124,95 +110,87 @@ impl ProcessTree {
         }
     }
 
-    /// Kill the child and its descendants, then reap the child.
+    pub(crate) fn wait_for_exit(&mut self, grace: Duration) -> io::Result<Option<ExitStatus>> {
+        self.wait_until(Instant::now() + grace, None)
+    }
+
+    pub(crate) fn wait_with_budget(
+        &mut self,
+        budget: &crate::probe::ProbeBudget,
+    ) -> io::Result<Option<ExitStatus>> {
+        self.wait_until(budget.deadline(), Some(budget.cancellation()))
+    }
+
+    fn wait_until(
+        &mut self,
+        deadline: Instant,
+        cancellation: Option<&crate::probe::ProbeCancellation>,
+    ) -> io::Result<Option<ExitStatus>> {
+        if let Some(status) = self.try_wait()? {
+            return Ok(Some(status));
+        }
+        let (Some(child), Some(group)) = (&self.child, &self.group) else {
+            return Ok(None);
+        };
+
+        let never = crossbeam_channel::never();
+        let cancelled = cancellation.map_or(&never, crate::probe::ProbeCancellation::receiver);
+        let alarm = crossbeam_channel::at(deadline);
+        let (exited, ready) = crossbeam_channel::bounded(1);
+        let exit = std::thread::scope(|scope| {
+            std::thread::Builder::new().spawn_scoped(scope, move || {
+                let _ = exited.send(group.wait_for_leader(child));
+            })?;
+            crossbeam_channel::select_biased! {
+                recv(ready) -> result => return result
+                    .map_err(io::Error::other)?
+                    .map(|()| true),
+                recv(cancelled) -> _ => {},
+                recv(alarm) -> _ => {},
+            };
+            // The scoped wait must leave before anyone can reap this PID.
+            group.terminate_waiting_leader();
+            Ok(false)
+        })?;
+        if exit {
+            self.try_wait()
+        } else {
+            self.stop();
+            Ok(None)
+        }
+    }
+
     pub(crate) fn stop(&mut self) {
-        if !self.group_owned {
-            return;
+        if let Some(mut child) = self.child.take()
+            && let Some(mut group) = self.group.take()
+        {
+            let sweep = self.sweep_escaped;
+            let mut stop = move || {
+                #[cfg(feature = "receive-budget-test-support")]
+                {
+                    let gate = REAP_GATES.lock().unwrap().remove(&child.id());
+                    if let Some((delay, entered)) = gate {
+                        let _ = entered.send(());
+                        std::thread::sleep(delay);
+                    }
+                }
+                group.terminate(STOP_GRACE, sweep);
+                let _ = child.kill();
+                child.wait().ok()
+            };
+            if crate::reaping::collecting() {
+                crate::reaping::defer(move || {
+                    stop();
+                });
+            } else {
+                self.status = stop();
+            }
         }
-        self.group_owned = false;
-        #[cfg(unix)]
-        // SAFETY: only this owner can reap the child, and it always signals the
-        // group first. No later stop/drop may signal this PGID after reap.
-        unsafe {
-            libc::kill(-(self.child.id() as i32), libc::SIGKILL);
-        }
-        #[cfg(windows)]
-        self.job.terminate();
-        let _ = self.child.kill();
-        let _ = self.child.wait();
     }
 }
 
 impl Drop for ProcessTree {
     fn drop(&mut self) {
         self.stop();
-    }
-}
-
-#[cfg(windows)]
-mod windows {
-    #![allow(unsafe_code)]
-    use std::{io, os::windows::io::AsRawHandle, process::Child, ptr};
-    use windows_sys::Win32::{
-        Foundation::{CloseHandle, HANDLE},
-        System::JobObjects::{
-            AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-            JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
-            SetInformationJobObject, TerminateJobObject,
-        },
-    };
-
-    pub(super) struct Job(HANDLE);
-
-    // SAFETY: a job handle may be used and closed from any thread.
-    unsafe impl Send for Job {}
-    unsafe impl Sync for Job {}
-
-    impl Job {
-        pub(super) fn containing(child: &Child) -> io::Result<Self> {
-            // SAFETY: both pointers may be null: no name, default security.
-            let handle = unsafe { CreateJobObjectW(ptr::null(), ptr::null()) };
-            if handle.is_null() {
-                return Err(io::Error::last_os_error());
-            }
-            let job = Self(handle);
-            // SAFETY: an all-zero value is valid for this plain C struct.
-            let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
-            limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-            // SAFETY: the pointer and size describe `limits`, which outlives the call.
-            let configured = unsafe {
-                SetInformationJobObject(
-                    job.0,
-                    JobObjectExtendedLimitInformation,
-                    (&raw const limits).cast(),
-                    size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
-                )
-            };
-            if configured == 0 {
-                return Err(io::Error::last_os_error());
-            }
-            // SAFETY: the child handle stays open while `child` is borrowed.
-            if unsafe { AssignProcessToJobObject(job.0, child.as_raw_handle()) } == 0 {
-                return Err(io::Error::last_os_error());
-            }
-            Ok(job)
-        }
-
-        pub(super) fn terminate(&self) {
-            // SAFETY: the handle is open until drop.
-            unsafe {
-                TerminateJobObject(self.0, 1);
-            }
-        }
-    }
-
-    impl Drop for Job {
-        fn drop(&mut self) {
-            // SAFETY: the handle is open and closed exactly once; closing the last
-            // handle kills any remaining members.
-            unsafe {
-                CloseHandle(self.0);
-            }
-        }
     }
 }

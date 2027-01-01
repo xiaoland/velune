@@ -4,20 +4,13 @@ using Microsoft.UI.Dispatching;
 
 namespace Velune;
 
-// The window layout as data: where the tool windows are and how each window's
-// editor splits into panes of tabs. It is this app's own presentation state
-// (see TDD.md); the core never sees it.
 
 enum Area { Left, Right, Bottom }
 
 enum Tool { List, Outline, Composer, Linked }
 
-// Where a tool window is: docked in an area, floating over its window, a
-// window of its own, or (the outline and 关联 Agent) a button on each pane's
-// tab bar, or (the composer) in each pane.
 enum Place { Dock, Floating, Window, Button, InPane }
 
-// Bounds are in physical pixels, as the window manager places windows.
 sealed record Bounds(int X, int Y, int Width, int Height);
 
 sealed class ToolState
@@ -25,14 +18,12 @@ sealed class ToolState
     public Place Place { get; set; }
     public Area Area { get; set; }
     public bool Shown { get; set; } = true;
-    // Its share of its area, among the area's tools.
     public double Share { get; set; } = 1;
     public Bounds? Bounds { get; set; }
 }
 
 sealed class AreaState
 {
-    // Width of a side area, height of the bottom one, in effective pixels.
     public double Size { get; set; }
     public bool Collapsed { get; set; }
 }
@@ -44,7 +35,6 @@ sealed class ToolLayout
 
     public Dictionary<Tool, ToolState> Tools { get; set; } = [];
     public Dictionary<Area, AreaState> Areas { get; set; } = [];
-    // The areas “只显示编辑区” collapsed, to open again; null when it is off.
     public List<Area>? EditorOnly { get; set; }
 
     public static ToolLayout Default() => new()
@@ -64,7 +54,6 @@ sealed class ToolLayout
         },
     };
 
-    // Complete fills what a saved layout lacks with the defaults.
     public ToolLayout Complete()
     {
         var defaults = Default();
@@ -81,7 +70,6 @@ sealed class ToolLayout
 
     public ToolLayout Copy() => JsonSerializer.Deserialize<ToolLayout>(JsonSerializer.Serialize(this, LayoutStore.Options), LayoutStore.Options)!.Complete();
 
-    // The usual tool of each area, which showing an empty area brings.
     public static Tool Usual(Area area) => area switch
     {
         Area.Left => Tool.List,
@@ -91,19 +79,23 @@ sealed class ToolLayout
 
     public bool Docked(Tool tool, Area area) => Tools[tool] is { Place: Place.Dock, Shown: true } state && state.Area == area;
 
-    // Visible tells whether a docked tool shows: shown and its area open.
     public bool Visible(Tool tool) => Tools[tool] is { Place: Place.Dock, Shown: true } state && !Areas[state.Area].Collapsed;
 
-    // InArea are the tools shown in an area, in the order they stack.
     public List<Tool> InArea(Area area) => [.. Enum.GetValues<Tool>().Where(tool => Docked(tool, area))];
 }
 
-// Keep the native ID empty for an unsent tab in the existing layout format.
 sealed record TabState(string RuntimeId, string ConversationId, string Title,
-    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] Guid? DraftId = null)
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] Guid? DraftId = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Project = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? DraftDirectory = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? DraftDirectoryEnvironment = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? DraftDirectoryRuntime = null)
 {
     public Target Restore() => ConversationId.Length == 0
-        ? Target.Draft(RuntimeId, DraftId) : new Target(RuntimeId, ConversationId, Title);
+        ? Target.Draft(RuntimeId, DraftId) with {
+            Project = Project, DraftDirectory = DraftDirectory, DraftDirectoryEnvironment = DraftDirectoryEnvironment,
+            DraftDirectoryRuntime = DraftDirectoryRuntime,
+        } : new Target(RuntimeId, ConversationId, Title);
 }
 
 [JsonPolymorphic(TypeDiscriminatorPropertyName = "kind")]
@@ -119,7 +111,6 @@ sealed class PaneState : EditorState
 
 sealed class SplitState : EditorState
 {
-    // Vertical splits stack their children top to bottom.
     public bool Vertical { get; set; }
     public List<EditorState> Children { get; set; } = [];
     public List<double> Ratios { get; set; } = [];
@@ -132,11 +123,8 @@ sealed class WindowState
     public bool Maximized { get; set; }
     public bool Pinned { get; set; }
     public EditorState Editor { get; set; } = new PaneState();
-    // The focused pane, by its place among the panes in reading order.
     public int Focus { get; set; }
     public ToolLayout Tools { get; set; } = ToolLayout.Default();
-    // A conversation window: it starts with only the editor, closes with
-    // its last tab, and its changes of the tools are its own.
     public bool Conversation { get; set; }
 }
 
@@ -144,12 +132,9 @@ sealed class SavedLayout
 {
     public const int CurrentSchema = 1;
     public int Schema { get; set; } = CurrentSchema;
-    // The latest tool layout, which a window without its own starts from.
     public ToolLayout Tools { get; set; } = ToolLayout.Default();
     public List<WindowState> Windows { get; set; } = [];
 
-    // Old empty tabs shared one draft per device. Recover it once and assign
-    // separate identities to the other tabs whose old layout held no identity.
     public bool AssignDraftIdentities()
     {
         var panes = Windows.SelectMany(window => Panes(window.Editor).Select(pane => (window.Device, Pane: pane))).ToList();
@@ -177,9 +162,6 @@ sealed class SavedLayout
     };
 }
 
-// LayoutStore keeps the layout in VELUNE_HOME/windows-layout.json. A file of
-// another schema, or one that does not read, gives the defaults and blocks
-// subsequent writes so the original can be recovered.
 sealed class LayoutStore(string home, DispatcherQueue dispatcher)
 {
     public static readonly JsonSerializerOptions Options = new()
@@ -247,7 +229,6 @@ sealed class LayoutStore(string home, DispatcherQueue dispatcher)
         return new SavedLayout();
     }
 
-    // Save writes the layout a moment after the latest change.
     public void Save(Func<SavedLayout> layout)
     {
         if (!canWrite) return;
@@ -265,12 +246,11 @@ sealed class LayoutStore(string home, DispatcherQueue dispatcher)
 
     Func<SavedLayout>? pending;
 
-    // Flush writes a pending change now, as the app quits.
     public bool Flush()
     {
         if (!canWrite)
         {
-            Problems.Report("保存窗口布局", new InvalidOperationException("窗口布局文件无法识别，原文件已保留，请先恢复布局。"));
+            Problems.Report(L10n.Text("保存窗口布局"), new InvalidOperationException(L10n.Text("窗口布局文件无法识别，原文件已保留，请先恢复布局。")));
             return false;
         }
         if (pending is not { } layout)
@@ -285,7 +265,7 @@ sealed class LayoutStore(string home, DispatcherQueue dispatcher)
         }
         catch (Exception failure) when (failure is IOException or UnauthorizedAccessException or JsonException or NotSupportedException)
         {
-            Problems.Report("保存窗口布局", failure);
+            Problems.Report(L10n.Text("保存窗口布局"), failure);
             return false;
         }
     }

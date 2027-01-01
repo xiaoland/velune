@@ -1,8 +1,8 @@
-//! Optional account reporting, independent of model execution and quota admission.
 use crate::{
     BillingAuthenticationEdit, BillingConfiguration, BillingReport, ProviderBillingStatus,
     QuotaAuthenticationDescription,
     config::*,
+    data_changes::DataChanges,
     query_credential::{QueryCredential, valid_secret},
 };
 use serde::{Deserialize, Serialize};
@@ -12,6 +12,7 @@ use std::{
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
+use velune_application_api::DataTopic;
 #[path = "billing_http.rs"]
 mod http;
 
@@ -135,19 +136,29 @@ struct State {
     entries: BTreeMap<String, Entry>,
     stopped: bool,
     inflight: usize,
+    demand: BTreeMap<String, (Capture, i64, Instant)>,
 }
 #[derive(Default)]
 pub(crate) struct Billing {
     state: Mutex<State>,
+    changes: DataChanges,
 }
 const TTL: Duration = Duration::from_secs(15 * 60);
+const DEMAND: Duration = Duration::from_secs(17 * 60);
 impl Billing {
+    pub(crate) fn new(changes: DataChanges) -> Self {
+        Self {
+            changes,
+            ..Self::default()
+        }
+    }
+
     pub(crate) fn configure(&self, gateways: &[GatewayConfig]) {
         let mut state = self.state.lock().expect("billing state");
         state.bindings = gateways
             .iter()
             .flat_map(|g| {
-                g.providers.iter().map(move |p| {
+                g.providers.iter().filter(|p| p.enabled).map(move |p| {
                     let capture = if p
                         .billing
                         .description(p.authentication.generation)
@@ -188,6 +199,9 @@ impl Billing {
                 false
             }
         });
+        state.demand.retain(|key, _| live.contains(key));
+        self.changes.publish(DataTopic::ProviderBilling);
+        self.changes.refresh_pending();
     }
     pub(crate) fn stop(&self) {
         let mut state = self.state.lock().expect("billing state");
@@ -197,6 +211,7 @@ impl Billing {
         }
         state.entries.clear();
         state.bindings.clear();
+        state.demand.clear();
     }
     pub(crate) fn query(
         self: &Arc<Self>,
@@ -236,7 +251,6 @@ impl Billing {
             return status;
         };
         let identity = capture.identity(month);
-        // Retire old calendar periods without retaining secrets or unbounded report caches.
         let live: BTreeSet<_> = state
             .bindings
             .values()
@@ -251,6 +265,11 @@ impl Billing {
                 false
             }
         });
+        let now = Instant::now();
+        state
+            .demand
+            .insert(identity.clone(), (capture.clone(), month, now + DEMAND));
+        self.changes.refresh_pending();
         let capacity = state.inflight < 4;
         let entry = state
             .entries
@@ -266,30 +285,78 @@ impl Billing {
         let stale = entry.fetched.is_none_or(|time| time.elapsed() >= TTL);
         let start =
             !entry.running && capacity && Instant::now() >= entry.retry_at && (force || stale);
-        if start {
-            entry.running = true;
-            entry.problem = None;
-            entry.retry_at = Instant::now() + Duration::from_secs(30);
-        }
         status.report = entry.report.clone();
         status.stale = stale && status.report.is_some();
-        status.refreshing = entry.running;
-        status.problem = entry.problem.clone();
+        status.refreshing = entry.running || start;
+        status.problem = (!start).then(|| entry.problem.clone()).flatten();
+        if start {
+            self.start(&mut state, identity, capture, month);
+        }
+        status
+    }
+
+    fn start(self: &Arc<Self>, state: &mut State, identity: String, capture: Capture, month: i64) {
+        let entry = state.entries.get_mut(&identity).expect("billing entry");
+        entry.running = true;
+        entry.problem = None;
+        entry.retry_at = Instant::now() + Duration::from_secs(30);
         let cancel = entry.cancel.subscribe();
         let job_cancel = entry.cancel.clone();
-        if !start {
-            return status;
-        }
         state.inflight += 1;
-        drop(state);
         let service = self.clone();
         std::thread::spawn(move || {
             let result = collect(capture, month, cancel);
             service.finish(&identity, &job_cancel, result);
         });
-        status
+        self.changes.publish(DataTopic::ProviderBilling);
     }
-    /// A canceled entry may have been recreated under the same scope and credential.
+
+    pub(crate) fn advance(self: &Arc<Self>) -> Option<Instant> {
+        let now = Instant::now();
+        let (month, time_until_rollover) = month_bounds();
+        let mut state = self.state.lock().expect("billing state");
+        let mut crossed_month = false;
+        state.demand.retain(|_, (_, period, until)| {
+            if *until <= now {
+                return false;
+            }
+            crossed_month |= *period != month;
+            *period == month
+        });
+        if crossed_month {
+            self.changes.publish(DataTopic::ProviderBilling);
+        }
+        if state.stopped || state.inflight >= 4 {
+            return None;
+        }
+        let rollover = now + time_until_rollover;
+        let mut next = state
+            .demand
+            .values()
+            .any(|(_, _, until)| *until > rollover)
+            .then_some(rollover);
+        let mut due = Vec::new();
+        for (key, (capture, period, until)) in &state.demand {
+            let Some(entry) = state.entries.get(key).filter(|entry| !entry.running) else {
+                continue;
+            };
+            let deadline = entry.retry_at.max(entry.fetched.map_or(now, |at| at + TTL));
+            if deadline >= *until {
+                continue;
+            }
+            if deadline <= now {
+                due.push((key.clone(), capture.clone(), *period));
+            } else {
+                next = Some(next.map_or(deadline, |previous: Instant| previous.min(deadline)));
+            }
+        }
+        let slots = 4 - state.inflight;
+        for (key, capture, month) in due.into_iter().take(slots) {
+            self.start(&mut state, key, capture, month);
+        }
+        if state.inflight >= 4 { None } else { next }
+    }
+
     fn finish(
         &self,
         identity: &str,
@@ -298,6 +365,7 @@ impl Billing {
     ) {
         let mut state = self.state.lock().expect("billing state");
         state.inflight -= 1;
+        self.changes.refresh_pending();
         if *job_cancel.borrow() {
             return;
         }
@@ -315,16 +383,29 @@ impl Billing {
                     entry.retry_at = Instant::now() + Duration::from_secs(60);
                 }
             }
+            drop(state);
+            self.changes.publish(DataTopic::ProviderBilling);
         }
     }
 }
 fn month_start() -> i64 {
-    use chrono::{Datelike, TimeZone, Utc};
+    month_bounds().0
+}
+
+fn month_bounds() -> (i64, Duration) {
+    use chrono::{Datelike, Months, TimeZone, Utc};
     let now = Utc::now();
-    Utc.with_ymd_and_hms(now.year(), now.month(), 1, 0, 0, 0)
+    let start = Utc
+        .with_ymd_and_hms(now.year(), now.month(), 1, 0, 0, 0)
         .single()
-        .expect("calendar month")
-        .timestamp_millis()
+        .expect("calendar month");
+    let next = start
+        .checked_add_months(Months::new(1))
+        .expect("next calendar month");
+    (
+        start.timestamp_millis(),
+        (next - now).to_std().expect("future month"),
+    )
 }
 fn collect(
     capture: Capture,
@@ -348,6 +429,35 @@ fn collect(
 mod tests {
     use super::*;
     #[test]
+    fn an_open_billing_watch_is_notified_at_calendar_rollover() {
+        use velune_application_api::DataCursor;
+        let changes = DataChanges::default();
+        let service = Arc::new(Billing::new(changes.clone()));
+        let watch = changes.changes_since(&[DataCursor {
+            topic: DataTopic::ProviderBilling,
+            cursor: 0,
+        }]);
+        let capture = Capture {
+            settings: BillingConfiguration {
+                service: crate::BillingService::OpenAi,
+                organization_id: "org_test".into(),
+                scope: crate::BillingScope::Organization,
+            },
+            key: "synthetic-admin".into(),
+        };
+        let expired_month = 0;
+        service.state.lock().unwrap().demand.insert(
+            capture.identity(expired_month),
+            (capture, expired_month, Instant::now() + DEMAND),
+        );
+        service.advance();
+        let updated = changes.changes_since(&watch);
+        assert_eq!(updated.len(), 1);
+        service.advance();
+        assert!(changes.changes_since(&updated).is_empty());
+    }
+
+    #[test]
     fn cache_identity_separates_permissions_scope_and_month() {
         let mut capture = Capture {
             settings: BillingConfiguration {
@@ -367,6 +477,89 @@ mod tests {
         };
         assert_ne!(identity, capture.identity(1));
     }
+    fn billing_gateway(enabled: bool) -> GatewayConfig {
+        GatewayConfig {
+            id: "gateway".into(),
+            name: "Synthetic gateway".into(),
+            providers: vec![ProviderDefinition {
+                enabled,
+                id: "provider".into(),
+                name: "Synthetic provider".into(),
+                protocol: Protocol::Responses,
+                endpoint: "https://api.openai.com/v1".into(),
+                execution_backend: ExecutionBackend::Http,
+                request_profile: RequestProfile::Native,
+                quota_source: ProviderQuotaSource::None,
+                authentication: crate::provider_authentication::ProviderAuthentication {
+                    material: crate::provider_authentication::AuthenticationMaterial::ApiKey {
+                        value: "synthetic-model-key".into(),
+                    },
+                    generation: 1,
+                },
+                quota_authentication: Default::default(),
+                billing: Configuration {
+                    settings: Some(BillingConfiguration {
+                        service: crate::BillingService::OpenAi,
+                        organization_id: "org_test".into(),
+                        scope: crate::BillingScope::Organization,
+                    }),
+                    credential: Some(QueryCredential::ApiKey {
+                        value: "synthetic-admin".into(),
+                    }),
+                    confirmed_model_generation: Some(1),
+                },
+                models: Vec::new(),
+                budget: None,
+                quota_limits: Vec::new(),
+                codex_client_version: None,
+            }],
+            routes: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn disabling_a_provider_cancels_its_billing_collection_entry() {
+        let billing = Billing::default();
+        let enabled = billing_gateway(true);
+        billing.configure(std::slice::from_ref(&enabled));
+        let key = ("gateway".to_owned(), "provider".to_owned());
+        let capture = billing.state.lock().unwrap().bindings[&key]
+            .clone()
+            .expect("confirmed billing capture");
+        let identity = capture.identity(month_start());
+        let cancel = tokio::sync::watch::channel(false).0;
+        state_entry(&billing, &identity, &cancel);
+
+        let mut disabled = enabled;
+        disabled.providers[0].enabled = false;
+        billing.configure(std::slice::from_ref(&disabled));
+
+        let state = billing.state.lock().unwrap();
+        assert!(!state.bindings.contains_key(&key));
+        assert!(
+            !state.entries.contains_key(&identity),
+            "a disabled provider must not keep a background billing collection entry",
+        );
+        assert!(
+            *cancel.borrow(),
+            "the removed collection receives its cancellation"
+        );
+    }
+
+    fn state_entry(billing: &Billing, identity: &str, cancel: &tokio::sync::watch::Sender<bool>) {
+        billing.state.lock().unwrap().entries.insert(
+            identity.into(),
+            Entry {
+                report: None,
+                problem: None,
+                running: true,
+                fetched: None,
+                retry_at: Instant::now(),
+                cancel: cancel.clone(),
+            },
+        );
+    }
+
     #[test]
     fn canceled_job_cannot_write_into_recreated_entry() {
         let billing = Billing::default();

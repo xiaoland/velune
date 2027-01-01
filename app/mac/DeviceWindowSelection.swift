@@ -1,7 +1,7 @@
 import Combine
 import Foundation
+import VeluneBindings
 
-/// Device selection shared by independent management windows.
 @MainActor final class DeviceWindowSelectionModel: ObservableObject {
     @Published var selectedPeerID: String? = nil
     @Published private(set) var peerDevices: [(id: String, name: String)] = []
@@ -19,10 +19,26 @@ import Foundation
         return hub.store(for: pid)
     }
     var localDeviceName: String { DeviceHub.deviceName }
+    static func resolvePeers(from contacts: [DeviceContact], localDeviceID: String?) -> [(id: String, name: String)] {
+        var seen = Set<String>()
+        return contacts.compactMap { contact in
+            guard contact.hostsSessions, !contact.paused,
+                  case .confirmed = contact.confirmation, contact.peerId != localDeviceID,
+                  seen.insert(contact.peerId).inserted else { return nil }
+            let name = contact.name.trimmingCharacters(in: .whitespacesAndNewlines)
+            return (id: contact.peerId, name: name.isEmpty ? L10n.text("未命名设备") : name)
+        }
+    }
+
+    static func needsPeerIdentifier(_ name: String, localName: String, peerNames: [String]) -> Bool {
+        name == localName || peerNames.filter { $0 == name }.count > 1
+    }
+
     private func updatePeers() {
-        let peers = (hub?.state?.contacts ?? [])
-            .filter { $0.controlAuthorized }
-            .map { (id: $0.peerId, name: hub?.name(of: $0.peerId) ?? $0.peerId) }
+        let peers = Self.resolvePeers(
+            from: hub?.state?.contacts ?? [],
+            localDeviceID: hub?.state?.deviceId
+        )
         peerDevices = peers
         if let pid = selectedPeerID, !peers.contains(where: { $0.id == pid }) { selectedPeerID = nil }
     }

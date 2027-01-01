@@ -1,22 +1,18 @@
 #!/usr/bin/env python3
-"""Select native build and acceptance jobs for a merge candidate."""
 
 import json
 import os
-from pathlib import Path
-import runpy
 import subprocess
 import sys
 
+from build_inputs import is_build_input, source_inputs
 
-build = runpy.run_path(str(Path(__file__).with_name("build-support.py")))
 PLATFORMS = ("macos", "ios", "android", "windows")
 WORKFLOW_INPUTS = {
     ".github/workflows/pr-native-consumers.yml",
     "scripts/native-pr-inputs.py",
 }
-# These files run on the native job but do not contribute to the artifact.
-ACCEPTANCE_INPUTS = {"macos": {"scripts/check-macos-composer.py"}}
+ACCEPTANCE_INPUTS = {"macos": {"scripts/check-macos-composer.py", "scripts/workspace-apng.py"}}
 
 
 def changed_paths(base):
@@ -33,8 +29,8 @@ def consumers(names):
         platform
         for platform in PLATFORMS
         if names.intersection(ACCEPTANCE_INPUTS.get(platform, ())) or any(
-            (path == root or path.startswith(root + "/")) and build["is_build_input"](platform, path)
-            for root in build["source_inputs"](platform)
+            (path == root or path.startswith(root + "/")) and is_build_input(platform, path)
+            for root in source_inputs(platform)
             for path in names
         )
     }

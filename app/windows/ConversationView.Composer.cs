@@ -9,17 +9,12 @@ using Windows.UI.Core;
 
 namespace Velune;
 
-// The composer around the text: its draft, which the device keeps, the
-// attachments, the send queue and steering while a turn runs, continuing
-// after one stopped or failed, and the status line.
 public sealed partial class ConversationView
 {
     readonly DispatcherTimer draftTimer = new() { Interval = TimeSpan.FromMilliseconds(600) };
-    // Set while the view puts text in the input, which is no edit to save.
     bool restoringDraft;
     ulong composerVersion;
     bool composing;
-    // The queue as last shown.
     string shownQueue = "";
     bool sessionOptionsRead;
     bool showingModelCompaction;
@@ -64,8 +59,6 @@ public sealed partial class ConversationView
         RestoreDraft();
     }
 
-    // FlushDraft also retries an earlier failed cache write after the timer
-    // stopped. A successful return means the current input is saved locally.
     internal bool FlushDraft()
     {
         if (draftTimer.IsEnabled)
@@ -79,7 +72,6 @@ public sealed partial class ConversationView
     async void RestoreDraft()
     {
         var draft = await Model.Draft();
-        // Text typed meanwhile is newer than the kept draft.
         if (draft.Length > 0 && Input.Text.Length == 0)
         {
             restoringDraft = true;
@@ -89,16 +81,13 @@ public sealed partial class ConversationView
         }
     }
 
-    // SetInput replaces the input's text as an edit, which the draft keeps.
-    void SetInput(string text)
+    internal void SetInput(string text)
     {
         Input.Text = text;
         draftTimer.Stop();
         Model.SaveDraft(text);
     }
 
-    // Steer sends the text into the running turn; without a turn to steer,
-    // or a runtime that steers, it sends or queues as the send key does.
     async void Steer()
     {
         var text = Input.Text;
@@ -114,11 +103,14 @@ public sealed partial class ConversationView
     {
         try
         {
-            await Model.Attach(Path.GetFileName(path), await File.ReadAllBytesAsync(path));
+            var name = Path.GetFileName(path);
+            var size = (ulong)new FileInfo(path).Length;
+            if (size > VeluneApplicationApiMethods.ComposerAttachmentByteLimit()) await Model.Attach(name, size);
+            else await Model.Attach(name, await File.ReadAllBytesAsync(path));
         }
         catch (Exception problem) when (problem is IOException or UnauthorizedAccessException)
         {
-            Problems.Report("读取文件「" + Path.GetFileName(path) + "」", problem);
+            Problems.Report(L10n.Text("读取文件「{value}」", Path.GetFileName(path)), problem);
         }
     }
 
@@ -138,12 +130,11 @@ public sealed partial class ConversationView
         }
         catch (Exception problem)
         {
-            Problems.Report("添加附件", problem);
+            Problems.Report(L10n.Text("添加附件"), problem);
         }
         deferral.Complete();
     }
 
-    // Paste attaches a pasted image or files; text pastes as text.
     void Paste(object sender, TextControlPasteEventArgs e)
     {
         var content = Clipboard.GetContent();
@@ -175,21 +166,20 @@ public sealed partial class ConversationView
         }
         catch (Exception problem)
         {
-            Problems.Report("添加附件", problem);
+            Problems.Report(L10n.Text("添加附件"), problem);
         }
     }
 
-    // PasteImage attaches the clipboard's bitmap as a PNG.
     async void PasteImage(DataPackageView content)
     {
         if (!Model.DraftEditable) return;
         try
         {
-            await Model.Attach($"粘贴的图片 {DateTime.Now:HHmmss}.png", await ReadPastedImage(content));
+            await Model.Attach(L10n.Text("粘贴的图片 {value}.png", DateTime.Now.ToString("HHmmss")), await ReadPastedImage(content));
         }
         catch (Exception problem)
         {
-            Problems.Report("粘贴图片", problem);
+            Problems.Report(L10n.Text("粘贴图片"), problem);
         }
     }
 
@@ -222,14 +212,17 @@ public sealed partial class ConversationView
         var handoff = Model.FollowUp?.ControlHandoff;
         var handoffMessage = handoff switch
         {
-            ControlHandoff.Releasing => "正在交还控制权…",
-            ControlHandoff.Released => "控制权已交还",
+            ControlHandoff.Releasing => L10n.Text("正在交还控制权…"),
+            ControlHandoff.Released => L10n.Text("控制权已交还"),
             _ => null,
         };
-        InputLock.Text = handoffMessage ?? Model.InputLockMessage ?? Model.ComposerIssue ?? "";
-        InputLock.Visibility = Visible(handoffMessage != null || !Model.InputEditable || Model.ComposerIssue != null);
+        var guestConnectionMessage = Model.FollowUp?.GuestConnectionLost == true
+            ? L10n.Text("与客机的连接已断开。客机可能仍在执行。") : null;
+        var inputNotice = Model.AttachmentDeliveryIssue ?? Model.AttachmentAddFailure ?? guestConnectionMessage ?? handoffMessage ?? Model.InputLockMessage ?? Model.ComposerIssue;
+        InputLock.Text = inputNotice ?? "";
+        InputLock.Visibility = Visible(inputNotice != null);
         HandoffActionButton.Visibility = Visible(handoffMessage != null);
-        HandoffActionButton.Content = handoff == ControlHandoff.Releasing ? "取消交接" : "恢复 Velune 执行";
+        HandoffActionButton.Content = handoff == ControlHandoff.Releasing ? L10n.Text("取消交接") : L10n.Text("恢复 Velune 执行");
         HandoffActionButton.IsEnabled = !Model.Busy;
         if (!Model.DraftEditable) CompletionPopup.IsOpen = false;
         if (!sessionOptionsRead && Model.Snapshot != null && Model.SessionOpen)
@@ -243,15 +236,18 @@ public sealed partial class ConversationView
         var submission = Model.Submission;
         StopButton.Visibility = Visible(Model.CanCancel);
         StopButton.IsEnabled = !Model.Busy;
+        StopButton.Content = Model.StopTitle;
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(StopButton, Model.StopTitle);
+        ToolTipService.SetToolTip(StopButton, Model.StopHelp);
         SendButton.Content = submission.Title;
         SendButton.Visibility = Visible(submission.Action != ComposerSubmission.Kind.None);
         SendButton.IsEnabled = submission.Enabled;
         var keys = window.Shell.Commands;
-        Input.PlaceholderText = $"输入消息，{keys.SendKey} 发送，{keys.NewLineKey} 换行，/ 命令";
-        ToolTipService.SetToolTip(SendButton, submission.Action == ComposerSubmission.Kind.Resume ? "继续当前会话；不支持原生恢复的运行时会发送“continue”"
+        Input.PlaceholderText = L10n.Text("输入消息，{0} 发送，{1} 换行，/ 命令", keys.SendKey, keys.NewLineKey);
+        ToolTipService.SetToolTip(SendButton, submission.Action == ComposerSubmission.Kind.Resume ? L10n.Text("继续当前会话；不支持原生恢复的代理会发送“continue”")
             : submission.Action == ComposerSubmission.Kind.Queue
-                ? Model.CanSteer ? $"{keys.SendKey} 加入发送队列；{keys.SteerKey} 插入本轮并沿用本轮模型和推理强度" : $"{keys.SendKey} 加入发送队列，本轮结束后发出"
-                : $"{keys.SendKey} 发送消息");
+                ? Model.CanSteer ? L10n.Text("{0} 加入发送队列；{1} 插入本轮并沿用本轮模型和推理强度", keys.SendKey, keys.SteerKey) : L10n.Text("{value} 加入发送队列，本轮结束后发出", keys.SendKey)
+                : L10n.Text("{value} 发送消息", keys.SendKey));
         AttachButton.IsEnabled = !Model.Busy && Model.DraftEditable;
         CompactButton.IsEnabled = Model.CanCompact;
     }
@@ -262,13 +258,15 @@ public sealed partial class ConversationView
         foreach (var attachment in Model.Attached)
         {
             var remove = new Button { Content = new FontIcon { Glyph = "\uE711", FontSize = 10 }, Padding = new Thickness(4), Background = null, BorderThickness = new Thickness(0) };
-            Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(remove, "移除「" + attachment.Name + "」");
+            Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(remove, L10n.Text("移除「{value}」", attachment.Name));
             remove.Click += (_, _) => Model.Detach(attachment);
-            AttachmentPanel.Children.Add(Chip(attachment.Image ? "\uEB9F" : "\uE8A5", attachment.Name, remove));
+            var chip = Chip(attachment.Image ? "\uEB9F" : "\uE8A5", attachment.Name, remove);
+            if (attachment.Content?.DeliveryIssue is { } issue) ToolTipService.SetToolTip(chip, L10n.Diagnostic(issue));
+            AttachmentPanel.Children.Add(chip);
         }
         if (Model.Uploading > 0)
         {
-            AttachmentPanel.Children.Add(Chip(null, "正在上传…", null));
+            AttachmentPanel.Children.Add(Chip(null, L10n.Text("正在上传…"), null));
         }
         AttachmentScroller.Visibility = Visible(AttachmentPanel.Children.Count > 0);
     }
@@ -285,14 +283,13 @@ public sealed partial class ConversationView
         return new Border { Padding = new Thickness(8, 4, 4, 4), CornerRadius = new CornerRadius(4), Style = Ui.Style("CardStyle"), Child = row };
     }
 
-    // RenderQueue shows the queued messages, and why the queue is waiting.
     void RenderQueue()
     {
         var followUp = Model.FollowUp;
         var queue = followUp?.Queue ?? [];
         ShowQueueBar(followUp);
         var steer = Model.CanSteerQueued;
-        var signature = string.Join("\n", queue.Select(message => $"{message.Id}\t{message.EditContext?.Revision}\t{message.Text}\t{message.Attachments.Length}")) + (steer ? "\nsteer" : "") + (Model.Busy ? "\nbusy" : "");
+        var signature = string.Join("\n", queue.Select(message => $"{message.Id}\t{message.EditContext?.Revision}\t{message.SteerAvailability}\t{message.PendingSteer}\t{message.Text}\t{message.Attachments.Length}")) + (steer ? "\nsteer" : "") + (Model.Busy ? "\nbusy" : "");
         if (signature == shownQueue)
         {
             return;
@@ -301,39 +298,48 @@ public sealed partial class ConversationView
         QueuePanel.Children.Clear();
         for (var i = 0; i < queue.Length; i++)
         {
-            QueuePanel.Children.Add(Queued(queue[i], i, queue.Length, steer));
+            var item = queue[i];
+            var canSteer = steer && !item.PendingSteer
+                && (item.SteerAvailability is null || item.SteerAvailability == QueueSteerAvailability.Available);
+            QueuePanel.Children.Add(Queued(item, i, queue.Length, canSteer));
         }
         QueuePanel.Visibility = Visible(queue.Length > 0);
     }
 
     Border Queued(QueuedMessage message, int index, int count, bool steer)
     {
-        var text = new TextBlock { Text = message.Text.Length == 0 ? "（仅附件）" : message.Text, TextWrapping = TextWrapping.Wrap, MaxLines = 2, TextTrimming = TextTrimming.CharacterEllipsis };
+        var text = new TextBlock { Text = message.Text.Length == 0 ? L10n.Text("（仅附件）") : message.Text, TextWrapping = TextWrapping.Wrap, MaxLines = 2, TextTrimming = TextTrimming.CharacterEllipsis };
         var lines = new StackPanel { Spacing = 2, VerticalAlignment = VerticalAlignment.Center };
         lines.Children.Add(text);
+        if (message.PendingSteer)
+        {
+            lines.Children.Add(Ui.Muted(L10n.Text("等待工具调用结束")));
+        }
         if (message.Attachments.Length > 0)
         {
-            lines.Children.Add(Ui.Muted($"{message.Attachments.Length} 个附件"));
+            lines.Children.Add(Ui.Muted(L10n.Text("{value} 个附件", message.Attachments.Length)));
         }
         var actions = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 2, VerticalAlignment = VerticalAlignment.Center };
-        if (steer)
+        var locked = message.EditContext == null && message.OperationId != null;
+        var lockedHead = Model.FollowUp?.Queue.Any(item => item.EditContext == null && item.OperationId != null) == true;
+        if (steer && !locked)
         {
-            var into = new Button { Content = "插入本轮", IsEnabled = !Model.Busy };
-            ToolTipService.SetToolTip(into, "插入正在运行的本轮，沿用本轮的模型和推理强度");
-            into.Click += (_, _) => Model.SteerQueued(message.Id);
+            var into = new Button { Content = L10n.Text("插入本轮"), IsEnabled = !Model.Busy };
+            ToolTipService.SetToolTip(into, L10n.Text("插入正在运行的本轮，沿用本轮的模型和推理强度"));
+            into.Click += (_, _) => Model.SteerQueued(message);
             actions.Children.Add(into);
         }
-        var edit = Ui.IconButton("\uE70F", message.EditContext == null ? "更新执行端后可编辑排队消息" : "编辑排队消息");
-        var up = Ui.IconButton("\uE70E", "上移");
-        var down = Ui.IconButton("\uE70D", "下移");
-        var remove = Ui.IconButton("\uE711", "从队列删除");
-        up.IsEnabled = index > 0 && !Model.Busy;
-        down.IsEnabled = index < count - 1 && !Model.Busy;
+        var edit = Ui.IconButton("\uE70F", message.EditContext == null ? L10n.Text("更新执行端后可编辑排队消息") : L10n.Text("编辑排队消息"));
+        var up = Ui.IconButton("\uE70E", L10n.Text("上移"));
+        var down = Ui.IconButton("\uE70D", L10n.Text("下移"));
+        var remove = Ui.IconButton("\uE711", L10n.Text("从队列删除"));
+        up.IsEnabled = index > (lockedHead ? 1 : 0) && !Model.Busy;
+        down.IsEnabled = index < count - 1 && !Model.Busy && !locked;
         edit.IsEnabled = message.EditContext != null && !Model.Busy;
-        remove.IsEnabled = !Model.Busy;
-        up.Click += (_, _) => Model.MoveQueued(message.Id, index - 1);
-        down.Click += (_, _) => Model.MoveQueued(message.Id, index + 1);
-        remove.Click += (_, _) => Model.RemoveQueued(message.Id);
+        remove.IsEnabled = !Model.Busy && !locked;
+        up.Click += (_, _) => Model.MoveQueued(message, index - 1);
+        down.Click += (_, _) => Model.MoveQueued(message, index + 1);
+        remove.Click += (_, _) => Model.RemoveQueued(message);
         actions.Children.Add(edit);
         actions.Children.Add(up);
         actions.Children.Add(down);
@@ -350,17 +356,15 @@ public sealed partial class ConversationView
         return card;
     }
 
-    // FillSessionOptions offers the ACP Agent's own options for this
-    // conversation: a choice among values, or one that is on or off.
-    void FillSessionOptions()
+    void FillSessionOptions(IList<MenuFlyoutItemBase> items)
     {
         if (Model.SessionOptions.Length == 0)
         {
             return;
         }
-        if (PermissionMenu.Items.Count > 0)
+        if (items.Count > 0)
         {
-            PermissionMenu.Items.Add(new MenuFlyoutSeparator());
+            items.Add(new MenuFlyoutSeparator());
         }
         foreach (var option in Model.SessionOptions)
         {
@@ -373,15 +377,14 @@ public sealed partial class ConversationView
                     {
                         ToolTipService.SetToolTip(toggle, about);
                     }
-                    PermissionMenu.Items.Add(toggle);
+                    items.Add(toggle);
                     break;
                 case AcpConfigValue.Select { V1: var current }:
                     var shown = option.Choices.FirstOrDefault(choice => choice.Value == current)?.Name ?? current;
-                    var menu = new MenuFlyoutSubItem { Text = option.Name + "：" + shown };
+                    var menu = new MenuFlyoutSubItem { Text = L10n.Text("{0}：{1}", option.Name, shown) };
                     string? group = null;
                     foreach (var choice in option.Choices)
                     {
-                        // Choices in groups show under their group's name.
                         if (choice.Group != group && choice.GroupName is { Length: > 0 } groupName)
                         {
                             menu.Items.Add(new MenuFlyoutItem { Text = groupName, IsEnabled = false });
@@ -396,7 +399,7 @@ public sealed partial class ConversationView
                         item.Click += (_, _) => Model.SetSessionOption(option.Id, new AcpConfigValue.Select(value));
                         menu.Items.Add(item);
                     }
-                    PermissionMenu.Items.Add(menu);
+                    items.Add(menu);
                     break;
             }
         }
@@ -407,38 +410,38 @@ public sealed partial class ConversationView
     void FillModelAutoCompaction(IList<MenuFlyoutItemBase> items)
     {
         if (Model.Configuration.Runtime(Model.Next) is not { } runtime) return;
-        var acp = runtime.TypeId == RuntimeKind.Acp;
+        var acp = runtime.TypeId is RuntimeKind.Acp or RuntimeKind.Devin;
         if (!acp && !ModelCompactionDialog.Supports(runtime.TypeId)) return;
         var enabled = CanConfigureModel(runtime.Id);
         ModelAutoCompaction[] saved;
         try { saved = VeluneBindingsMethods.RuntimeModelAutoCompactions(runtime); }
         catch (BindingException failure)
         {
-            items.Add(Heading("无法读取自动压缩设置：" + Core.Describe(failure)));
+            items.Add(Heading(L10n.Text("无法读取自动压缩设置：{value}", Core.Describe(failure))));
             return;
         }
 
         var current = acp ? Model.AcpAutoCompactionModel : Model.NextTurn.Choice.Model ?? Model.NextTurn.Model;
         string Name(ModelSelection.Native model) => Model.NextTurn.Models.FirstOrDefault(option => Equals(option.Selection, model))?.Name
-            ?? (model.ProviderId is { Length: > 0 } provider ? model.ModelId + "（" + provider + "）" : model.ModelId);
+            ?? (model.ProviderId is { Length: > 0 } provider ? L10n.Text("{0}（{1}）", model.ModelId, provider) : model.ModelId);
         if (current is ModelSelection.Native native)
         {
             var existing = saved.FirstOrDefault(entry => Equals(entry.Model, native))?.Setting;
             if (acp) FillAcpAutoCompaction(items, runtime.Id, native, Name(native), existing, enabled);
-            else items.Add(Item("自动压缩…", () => ConfigureNativeModel(runtime.Id, native, Name(native)), enabled));
+            else items.Add(Item(L10n.Text("自动压缩…"), () => ConfigureNativeModel(runtime.Id, native, Name(native)), enabled));
         }
 
-        var other = new MenuFlyoutSubItem { Text = "已保存模型的自动压缩", IsEnabled = enabled };
+        var other = new MenuFlyoutSubItem { Text = L10n.Text("已保存模型的自动压缩"), IsEnabled = enabled };
         foreach (var entry in saved)
         {
             if (entry.Model is not ModelSelection.Native model || Equals(model, current)) continue;
             var title = Name(model);
-            if (!Model.NextTurn.Models.Any(option => Equals(option.Selection, model))) title += "（目录未列出）";
+            if (!Model.NextTurn.Models.Any(option => Equals(option.Selection, model))) title += L10n.Text("（目录未列出）");
             if (acp)
             {
                 var unavailable = new MenuFlyoutSubItem { Text = title };
-                unavailable.Items.Add(Heading("需打开使用此模型的 ACP 会话才能修改 Agent 选项"));
-                unavailable.Items.Add(Item("跟随 Agent 设置", () => Model.SaveAcpAutoCompaction(runtime.Id, model, null)));
+                unavailable.Items.Add(Heading(L10n.Text("需打开使用此模型的 ACP 会话才能修改 代理选项")));
+                unavailable.Items.Add(Item(L10n.Text("跟随代理设置"), () => Model.SaveAcpAutoCompaction(runtime.Id, model, null)));
                 other.Items.Add(unavailable);
             }
             else other.Items.Add(Item(title, () => ConfigureNativeModel(runtime.Id, model, Name(model))));
@@ -456,7 +459,7 @@ public sealed partial class ConversationView
             await ModelCompactionDialog.Show(window.ShowDialog, name, model, [runtime], () => CanConfigureModel(runtimeId),
                 (_, setting) => Model.SaveModelAutoCompaction(runtimeId, model, setting));
         }
-        catch (Exception failure) { Problems.Report("配置原生模型自动压缩", failure, Model.Device); }
+        catch (Exception failure) { Problems.Report(L10n.Text("配置原生模型自动压缩"), failure, Model.Device); }
         finally { showingModelCompaction = false; }
     }
 
@@ -464,11 +467,11 @@ public sealed partial class ConversationView
     {
         var options = Model.AcpAutoCompactionOptions;
         if (options.Length == 0 && current == null) return;
-        var menu = new MenuFlyoutSubItem { Text = "自动压缩 · " + name, IsEnabled = enabled };
-        ToolTipService.SetToolTip(menu, "对当前模型的后续轮次生效");
-        menu.Items.Add(Item("跟随 Agent 设置", () => Model.SaveAcpAutoCompaction(runtimeId, model, null), current != null));
-        var other = new MenuFlyoutSubItem { Text = "从 Agent 选项中选取" };
-        ToolTipService.SetToolTip(other, "仅选择此 Agent 用于自动压缩的选项");
+        var menu = new MenuFlyoutSubItem { Text = L10n.Text("自动压缩 · {value}", name), IsEnabled = enabled };
+        ToolTipService.SetToolTip(menu, L10n.Text("对当前模型的后续轮次生效"));
+        menu.Items.Add(Item(L10n.Text("跟随代理设置"), () => Model.SaveAcpAutoCompaction(runtimeId, model, null), current != null));
+        var other = new MenuFlyoutSubItem { Text = L10n.Text("从 代理选项中选取") };
+        ToolTipService.SetToolTip(other, L10n.Text("仅选择此代理用于自动压缩的选项"));
         foreach (var option in options)
         {
             var choiceMenu = new MenuFlyoutSubItem { Text = option.Name };
@@ -481,8 +484,8 @@ public sealed partial class ConversationView
             switch (option.Value)
             {
                 case AcpConfigValue.Boolean:
-                    AddChoice("开启", new AcpConfigValue.Boolean(true));
-                    AddChoice("关闭", new AcpConfigValue.Boolean(false));
+                    AddChoice(L10n.Text("开启"), new AcpConfigValue.Boolean(true));
+                    AddChoice(L10n.Text("关闭"), new AcpConfigValue.Boolean(false));
                     break;
                 case AcpConfigValue.Select:
                     foreach (var choice in option.Choices) AddChoice(choice.Name, new AcpConfigValue.Select(choice.Value));
@@ -493,7 +496,7 @@ public sealed partial class ConversationView
         if (other.Items.Count > 0) menu.Items.Add(other);
         if (current is AutoCompactionSetting.Acp saved && !options.Any(option =>
             option.Id == saved.OptionId && VeluneBindingsMethods.AcpAutoCompactionAccepts(option, saved.Value)))
-            menu.Items.Add(new MenuFlyoutItem { Text = "已保存的压缩设置当前不可用", IsEnabled = false });
+            menu.Items.Add(new MenuFlyoutItem { Text = L10n.Text("已保存的压缩设置当前不可用"), IsEnabled = false });
         items.Add(menu);
     }
 
@@ -501,14 +504,13 @@ public sealed partial class ConversationView
     {
         menu.Items.Clear();
         var text = MessageText(message);
-        menu.Items.Add(Item("拷贝", () =>
+        menu.Items.Add(Item(L10n.Text("拷贝"), () =>
         {
             var data = new DataPackage();
             data.SetText(text);
             Clipboard.SetContent(data);
         }, text.Length > 0));
-        var editable = Model.Editable(message.Id);
-        menu.Items.Add(Item("编辑…", () => EditMessage(message.Id), editable?.Revision != null && !Model.Busy && !Model.Running));
+        menu.Items.Add(Item(L10n.Text("编辑…"), () => EditMessage(message.Id), CanRequestEdit(message.Id)));
     }
 
     static string MessageText(DeliveredMessage message) =>
@@ -516,12 +518,13 @@ public sealed partial class ConversationView
 
     bool showingHistoricalEditor;
 
-    // EditMessage edits a sent user message. The last one continues in
-    // place; an earlier one continues in a new conversation from it, or in
-    // place, which drops it and everything after it.
+    bool CanRequestEdit(string messageId) => !Model.Busy && !Model.Running &&
+        Model.Editable(messageId)?.Revision != null;
+
     async void EditMessage(string messageId)
     {
-        if (showingHistoricalEditor || window.IsClosed || Model.Snapshot?.Conversation is not { } source ||
+        if (showingHistoricalEditor || window.IsClosed || !CanRequestEdit(messageId) ||
+            Model.Snapshot?.Conversation is not { } source ||
             Model.Editable(messageId) is not { Revision: { } revision } editable ||
             Model.Messages.FirstOrDefault(shown => shown.Id == messageId) is not { } message)
         {
@@ -532,38 +535,38 @@ public sealed partial class ConversationView
         var original = Model.Payloads.TryGetValue(messageId, out var loaded) && loaded.Stamp == message.Stamp ? loaded : message;
         var box = new TextBox { Text = MessageText(original), AcceptsReturn = true, TextWrapping = TextWrapping.Wrap, MinHeight = 120, MaxHeight = 320 };
         var about = last && editable.InPlace
-            ? "编辑后作为新的一轮在原处继续，取代这条消息。"
+            ? L10n.Text("编辑后作为新的一轮在原处继续，取代这条消息。")
             : editable.InPlace
-                ? "新建会话保留原会话不变，从这条消息之前的内容继续；原地继续会舍弃这条消息及之后的全部内容。"
-                : "这条消息只能在新会话中继续：新会话含有它之前的内容，原会话保持不变。";
+                ? L10n.Text("新建会话保留原会话不变，从这条消息之前的内容继续；原地继续会舍弃这条消息及之后的全部内容。")
+                : L10n.Text("这条消息只能在新会话中继续：新会话含有它之前的内容，原会话保持不变。");
         var panel = new StackPanel { Spacing = 12, MinWidth = 420 };
         panel.Children.Add(box);
-        panel.Children.Add(Ui.Muted(about + "原消息的附件不会随之发出。"));
+        panel.Children.Add(Ui.Muted(about + " " + L10n.Text("原消息的附件不会随之发出。")));
         var notice = Ui.Muted("");
         notice.TextWrapping = TextWrapping.Wrap;
         notice.Visibility = Visibility.Collapsed;
         panel.Children.Add(notice);
         var dialog = new ContentDialog
         {
-            Title = "编辑消息",
+            Title = L10n.Text("编辑消息"),
             Content = panel,
-            CloseButtonText = "取消",
+            CloseButtonText = L10n.Text("取消"),
             DefaultButton = ContentDialogButton.Primary,
         };
         EditPlacement primary;
         EditPlacement? secondary = null;
         if (last && editable.InPlace)
         {
-            dialog.PrimaryButtonText = "发送";
+            dialog.PrimaryButtonText = L10n.Text("发送");
             primary = EditPlacement.InPlace;
         }
         else
         {
-            dialog.PrimaryButtonText = "在新会话中继续";
+            dialog.PrimaryButtonText = L10n.Text("在新会话中继续");
             primary = EditPlacement.Fork;
             if (editable.InPlace)
             {
-                dialog.SecondaryButtonText = "原地继续";
+                dialog.SecondaryButtonText = L10n.Text("原地继续");
                 secondary = EditPlacement.InPlace;
             }
         }
@@ -601,7 +604,7 @@ public sealed partial class ConversationView
                 }
                 else if (notice.Visibility != Visibility.Visible)
                 {
-                    PreserveRejectedEdit("未能确认提交，当前编辑仍保留。");
+                    PreserveRejectedEdit(L10n.Text("未能确认提交，当前编辑仍保留。"));
                 }
             }
             catch (Exception failure) { ReportRejectedEdit(failure); }
@@ -615,7 +618,7 @@ public sealed partial class ConversationView
         void PreserveRejectedEdit(string detail)
         {
             needsFreshEditor = true;
-            ShowFailure(detail + "\n请先检查会话结果，确认后重新打开编辑器。");
+            ShowFailure(detail + "\n" + L10n.Text("请先检查会话结果，确认后重新打开编辑器。"));
         }
         dialog.PrimaryButtonClick += (sender, args) => { args.Cancel = true; _ = Submit(primary); };
         dialog.SecondaryButtonClick += (sender, args) =>
@@ -634,14 +637,51 @@ public sealed partial class ConversationView
             if (acceptedPlacement == EditPlacement.Fork) window.OpenLinked(continued);
             else ScrollToEnd();
         }
-        catch (Exception failure) { Problems.Report("编辑消息", failure, Model.Device); }
+        catch (Exception failure) { Problems.Report(L10n.Text("编辑消息"), failure, Model.Device); }
         finally { showingHistoricalEditor = false; }
     }
 
-    readonly Button resumeQueue = new() { Content = "继续发送队列" };
-    readonly Button stopSubAgents = new() { Content = "停止子 Agent" };
+    readonly Button resumeQueue = new() { Content = L10n.Text("继续发送队列") };
+    readonly Button resolveQueue = new() { Content = L10n.Text("核对发送结果…") };
+    readonly Button stopSubAgents = new() { Content = L10n.Text("停止子代理") };
 
-    // ShowQueueBar says why the queue waits for the user, or for sub-agents.
+    bool reviewingQueueDelivery;
+
+    async void ResolveQueueDelivery()
+    {
+        if (reviewingQueueDelivery || window.IsClosed ||
+            Model.FollowUp is not { Paused: QueuePause.DeliveryUnknown, Queue.Length: > 0 } current)
+            return;
+        var head = current.Queue.FirstOrDefault(message => message.EditContext == null && message.OperationId != null);
+        if (head == null)
+            return;
+        var dialog = new ContentDialog
+        {
+            Title = L10n.Text("第一条发送结果未知"),
+            Content = L10n.Text("请核对会话。原消息可能已发送，再次发送可能产生重复消息。"),
+            PrimaryButtonText = L10n.Text("再次发送"),
+            SecondaryButtonText = L10n.Text("放弃"),
+            CloseButtonText = L10n.Text("取消"),
+            IsPrimaryButtonEnabled = Model.InputEditable,
+        };
+        reviewingQueueDelivery = true;
+        try
+        {
+            var choice = await window.ShowDialog(dialog);
+            if (window.IsClosed) return;
+            if (choice == ContentDialogResult.Primary) Model.ResolveQueuedDelivery(head, retry: true);
+            if (choice == ContentDialogResult.Secondary) Model.ResolveQueuedDelivery(head, retry: false);
+        }
+        catch (Exception failure)
+        {
+            if (!window.IsClosed) Problems.Report(L10n.Text("核对发送结果"), failure, Model.Device);
+        }
+        finally
+        {
+            reviewingQueueDelivery = false;
+        }
+    }
+
     void ShowQueueBar(FollowUp? followUp)
     {
         if (resumeQueue.Tag == null)
@@ -649,14 +689,17 @@ public sealed partial class ConversationView
             resumeQueue.Tag = true;
             resumeQueue.Click += (_, _) => Model.ResumeQueue();
             stopSubAgents.Click += (_, _) => Model.StopSubAgents();
+            resolveQueue.Click += (_, _) => ResolveQueueDelivery();
         }
         var waiting = followUp is { Queue.Length: > 0 } ? followUp : null;
         (string Message, Button? Action)? shown = waiting switch
         {
-            { Paused: QueuePause.TurnStopped } => ("本轮已停止，发送队列暂停。", resumeQueue),
-            { Paused: QueuePause.TurnFailed } => ("本轮失败，发送队列暂停。", resumeQueue),
-            { Paused: QueuePause.SendFailed } => ("队列中的第一条没有被接受，仍在队首。", resumeQueue),
-            { Waiting: QueueWait.SubAgents } => ("下一条需要新的运行时进程，会结束仍在运行的子 Agent；队列等待它们结束。", waiting.CanStopSubAgents ? stopSubAgents : null),
+            { Paused: QueuePause.TurnStopped } => (L10n.Text("本轮已停止，发送队列暂停。"), resumeQueue),
+            { Paused: QueuePause.TurnFailed } => (L10n.Text("本轮失败，发送队列暂停。"), resumeQueue),
+            { Paused: QueuePause.DeliveryUnknown } => (L10n.Text("队首发送结果未知，发送队列暂停。"), resolveQueue),
+            { Waiting: QueueWait.DeliveryConfirmation } => (L10n.Text("正在确认队首发送结果。"), null),
+            { Paused: QueuePause.SendFailed } => (L10n.Text("队列中的第一条没有被接受，仍在队首。"), resumeQueue),
+            { Waiting: QueueWait.SubAgents } => (L10n.Text("下一条需要新的代理进程，会结束仍在运行的子代理；队列等待它们结束。"), waiting.CanStopSubAgents ? stopSubAgents : null),
             _ => null,
         };
         QueueBar.IsOpen = shown != null;

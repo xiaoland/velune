@@ -1,5 +1,3 @@
-using System.ComponentModel;
-using System.Diagnostics;
 using System.Text.RegularExpressions;
 using Microsoft.UI.Dispatching;
 using Microsoft.UI.Input;
@@ -10,36 +8,28 @@ using Microsoft.UI.Xaml.Media;
 using Windows.ApplicationModel.DataTransfer;
 using Windows.System;
 using Windows.UI.Core;
-using DispatcherQueue = Microsoft.UI.Dispatching.DispatcherQueue;
 using DispatcherQueuePriority = Microsoft.UI.Dispatching.DispatcherQueuePriority;
 
 namespace Velune;
 
-// The view's keyboard (see docs/prd/keyboard.md): the composer's send
-// and steer keys, the last queued message, the / and @ lists, the
-// request card's numbers and the transcript's rows.
 public sealed partial class ConversationView
 {
-    // The / or @ list: what it offers, from where in the text, and the text
-    // Esc dismissed it for.
     sealed record Completion(string Id, string Title, string? Detail, string? Shortcut, bool Enabled);
     List<Completion> completions = [];
     bool completingFiles;
+    (Conversation Owner, string Runtime, string? Conversation, string? Directory)? fileCompletionTarget;
+    DateTime filesRead;
+    Task<string[]>? filesReading;
     int completionStart;
     string? dismissedCompletion;
-    // The request card's first answer, and when the keyboard was asked to
-    // go to a request not shown yet.
     Control? firstAnswer;
     DateTime? interactionFocusRequested;
-    // The message each transcript row shows.
     readonly Dictionary<UIElement, DeliveredMessage> rowMessages = [];
 
     void AttachKeyboard()
     {
         Input.TextChanged += (_, _) => UpdateCompletion();
         Input.SelectionChanged += (_, _) => UpdateCompletion();
-        // The list belongs to the text being typed: it closes when typing
-        // goes elsewhere or the view leaves the window.
         Input.LostFocus += (_, _) => ShowCompletions([]);
         Unloaded += (_, _) => ShowCompletions([]);
         CompletionList.ItemClick += (_, e) =>
@@ -65,7 +55,6 @@ public sealed partial class ConversationView
         _ => null,
     };
 
-    // Composing tells the view takes new messages: a sub-agent's does not.
     internal bool Composing => ComposerPanel.Visibility == Visibility.Visible;
 
     void InputKeyDown(object sender, KeyRoutedEventArgs e)
@@ -76,9 +65,6 @@ public sealed partial class ConversationView
         }
     }
 
-    // ComposerKey handles the composer's keys as the send mode has them:
-    // sending or queueing, steering, the last queued message, and Esc,
-    // which stops the running turn.
     bool ComposerKey(VirtualKey key)
     {
         if (composing)
@@ -148,8 +134,6 @@ public sealed partial class ConversationView
         await Model.Continue();
     }
 
-    // UpdateCompletion offers Velune's commands for a / alone in the
-    // composer, and the working directory's files for the @ word at the caret.
     void UpdateCompletion()
     {
         var text = Input.Text;
@@ -164,15 +148,14 @@ public sealed partial class ConversationView
             var commands = window.Shell.Commands;
             completingFiles = false;
             completionStart = 0;
-            // The name first, then the title and the command's other names, so /模型 finds /model too.
             var matched = query.Length == 0 ? Commands.Slash.ToList() : Commands.Slash
                 .Select((entry, index) => (Entry: entry, Index: index,
-                    Score: FuzzyMatch.Score(query, (string?[])[entry.Name, Commands.Table[entry.Command].Name, .. Commands.SearchTerms(entry.Command)])))
+                    Score: FuzzyMatch.Score(query, (string?[])[entry.Name, window.CommandTitle(entry.Command), .. Commands.SearchTerms(entry.Command)])))
                 .Where(match => match.Score != null)
                 .OrderByDescending(match => match.Score).ThenBy(match => match.Index)
                 .Select(match => match.Entry).ToList();
             ShowCompletions([.. matched.Select(entry =>
-                new Completion(entry.Name, "/" + entry.Name, Commands.Table[entry.Command].Name, commands.Shortcut(entry.Command), window.CanRun(entry.Command)))]);
+                new Completion(entry.Name, "/" + entry.Name, window.CommandTitle(entry.Command), commands.Shortcut(entry.Command), window.CanRun(entry.Command)))]);
             return;
         }
         var caret = Math.Min(Input.SelectionStart, text.Length);
@@ -181,29 +164,28 @@ public sealed partial class ConversationView
         {
             start--;
         }
-        if (start >= caret || text[start] != '@' || FileDirectory() is not { } directory)
+        if (start >= caret || text[start] != '@' || Model.FileCompletionTarget() is not { } target)
         {
             ShowCompletions([]);
             return;
         }
         completingFiles = true;
         completionStart = start;
-        var files = WorkingFiles.Get(directory, DispatcherQueue, UpdateCompletion);
-        ShowCompletions(files == null
-            ? [new Completion("", "正在读取工作目录…", null, null, false)]
-            : [.. WorkingFiles.Rank(files, text[(start + 1)..caret]).Select(path => new Completion(path, Path.GetFileName(path), Path.GetDirectoryName(path), null, true))]);
-    }
-
-    // FileDirectory is where @ finds files: the conversation's working
-    // directory on this PC.
-    string? FileDirectory()
-    {
-        if (!Model.Device.IsLocal)
+        var key = (Model, target.Runtime, target.Conversation, target.Directory);
+        if (fileCompletionTarget != key || filesReading == null || DateTime.UtcNow - filesRead > TimeSpan.FromMinutes(1))
         {
-            return null;
+            fileCompletionTarget = key;
+            filesRead = DateTime.UtcNow;
+            filesReading = Model.CompleteAgentFiles(target);
+            _ = filesReading.ContinueWith(_ => DispatcherQueue.TryEnqueue(UpdateCompletion), TaskScheduler.Default);
         }
-        var cwd = Model.Target.Unsent ? Model.Cwd : Model.Snapshot?.Conversation.Cwd;
-        return cwd is { Length: > 0 } && Directory.Exists(cwd) ? cwd : null;
+        ShowCompletions(filesReading.Status switch
+        {
+            TaskStatus.RanToCompletion => [.. WorkingFiles.Rank(filesReading.Result, text[(start + 1)..caret])
+                .Select(path => new Completion(path, Path.GetFileName(path), Path.GetDirectoryName(path), null, true))],
+            TaskStatus.Faulted => [new Completion("", L10n.Text("文件建议不可用"), Core.Describe(filesReading.Exception!.GetBaseException()), null, false)],
+            _ => [new Completion("", L10n.Text("正在读取工作目录…"), null, null, false)],
+        });
     }
 
     void ShowCompletions(List<Completion> wanted)
@@ -212,7 +194,6 @@ public sealed partial class ConversationView
         {
             return;
         }
-        // Typing on keeps the chosen row while it still matches.
         var chosen = completions.ElementAtOrDefault(CompletionList.SelectedIndex)?.Id;
         completions = wanted;
         CompletionList.Items.Clear();
@@ -249,7 +230,6 @@ public sealed partial class ConversationView
         return row;
     }
 
-    // CompletionKey takes ↑↓, Enter, Tab and Esc while the list shows.
     bool CompletionKey(VirtualKey key)
     {
         if (completions.Count == 0 || composing || !Plain)
@@ -273,8 +253,6 @@ public sealed partial class ConversationView
         return false;
     }
 
-    // AcceptCompletion runs the chosen command, its text gone, or puts the
-    // chosen file's path in place of the @ word; the agent reads the file.
     void AcceptCompletion(int index)
     {
         if (completions.ElementAtOrDefault(index) is not { Enabled: true } completion)
@@ -296,8 +274,6 @@ public sealed partial class ConversationView
         Input.SelectionStart = completionStart + insert.Length;
     }
 
-    // ChoiceItems lists the next turn's runtimes, models, reasoning levels
-    // or permission modes for the palette, as the composer's menus do.
     internal List<PaletteItem> ChoiceItems(PaletteMode mode)
     {
         var items = new List<PaletteItem>();
@@ -307,33 +283,32 @@ public sealed partial class ConversationView
                 choose();
                 FocusInput();
             }, detail, Checked: chosen, Aliases: aliases));
-        // What “沿用当前” and “运行时默认” are also found by.
-        string[] unchosenAliases = ["current", "default", "keep", "none"];
-        var unchosen = Model.NextTurn.HasCurrent ? "沿用当前" : "运行时默认";
+        string[] unchosenAliases = ["default", "none"];
         switch (mode)
         {
             case PaletteMode.Runtime:
-                foreach (var runtime in Model.Configuration.Runtimes)
+                foreach (var runtime in Model.ExecutionAgents)
                 {
-                    Add(runtime.Id, runtime.Name, runtime.Id == Model.Next, () => Model.ChooseRuntime(runtime.Id), aliases: [runtime.TypeId.ToDisplayString()]);
+                    var environment = Model.Configuration.Catalog.Environment(runtime.Id);
+                    Add(runtime.Id, runtime.Name, runtime.Id == Model.Next, () => Model.ChooseRuntime(runtime.Id),
+                        detail: environment?.Name, aliases: [runtime.TypeId.ToDisplayString()]);
                 }
                 break;
             case PaletteMode.Model:
-                var chosenModel = Model.NextTurn.Choice.Model;
-                Add("", Model.NextTurn.HasCurrent && Model.NextTurn.Model != null ? "沿用当前（" + Model.ModelName() + "）" : "运行时默认",
-                    chosenModel == null, () => Model.Choose(new TurnChoiceChange.Model(null)), aliases: unchosenAliases);
+                var shownModel = Model.NextTurn.Model;
+                if (shownModel == null)
+                    Add("", L10n.Text("代理默认"), true, () => { }, aliases: unchosenAliases);
                 var index = 0;
                 foreach (var model in Model.NextTurn.Models.OrderBy(model => model.Selection is ModelSelection.Managed))
                 {
-                    Add(index++ + ":" + model.Name, model.Name, Equals(model.Selection, chosenModel),
-                        () => Model.Choose(new TurnChoiceChange.Model(model.Selection)), model.Selection is ModelSelection.Managed ? "Velune 提供商" : null,
-                        model.Selection is ModelSelection.Native native ? [native.ModelId] : null);
+                    var modelId = model.Selection is ModelSelection.Native native ? native.ModelId : model.ProviderModelId;
+                    Add(index++ + ":" + model.Name, model.Name, Equals(model.Selection, shownModel),
+                        () => Model.Choose(new TurnChoiceChange.Model(model.Selection)), model.Selection is ModelSelection.Managed ? L10n.Text("Velune 提供商") : null,
+                        modelId is null ? null : [modelId]);
                 }
                 break;
             case PaletteMode.Effort:
-                var effort = Model.NextTurn.Effort;
-                Add("", Model.NextTurn.CurrentEffort is { } current ? "沿用当前（" + current + "）" : unchosen, effort == null,
-                    () => Model.Choose(new TurnChoiceChange.Effort(null)), aliases: unchosenAliases);
+                var effort = Model.NextTurn.EffectiveEffort;
                 foreach (var level in Model.NextTurn.Efforts)
                 {
                     Add(level, level, effort == level, () => Model.Choose(new TurnChoiceChange.Effort(level)));
@@ -341,20 +316,17 @@ public sealed partial class ConversationView
                 break;
             case PaletteMode.Permission:
                 var permission = Model.NextTurn.PermissionMode;
-                var running = Model.NextTurn.CurrentPermissionMode;
-                Add("", running != null ? "沿用当前（" + running.Label + "）" : unchosen, permission == null,
-                    () => Model.Choose(new TurnChoiceChange.PermissionMode(null)), aliases: unchosenAliases);
+                if (permission == null)
+                    Add("", L10n.Text("代理默认"), true, () => { }, aliases: unchosenAliases);
                 foreach (var option in Model.NextTurn.PermissionModes)
                 {
-                    Add(option.Id, option.Label, permission?.Id == option.Id, () => Model.Choose(new TurnChoiceChange.PermissionMode(option.Id)), option.Detail, [option.Id]);
+                    Add(option.Id, L10n.Text(option.Label), permission?.Id == option.Id, () => Model.Choose(new TurnChoiceChange.PermissionMode(option.Id)), L10n.Text(option.Detail), [option.Id]);
                 }
                 break;
         }
         return items;
     }
 
-    // CardKey answers the request card: 1–9 choose an approval's option,
-    // Ctrl+Backspace cancels the request, Esc goes back to the composer.
     void CardKey(object sender, KeyRoutedEventArgs e)
     {
         if (Model.Interaction is not { } interaction || Model.Busy)
@@ -373,7 +345,7 @@ public sealed partial class ConversationView
             e.Handled = true;
             FocusInput();
         }
-        else if (interaction.Kind is InteractionKind.Approval approval && !control && !others
+        else if (interaction.Kind is InteractionKind.Approval { Mode: ApprovalMode.Standard } approval && !control && !others
             && Digit(e.Key) is { } digit && digit <= Math.Min(approval.Options.Length, 9))
         {
             e.Handled = true;
@@ -381,8 +353,6 @@ public sealed partial class ConversationView
         }
     }
 
-    // Answer replies to the request; the keyboard goes back to the composer
-    // rather than nowhere.
     void Answer(string interactionID, RuntimeInteractionReply reply)
     {
         var inCard = FocusWithin(InteractionCard);
@@ -405,7 +375,6 @@ public sealed partial class ConversationView
         return false;
     }
 
-    // MoveFocusOn moves the keyboard to the next field of the card.
     void MoveFocusOn()
     {
         if (XamlRoot?.Content is { } content)
@@ -416,8 +385,6 @@ public sealed partial class ConversationView
 
     internal void FocusInteraction() => firstAnswer?.Focus(FocusState.Keyboard);
 
-    // FocusInteractionWhenShown puts the keyboard on the request now, or
-    // when the conversation shows it within a few seconds.
     internal void FocusInteractionWhenShown()
     {
         if (Model.Interaction != null && firstAnswer != null)
@@ -442,7 +409,6 @@ public sealed partial class ConversationView
         }
     }
 
-    // FocusTranscript puts the keyboard on the last row of the transcript.
     internal void FocusTranscript()
     {
         if (items.Count > 0)
@@ -463,10 +429,6 @@ public sealed partial class ConversationView
         });
     }
 
-    // TranscriptKey adds the rows' own keys to the list's arrows, Home, End
-    // and paging: Enter or Space folds a turn's work, Alt+↑↓ go between the
-    // user's messages, Ctrl+C copies a message (Ctrl+Shift+C its last code
-    // block) and E edits a sent one.
     void TranscriptKey(object sender, KeyRoutedEventArgs e)
     {
         if (e.OriginalSource is not ListViewItem { Content: UIElement row })
@@ -517,7 +479,7 @@ public sealed partial class ConversationView
                 data.SetText(text);
                 Clipboard.SetContent(data);
                 break;
-            case VirtualKey.E when plain && message is { Role: MessageRole.User } && Model.Editable(message.Id) != null && !Model.Busy && !Model.Running:
+            case VirtualKey.E when plain && message is { Role: MessageRole.User } && CanRequestEdit(message.Id):
                 e.Handled = true;
                 EditMessage(message.Id);
                 break;
@@ -525,40 +487,9 @@ public sealed partial class ConversationView
     }
 }
 
-// The files under a working directory for @, read at most once a minute:
-// git's own list inside a work tree, else a walk that skips hidden and
-// build folders.
 static class WorkingFiles
 {
-    const int Limit = 50_000;
-    static readonly string[] skipped = ["node_modules", "bin", "obj", "target", "build", "dist"];
-    static readonly Dictionary<string, (DateTime Read, List<string>? Files, bool Reading)> cache = [];
-
-    // Get gives the files read, or null while the first read runs; ready
-    // runs on the UI thread once a read ends.
-    public static List<string>? Get(string directory, DispatcherQueue dispatcher, Action ready)
-    {
-        cache.TryGetValue(directory, out var known);
-        if (known.Reading || (known.Files != null && DateTime.UtcNow - known.Read < TimeSpan.FromSeconds(60)))
-        {
-            return known.Files;
-        }
-        cache[directory] = (known.Read, known.Files, true);
-        Task.Run(() => Read(directory)).ContinueWith(task =>
-        {
-            var files = task.IsCompletedSuccessfully ? task.Result : new List<string>();
-            dispatcher.TryEnqueue(() =>
-            {
-                cache[directory] = (DateTime.UtcNow, files, false);
-                ready();
-            });
-        }, TaskScheduler.Default);
-        return known.Files;
-    }
-
-    // Rank gives the best 50 paths, the file's name weighing more than its
-    // folders; shorter first among equals.
-    public static IEnumerable<string> Rank(List<string> files, string query)
+    public static IEnumerable<string> Rank(IEnumerable<string> files, string query)
     {
         if (query.Length == 0)
         {
@@ -572,76 +503,4 @@ static class WorkingFiles
             .Select(entry => entry.Path);
     }
 
-    static List<string> Read(string directory)
-    {
-        if (InWorkTree(directory))
-        {
-            try
-            {
-                var start = new ProcessStartInfo("git") { WorkingDirectory = directory, RedirectStandardOutput = true, UseShellExecute = false, CreateNoWindow = true };
-                foreach (var argument in new[] { "ls-files", "-co", "--exclude-standard", "-z" })
-                {
-                    start.ArgumentList.Add(argument);
-                }
-                using var process = Process.Start(start);
-                if (process != null)
-                {
-                    var output = process.StandardOutput.ReadToEnd();
-                    process.WaitForExit();
-                    if (process.ExitCode == 0)
-                    {
-                        return [.. output.Split('\0', StringSplitOptions.RemoveEmptyEntries).Take(Limit)];
-                    }
-                }
-            }
-            catch (Exception failure) when (failure is Win32Exception or IOException or InvalidOperationException)
-            {
-            }
-        }
-        var files = new List<string>();
-        var folders = new Stack<string>();
-        folders.Push(directory);
-        while (folders.Count > 0 && files.Count < Limit)
-        {
-            var folder = folders.Pop();
-            try
-            {
-                foreach (var entry in new DirectoryInfo(folder).EnumerateFileSystemInfos())
-                {
-                    if (entry.Name.StartsWith('.') || entry.Attributes.HasFlag(FileAttributes.Hidden))
-                    {
-                        continue;
-                    }
-                    if (entry is DirectoryInfo)
-                    {
-                        if (!skipped.Contains(entry.Name, StringComparer.OrdinalIgnoreCase) && !entry.Attributes.HasFlag(FileAttributes.ReparsePoint))
-                        {
-                            folders.Push(entry.FullName);
-                        }
-                    }
-                    else
-                    {
-                        files.Add(Path.GetRelativePath(directory, entry.FullName));
-                    }
-                }
-            }
-            catch (Exception failure) when (failure is IOException or UnauthorizedAccessException or System.Security.SecurityException)
-            {
-            }
-        }
-        files.Sort(StringComparer.OrdinalIgnoreCase);
-        return files;
-    }
-
-    static bool InWorkTree(string directory)
-    {
-        for (var folder = new DirectoryInfo(directory); folder != null; folder = folder.Parent)
-        {
-            if (Path.Exists(Path.Combine(folder.FullName, ".git")))
-            {
-                return true;
-            }
-        }
-        return false;
-    }
 }

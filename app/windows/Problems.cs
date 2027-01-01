@@ -2,37 +2,31 @@ using Microsoft.UI.Dispatching;
 
 namespace Velune;
 
-// One problem: an operation that failed, or a read that keeps failing, with
-// all the device said about it.
-sealed record Problem(DateTimeOffset Time, string Source, string Device, string Detail, string Kind, string Code, string Phase, string OperationID, string? Key)
+sealed record Problem(DateTimeOffset Time, string Source, string Device, string Detail, string Kind, string Code, string Phase, string OperationID, string? Key, RequestId? Request = null)
 {
-    // Ongoing problems are reads that fail on every try; they go when one succeeds.
     public bool Ongoing => Key != null;
 
     public string Text => string.Join("\n", new[]
     {
-        $"{Source}（{Device}，{Time.ToLocalTime():yyyy-MM-dd HH:mm:ss}）",
-        Detail,
-        Kind.Length > 0 ? "类别：" + Kind : "",
-        Code.Length > 0 ? "代码：" + Code : "",
-        Phase.Length > 0 ? "阶段：" + Phase : "",
-        OperationID.Length > 0 ? "诊断编号：" + OperationID : "",
+        L10n.Text("{0}（{1}，{2}）", Source, Device, Time.ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss")),
+        L10n.Diagnostic(Detail),
+        Kind.Length > 0 ? L10n.Text("类别：{value}", Kind) : "",
+        Code.Length > 0 ? L10n.Text("代码：{value}", Code) : "",
+        Phase.Length > 0 ? L10n.Text("阶段：{value}", Phase) : "",
+        OperationID.Length > 0 ? L10n.Text("诊断编号：{value}", OperationID) : "",
+        Request != null ? L10n.Text("请求编号：{value}", Request) : "",
     }.Where(line => line.Length > 0));
 }
 
-// Problems are this run's failures, for the 问题 window, instead of each
-// view keeping its own: an operation's failure until cleared, a failing read
-// once per source until it recovers. They stay in memory, the newest 100.
 static class Problems
 {
     const int Limit = 100;
     static readonly List<Problem> entries = [];
     static DispatcherQueue? queue;
-    static Func<Device, string> name = device => device.IsLocal ? "本机" : device.PeerId;
+    static Func<Device, string> name = device => device.IsLocal ? L10n.Text("本机") : device.PeerId;
 
     public static event Action? Changed;
 
-    // Entries are the problems, newest first.
     public static IReadOnlyList<Problem> Entries => entries;
 
     public static void Start(DispatcherQueue dispatcher, Func<Device, string> deviceName)
@@ -41,16 +35,15 @@ static class Problems
         name = deviceName;
     }
 
-    // Report records an operation that failed.
     public static void Report(string source, Exception failure, Device? device = null) =>
         OnThread(() => Add(Make(source, failure, device, null)));
 
-    // Report records an operation that failed without an exception to tell.
+    public static void Report(string source, Failure failure, Device device) =>
+        OnThread(() => Add(Make(source, failure, device, null)));
+
     public static void Report(string source, string detail, Device? device = null) =>
         OnThread(() => Add(new Problem(DateTimeOffset.Now, source, name(device ?? Device.Local), detail, "", "", "", "", null)));
 
-    // Failing records a read that failed; while it keeps failing it stays one
-    // problem, with the latest detail.
     public static void Failing(string key, string source, Exception failure, Device? device = null) =>
         OnThread(() =>
         {
@@ -67,7 +60,47 @@ static class Problems
             }
         });
 
-    // Recovered removes a read's problem once it succeeds.
+    public static void ReconcileList(Device device, Listing listing) => OnThread(() =>
+    {
+        var prefix = Key("history", device) + "|";
+        var recovered = entries.Where(entry => entry.Key?.StartsWith(prefix, StringComparison.Ordinal) == true)
+            .Select(entry => entry.Key!).ToHashSet();
+        foreach (var issue in listing.HistoryFailures)
+        {
+            var failure = issue.Failure;
+            var key = $"{prefix}{issue.Stage}|{issue.RuntimeId.Length}:{issue.RuntimeId}|{issue.ConversationId}";
+            recovered.Remove(key);
+            var runtime = listing.Configuration.Runtime(issue.RuntimeId)?.Name ?? issue.RuntimeId;
+            var context = issue.ConversationId == null ? runtime : $"{runtime} · {issue.ConversationId}";
+            var source = issue.UserFacing?.Title is { } title
+                ? L10n.Text("{0}：{1}", L10n.Text(title.Template, title.Args), context)
+                : context;
+            SetObservation(key, source, failure, device);
+        }
+        foreach (var runtime in listing.Configuration.Runtimes)
+        {
+            var key = Key("executable", device, runtime.Id);
+            if (listing.Configuration.ExecutableHealth?.GetValueOrDefault(runtime.Id) is not { } health) continue;
+            if (VeluneBindingsMethods.ExecutableHealthFailure(health) is { } failure)
+                SetObservation(key, L10n.Text("代理入口：{value}", runtime.Name), failure, device);
+            else
+                recovered.Add(key);
+        }
+        if (entries.RemoveAll(entry => entry.Key != null && recovered.Contains(entry.Key)) > 0) Changed?.Invoke();
+    });
+
+    static void SetObservation(string key, string source, Failure failure, Device device)
+    {
+        var problem = Make(source, failure, device, key);
+        var at = entries.FindIndex(entry => entry.Key == key);
+        if (at < 0) Add(problem);
+        else if (entries[at] with { Time = problem.Time } != problem)
+        {
+            entries[at] = problem with { Time = entries[at].Time };
+            Changed?.Invoke();
+        }
+    }
+
     public static void Recovered(string key) =>
         OnThread(() =>
         {
@@ -94,8 +127,10 @@ static class Problems
         }
     }
 
-    // Key names a device's read, so each device's reads fail apart.
     public static string Key(string read, Device device, string what = "") => $"{read}|{device.PeerId}|{what}";
+
+    static Problem Make(string source, Failure failure, Device device, string? key) =>
+        new(DateTimeOffset.Now, source, name(device), failure.Message, failure.FailureClass.ToString(), failure.Code, failure.Phase, "", key);
 
     static Problem Make(string source, Exception failure, Device? shown, string? key)
     {
@@ -103,7 +138,7 @@ static class Problems
         var device = shown ?? Device.Local;
         return failure switch
         {
-            BindingException.Diagnostic diagnostic => new(time, source, name(device), diagnostic.detail, diagnostic.kind.ToString(), diagnostic.code, diagnostic.phase, diagnostic.operationId, key),
+            BindingException.Diagnostic diagnostic => new(time, source, name(device), diagnostic.detail, diagnostic.failureClass.ToString(), diagnostic.code, diagnostic.phase, diagnostic.operationId, key, diagnostic.requestId),
             BindingException binding => new(time, source, name(device), Core.Describe(binding), binding.GetType().Name, "", "", "", key),
             _ => new(time, source, name(device), failure.Message, failure.GetType().Name, "", "", "", key),
         };

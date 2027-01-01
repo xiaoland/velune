@@ -1,5 +1,4 @@
 #!/usr/bin/python3
-"""Synthetic native request peer with no model or account access."""
 
 import json
 import sys

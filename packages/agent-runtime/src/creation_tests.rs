@@ -1,4 +1,3 @@
-//! Receive budgets and real cold-data ownership, independent of session creation.
 use super::*;
 use std::{io::Cursor, path::PathBuf};
 use velune_test_support::TempRoot;
@@ -97,7 +96,7 @@ fn rejected_or_malformed_records_return_credit_without_truncating_input() {
             .err()
             .unwrap()
             .to_string()
-            .contains("key must be a string")
+            .contains("non-JSON line")
     );
     assert_eq!(account.ledger.0.lock().unwrap().records, 0);
     assert_eq!(account.ledger.0.lock().unwrap().used, READER_BASE);
@@ -116,7 +115,7 @@ for line in sys.stdin:
 #[test]
 fn common_reader_preserves_a_large_record_without_a_creation_policy() {
     let home = TempRoot::new("large-common-reader");
-    let mut command = crate::process::command("python3");
+    let mut command = velune_process::command("python3");
     command.arg(helper(&home));
     let mut rpc = crate::native::rpc::RpcClient::spawn_at(
         command,

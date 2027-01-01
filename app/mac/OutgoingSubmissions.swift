@@ -1,16 +1,17 @@
 import Combine
 import Foundation
 import VeluneBindings
+import VeluneTranscriptModel
 
-/// Presents only this composer's submissions while the Core returns the
-/// delivery result and the native transcript catches up.
 @MainActor final class OutgoingSubmissions {
     private struct Submission {
         let id: String
         let text: String
         let attachments: [String]
+        let steering: Bool
         let showsInTranscript: Bool
         let previousUserRowID: String?
+        let previousUserCount: Int
         var receiptSettled = false
         var submittedMessageID: String?
         var echoVisible = false
@@ -20,13 +21,14 @@ import VeluneBindings
     }
     private var submissions: [Submission] = []
     let changes = PassthroughSubject<Void, Never>()
-    var preview: SubmissionPreview? {
-        guard let submission = submissions.last(where: {
-            $0.showsInTranscript && $0.visible && !$0.echoVisible && !$0.queueObserved && $0.pendingQueueID == nil
-        }) else { return nil }
-        let blocks = (submission.text.isEmpty ? [] : [DeliveredBlock.text(text: submission.text)])
-            + submission.attachments.map(Self.attachmentBlock)
-        return SubmissionPreview(id: submission.id, blocks: blocks, sending: !submission.receiptSettled)
+    var previews: [SubmissionPreview] {
+        submissions.compactMap { submission in
+            guard submission.showsInTranscript, submission.visible, !submission.echoVisible,
+                  !submission.queueObserved, submission.pendingQueueID == nil else { return nil }
+            let blocks = (submission.text.isEmpty ? [] : [DeliveredBlock.text(text: submission.text)])
+                + submission.attachments.map(Self.attachmentBlock)
+            return SubmissionPreview(id: submission.id, blocks: blocks, sending: !submission.receiptSettled)
+        }
     }
     private static func attachmentBlock(_ path: String) -> DeliveredBlock {
         let mediaType: String? = switch URL(fileURLWithPath: path).pathExtension.lowercased() {
@@ -41,21 +43,42 @@ import VeluneBindings
     var queued: [QueuedMessage] {
         submissions.compactMap { submission in
             guard let queueID = submission.pendingQueueID else { return nil }
-            return QueuedMessage(id: queueID, submissionId: submission.id, text: submission.text, attachments: submission.attachments)
+            return QueuedMessage(id: queueID, submissionId: submission.id, text: submission.text,
+                                 attachments: submission.attachments, pendingSteer: submission.steering)
         }
     }
 
-    func begin(text: String, attachments: [String], sendingFrom snapshot: ConversationSnapshot? = nil) -> String {
-        let id = "submission:" + UUID().uuidString.lowercased()
-        submissions.append(Submission(id: id, text: text, attachments: attachments,
-                                      showsInTranscript: snapshot != nil, previousUserRowID: snapshot?.transcriptOutline.last?.id))
+    nonisolated static func makeID() -> String { "submission:" + UUID().uuidString.lowercased() }
+
+    func begin(text: String, attachments: [String], sendingFrom snapshot: ConversationSnapshot? = nil,
+               steering: Bool = false, id: String = OutgoingSubmissions.makeID()) -> String {
+        submissions.append(Submission(id: id, text: text, attachments: attachments, steering: steering,
+                                      showsInTranscript: snapshot != nil, previousUserRowID: snapshot?.transcriptOutline.last?.id,
+                                      previousUserCount: snapshot?.transcriptOutline.count ?? 0))
         if snapshot != nil { changes.send() }
         return id
     }
 
-    /// Even an ordinary send can be admitted to the queue if the core became
-    /// busy. Only a receipt with an exact queue ID can fill a missing projection.
-    func accept(_ id: String, receipt: SubmissionReceipt?, hasSnapshot: Bool, submittedMessageID: String?) {
+    /// Resolve a transport response against the queue already observed by this client.
+    func settle(_ id: String, result: Result<SnapshotResult, Error>, conversationID: String,
+                createdID: String? = nil) -> MessageSubmission.Outcome {
+        let observed = submissions.contains { $0.id == id && $0.queueObserved }
+        let outcome = MessageSubmission.Outcome.resolve(result, conversationID: conversationID,
+                                                        createdID: createdID, queueObserved: observed)
+        switch outcome {
+        case .accepted(_, let receipt):
+            let response = try? result.get()
+            accept(id, receipt: receipt, hasSnapshot: response?.snapshot != nil, submittedMessageID: response?.submittedMessageId)
+        case .interrupted:
+            if let index = submissions.firstIndex(where: { $0.id == id }) {
+                submissions.remove(at: index)
+                changes.send()
+            }
+        }
+        return outcome
+    }
+
+    private func accept(_ id: String, receipt: SubmissionReceipt?, hasSnapshot: Bool, submittedMessageID: String?) {
         guard let index = submissions.firstIndex(where: { $0.id == id }) else { return }
         switch receipt {
         case .queued(let queueID):
@@ -75,17 +98,8 @@ import VeluneBindings
         changes.send()
     }
 
-    /// A poll can confirm queue admission before the request reports its result.
-    func fail(_ id: String) -> Bool {
-        guard let index = submissions.firstIndex(where: { $0.id == id }) else { return true }
-        let submission = submissions.remove(at: index)
-        changes.send()
-        return !submission.queueObserved
-    }
-
     func reset() {
         submissions.removeAll { $0.pendingQueueID != nil || $0.receiptSettled }
-        // Late callbacks still settle the captured input, without a row in the new view.
         for index in submissions.indices { submissions[index].visible = false }
         changes.send()
     }
@@ -93,10 +107,10 @@ import VeluneBindings
     func reconcile(_ snapshot: ConversationSnapshot, afterReceipt: Bool = false) {
         guard !submissions.isEmpty else { return }
         let observed = Set(snapshot.followUp.queue.compactMap(\.submissionId))
+        let queueIDs = Set(snapshot.followUp.queue.map(\.id))
         var changed = false
         submissions.removeAll { submission in
-            // A complete projection either owns the queue row or has already seen its dispatch.
-            if !afterReceipt && submission.pendingQueueID != nil {
+            if let queueID = submission.pendingQueueID, !afterReceipt || queueIDs.contains(queueID) {
                 changed = true
                 return true
             }
@@ -126,16 +140,21 @@ import VeluneBindings
     private static func echoVisible(for submission: Submission, in snapshot: ConversationSnapshot) -> Bool {
         if let id = submission.submittedMessageID {
             let currentID = snapshot.messageIdentityConfirmations.first { $0.previousId == id }?.currentId ?? id
-            return snapshot.transcriptOutline.contains { $0.messageId == currentID }
+            if snapshot.transcriptOutline.contains(where: { $0.messageId == currentID }) { return true }
+            if currentID != id { return false }
         }
-        // Some adapters echo after the response. Only consider the next native
-        // user entry past the stable pre-send anchor. This only reconciles local
-        // presentation. It does not settle the RPC or remove any native row.
         let next: TranscriptOutlineEntry?
         if let anchor = submission.previousUserRowID {
-            guard let index = snapshot.transcriptOutline.firstIndex(where: { $0.id == anchor }) else { return false }
-            next = snapshot.transcriptOutline.dropFirst(index + 1).first
+            if let index = snapshot.transcriptOutline.firstIndex(where: { $0.id == anchor }) {
+                guard submission.submittedMessageID == nil else { return false }
+                next = snapshot.transcriptOutline.dropFirst(index + 1).first
+            } else {
+                // 接续只读历史时旧行可能换了 ID，只核对恰好多出的一条用户消息。
+                guard snapshot.transcriptOutline.count == submission.previousUserCount + 1 else { return false }
+                next = snapshot.transcriptOutline.last
+            }
         } else {
+            guard submission.submittedMessageID == nil else { return false }
             next = snapshot.transcriptOutline.first
         }
         guard let next, let message = snapshot.messages.first(where: { $0.id == next.messageId && $0.role == .user }) else { return false }
@@ -145,10 +164,9 @@ import VeluneBindings
         }
         let expected = submission.attachments.map(attachmentBlock)
         guard attachments.count == expected.count else { return false }
-        // Images may arrive as native payload bytes; file references keep their paths.
         func attachmentIdentity(_ block: DeliveredBlock) -> String? {
             switch block {
-            case .file(let path): path
+            case .file(let path, _): path
             case .image: "image"
             default: nil
             }
@@ -157,8 +175,9 @@ import VeluneBindings
             && attachments.compactMap(attachmentIdentity).sorted() == expected.compactMap(attachmentIdentity).sorted()
     }
 
-    static func queuedCancellation(_ receipt: SubmissionReceipt?) -> SendQueueOperation? {
-        if case .queued(let id) = receipt { return .remove(id: id) }
-        return nil
+    static func queuedCancellation(_ receipt: SubmissionReceipt?, snapshot: DeliveredSnapshot? = nil) -> SendQueueOperation? {
+        guard case .queued(let id) = receipt else { return nil }
+        let revision = snapshot?.followUp.queue.first(where: { $0.id == id })?.actions.remove.expectedRevision
+        return .remove(id: id, expectedRevision: revision)
     }
 }

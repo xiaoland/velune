@@ -3,17 +3,12 @@ using Microsoft.UI.Xaml.Controls;
 
 namespace Velune;
 
-// 关联 Agent: the conversations related to the focused tab's, by group: its
-// parent when it is a native sub-agent, its native sub-agents, and the
-// conversations it collaborated with through Velune. A double click opens
-// one as the settings say; the menu offers the other ways.
 sealed class LinkedAgentsTool : UserControl
 {
     readonly WorkspaceWindow window;
     readonly StackPanel groups = new() { Spacing = 4, Padding = new Thickness(0, 4, 0, 8) };
     readonly TextBlock empty = new() { Style = Ui.Style("SecondaryTextStyle"), TextWrapping = TextWrapping.Wrap, Margin = new Thickness(12, 8, 12, 8) };
     ConversationView? view;
-    // What is shown, so a new snapshot rebuilds the panel only on change.
     string shown = "";
     string? conversationID;
     bool completedExpanded;
@@ -30,7 +25,6 @@ sealed class LinkedAgentsTool : UserControl
         Content = root;
     }
 
-    // Follow shows a view's linked conversations and follows its changes.
     public void Follow(ConversationView? next)
     {
         if (view != next)
@@ -53,7 +47,6 @@ sealed class LinkedAgentsTool : UserControl
         Render();
     }
 
-    // Has tells whether a view's conversation has linked conversations.
     public static bool Has(ConversationView? view) =>
         view?.Model is { } model && (model.ParentID != null || model.Snapshot is { SubAgents.Length: > 0 } or { Collaborators.Length: > 0 });
 
@@ -67,14 +60,14 @@ sealed class LinkedAgentsTool : UserControl
         var listing = window.Shell.Listings.Of(model.Device);
         var active = listing.Active;
         string State(string id, bool failed) =>
-            active.TryGetValue(id, out var running) && running.PendingInteractions > 0 ? "等待处理"
-            : running?.RunState == RunState.Running ? "运行中"
-            : failed ? "失败"
-            : "已结束";
+            active.TryGetValue(id, out var running) && running.PendingInteractions > 0 ? L10n.Text("等待处理")
+            : running?.RunState == RunState.Running ? L10n.Text("运行中")
+            : failed ? L10n.Text("失败")
+            : L10n.Text("已结束");
         if (model.ParentID is { } parent)
         {
-            var title = listing.Conversations.FirstOrDefault(listed => listed.Conversation.Id == parent)?.Conversation.Title.DisplayText() ?? "父会话";
-            found.Add(new("父会话", [new Linked(parent, title, "")]));
+            var title = listing.Conversations.FirstOrDefault(listed => listed.Conversation.Id == parent)?.Conversation.Title.DisplayTitle() ?? L10n.Text("父会话");
+            found.Add(new(L10n.Text("父会话"), [new Linked(parent, title, "")]));
         }
         if (model.Snapshot is { SubAgents.Length: > 0 } withSubAgents)
         {
@@ -85,22 +78,22 @@ sealed class LinkedAgentsTool : UserControl
                 var activity = active.GetValueOrDefault(agent.ConversationId);
                 var waiting = activity is { PendingInteractions: > 0 };
                 var working = activity?.RunState is RunState.Running or RunState.Stopping or RunState.Elsewhere;
-                var detail = waiting ? "等待处理" : activity?.RunState == RunState.Stopping ? "正在停止"
-                    : working ? "运行中" : agent.Failed ? "失败" : "已结束";
-                var row = new Linked(agent.ConversationId, agent.Title.Length > 0 ? agent.Title : "子 Agent", detail);
+                var detail = waiting ? L10n.Text("等待处理") : activity?.RunState == RunState.Stopping ? L10n.Text("正在停止")
+                    : working ? L10n.Text("运行中") : agent.Failed ? L10n.Text("失败") : L10n.Text("已结束");
+                var row = new Linked(agent.ConversationId, agent.Title.Length > 0 ? agent.Title : L10n.Text("子代理"), detail);
                 (waiting || working ? running : completed).Add(row);
             }
-            if (running.Count > 0) found.Add(new("子 Agent", running));
-            if (completed.Count > 0) found.Add(new($"已结束的子 Agent（{completed.Count}）", completed, Completed: true));
+            if (running.Count > 0) found.Add(new(L10n.Text("子代理"), running));
+            if (completed.Count > 0) found.Add(new(L10n.Text("已结束的子代理（{value}）", completed.Count), completed, Completed: true));
         }
         if (model.Snapshot is { Collaborators.Length: > 0 } withCollaborators)
         {
-            found.Add(new("协作", [.. withCollaborators.Collaborators.Select(collaborator =>
+            found.Add(new(L10n.Text("协作"), [.. withCollaborators.Collaborators.Select(collaborator =>
             {
-                var direction = collaborator.Contacted && collaborator.ContactedBy ? "互相联系"
-                    : collaborator.Contacted ? "联系了对方" : "对方联系了它";
+                var direction = collaborator.Contacted && collaborator.ContactedBy ? L10n.Text("互相联系")
+                    : collaborator.Contacted ? L10n.Text("联系了对方") : L10n.Text("对方联系了它");
                 var detail = string.Join(" · ", new[] { collaborator.RuntimeName ?? "", direction, State(collaborator.ConversationId, false) }.Where(part => part.Length > 0));
-                return new Linked(collaborator.ConversationId, collaborator.Title.Length > 0 ? collaborator.Title : "会话", detail);
+                return new Linked(collaborator.ConversationId, collaborator.Title.Length > 0 ? collaborator.Title : L10n.Text("会话"), detail);
             })]));
         }
         return found;
@@ -117,7 +110,7 @@ sealed class LinkedAgentsTool : UserControl
             shown = "";
         }
         var found = Groups();
-        empty.Text = view == null ? "没有打开的会话。" : "这个会话还没有关联的 Agent。";
+        empty.Text = view == null ? L10n.Text("没有打开的会话。") : L10n.Text("这个会话还没有关联的代理。");
         empty.Visibility = found.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
         var key = string.Join("\n", found.SelectMany(group => group.Items.Select(item => group.Title + "|" + item.ConversationID + "|" + item.Title + "|" + item.Detail)));
         if (key == shown)
@@ -169,10 +162,10 @@ sealed class LinkedAgentsTool : UserControl
             var menu = new MenuFlyout();
             foreach (var (opening, name) in new[]
             {
-                (LinkedConversationOpening.CurrentTab, "在当前标签页中打开"),
-                (LinkedConversationOpening.NewTab, "在新标签页中打开"),
-                (LinkedConversationOpening.Sheet, "在浮层中打开"),
-                (LinkedConversationOpening.NewWindow, "在新窗口中打开"),
+                (LinkedConversationOpening.CurrentTab, L10n.Text("在当前标签页中打开")),
+                (LinkedConversationOpening.NewTab, L10n.Text("在新标签页中打开")),
+                (LinkedConversationOpening.Sheet, L10n.Text("在浮层中打开")),
+                (LinkedConversationOpening.NewWindow, L10n.Text("在新窗口中打开")),
             })
             {
                 menu.Items.Add(Ui.MenuItem(name, () => window.OpenLinked(id, opening)));

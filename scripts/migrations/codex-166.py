@@ -1,18 +1,12 @@
 #!/usr/bin/env python3
-"""显式退役 codex-0.159 数据，保留实例身份与原生 HOME；默认预览。
-
-这是本次适配器移除的一次性转换，不定义 Adapter Type 之间的关系。
-旧 CLI 不支持新数据时，可用 --binary 指定已安装的 0.166 CLI。
-"""
 import argparse
 import json
 import os
-from pathlib import Path
 import re
 import shutil
 import subprocess
-import sys
 import tempfile
+from pathlib import Path
 
 
 def version(binary):
@@ -55,7 +49,7 @@ def atomic_json(path, value):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description='显式退役 codex-0.159 数据，保留实例身份与原生 HOME；默认预览。\n\n这是本次适配器移除的一次性转换，不定义 Adapter Type 之间的关系。\n旧 CLI 不支持新数据时，可用 --binary 指定已安装的 0.166 CLI。\n')
     parser.add_argument('--home', type=Path, required=True, help='Velune 状态目录，不是 CODEX_HOME')
     parser.add_argument('--runtime', help='仅转换指定实例及其关联；缺省转换全部旧记录')
     parser.add_argument('--binary', type=Path, help='替换为已安装的本机 Codex CLI 0.166 绝对路径')

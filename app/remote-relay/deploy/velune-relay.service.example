@@ -1,0 +1,20 @@
+[Unit]
+Description=Velune relay and MCP gateway
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+User=velune-relay
+Group=velune-relay
+StateDirectory=velune-relay
+StateDirectoryMode=0700
+UMask=0077
+ExecStartPre=/usr/local/bin/velune-relay --config-path /etc/velune-relay/relay.toml --mcp-config /etc/velune-relay/mcp.toml --check
+ExecStart=/usr/local/bin/velune-relay --config-path /etc/velune-relay/relay.toml --mcp-config /etc/velune-relay/mcp.toml
+Restart=on-failure
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+
+[Install]
+WantedBy=multi-user.target

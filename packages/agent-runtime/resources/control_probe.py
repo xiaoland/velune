@@ -1,5 +1,3 @@
-# Native lock observation, run on the execution machine. Never creates a lock,
-# removes a stale file, kills a holder, or resumes a session to test ownership.
 import json, os, sys
 r = json.load(sys.stdin)
 p = r['path']

@@ -1,4 +1,3 @@
-//! Send into an existing conversation through the public service and a synthetic Codex peer.
 #![cfg(unix)]
 
 use serde_json::{Value, json};
@@ -10,94 +9,64 @@ use std::{
 };
 use velune_application::{
     ApplicationService, ClientViewId, Command, ComposedTurn, DeliveredBlock, DeliveredSnapshot,
-    ModelSelection, Options, Response, RuntimeExecution, RuntimeHome, ScheduledRunPhase,
-    ScheduledTarget, ScheduledTask, ScheduledTaskStatus, ScheduledTasksOperation,
-    ScheduledTasksState, SnapshotUpdate, SubmissionReceipt,
+    ModelSelection, Options, Response, RuntimeExecution, RuntimeHome, RuntimeTransport,
+    ScheduledRunPhase, ScheduledTarget, ScheduledTask, ScheduledTaskStatus,
+    ScheduledTasksOperation, ScheduledTasksState, SendQueueOperation, SnapshotUpdate,
+    SubmissionReceipt,
     config::RuntimeInstance,
-    conversation::{MessageRole, RunState, RuntimeKind},
+    conversation::{EditPlacement, MessageRole, RunState, RuntimeKind},
 };
+use velune_application_api::{AgentHarnessBindingSummary, RuntimeEnvironmentSpec};
 use velune_test_support::{TempRoot, wait_until};
+
+#[path = "send_turn/scheduling.rs"]
+mod scheduling;
+#[path = "send_turn/ssh.rs"]
+mod ssh;
 
 const CONVERSATION: &str = "synthetic:abcd";
 const NEW_TEXT: &str = "new question";
 const PAGED_MESSAGES: usize = 2500;
 
-const CODEX: &str = r#"#!/usr/bin/env python3
-import json, pathlib, sys, time
+const CODEX: &str = include_str!("../../test-support/fixtures/codex/send_turn.py");
 
-root = pathlib.Path(__file__).resolve().parent
-if '--version' in sys.argv:
-    print('codex-cli 0.166.0')
-    sys.exit(0)
-assert pathlib.Path.home().resolve() == root / 'home'
+const BLOCKING_FILE_SSH: &str = r#"#!/usr/bin/env python3
+import json, os, pathlib, sys, time
 
-def emit(record):
-    print(json.dumps(record), flush=True)
+root = pathlib.Path(__file__).parent
+gate = root / "blocked-file-operation"
+if not gate.exists():
+    os.execv("/bin/sh", ["/bin/sh", "-c", sys.argv[-1]])
 
-history = {'id': 'prior-turn', 'status': 'completed', 'items': [
-    {'id': 'prior-user', 'type': 'userMessage', 'content': [{'type': 'text', 'text': 'old question'}]},
-    {'id': 'prior-assistant', 'type': 'agentMessage', 'text': 'old answer'},
-]}
-paged = (root / 'paged').is_file()
-count = int((root / 'paged').read_text()) if paged else 0
-for line in sys.stdin:
-    request = json.loads(line)
-    if 'id' not in request:
-        continue
-    method = request['method']
-    params = request.get('params', {})
-    result = {}
-    if method == 'config/read':
-        result = {'config': {'model_provider': 'openai'}}
-    elif method in ('thread/read', 'thread/resume'):
-        result = {'thread': {'id': params['threadId'], 'cwd': str(root), 'name': 'Synthetic',
-                             'modelProvider': 'openai', 'historyMode': 'paginated' if paged else 'legacy'}}
-        if method == 'thread/read' and params.get('includeTurns'):
-            assert not paged
-            result['thread']['turns'] = [history]
-    elif method == 'thread/items/list':
-        assert paged
-        start = int(params.get('cursor', '0'))
-        end = min(start + params['limit'], count)
-        result = {'data': [{'turnId': 'prior-turn', 'item':
-                            {'id': f'prior-{i}', 'type': 'agentMessage', 'text': f'old answer {i}'}}
-                           for i in range(start, end)],
-                  'nextCursor': str(end) if end < count else None}
-        if start == 0:
-            result['data'][0]['item'] = history['items'][0]
-    elif method == 'thread/turns/list':
-        assert paged
-        result = {'data': [{'id': 'prior-turn', 'status': 'completed'}], 'nextCursor': None}
-    elif method == 'thread/fork':
-        assert params['threadId'] == 'abcd' and params['ephemeral']
-        result = {'thread': {'id': 'side-thread', 'cwd': str(root)}}
-    elif method == 'turn/start':
-        with (root / 'turns.jsonl').open('a') as wire:
-            wire.write(line)
-        context = {'threadId': params['threadId'], 'turnId': 'new-turn'}
-        result = {'turn': {'id': 'new-turn'}}
-        side = params['threadId'] == 'side-thread'
-        if side:
-            emit({'id': request['id'], 'result': result})
-        emit({'method': 'turn/started', 'params': {**context, 'turn': {'id': 'new-turn'}}})
-        emit({'method': 'item/completed', 'params': {**context, 'item': {
-            'id': 'new-user', 'type': 'userMessage', 'content': params['input']}}})
-        if params['input'][0].get('text') == 'hold conversation open':
-            emit({'id': request['id'], 'result': result})
-            continue
-        if side:
-            deadline = time.monotonic() + 8
-            while not (root / 'release-side-reply').exists():
-                if time.monotonic() >= deadline:
-                    sys.exit(2)
-                time.sleep(0.005)
-            emit({'method': 'item/completed', 'params': {**context, 'item': {
-                'id': 'side-reply', 'type': 'agentMessage', 'text': 'side answer'}}})
-        emit({'method': 'turn/completed', 'params': {**context, 'turn': {
-            'id': 'new-turn', 'status': 'completed'}}})
-        if side:
-            continue
-    emit({'id': request['id'], 'result': result})
+def take(length):
+    data = bytearray()
+    while len(data) < length:
+        chunk = os.read(0, length - len(data))
+        if not chunk:
+            raise EOFError("incomplete bootstrap frame")
+        data.extend(chunk)
+    return data
+
+source = take((root / "bootstrap-source").stat().st_size)
+length = bytearray()
+while (byte := take(1)) != b"\n":
+    length += byte
+request = json.loads(take(int(length)))
+if request["operation"] == gate.read_text() and (
+    "agent-files" in request.get("path", "")
+    or any("agent-files" in entry["path"] for entry in request.get("files", []))
+):
+    (root / "file-io-started").touch()
+    deadline = time.monotonic() + 12
+    while gate.exists():
+        if time.monotonic() >= deadline:
+            raise TimeoutError("file operation did not release")
+        time.sleep(0.01)
+context = {"__name__": "synthetic_guest"}
+program, entry = source.rsplit(b"\ntry:\n    main()\n", 1)
+exec(compile(program, "remote_bootstrap.py", "exec"), context)
+context["receive"] = lambda: request
+context["main"]()
 "#;
 
 struct Fixture {
@@ -111,6 +80,10 @@ impl Fixture {
     }
 
     fn with_history(paged: Option<usize>) -> Self {
+        Self::with_execution(paged, false)
+    }
+
+    fn with_execution(paged: Option<usize>, ssh: bool) -> Self {
         let root = TempRoot::new("send-turn");
         let home = root.join("home");
         fs::create_dir(&home).unwrap();
@@ -120,12 +93,35 @@ impl Fixture {
         if let Some(count) = paged {
             fs::write(root.join("paged"), count.to_string()).unwrap();
         }
+        let resources_directory = if ssh {
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../agent-runtime/resources")
+                .canonicalize()
+                .unwrap()
+        } else {
+            root.to_path_buf()
+        };
         let service = ApplicationService::open(Options {
             home_directory: root.join("app"),
-            resources_directory: root.to_path_buf(),
+            resources_directory,
         })
         .unwrap();
         let fixture = Self { root, service };
+        let transport = if ssh {
+            RuntimeTransport::Ssh {
+                binary: fixture
+                    .root
+                    .executable("ssh", velune_test_support::BOOTSTRAP_SSH)
+                    .display()
+                    .to_string(),
+                destination: "synthetic-guest".into(),
+                port: None,
+            }
+        } else {
+            RuntimeTransport::Local
+        };
+        let remote_resources_directory =
+            ssh.then(|| fixture.root.join("guest-resources").display().to_string());
         fixture.execute(Command::UpsertRuntimeWithExecution {
             runtime: RuntimeInstance {
                 enabled: true,
@@ -140,10 +136,11 @@ impl Fixture {
                 ]),
             },
             execution: RuntimeExecution {
+                transport,
+                remote_resources_directory,
                 home: RuntimeHome::Existing {
                     path: home.display().to_string(),
                 },
-                ..Default::default()
             },
         });
         fixture
@@ -178,6 +175,63 @@ impl Fixture {
 }
 
 #[test]
+fn git_changes_and_completion_use_the_ssh_workspace() {
+    let fixture = Fixture::with_execution(None, true);
+    let workspace = fixture.root.dir("workspace");
+    fixture.root.write("saved-cwd", workspace.to_str().unwrap());
+    let git_dir = fixture.root.join("guest-index");
+    let result = velune_process::command("git")
+        .arg("init")
+        .arg("--separate-git-dir")
+        .arg(&git_dir)
+        .arg(&workspace)
+        .output()
+        .unwrap();
+    assert!(result.status.success());
+    std::fs::remove_file(workspace.join(".git")).unwrap();
+    fixture
+        .root
+        .write("workspace/guest-only.txt", b"guest content");
+    fixture
+        .root
+        .write("workspace/.gitignore", b"*\n!guest-only.txt\n");
+    fixture
+        .root
+        .write("workspace/unrelated-host.txt", b"host content");
+    let ssh = format!(
+        "#!/bin/sh\nGIT_DIR=\"$(dirname \"$0\")/guest-index\"\nGIT_WORK_TREE=\"$(dirname \"$0\")/workspace\"\nexport GIT_DIR GIT_WORK_TREE\n{}",
+        velune_test_support::BOOTSTRAP_SSH
+    );
+    fixture.root.executable("ssh", ssh);
+    fixture.snapshot_when(|snapshot| snapshot.conversation.cwd.as_deref() == workspace.to_str());
+
+    let Response::ReadWorkingChanges(changes) = fixture.execute(Command::ReadWorkingChanges {
+        runtime_id: "synthetic".into(),
+        conversation_id: CONVERSATION.into(),
+    }) else {
+        panic!("Git change response")
+    };
+    assert_eq!(changes.repository.as_deref(), workspace.to_str());
+    assert!(!changes.unavailable);
+    assert_eq!(
+        changes
+            .files
+            .iter()
+            .map(|file| file.path.as_str())
+            .collect::<Vec<_>>(),
+        ["guest-only.txt"]
+    );
+    let Response::CompleteAgentFiles(files) = fixture.execute(Command::CompleteAgentFiles {
+        runtime_id: "synthetic".into(),
+        conversation_id: Some(CONVERSATION.into()),
+        directory: None,
+    }) else {
+        panic!("agent file completion response")
+    };
+    assert_eq!(files, ["guest-only.txt"]);
+}
+
+#[test]
 fn send_turn_keeps_long_paginated_history_and_dispatches_once() {
     let fixture = Fixture::with_history(Some(PAGED_MESSAGES));
     let before = fixture.snapshot_when(|snapshot| snapshot.actions.can_send);
@@ -189,6 +243,7 @@ fn send_turn_keeps_long_paginated_history_and_dispatches_once() {
         conversation_id: CONVERSATION.into(),
         selection: None,
         turn: ComposedTurn {
+            ignore_daily_limit: false,
             text: NEW_TEXT.into(),
             effort: None,
             permission_mode: None,
@@ -208,125 +263,142 @@ fn send_turn_keeps_long_paginated_history_and_dispatches_once() {
     assert_eq!(after.messages.last().unwrap().id, "new-user");
     let wire = fs::read_to_string(fixture.root.join("turns.jsonl")).unwrap();
     assert_eq!(wire.lines().count(), 1);
-}
-
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        // Close the service so its RPC owners reap their exact child processes.
-        let _ = self.service.close(true);
-    }
+    // An existing conversation continues with its own settings: the paged history carries no
+    // recorded effort, so the host is not given the catalog default as an override.
+    assert!(serde_json::from_str::<Value>(&wire).unwrap()["params"]["effort"].is_null());
 }
 
 #[test]
-fn scheduled_run_waits_for_its_own_conversation_without_blocking_another() {
+fn legacy_caller_leaves_unknown_effort_to_the_selected_native_model() {
     let fixture = Fixture::new();
-    let schedules = |operation| {
-        let Response::ManageScheduledTasks(state) =
-            fixture.execute(Command::ManageScheduledTasks { operation })
-        else {
-            panic!("expected scheduled task state")
-        };
-        state
-    };
-    let run_now = |conversation_id: &str, prompt: &str| {
-        let state = schedules(ScheduledTasksOperation::Save {
-            task: ScheduledTask {
-                id: String::new(),
-                revision: 0,
-                name: prompt.into(),
-                prompt: prompt.into(),
-                rrule: "FREQ=DAILY".into(),
-                time_zone: "Asia/Shanghai".into(),
-                status: ScheduledTaskStatus::Paused,
-                target: ScheduledTarget::ExistingConversation {
-                    runtime_id: "synthetic".into(),
-                    conversation_id: conversation_id.into(),
-                },
-                model: None,
-                effort: None,
-                permission_mode: None,
-                notify_only_failures: false,
-                next_run_at_unix_ms: None,
-                source: None,
-                issue: None,
-            },
-        });
-        let task = state
-            .tasks
-            .into_iter()
-            .find(|task| task.name == prompt)
-            .unwrap();
-        schedules(ScheduledTasksOperation::RunNow {
-            id: task.id.clone(),
-            revision: task.revision,
-        });
-        task.id
-    };
-    let check_run = |state: &ScheduledTasksState, id: &str, phase| {
-        state
-            .runs
-            .iter()
-            .any(|run| run.task_id == id && run.phase == phase)
-    };
-
     fixture.snapshot_when(|snapshot| snapshot.actions.can_send);
     fixture.execute(Command::SendTurn {
         submission_id: None,
         source_runtime_id: "synthetic".into(),
-        target_runtime_id: "synthetic".into(),
         conversation_id: CONVERSATION.into(),
-        selection: None,
+        target_runtime_id: "synthetic".into(),
+        selection: Some(ModelSelection::Native {
+            provider_id: None,
+            model_id: "synthetic-median".into(),
+        }),
         turn: ComposedTurn {
-            text: "hold conversation open".into(),
+            ignore_daily_limit: false,
+            text: NEW_TEXT.into(),
             effort: None,
             permission_mode: None,
             attachments: vec![],
         },
     });
-    fixture.snapshot_when(|snapshot| snapshot.run_state == RunState::Running);
-    let blocked = run_now(CONVERSATION, "scheduled in busy conversation");
-    assert!(
-        wait_until(Duration::from_secs(5), || {
-            schedules(ScheduledTasksOperation::List)
-                .runs
-                .iter()
-                .any(|run| {
-                    run.task_id == blocked
-                        && run.phase == ScheduledRunPhase::Waiting
-                        && run.detail.is_some()
-                })
-        }),
-        "scheduler never observed the busy target"
-    );
-
-    let ready = run_now("synthetic:cdef", "scheduled in idle conversation");
-    assert!(
-        wait_until(Duration::from_secs(5), || {
-            let state = schedules(ScheduledTasksOperation::List);
-            check_run(&state, &ready, ScheduledRunPhase::Completed)
-        }),
-        "independent run did not complete: {:?}",
-        schedules(ScheduledTasksOperation::List).runs
-    );
-    let state = schedules(ScheduledTasksOperation::List);
-    assert!(check_run(&state, &blocked, ScheduledRunPhase::Waiting));
-    let wire = fixture.root.read("turns.jsonl");
-    let requests = wire
-        .lines()
-        .map(|line| serde_json::from_str::<Value>(line).unwrap())
-        .collect::<Vec<_>>();
-    assert_eq!(requests.len(), 2);
-    assert_eq!(requests[1]["params"]["threadId"], "cdef");
-    assert_eq!(
-        requests[1]["params"]["input"][0]["text"],
-        "scheduled in idle conversation"
-    );
+    let snapshot = fixture.snapshot_when(|snapshot| {
+        snapshot.run_state == RunState::Idle && snapshot.transcript_turns.len() == 2
+    });
+    let effort = snapshot.transcript_turns[1]
+        .settings
+        .as_ref()
+        .unwrap()
+        .effort
+        .as_deref();
+    let wire: Value = serde_json::from_str(&fixture.root.read("turns.jsonl")).unwrap();
+    assert_eq!(effort, None);
+    assert_eq!(wire["params"]["model"], "synthetic-median");
+    assert!(wire["params"]["effort"].is_null());
 }
 
 #[test]
-fn send_turn_writes_once_and_binds_request_settings_to_the_new_user_echo() {
+fn queued_native_explicit_effort_survives_a_later_echo_with_a_different_level() {
+    check_queued_native_effort(Some("medium"), "medium");
+}
+
+#[test]
+fn queued_native_implicit_effort_is_resolved_after_the_active_turn() {
+    check_queued_native_effort(None, "high");
+}
+
+fn check_queued_native_effort(chosen_effort: Option<&str>, dispatched_effort: &str) {
     let fixture = Fixture::new();
+    let turn = |text: &str, effort: Option<&str>| ComposedTurn {
+        ignore_daily_limit: false,
+        text: text.into(),
+        effort: effort.map(str::to_owned),
+        permission_mode: None,
+        attachments: vec![],
+    };
+    fixture.snapshot_when(|snapshot| snapshot.actions.can_send);
+    let Response::ReadRuntimeModels(catalog) = fixture.execute(Command::ReadRuntimeModels {
+        runtime_id: "synthetic".into(),
+        conversation_id: Some(CONVERSATION.into()),
+        project: None,
+        model_id: None,
+    }) else {
+        panic!("expected model catalog");
+    };
+    assert!(catalog.iter().any(|model| model.is_default));
+    fixture.execute(Command::SendTurn {
+        submission_id: None,
+        source_runtime_id: "synthetic".into(),
+        conversation_id: CONVERSATION.into(),
+        target_runtime_id: "synthetic".into(),
+        selection: None,
+        turn: turn("hold echo for queue", Some("high")),
+    });
+    fixture.snapshot_when(|snapshot| snapshot.run_state == RunState::Running);
+    let edit = |operation| {
+        fixture.execute(Command::EditSendQueue {
+            submission_id: None,
+            runtime_id: "synthetic".into(),
+            conversation_id: CONVERSATION.into(),
+            operation,
+        })
+    };
+    let Response::EditSendQueue(result) = edit(SendQueueOperation::Add {
+        source_runtime_id: "synthetic".into(),
+        target_runtime_id: "synthetic".into(),
+        selection: None,
+        turn: turn("queued before echo", chosen_effort),
+    }) else {
+        panic!("expected queue response");
+    };
+    let accepted = result.snapshot.unwrap().follow_up.queue.remove(0);
+    assert_eq!(
+        accepted.edit_context.unwrap().effort.as_deref(),
+        chosen_effort
+    );
+    edit(SendQueueOperation::Edit {
+        id: accepted.id,
+        text: "queued and edited before echo".into(),
+    });
+    fixture.root.write("release-first-turn", "");
+    fixture.snapshot_when(|snapshot| {
+        snapshot.run_state == RunState::Idle && snapshot.transcript_turns.len() == 3
+    });
+    let wire = fixture.root.read("turns.jsonl");
+    let starts: Vec<Value> = wire
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(starts.len(), 2);
+    assert_eq!(starts[0]["params"]["effort"], "high");
+    assert_eq!(starts[1]["params"]["effort"], dispatched_effort);
+    assert_eq!(
+        starts[1]["params"]["input"][0]["text"],
+        "queued and edited before echo"
+    );
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = self.service.close(true);
+    }
+}
+
+#[test]
+fn send_turn_resumes_after_its_worktree_is_removed_and_binds_settings_to_the_new_echo() {
+    let fixture = Fixture::new();
+    let cwd = fixture.root.dir("worktree");
+    fixture.root.write("saved-cwd", cwd.to_str().unwrap());
     let before = fixture.snapshot_when(|s| s.actions.can_send);
+    assert_eq!(before.conversation.cwd.as_deref(), cwd.to_str());
+    fs::remove_dir(&cwd).unwrap();
     let [prior] = before.transcript_turns.as_slice() else {
         panic!("expected a historical turn")
     };
@@ -341,6 +413,7 @@ fn send_turn_writes_once_and_binds_request_settings_to_the_new_user_echo() {
         conversation_id: CONVERSATION.into(),
         selection: selection.clone(),
         turn: ComposedTurn {
+            ignore_daily_limit: false,
             text: NEW_TEXT.into(),
             effort: Some("high".into()),
             permission_mode: Some("read-only".into()),
@@ -357,6 +430,8 @@ fn send_turn_writes_once_and_binds_request_settings_to_the_new_user_echo() {
         .snapshot
         .filter(settled)
         .unwrap_or_else(|| fixture.snapshot_when(settled));
+    assert_eq!(after.conversation.id, CONVERSATION);
+    assert_eq!(after.conversation.cwd.as_deref(), cwd.to_str());
     let users: Vec<_> = after
         .messages
         .iter()
@@ -407,9 +482,52 @@ fn send_turn_writes_once_and_binds_request_settings_to_the_new_user_echo() {
 }
 
 #[test]
-fn side_chat_delivers_a_delayed_reply_and_settles_through_snapshot_polling() {
+fn side_chat_with_removed_worktree_delivers_reply_through_snapshot_polling() {
     let fixture = Fixture::new();
+    fs::write(
+        fixture.root.join("cohub_history.mjs"),
+        include_str!("../../test-support/fixtures/cohub/address_history.py"),
+    )
+    .unwrap();
+    fixture.execute(Command::UpsertRuntime {
+        runtime: RuntimeInstance {
+            id: "cohub-1".into(),
+            name: "Side chat matrix account".into(),
+            enabled: true,
+            type_id: RuntimeKind::Cohub,
+            gateway_id: "default".into(),
+            settings: BTreeMap::from([
+                ("binary".into(), "/usr/bin/false".into()),
+                (
+                    "nodeBinary".into(),
+                    fixture
+                        .root
+                        .executable("cohub-python-node", velune_test_support::COHUB_PYTHON_NODE)
+                        .to_string_lossy()
+                        .into_owned(),
+                ),
+                (
+                    "agentDir".into(),
+                    fixture.root.to_string_lossy().into_owned(),
+                ),
+            ]),
+        },
+    });
+    fixture.execute(Command::ReadConfiguration);
+    let Response::DiscoverAgentHarnesses(mut candidates) =
+        fixture.execute(Command::DiscoverAgentHarnesses {
+            runtime_id: "cohub-1@rt-9".into(),
+        })
+    else {
+        panic!("expected a synthetic Harness");
+    };
+    let harness = candidates.remove(0).harness;
+    assert_eq!(harness.id, "cohub-1#claude@rt-9");
+    fixture.execute(Command::UpsertAgentHarness { harness });
+    let cwd = fixture.root.join("removed-worktree");
+    fixture.root.write("saved-cwd", cwd.to_str().unwrap());
     let parent = fixture.snapshot_when(|snapshot| snapshot.actions.can_send);
+    assert_eq!(parent.conversation.cwd.as_deref(), cwd.to_str());
     let Response::OpenSideChat(result) = fixture.execute(Command::OpenSideChat {
         runtime_id: "synthetic".into(),
         conversation_id: CONVERSATION.into(),
@@ -423,12 +541,65 @@ fn side_chat_delivers_a_delayed_reply_and_settles_through_snapshot_polling() {
     let side_id = opened.conversation.id;
     assert_ne!(side_id, CONVERSATION);
     assert!(opened.messages.is_empty());
+    let listed = || {
+        let Response::ReadConversationActivity(activity) =
+            fixture.execute(Command::ReadConversationActivity { since: 0 })
+        else {
+            unreachable!()
+        };
+        assert!(
+            activity
+                .sessions
+                .iter()
+                .all(|item| item.conversation_id != side_id)
+        );
+        activity.side_chats
+    };
+    assert!(listed().is_empty());
+    for address in [
+        "cohub-1#claude@rt-9",
+        "unknown-side-chat-agent",
+        "cohub-1#claude@rt-old",
+    ] {
+        let Err(error) = fixture.service.execute(
+            ClientViewId("sender".into()),
+            Command::SendSideChat {
+                side_chat_id: side_id.clone(),
+                target_runtime_id: address.into(),
+                selection: None,
+                turn: ComposedTurn {
+                    ignore_daily_limit: false,
+                    text: "side question".into(),
+                    effort: None,
+                    permission_mode: None,
+                    attachments: vec![],
+                },
+            },
+        ) else {
+            panic!("side chat accepted an unsupported target: {address}");
+        };
+        match address {
+            "cohub-1#claude@rt-9" => assert!(
+                error.message.contains("Claude Code（Cohub Test Space）")
+                    && error.message.contains("需要 Velune 配置的运行时"),
+                "{error}"
+            ),
+            "unknown-side-chat-agent" => assert!(
+                error
+                    .message
+                    .ends_with("（代理地址：unknown-side-chat-agent）"),
+                "{error}"
+            ),
+            _ => assert_eq!(error.code, "cohub_registration_mismatch"),
+        }
+    }
 
     let Response::SendSideChat(result) = fixture.execute(Command::SendSideChat {
         side_chat_id: side_id.clone(),
         target_runtime_id: "synthetic".into(),
         selection: None,
         turn: ComposedTurn {
+            ignore_daily_limit: false,
             text: "side question".into(),
             effort: None,
             permission_mode: None,
@@ -452,6 +623,31 @@ fn side_chat_delivers_a_delayed_reply_and_settles_through_snapshot_polling() {
         update
     };
     assert!(!matches!(poll(sent.cursor), SnapshotUpdate::Absent));
+    let other = |command| {
+        fixture
+            .service
+            .execute(ClientViewId("tablet".into()), command)
+            .unwrap()
+    };
+    let reopen = || {
+        let Response::OpenSideChat(result) = other(Command::OpenSideChat {
+            runtime_id: "synthetic".into(),
+            conversation_id: CONVERSATION.into(),
+            selection: None,
+            effort: None,
+            permission_mode: None,
+        }) else {
+            unreachable!()
+        };
+        result.snapshot.unwrap()
+    };
+    let joined = reopen();
+    assert_eq!(joined.conversation.id, side_id);
+    assert!(!joined.actions.can_send);
+    assert_eq!(listed().len(), 1);
+    assert_eq!(listed()[0].parent_conversation_id, CONVERSATION);
+    assert!(!listed()[0].unread);
+    other(Command::ReleaseView);
     fs::write(fixture.root.join("release-side-reply"), "").unwrap();
 
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -474,14 +670,30 @@ fn side_chat_delivers_a_delayed_reply_and_settles_through_snapshot_polling() {
                 }]
     }));
     assert!(matches!(poll(settled.cursor), SnapshotUpdate::Unchanged));
-
+    assert!(listed()[0].unread);
+    assert_eq!(listed()[0].first_question, "side question");
+    assert_eq!(reopen().message_ids, settled.message_ids);
+    other(Command::SetObservedConversations {
+        conversations: vec![velune_application_api::ObservedConversation {
+            runtime_id: runtime_id.clone(),
+            conversation_id: side_id.clone(),
+        }],
+    });
+    assert!(!listed()[0].unread);
+    other(Command::ReleaseView);
+    assert_eq!(listed().len(), 1);
     let Response::ReadSnapshot(result) = fixture.execute(Command::ReadSnapshot {
         runtime_id,
-        conversation_id: side_id,
+        conversation_id: side_id.clone(),
     }) else {
         panic!("expected a full side chat snapshot")
     };
     assert_eq!(result.snapshot.unwrap().message_ids, settled.message_ids);
+    other(Command::CloseSideChat {
+        side_chat_id: side_id.clone(),
+    });
+    assert!(listed().is_empty());
+    assert_ne!(reopen().conversation.id, side_id);
     assert_eq!(
         fixture
             .snapshot_when(|snapshot| snapshot.actions.can_send)

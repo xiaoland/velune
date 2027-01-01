@@ -1,4 +1,53 @@
 #[test]
+fn codex_fork_parent_uses_thread_lineage_or_the_matching_rollout_header() {
+    use super::{fs, json, summary};
+    use crate::execution::ExecutionTarget;
+
+    let local = ExecutionTarget::Local;
+    for key in [
+        "forked_from_id",
+        "forkedFromThreadId",
+        "forkedFromId",
+        "forkedFrom",
+    ] {
+        let row = summary(&json!({"id": "child", (key): "parent"}), "codex", &local).unwrap();
+        assert_eq!(row.fork_parent_id.as_deref(), Some("codex:parent"));
+        assert_eq!(row.parent_conversation_id, None);
+    }
+    let row = summary(
+        &json!({"id": "child", "parentThreadId": "agent", "forkedFromId": "child"}),
+        "codex",
+        &local,
+    )
+    .unwrap();
+    assert_eq!(row.fork_parent_id, None);
+    assert_eq!(row.parent_conversation_id.as_deref(), Some("codex:agent"));
+
+    let home = velune_test_support::TempRoot::new("codex-fork-header");
+    let rollout = home.join("fork.jsonl");
+    fs::write(
+        &rollout,
+        r#"{"type":"session_meta","payload":{"id":"child","forked_from_id":"immediate"}}
+invalid transcript body"#,
+    )
+    .unwrap();
+    let thread = json!({"id": "child", "path": rollout});
+    assert_eq!(
+        summary(&thread, "codex", &local)
+            .unwrap()
+            .fork_parent_id
+            .as_deref(),
+        Some("codex:immediate")
+    );
+    assert_eq!(
+        summary(&json!({"id": "other", "path": rollout}), "codex", &local)
+            .unwrap()
+            .fork_parent_id,
+        None
+    );
+}
+
+#[test]
 fn archive_index_requires_current_native_coverage() {
     use super::{UNIX_EPOCH, archive_index_covers_rollouts, fs, json};
     use ruzstd::encoding::{CompressionLevel, compress_to_vec};
@@ -83,10 +132,18 @@ for line in sys.stdin:
         }
     elif method == "thread/items/list":
         assert request["params"]["threadId"] == "child"
-        result = {"data": [{"turnId": "turn", "item": {"type": "agentMessage", "id": "message", "text": "answer"}}], "nextCursor": None}
-    elif method == "thread/turns/list":
-        assert request["params"]["threadId"] == "child"
-        result = {"data": [{"id": "turn", "status": "completed"}], "nextCursor": None}
+        if "cursor" not in request["params"]:
+            turns = json.loads(next(sys.stdin))
+            log(turns["method"])
+            assert turns["method"] == "thread/turns/list"
+            assert turns["params"]["threadId"] == "child"
+            # Reply in reverse order, only after both calls have arrived.
+            print(json.dumps({"jsonrpc": "2.0", "id": turns["id"],
+                              "result": {"data": [{"id": "turn", "status": "completed"}], "nextCursor": None}}), flush=True)
+            result = {"data": [], "nextCursor": "second-page"}
+        else:
+            assert request["params"]["cursor"] == "second-page"
+            result = {"data": [{"turnId": "turn", "item": {"type": "agentMessage", "id": "message", "text": "answer"}}], "nextCursor": None}
     else:
         raise AssertionError(method)
     print(json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": result}), flush=True)
@@ -97,6 +154,7 @@ for line in sys.stdin:
     let config = crate::history::HistoryConfig {
         kind: crate::version::RuntimeKind::Codex166,
         execution: crate::execution::ExecutionTarget::Local,
+        environment_settings: Default::default(),
         os_home: Some(root.clone()),
         binary,
         node_binary: root.join("unused"),
@@ -139,7 +197,8 @@ for line in sys.stdin:
             "initialize",
             "thread/read",
             "thread/items/list",
-            "thread/turns/list"
+            "thread/turns/list",
+            "thread/items/list"
         ]
     );
     assert_eq!(summary, previous_summary);
@@ -152,6 +211,24 @@ for line in sys.stdin:
     assert_eq!(history.native_id, "child");
     assert_eq!(history.messages, previous_history.messages);
     assert_eq!(history.messages.len(), 1);
+
+    let expected_calls = fs::read_to_string(&calls).unwrap();
+    fs::write(&calls, "").unwrap();
+    let opened = crate::history::read_codex_history_page_observed(
+        &config,
+        "runtime",
+        "child",
+        &crate::history::HistoryPageRequest::Transcript { before: None },
+        None,
+    )
+    .unwrap();
+    let crate::history::HistoryPageRead::Loaded(page) = opened else {
+        panic!("opening a child must reuse its exact reader");
+    };
+    assert_eq!(&page.summary, summary);
+    assert_eq!(page.history.messages, history.messages);
+    assert!(page.older_cursor.is_none());
+    assert_eq!(fs::read_to_string(&calls).unwrap(), expected_calls);
 
     fs::write(&calls, "").unwrap();
     let failure = crate::history::read_codex_with_summary(&config, "runtime", "wrong-thread")
@@ -169,6 +246,315 @@ for line in sys.stdin:
     fs::remove_dir_all(root).unwrap();
 }
 
+#[cfg(unix)]
+fn assert_independent_tail(history: &History) {
+    assert!(history.can_resume);
+    assert_eq!(
+        history
+            .messages
+            .iter()
+            .map(|message| message.id.as_str())
+            .collect::<Vec<_>>(),
+        ["m40", "m41", "m50", "codex-turn-error-t6"]
+    );
+    assert_eq!(history.messages[0].timestamp_unix_ms, Some(40));
+    assert_eq!(history.messages[3].timestamp_unix_ms, Some(60_000));
+    let latest_records = &history.executions.records;
+    assert_eq!(latest_records.len(), 3);
+    assert_eq!(latest_records[0].outcome, Some(TurnOutcome::Completed));
+    assert_eq!(latest_records[1].message_ids, ["m50"]);
+    assert_eq!(latest_records[1].kind, ExecutionKind::Independent);
+    assert_eq!(latest_records[2].message_ids, ["codex-turn-error-t6"]);
+    assert_eq!(latest_records[2].outcome, Some(TurnOutcome::Failed));
+}
+
+#[cfg(unix)]
+#[test]
+fn codex_history_pages_keep_complete_user_intervals_and_failed_turns() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let nonce = getrandom::u64().unwrap();
+    let root = std::env::temp_dir().join(format!("velune-codex-window-{nonce}"));
+    fs::create_dir_all(&root).unwrap();
+    let binary = root.join("codex");
+    fs::write(
+        &binary,
+        r#"#!/usr/bin/python3
+import json, pathlib, sys
+root = pathlib.Path(__file__).parent
+if "--version" in sys.argv:
+    print("codex-cli 0.166.0")
+    raise SystemExit(0)
+
+turns = [{"id": f"t{n}", "status": "completed"} for n in range(1, 7)]
+turns[0].update(status="failed", error={"message": "first failure"}, completedAt=10)
+turns[5].update(status="failed", error={"message": "last failure"}, completedAt=60)
+def item(turn, n, kind, **fields):
+    return {"turnId": turn, "startedAtMs": n, "item": {"id": f"m{n}", "type": kind, **fields}}
+def user(turn, n):
+    return item(turn, n, "userMessage", content=[{"type": "text", "text": "input"}])
+items = {
+    "t1": [],
+    "t2": [user("t2", 20), item("t2", 21, "agentMessage", text="older reply")],
+    "t3": [item("t3", 30, "contextCompaction")],
+    "t4": [user("t4", 40), item("t4", 41, "agentMessage", text="newer reply")],
+    "t5": [item("t5", 50, "agentMessage", text="input-free follow up")],
+    "t6": [],
+}
+for line in sys.stdin:
+    request = json.loads(line)
+    if "id" not in request:
+        continue
+    method, params = request["method"], request["params"]
+    with (root / "calls").open("a") as calls:
+        calls.write(method + "\n")
+    if method in ("initialize", "config/read"):
+        result = {}
+    elif method in ("thread/read", "thread/start", "thread/resume"):
+        if method == "thread/read":
+            assert params["includeTurns"] is False
+        elif method == "thread/resume":
+            assert params["excludeTurns"] is True
+        thread_id = params.get("threadId", "main")
+        metadata = {"id": thread_id, "historyMode": "paginated",
+                    "name": "Native title", "path": str(root / "rollout.jsonl")}
+        if thread_id == "legacy":
+            metadata["historyMode"] = "legacy"
+        if thread_id == "subagent":
+            metadata["parentThreadId"] = "main"
+        if thread_id == "active":
+            metadata["status"] = {"type": "active", "activeFlags": []}
+        result = {"thread": metadata, "readState": {"revision": "receipt", "firstUnread": None}}
+    elif method == "turn/start":
+        result = {"turn": {"id": "t4"}}
+        print(json.dumps({"method":"item/completed","params":{"threadId":"main","turnId":"t4","item":items["t4"][0]["item"]}}), flush=True)
+        usage = {"last":{"inputTokens":9,"outputTokens":4},"total":{"inputTokens":91,"outputTokens":21}}
+        for _ in range(2):
+            print(json.dumps({"method":"thread/tokenUsage/updated","params":{"threadId":"main","turnId":"t4","tokenUsage":usage}}), flush=True)
+        print(json.dumps({"method":"turn/completed","params":{"threadId":"main","turn":turns[3]}}), flush=True)
+    elif method == "thread/turns/list":
+        assert params["threadId"] == "main"
+        assert params["itemsView"] == "notLoaded"
+        if params["sortDirection"] == "asc":
+            result = {"data": turns, "nextCursor": None}
+        else:
+            assert params["limit"] == 1
+            cursor = params["cursor"]
+            if cursor == "opaque/repeat":
+                result = {"data": [turns[5]], "nextCursor": cursor}
+            elif cursor == "opaque/live":
+                result = {"data": [{"id": "live", "status": "inProgress"}], "nextCursor": None}
+            else:
+                index = 5 if cursor is None else int(cursor.removeprefix("opaque/offset="))
+                result = {"data": [turns[index]],
+                          "nextCursor": f"opaque/offset={index - 1}" if index else None}
+    elif method == "thread/items/list":
+        assert params["threadId"] == "main"
+        assert params["sortDirection"] == "asc"
+        turn_id = params.get("turnId")
+        if turn_id is None:
+            result = {"data": [entry for entries in items.values() for entry in entries],
+                      "nextCursor": None}
+        else:
+            entries = items[turn_id]
+            cursor = params["cursor"]
+            if turn_id == "t4" and cursor is None:
+                result = {"data": entries[:1], "nextCursor": "t4/page=2"}
+            elif turn_id == "t4":
+                assert cursor == "t4/page=2"
+                result = {"data": entries[1:], "nextCursor": None}
+            else:
+                assert cursor is None
+                result = {"data": entries, "nextCursor": None}
+    else:
+        raise AssertionError(method)
+    print(json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": result}), flush=True)
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(
+        root.join("rollout.jsonl"),
+        concat!(
+            "{\"type\":\"turn_context\",\"payload\":{\"turn_id\":\"t\\u0034\",\"model\":\"selected\"}}\n",
+            "{\"type\":\"token_usage_record\",\"payload\":{\"turn_id\":\"t4\",\"usage\":{\"input_tokens\":9,\"output_tokens\":4},\"turn_token_usage\":{\"input_tokens\":22,\"output_tokens\":11}}}\n",
+            "{\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\",\"info\":{\"model_context_window\":100}}}\n",
+            "{\"type\":\"token_usage_record\",\"payload\":{\"turn_id\":\"t2\",\"turn_token_usage\":{\"input_tokens\":12}}}\n",
+            "{\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\",\"info\":{\"model_context_window\":200}}}\n",
+        ),
+    )
+    .unwrap();
+    let config = crate::history::HistoryConfig {
+        kind: crate::version::RuntimeKind::Codex166,
+        execution: crate::execution::ExecutionTarget::Local,
+        environment_settings: Default::default(),
+        os_home: Some(root.clone()),
+        binary,
+        node_binary: root.join("unused"),
+        resources_directory: root.clone(),
+        root: root.clone(),
+        home: root.clone(),
+    };
+    let read_page =
+        |id, before| crate::history::read_codex_history_page(&config, "runtime", id, before);
+    let latest = read_page("main", None).unwrap().unwrap();
+    let older = read_page("main", latest.older_cursor.as_deref())
+        .unwrap()
+        .unwrap();
+    let oldest = read_page("main", older.older_cursor.as_deref())
+        .unwrap()
+        .unwrap();
+    let full = crate::history::read_codex_with_summary(&config, "runtime", "main").unwrap();
+    assert_eq!(latest.summary, full.0);
+    assert_eq!(latest.history.native_read_state, full.1.native_read_state);
+    assert_eq!(latest.older_cursor.as_deref(), Some("opaque/offset=2"));
+    assert!(oldest.older_cursor.is_none());
+    assert_independent_tail(&latest.history);
+    assert!(!older.history.can_resume);
+    assert!(!oldest.history.can_resume);
+    let messages: Vec<_> = [&oldest, &older, &latest]
+        .into_iter()
+        .flat_map(|page| page.history.messages.iter())
+        .collect();
+    assert_eq!(messages, full.1.messages.iter().collect::<Vec<_>>());
+    let executions: Vec<_> = [&oldest, &older, &latest]
+        .into_iter()
+        .flat_map(|page| page.history.executions.records.iter())
+        .collect();
+    assert_eq!(
+        executions,
+        full.1.executions.records.iter().collect::<Vec<_>>()
+    );
+    for ineligible in ["legacy", "subagent", "active"] {
+        assert!(read_page(ineligible, None).unwrap().is_none());
+    }
+    assert!(read_page("main", Some("opaque/live")).unwrap().is_none());
+    assert!(read_page("main", Some("opaque/repeat")).is_err());
+    assert!(read_page("main", Some("")).is_err());
+    let expected = latest.history.messages[0].turn_usage.as_ref().unwrap();
+    assert_eq!(expected.input_tokens, Some(22));
+    assert_eq!(expected.output_tokens, Some(11));
+    assert_eq!(expected.context_tokens, Some(13));
+    assert_eq!(expected.context_window, Some(100));
+
+    use crate::execution::{ExecutionTarget, SshTarget};
+    use crate::native::{NativeConfig, NativeKind, NativeSession};
+    let ssh = root.join("ssh");
+    fs::write(
+        &ssh,
+        "#!/bin/sh\nfor last do :; done\nexec /bin/sh -c \"$last\"\n",
+    )
+    .unwrap();
+    fs::set_permissions(&ssh, fs::Permissions::from_mode(0o700)).unwrap();
+    let remote = ExecutionTarget::Ssh(SshTarget {
+        binary: ssh,
+        destination: "synthetic-guest".into(),
+        port: None,
+    });
+    for execution in [ExecutionTarget::Local, remote] {
+        let native_config = NativeConfig {
+            execution: execution.clone(),
+            kind: NativeKind::Codex166,
+            binary: config.binary.clone(),
+            node_binary: None,
+            os_home: config.os_home.clone(),
+            agent_dir: root.clone(),
+            resources_directory: root.clone(),
+            projection_directory: root.clone(),
+            environment_settings: Default::default(),
+            gateway: None,
+            auto_compaction: None,
+            mcp_servers: vec![],
+            session_agents: vec![],
+            session_resources: Default::default(),
+        };
+        let mut live = NativeSession::connect(native_config.clone()).unwrap();
+        live.create(Some(&root), "runtime").unwrap();
+        live.send(&crate::TurnInput {
+            text: "input".into(),
+            images: vec![],
+            permission_mode: None,
+            effort: None,
+        })
+        .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while live.turn_running() || live.usage_reads.pending() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "usage turn did not settle"
+            );
+            live.poll().unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert_eq!(
+            live.snapshot().unwrap().messages[0].turn_usage.as_ref(),
+            Some(expected)
+        );
+        live.shutdown().unwrap();
+
+        let mut reconnected = NativeSession::connect(native_config).unwrap();
+        let previous_calls = fs::read_to_string(root.join("calls")).unwrap_or_default();
+        reconnected
+            .open(
+                "main",
+                Some(&root),
+                "runtime",
+                crate::native::NativeResumeContext::default(),
+            )
+            .unwrap();
+        assert!(reconnected.snapshot().unwrap().messages.is_empty());
+        let calls = fs::read_to_string(root.join("calls")).unwrap_or_default();
+        let appended = calls.strip_prefix(&previous_calls).unwrap();
+        assert!(appended.lines().any(|method| method == "thread/resume"));
+        assert!(
+            !appended.contains("thread/items/list") && !appended.contains("thread/turns/list"),
+            "{appended}"
+        );
+        reconnected.shutdown().unwrap();
+
+        let remote_config = crate::history::HistoryConfig {
+            execution,
+            ..config.clone()
+        };
+        let cold = crate::history::read_codex_history_page(&remote_config, "runtime", "main", None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(cold.history.messages[0].turn_usage.as_ref(), Some(expected));
+        if !remote_config.execution.is_local() {
+            use crate::history::{HistoryPageRead, read_codex_history_page_observed};
+            let revision = cold.file_revision.as_deref().unwrap();
+            let read = || {
+                read_codex_history_page_observed(
+                    &remote_config,
+                    "runtime",
+                    "main",
+                    &crate::history::HistoryPageRequest::Browse { before: None },
+                    Some(revision),
+                )
+            };
+            let calls_path = root.join("calls");
+            let previous_calls = fs::read_to_string(&calls_path).unwrap();
+            assert!(matches!(read().unwrap(), HistoryPageRead::Unchanged));
+            let calls = fs::read_to_string(&calls_path).unwrap();
+            let appended = calls.strip_prefix(&previous_calls).unwrap();
+            assert!(appended.lines().any(|method| method == "thread/read"));
+            assert!(
+                !appended.contains("thread/items/list") && !appended.contains("thread/turns/list"),
+                "{appended}"
+            );
+
+            let rollout = root.join("rollout.jsonl");
+            let content = fs::read_to_string(&rollout).unwrap();
+            fs::write(&rollout, format!("{content}\n")).unwrap();
+            let HistoryPageRead::Loaded(updated) = read().unwrap() else {
+                panic!("expected a fresh page after the rollout changed");
+            };
+            assert_ne!(updated.file_revision.as_deref(), Some(revision));
+        }
+    }
+    fs::remove_dir_all(root).unwrap();
+}
+
 #[test]
 fn rollout_turn_context_records_the_speed_variant_as_its_model() {
     let directory = std::env::temp_dir().join(format!("velune-rollout-{}", std::process::id()));
@@ -177,18 +563,37 @@ fn rollout_turn_context_records_the_speed_variant_as_its_model() {
     std::fs::write(
             &path,
             concat!(
+                "{\"type\":\"session_meta\",\"payload\":{\"id\":\"synthetic\",\"model_provider\":\"openai\"}}\n",
                 "{\"type\":\"turn_context\",\"payload\":{\"turn_id\":\"t1\",\"model\":\"gpt\",\"service_tier\":\"priority\"}}\n",
                 "{\"type\":\"turn_context\",\"payload\":{\"turn_id\":\"t2\",\"model\":\"gpt\"}}\n",
             ),
         )
         .unwrap();
-    let turns = super::rollout_turns(&path);
+    let turns = super::rollout::read_lineage(
+        &crate::execution::ExecutionTarget::Local,
+        &json!({"path":path}),
+        &[],
+        None,
+        false,
+        |_| unreachable!(),
+    );
     std::fs::remove_dir_all(&directory).ok();
     assert_eq!(
         turns["t1"].settings.model.as_deref(),
         Some(&velune_conversation::model_variant::codex_speed_model("gpt", "priority")[..])
     );
     assert_eq!(turns["t2"].settings.model.as_deref(), Some("gpt"));
+    assert_eq!(
+        turns["t1"].settings.model_selection,
+        Some(crate::conversation::ModelSelection::Native {
+            provider_id: Some("openai".into()),
+            model_id: velune_conversation::model_variant::codex_speed_model("gpt", "priority"),
+        })
+    );
+    assert_eq!(
+        turns["t2"].settings.model_provider.as_deref(),
+        Some("openai")
+    );
 }
 #[test]
 fn thread_names_preserve_native_agent_identity_without_a_preview() {
@@ -201,7 +606,13 @@ fn thread_names_preserve_native_agent_identity_without_a_preview() {
     thread["name"] = Value::Null;
     thread["preview"] = json!("");
     assert_eq!(
-        summary(&thread, "runtime").unwrap().title,
+        summary(
+            &thread,
+            "runtime",
+            &crate::execution::ExecutionTarget::Local
+        )
+        .unwrap()
+        .title,
         ConversationTitle::Native("Kepler".into())
     );
     thread["agentNickname"] = json!("  ");
@@ -282,6 +693,7 @@ fn input_free_turn_usage_stays_with_preceding_user_without_changing_settings() {
                     context_tokens: Some(tokens),
                     ..Default::default()
                 }),
+                ..Default::default()
             },
         )
     })
@@ -357,3 +769,24 @@ fn history_keeps_failures_between_turns_even_without_visible_items() {
     let empty = project_history(&[], &turns[..1], &HashMap::new(), "runtime").unwrap();
     assert_eq!(empty.0.len(), 1);
 }
+
+#[test]
+fn rollout_usage_counts_replayed_cache_once() {
+    let event = serde_json::json!({
+        "type": "event_msg",
+        "payload": {"type": "token_count", "info": {"total_token_usage": {
+            "input_tokens": 2_224_883, "cached_input_tokens": 2_172_208,
+            "output_tokens": 3_955, "reasoning_output_tokens": 0
+        }}}
+    });
+    let usage = codex_usage(&event["payload"]["info"]["total_token_usage"], ROLLOUT_KEYS);
+    let read = usage.known_cache_read().unwrap();
+    assert_eq!(read, 2_172_208);
+    assert_eq!(
+        usage.inclusive_input().unwrap() - read + usage.output_tokens.unwrap(),
+        56_630
+    );
+}
+
+mod lineage;
+mod turns;

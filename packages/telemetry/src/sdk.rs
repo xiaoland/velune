@@ -1,5 +1,5 @@
 use crate::{
-    Error, Result, TelemetryIdentity, TelemetryProfile,
+    ClientTelemetry, Error, Result, TelemetryIdentity, TelemetryProfile,
     transport::{self, Permission},
 };
 use opentelemetry::{
@@ -26,6 +26,9 @@ pub(crate) struct Generation {
     logs: SdkLoggerProvider,
     metrics: SdkMeterProvider,
     pub operations: Counter<u64>,
+    pub mcp_intent: Counter<u64>,
+    pub mcp_feedback: Counter<u64>,
+    pub mcp_recording_failures: Counter<u64>,
     pub duration: Histogram<f64>,
     drop_diagnostics: tracing::Dispatch,
     _execution_gauges: (
@@ -36,35 +39,8 @@ pub(crate) struct Generation {
     pub health: Arc<std::sync::Mutex<crate::TelemetryExportHealth>>,
 }
 
-fn approved(metadata: &tracing::Metadata<'_>) -> bool {
-    metadata.target() == "velune_telemetry"
-        && metadata.fields().iter().all(|field| {
-            matches!(
-                field.name(),
-                "velune.operation"
-                    | "velune.operation.id"
-                    | "velune.outcome"
-                    | "velune.request.id"
-                    | "velune.operation.duration"
-                    | "velune.correlation.gap"
-                    | "error.type"
-                    | "http.response.status_code"
-                    | "velune.gateway.transport"
-                    | "otel.name"
-                    | "otel.kind"
-            )
-        })
-        && if metadata.is_span() {
-            metadata.name() == "client.operation"
-        } else {
-            matches!(
-                metadata.name(),
-                "velune.operation.completed"
-                    | "velune.execution.turn.started"
-                    | "velune.execution.turn.finished"
-                    | "velune.execution.turn.not_started"
-            )
-        }
+fn diagnostic_metadata(metadata: &tracing::Metadata<'_>) -> bool {
+    metadata.target().starts_with("velune_") && *metadata.level() <= tracing::Level::INFO
 }
 
 pub(crate) fn local_dispatch(writer: Option<LocalWriter>) -> tracing::Dispatch {
@@ -75,25 +51,21 @@ fn local_layer(writer: LocalWriter) -> impl Layer<tracing_subscriber::Registry> 
         .json()
         .with_ansi(false)
         .with_writer(move || writer.record())
-        .with_filter(tracing_subscriber::filter::filter_fn(|metadata| {
-            metadata.target().starts_with("velune_") && *metadata.level() <= tracing::Level::INFO
-        }))
+        .with_filter(tracing_subscriber::filter::filter_fn(diagnostic_metadata))
 }
 impl Generation {
-    /// Providers remain unattached and the transport is denied until commit succeeds.
     pub fn prepare(
+        owner: &ClientTelemetry,
         profile: &TelemetryProfile,
-        identity: &TelemetryIdentity,
         revision: u64,
-        writer: Option<LocalWriter>,
-        diagnostics: Arc<crate::sdk_diagnostics::Diagnostics>,
-        execution: crate::ExecutionState,
     ) -> Result<Self> {
+        let _entered = owner.runtime.enter();
+        let status_changes = owner.status_changes.clone();
+        let execution = owner.execution.clone();
         let permission = Permission::default();
         let channel = transport::channel(profile, permission.clone())?;
         let headers = transport::metadata(profile)?;
         let intercept = move |mut request: tonic::Request<()>| {
-            // The exporter merges OTEL_* headers even with an explicit channel.
             *request.metadata_mut() = headers.clone();
             Ok::<_, tonic::Status>(request)
         };
@@ -116,7 +88,7 @@ impl Generation {
             .build()
             .map_err(|_| Error::Transport)?;
         let resource = Resource::builder_empty()
-            .with_attributes(identity.attributes())
+            .with_attributes(owner.identity.attributes())
             .build();
         let health = Arc::new(std::sync::Mutex::new(
             crate::TelemetryExportHealth::default(),
@@ -124,14 +96,17 @@ impl Generation {
         let trace_exporter = crate::health::Observed {
             exporter: trace_exporter,
             health: health.clone(),
+            status_changes: status_changes.clone(),
         };
         let log_exporter = crate::health::Observed {
             exporter: log_exporter,
             health: health.clone(),
+            status_changes: status_changes.clone(),
         };
         let metric_exporter = crate::health::Observed {
             exporter: metric_exporter,
             health: health.clone(),
+            status_changes,
         };
         let traces = SdkTracerProvider::builder()
             .with_resource(resource.clone())
@@ -236,18 +211,18 @@ impl Generation {
                 tracing_opentelemetry::layer()
                     .with_tracer(traces.tracer("velune.client.rust"))
                     .with_filter(tracing_subscriber::filter::filter_fn(|m| {
-                        m.is_span() && approved(m)
+                        m.is_span() && diagnostic_metadata(m)
                     })),
             ),
             Box::new(
                 opentelemetry_appender_tracing::layer::OpenTelemetryTracingBridge::new(&logs)
                     .with_filter(tracing_subscriber::filter::filter_fn(|m| {
-                        m.is_event() && approved(m)
+                        m.is_event() && diagnostic_metadata(m)
                     })),
             ),
         ];
         let mut layers = layers;
-        if let Some(writer) = writer {
+        if let Some(writer) = owner.writer.clone() {
             layers.push(Box::new(local_layer(writer)));
         }
         let dispatch = tracing::Dispatch::new(tracing_subscriber::registry().with(layers));
@@ -258,10 +233,13 @@ impl Generation {
             traces,
             logs,
             metrics,
+            mcp_intent: meter.u64_counter("velune.mcp.intent").build(),
+            mcp_feedback: meter.u64_counter("velune.mcp.feedback").build(),
+            mcp_recording_failures: meter.u64_counter("velune.mcp.recording.failures").build(),
             operations,
             duration,
             health,
-            drop_diagnostics: diagnostics.dispatch(revision),
+            drop_diagnostics: owner.sdk_diagnostics.dispatch(revision),
             _execution_gauges: (active_turns, owner_available, observation_age),
         })
     }

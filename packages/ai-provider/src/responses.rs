@@ -1,10 +1,7 @@
-//! What only the OpenAI Responses protocol needs: its business terminal and
-//! the Codex subscription profile's stateless backend.
-use crate::native::observe_sse;
+use crate::native::response::observe_sse;
 use serde_json::Value;
 use velune_ai::{InvalidContract, NativeErrorKind};
 
-/// The Codex-compatible user agent for a resolved subscription client version.
 pub fn codex_user_agent(version: &str) -> String {
     format!("codex_cli_rs/{version} Velune/0.1")
 }
@@ -40,13 +37,11 @@ fn terminal_from_event(event: Option<&str>, value: &Value) -> Option<Terminal> {
         })
 }
 
-/// A JSON response's terminal, which it must state.
 pub(crate) fn body_terminal(body: &[u8]) -> Option<Terminal> {
     let value: Value = serde_json::from_slice(body).ok()?;
     value["status"].as_str().and_then(terminal_from_status)
 }
 
-/// Read an SSE stream to its end; whether its explicit terminal is completion.
 pub(crate) async fn stream_terminal<T: AsRef<[u8]>>(
     chunks: impl futures_util::Stream<Item = reqwest::Result<T>>,
 ) -> Result<bool, NativeErrorKind> {
@@ -62,8 +57,6 @@ pub(crate) async fn stream_terminal<T: AsRef<[u8]>>(
         .ok_or(NativeErrorKind::ProviderFailure)
 }
 
-// Codex keeps no upstream response state; retain the caller's complete input and
-// instructions, adapting only backend fields without inventing calls or results.
 pub(crate) fn codex_request(body: &mut Value) -> Result<(), InvalidContract> {
     adapt_codex_request(body, |top_level_fields, input_ids_removed| {
         tracing::info!(
@@ -87,7 +80,6 @@ fn adapt_codex_request(
     {
         return Err(InvalidContract("Codex requires full history"));
     }
-    // Only fixed protocol names enter the summary; history contributes a count.
     let mut top_level_fields = Vec::new();
     let mut input_ids_removed = 0usize;
     for field in [
@@ -97,8 +89,6 @@ fn adapt_codex_request(
         "top_p",
         "user",
         "safety_identifier",
-        // The ChatGPT subscription endpoint rejects API metadata, including
-        // metadata forwarded from an Anthropic Messages request.
         "metadata",
         "prompt_cache_options",
         "prompt_cache_retention",

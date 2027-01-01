@@ -1,4 +1,3 @@
-//! The production account-data HTTP boundary, with only the upstream replaced.
 use super::*;
 use axum::{
     Router,
@@ -11,8 +10,6 @@ use std::sync::Mutex;
 #[tokio::test]
 async fn account_http_preserves_headers_and_rejects_redirects_errors_and_invalid_bodies() {
     let payload = r#"{"available_count":3,"credits":[]}"#;
-    // Fixed sizes are independent of the production limit. The exact boundary
-    // must succeed; valid JSON beyond it must fail before it can be published.
     let padded = |size: usize| format!("{payload}{}", " ".repeat(size - payload.len()));
     for (case, status, body) in [
         ("ok", StatusCode::OK, payload.to_owned()),
@@ -41,8 +38,6 @@ async fn account_http_preserves_headers_and_rejects_redirects_errors_and_invalid
                 assert_eq!(headers["openai-beta"], "codex-1");
                 assert_eq!(headers["originator"], "Codex Desktop");
                 assert_eq!(headers["user-agent"], "codex-cli/1.0.0");
-                // A following client would receive a valid response, making
-                // the wrong policy observable instead of failing elsewhere.
                 if uri.path() == "/credential-leak" {
                     return Response::new(Body::from(r#"{"leaked":true}"#));
                 }

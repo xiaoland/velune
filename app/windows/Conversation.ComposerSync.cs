@@ -25,10 +25,43 @@ sealed partial class Conversation
     bool composerLoaded, composerDirty, composerSaving, composerPolling, receivingComposer, composerUnbound, composerRestored;
     ulong? composerBindingRevision, composerBindingBaseline;
     string? composerFailure;
+    void ApplyComposerPermissionFailure(Exception failure)
+    {
+        var code = (failure as BindingException.Diagnostic)?.code;
+        if (code != "cohub_runtime_offline" && code?.StartsWith("cohub_capabilities_", StringComparison.Ordinal) != true) return;
+        preparedComposerTarget = null;
+        composerReadRequired = true;
+        composerFailure = Core.Describe(failure);
+    }
     public ulong ComposerVersion { get; private set; }
     public string ComposerText => composerText;
-    public string? ComposerIssue => (composerTargetDirty && composerTargetBaseline != composerTargetRevision ? "配置已在另一端更新，请重新选择以采用当前配置" : composerFailure) ?? (intentOwner != null && intentOwner != composerOwner ? "所选运行时位于另一设备，输入已保留" : null) ?? (!composerLoaded ? "正在恢复输入" : null);
-    public bool ComposerReady => composerLoaded && composerTargetLoaded && PreparedNextTurn()?.ChosenModelUnavailable == false && composerFailure == null && pendingCreation == null && !composerUnbound && !composerSaving && (intentOwner == null || intentOwner == composerOwner) && Configuration.Runtimes.Any(runtime => runtime.Id == Next && runtime.Enabled);
+    public string? AttachmentDeliveryIssue => Attached.FirstOrDefault(item => item.Content?.DeliveryIssue != null) is { } file
+        ? L10n.Text("{0}：{1}", file.Name, L10n.Diagnostic(file.Content!.DeliveryIssue!)) : null;
+    public string? ComposerIssue
+    {
+        get
+        {
+            if (composerTargetDirty && composerTargetBaseline != composerTargetRevision) return L10n.Text("配置已在另一端更新，请重新选择以采用当前配置");
+            if (composerFailure != null) return composerFailure;
+            if (intentOwner != null && intentOwner != composerOwner) return L10n.Text("所选代理位于另一设备，输入已保留");
+            if (!composerLoaded) return L10n.Text("正在恢复输入");
+            if (ProjectIssue is { } issue) return issue;
+            return Next.Length > 0 && composerTargetLoaded && NextTurn is { ChosenModelUnavailable: false, EffortReady: false }
+                ? EffortUnavailableMessage(NextCatalog) : null;
+        }
+    }
+    public static string EffortUnavailableMessage(Catalog? catalog) => catalog switch
+    {
+        { Failure.Length: > 0 } => L10n.Text("无法确认推理强度，请在模型菜单中重新读取模型。"),
+        { Loading: false } => L10n.Text("无法确认推理强度，请在模型菜单中选择具体模型。"),
+        _ => L10n.Text("正在确认推理强度…"),
+    };
+
+    public bool ComposerReady => ProjectIssue == null && AttachmentDeliveryIssue == null && composerLoaded && composerTargetLoaded
+        && PreparedNextTurn() is { ChosenModelUnavailable: false, EffortReady: true }
+        && composerFailure == null && pendingCreation == null && !composerUnbound && !composerSaving
+        && (intentOwner == null || intentOwner == composerOwner)
+        && Configuration.Runtimes.Any(runtime => runtime.Id == Next && runtime.Enabled);
     string ComposerCachePath => ComposerCachePathFor(Target.Unsent ? Target.ComposerIdentity : "conversation:" + Target.ConversationID);
     string ComposerCachePathFor(string context) => Path.Combine(core.Home, "composer-cache", Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(Device.PeerId + "/" + context))) + ".json");
     sealed record CachedComposer(int Schema, ComposerInput? Input, bool Pending, ulong? Baseline, string? Owner, ulong? DirectoryRevision, PendingComposerCreation? Creation, bool Unbound, ulong? BindingRevision, ulong? BindingBaseline, ComposerTargetChoices? TargetChoices, ulong? TargetRevision, bool TargetPending, ulong? TargetBaseline);
@@ -44,7 +77,7 @@ sealed partial class Conversation
             {
                 "managed" => new ModelSelection.Managed(value.GetProperty("key").GetString()!),
                 "native" => new ModelSelection.Native(value.GetProperty("provider").ValueKind == JsonValueKind.Null ? null : value.GetProperty("provider").GetString(), value.GetProperty("model").GetString()!),
-                _ => throw new JsonException("无法识别本机输入的模型选择，原数据已保留"),
+                _ => throw new JsonException(L10n.Text("无法识别本机输入的模型选择，原数据已保留")),
             };
         }
         public override void Write(Utf8JsonWriter writer, ModelSelection value, JsonSerializerOptions options)
@@ -65,14 +98,16 @@ sealed partial class Conversation
             if (!File.Exists(recovering ? legacy : cache)) return;
             using var document = JsonDocument.Parse(File.ReadAllText(recovering ? legacy : cache));
             if (document.RootElement.GetProperty("Schema").GetInt32() != 2)
-                throw new JsonException("本机输入需要显式迁移，原文件已保留");
+                throw new JsonException(L10n.Text("本机输入需要显式迁移，原文件已保留"));
             var saved = JsonSerializer.Deserialize<CachedComposer>(document.RootElement.GetRawText(), ComposerJson)
-                ?? throw new JsonException("无法读取本机输入，原文件已保留");
+                ?? throw new JsonException(L10n.Text("无法读取本机输入，原文件已保留"));
             if (recovering && saved.Creation == null)
             {
-                var copy = saved.Input is { } legacyInput ? new ComposerInput(Guid.NewGuid().ToString(), 0, legacyInput.Content) : null;
+                var copy = saved is { Pending: true, Input: { } legacyInput }
+                    ? new ComposerInput(Guid.NewGuid().ToString(), 0, legacyInput.Content) : null;
+                var pendingChoices = saved.TargetPending ? saved.TargetChoices : null;
                 saved = new CachedComposer(2, copy, copy != null, null, null, null, null, copy != null,
-                    null, null, saved.TargetChoices, null, saved.TargetChoices?.ChoiceEdited == true, null);
+                    null, null, pendingChoices, null, pendingChoices != null, null);
             }
             composerDirty = saved.Pending; composerBaseline = saved.Baseline; composerOwner = saved.Owner; composerDirectoryRevision = saved.DirectoryRevision; pendingCreation = saved.Creation; composerUnbound = saved.Unbound; composerRestored = true; composerBindingRevision = saved.BindingRevision; composerBindingBaseline = saved.BindingBaseline;
             composerTargetDirty = saved.TargetPending; composerTargetBaseline = saved.TargetBaseline; composerTargetRevision = saved.TargetRevision;
@@ -83,7 +118,7 @@ sealed partial class Conversation
         catch (Exception failure)
         {
             composerCacheBlocked = true; composerFailure = Core.Describe(failure);
-            Problems.Report("恢复本机输入", failure, Device);
+            Problems.Report(L10n.Text("恢复本机输入"), failure, Device);
         }
     }
     void CacheComposer()
@@ -95,7 +130,7 @@ sealed partial class Conversation
             composerUnbound = true;
             composerBindingBaseline = composerBindingRevision;
         }
-        if (composerCacheBlocked) throw new InvalidOperationException("本机输入需要显式迁移，原文件已保留");
+        if (composerCacheBlocked) throw new InvalidOperationException(L10n.Text("本机输入需要显式迁移，原文件已保留"));
         Directory.CreateDirectory(Path.GetDirectoryName(ComposerCachePath)!);
         var temporary = ComposerCachePath + ".tmp";
         var input = composerInput is { } current ? current with { Content = ComposerContent() } : null;
@@ -105,18 +140,15 @@ sealed partial class Conversation
         composerCacheSaved = true;
     }
 
-    // A previous cache write may have failed after its debounce timer stopped.
-    // Retry that same write before a caller relies on the local copy at exit.
-    public bool FlushComposerCache() => composerCacheSaved || TryCacheComposer("保存输入");
+    public bool FlushComposerCache() => composerCacheSaved || TryCacheComposer(L10n.Text("保存输入"));
 
-    // The workspace retires the draft only after its saved layout points at the native session.
     public bool HasHandedOffDraftCache => handedOffDraftCache != null;
     public void RetireHandedOffDraftCache()
     {
         if (handedOffDraftCache is not { } path) return;
         try { File.Delete(path); handedOffDraftCache = null; }
-        catch (IOException failure) { Problems.Report("清理已交接的草稿缓存", failure, Device); }
-        catch (UnauthorizedAccessException failure) { Problems.Report("清理已交接的草稿缓存", failure, Device); }
+        catch (IOException failure) { Problems.Report(L10n.Text("清理已交接的草稿缓存"), failure, Device); }
+        catch (UnauthorizedAccessException failure) { Problems.Report(L10n.Text("清理已交接的草稿缓存"), failure, Device); }
     }
 
     bool TryCacheComposer(string operation)
@@ -134,7 +166,7 @@ sealed partial class Conversation
         }
     }
     ComposerInputContent ComposerContent() => new(composerText,
-        [.. Attached.Select(attachment => attachment.Content ?? throw new InvalidOperationException("附件尚未同步，请重新添加该附件"))]);
+        [.. Attached.Select(attachment => attachment.Content ?? throw new InvalidOperationException(L10n.Text("附件尚未同步，请重新添加该附件")))]);
 
     ComposerTargetChoices ComposerTargetContent()
     {
@@ -143,7 +175,7 @@ sealed partial class Conversation
             [.. (composerTargetChoices?.Choices.Where(choice => choice.OwnerId != composerOwner && choice.OwnerId.Length > 0) ?? []).Concat(intent.OrderBy(entry => entry.Key, StringComparer.Ordinal).Select(entry => new ComposerRuntimeChoice(composerOwner ?? "", entry.Key, entry.Value)))], composerTargetChoices?.ChoiceEdited ?? false));
     }
     ComposerContextKey ComposerContext() => VeluneApplicationApiMethods.ComposerContextKey(composerOwner, Target.ComposerIdentity)
-        ?? throw new InvalidOperationException("输入来源尚未恢复");
+        ?? throw new InvalidOperationException(L10n.Text("输入来源尚未恢复"));
     static bool SameComposerValue<T>(T left, T right) => JsonSerializer.Serialize(left, ComposerJson) == JsonSerializer.Serialize(right, ComposerJson);
 
     void ReceiveComposer(ComposerInput input)
@@ -175,10 +207,9 @@ sealed partial class Conversation
         composerTargetRevision = target.Revision; composerTargetLoaded = true;
         ReceiveTargetChoices(target.Choices);
     }
-    // A restored empty tab can be constructed before its device's configuration arrives.
-    string DefaultNewComposerRuntime() => Configuration.Runtimes.Any(runtime => runtime.Enabled && runtime.Id == Target.RuntimeID)
+    string DefaultNewComposerRuntime() => ExecutionAgents.Any(runtime => runtime.Id == Target.RuntimeID)
         ? Target.RuntimeID
-        : Configuration.Runtimes.FirstOrDefault(runtime => runtime.Enabled)?.Id ?? "";
+        : ExecutionAgents.FirstOrDefault()?.Id ?? Configuration.Runtimes.FirstOrDefault()?.Id ?? "";
 
     ComposerTargetRequest ComposerTargetRequest() => Target.Unsent
         ? new(DefaultNewComposerRuntime(), Target.ComposerIdentity)
@@ -195,17 +226,16 @@ sealed partial class Conversation
         if (receivingComposer) return true;
         if (!composerDirty) composerBaseline = composerInput?.Revision;
         composerDirty = true;
-        return TryCacheComposer("保存输入");
+        return TryCacheComposer(L10n.Text("保存输入"));
     }
     void ComposerTargetChanged()
     {
         composerTargetVersion++;
-        // Only an explicit choice may adopt a newer target revision after a conflict.
         if (!composerTargetDirty || composerTargetBaseline != composerTargetRevision) composerTargetBaseline = composerTargetRevision;
         composerTargetDirty = true;
         composerTargetChoices = (composerTargetChoices ?? new(null, null, [], false)) with { ChoiceEdited = true };
         composerTargetChoices = ComposerTargetContent();
-        TryCacheComposer("保存发送目标");
+        TryCacheComposer(L10n.Text("保存发送目标"));
     }
     async Task<bool> PrepareComposerSubmission()
     {
@@ -213,7 +243,7 @@ sealed partial class Conversation
         catch (Exception failure)
         {
             composerFailure = Core.Describe(failure); composerReadRequired = true;
-            Problems.Report("同步输入", failure, Device); Notify(); return false;
+            Problems.Report(L10n.Text("同步输入"), failure, Device); Notify(); return false;
         }
     }
     async Task FlushComposer()
@@ -226,7 +256,7 @@ sealed partial class Conversation
             {
                 var content = ComposerContent();
                 var update = await Call(NativeOperation.ConversationWrite, application => application.ManageComposerInputs(new ComposerInputOperation.Save(input.Id, composerBaseline == 0 ? null : composerBaseline, content)));
-                var saved = update.State?.Inputs.FirstOrDefault(candidate => candidate.Id == input.Id) ?? throw new InvalidOperationException("设备没有返回输入");
+                var saved = update.State?.Inputs.FirstOrDefault(candidate => candidate.Id == input.Id) ?? throw new InvalidOperationException(L10n.Text("设备没有返回输入"));
                 composerInput = saved; composerBaseline = saved.Revision;
                 if (SameComposerValue(ComposerContent(), content)) { composerDirty = false; composerBaseline = null; }
                 CacheComposer();
@@ -238,7 +268,7 @@ sealed partial class Conversation
             }
             await FlushComposerTarget(ComposerContext());
         }
-        finally { composerSaving = false; }
+        finally { composerSaving = false; ResumeComposerRead(); }
     }
     async Task FlushComposerTarget(ComposerContextKey context)
     {
@@ -246,7 +276,7 @@ sealed partial class Conversation
         {
             var choices = ComposerTargetContent();
             var update = await Call(NativeOperation.ConversationWrite, application => application.ManageComposerInputs(new ComposerInputOperation.SaveTarget(context, composerTargetBaseline, choices)));
-            var saved = update.State?.Targets.FirstOrDefault(candidate => candidate.Context == context) ?? throw new InvalidOperationException("设备没有返回发送目标");
+            var saved = update.State?.Targets.FirstOrDefault(candidate => candidate.Context == context) ?? throw new InvalidOperationException(L10n.Text("设备没有返回发送目标"));
             composerTargetRevision = saved.Revision; composerTargetBaseline = saved.Revision; composerTargetLoaded = true;
             if (SameComposerValue(ComposerTargetContent(), choices))
             {
@@ -258,7 +288,7 @@ sealed partial class Conversation
     async Task CompleteCreation(DeliveredSnapshot? createdSnapshot = null)
     {
         if (pendingCreation is not { } creation) return;
-        if (creation.OwnerId != composerOwner) throw new InvalidOperationException("新会话的执行来源不可用，输入已保留");
+        if (creation.OwnerId != composerOwner) throw new InvalidOperationException(L10n.Text("新会话的执行来源不可用，输入已保留"));
         var oldPath = ComposerCachePath;
         var destination = createdSnapshot;
         if (Target.Unsent)
@@ -267,23 +297,21 @@ sealed partial class Conversation
             {
                 var read = await Call(NativeOperation.ConversationRead, application => application.ReadConversation(creation.RuntimeId, creation.ConversationId));
                 if (closed) return;
-                destination = read.Snapshot ?? throw new InvalidOperationException("设备没有返回新会话");
+                destination = read.Snapshot ?? throw new InvalidOperationException(L10n.Text("设备没有返回新会话"));
             }
             await FlushComposerTarget(ComposerContext());
         }
         var targetVersion = composerTargetVersion;
         var context = new ComposerContextKey.Conversation(creation.OwnerId, creation.ConversationId);
         var choices = creation.Choices with { RuntimeId = creation.RuntimeId, RuntimeOwnerId = creation.OwnerId };
-        var promotion = new ComposerPromotion(creation.InputId, creation.OwnerId, creation.ConversationId, creation.RuntimeId, choices);
+        var promotion = new ComposerPromotion(creation.InputId, creation.OwnerId, creation.ConversationId, creation.RuntimeId, choices, null);
         var promoted = await Call(NativeOperation.ConversationWrite, application => application.PromoteComposerInput(promotion, composerDirectoryRevision));
-        var target = promoted.State?.Targets.FirstOrDefault(candidate => candidate.Context == context) ?? throw new InvalidOperationException("设备没有返回新会话的发送目标");
-        // A failed promotion leaves the original tab and its recovery record in place.
+        var target = promoted.State?.Targets.FirstOrDefault(candidate => candidate.Context == context) ?? throw new InvalidOperationException(L10n.Text("设备没有返回新会话的发送目标"));
         if (destination != null && !Merge(destination, requestedFrom: null) && Snapshot?.Conversation.Id != creation.ConversationId) return;
         pendingCreation = null; composerDirectoryRevision = null;
         if (composerTargetVersion == targetVersion && !composerTargetDirty) ReceiveTarget(target);
         else
         {
-            // Keep choices edited while the native target was being persisted.
             composerTargetRevision = target.Revision; composerTargetLoaded = true;
             composerTargetBaseline = SameComposerValue(target.Choices, VeluneApplicationApiMethods.NormalizeComposerTargetChoices(choices)) ? target.Revision : null;
         }
@@ -299,7 +327,33 @@ sealed partial class Conversation
         }
         if (!composerTargetDirty) ReceiveTarget(target);
     }
-    async Task PollComposer()
+    Task? composerPoll;
+    bool composerReadRequested;
+
+    void ComposerChangedOnHost()
+    {
+        composerReadRequested = true;
+        ResumeComposerRead();
+    }
+
+    void ResumeComposerRead()
+    {
+        if (composerReadRequested && !Busy && !composerSaving && visible) _ = PollComposer();
+    }
+
+    Task PollComposer() => composerPoll is { IsCompleted: false } pending ? pending : composerPoll = ReadPendingComposer();
+
+    async Task ReadPendingComposer()
+    {
+        do
+        {
+            if (closed || Busy || composerSaving || (!Target.Unsent && Snapshot == null)) return;
+            composerReadRequested = false;
+            await ReadComposer();
+        } while (composerReadRequested);
+    }
+
+    async Task ReadComposer()
     {
         if (closed || Busy || composerPolling || composerSaving || composerCacheBlocked) return;
         if (!Target.Unsent && Snapshot == null) return;
@@ -325,7 +379,7 @@ sealed partial class Conversation
                     var created = await Call(NativeOperation.ConversationRead, application => application.ReadConversation(creation.RuntimeId, creation.ConversationId));
                     if (closed) return;
                     await FlushComposerTarget(context);
-                    if (!Merge(created.Snapshot ?? throw new InvalidOperationException("设备没有返回新会话"), requestedFrom)) return;
+                    if (!Merge(created.Snapshot ?? throw new InvalidOperationException(L10n.Text("设备没有返回新会话")), requestedFrom)) return;
                     composerTargetLoaded = false; composerTargetRevision = null; preparedComposerTarget = null;
                     CacheComposer();
                     if (oldPath != ComposerCachePath) handedOffDraftCache = oldPath;
@@ -333,17 +387,20 @@ sealed partial class Conversation
                 }
                 if (!state.Bindings.Any(binding => binding.Context == context))
                 {
-                    if (Target.DraftId == Guid.Empty && composerInput == null)
+                    if (Target.DraftId == Guid.Empty)
                     {
                         var legacy = new ComposerContextKey.NewConversation();
-                        var legacyBinding = state.Bindings.FirstOrDefault(binding => binding.Context == legacy);
-                        var legacyInput = state.Inputs.FirstOrDefault(input => input.Id == legacyBinding?.InputId);
-                        if (legacyInput != null)
+                        if (composerInput == null)
                         {
-                            ReceiveComposer(new ComposerInput(Guid.NewGuid().ToString(), 0, legacyInput.Content));
-                            composerDirty = composerUnbound = true;
+                            var legacyBinding = state.Bindings.FirstOrDefault(binding => binding.Context == legacy);
+                            var legacyInput = state.Inputs.FirstOrDefault(input => input.Id == legacyBinding?.InputId);
+                            if (legacyInput != null)
+                            {
+                                ReceiveComposer(new ComposerInput(Guid.NewGuid().ToString(), 0, legacyInput.Content));
+                                composerDirty = composerUnbound = true;
+                            }
                         }
-                        if (composerTargetChoices == null && state.Targets.FirstOrDefault(target => target.Context == legacy)?.Choices is { ChoiceEdited: true } legacyChoices)
+                        if (!composerTargetDirty && state.Targets.FirstOrDefault(target => target.Context == legacy)?.Choices is { ChoiceEdited: true } legacyChoices)
                         {
                             ReceiveTargetChoices(legacyChoices);
                             composerTargetDirty = true;
@@ -355,7 +412,7 @@ sealed partial class Conversation
                     var inputId = unsaved?.Id ?? Guid.NewGuid().ToString();
                     var ensured = await Call(NativeOperation.ConversationWrite, application => application.ManageComposerInputs(new ComposerInputOperation.Ensure(context, inputId, seed)));
                     if (closed || request != ComposerTargetRequest()) return;
-                    state = ensured.State ?? throw new InvalidOperationException("设备没有返回输入目录");
+                    state = ensured.State ?? throw new InvalidOperationException(L10n.Text("设备没有返回输入目录"));
                 }
                 composerDirectoryRevision = state.Revision;
                 var binding = state.Bindings.First(binding => binding.Context == context);
@@ -370,30 +427,38 @@ sealed partial class Conversation
                 if (state.Targets.FirstOrDefault(target => target.Context == context) is { } target) ObserveComposerTarget(target);
             }
             composerLoaded = true;
+            await FlushComposer();
+            if (closed) return;
+            CacheComposer();
             request = ComposerTargetRequest();
-            var runtimeId = intentRuntime ?? request.RuntimeId;
-            var canPrepare = !Target.Unsent || Configuration.Runtimes.Any(runtime => runtime.Enabled && runtime.Id == runtimeId);
+            var canPrepare = !Target.Unsent || intentRuntime != null
+                || Configuration.Runtimes.Any(runtime => runtime.Enabled && runtime.Id == request.RuntimeId);
             if (canPrepare)
             {
-                await FlushComposerTarget(context);
                 var overlay = composerTargetDirty ? ComposerTargetContent() : null;
                 var prepared = await Call(NativeOperation.ConversationWrite, application => application.PrepareComposerTarget(request, overlay));
                 if (closed || request != ComposerTargetRequest()) return;
-                if (prepared.OwnerId != composerOwner) throw new InvalidOperationException("执行端身份已改变，请重新打开会话，输入已保留");
+                if (prepared.OwnerId != composerOwner) throw new InvalidOperationException(L10n.Text("执行端身份已改变，请重新打开会话，输入已保留"));
+                var revisionChanged = composerTargetRevision != prepared.Target.Revision;
                 preparedComposerTarget = prepared;
                 ObserveComposerTarget(prepared.Target);
+                if (revisionChanged) CacheComposer();
             }
             else
             {
                 preparedComposerTarget = null;
-                if (intentRuntime == null) Next = request.RuntimeId;
+                Next = request.RuntimeId;
             }
-            await FlushComposer();
-            CacheComposer();
-            composerFailure = !canPrepare && intentRuntime != null ? "所选运行时不可用，输入已保留。" : null;
+            composerFailure = null;
             Problems.Recovered("composer:" + ComposerCachePath);
         }
-        catch (Exception failure) { composerReadRequired = true; composerFailure = Core.Describe(failure); Problems.Failing("composer:" + ComposerCachePath, "接续输入", failure, Device); }
+        catch (Exception failure)
+        {
+            preparedComposerTarget = null;
+            composerReadRequired = true;
+            composerFailure = Core.Describe(failure);
+            Problems.Failing("composer:" + ComposerCachePath, L10n.Text("接续输入"), failure, Device);
+        }
         finally { composerPolling = false; if (!closed) Notify(); }
     }
 }

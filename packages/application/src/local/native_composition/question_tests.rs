@@ -38,7 +38,16 @@ for line in sys.stdin:
                   'supportedReasoningEfforts': [{'reasoningEffort': 'high'}]}
                   for model in ['synthetic-default', 'synthetic-current']], 'nextCursor': None}
     elif method in ['thread/read', 'thread/resume']:
-        result = {'thread': json.loads((root / 'thread.json').read_text())}
+        thread = json.loads((root / 'thread.json').read_text())
+        result = {'thread': thread}
+        if method == 'thread/resume':
+            if thread['modelProvider'] == 'velune' and params.get('modelProvider') != 'velune':
+                print(json.dumps({'id': message['id'], 'error': {'code': -32000,
+                                 'message': 'synthetic missing gateway binding'}}), flush=True)
+                continue
+            result.update(model=thread.get('model') or 'synthetic-persisted', modelProvider=thread['modelProvider'])
+    elif method == 'thread/backgroundTerminals/list':
+        result = {'data': []}
     elif method == 'turn/start':
         if (root / 'reject').exists():
             print(json.dumps({'id': message['id'], 'error': {'code': -32000,
@@ -98,9 +107,12 @@ for line in sys.stdin:
             cwd: Some(root.to_string_lossy().into_owned()),
             created_at_unix_ms: None,
             updated_at_unix_ms: None,
+            native_activity: None,
             can_rename: false,
             can_delete: false,
             parent_conversation_id: None,
+            fork_parent_id: None,
+            initiator: None,
             native_read_state: None,
         })
         .snapshot
@@ -114,6 +126,8 @@ for line in sys.stdin:
         ]))
         .unwrap();
         snapshot.pending_interactions.push(RuntimeInteraction {
+            source: None,
+            tool_id: None,
             id: "codex-async:question".into(),
             kind: InteractionKind::AsyncUserInput {
                 delivery: crate::conversation::AsyncQuestionDelivery::ConversationInput,
@@ -132,7 +146,7 @@ for line in sys.stdin:
         fs::write(
             root.join("thread.json"),
             serde_json::to_vec(&json!({
-                "id":"abc-def","modelProvider":"openai","historyMode":"legacy",
+                "id":"abc-def","modelProvider":"openai","model":model,"historyMode":"legacy",
                 "cwd":root,"path":root.join("rollout.jsonl"),
                 "turns":[{"id":"original-turn","status":"completed","items":[
                     {"id":"original-user","type":"userMessage","content":[{"type":"text","text":"Synthetic input"}]},
@@ -155,8 +169,6 @@ for line in sys.stdin:
         )
         .unwrap();
         application.runtime.present_history(snapshot, None);
-        // Observe the actual native lock admission, without replacing it in
-        // the test. This synthetic context has no writer lock.
         for _ in 0..100 {
             if application
                 .runtime
@@ -178,13 +190,7 @@ for line in sys.stdin:
                 .can_send
         );
         assert!(application.runtime.session.model_selection.is_none());
-        assert!(
-            application
-                .runtime
-                .history_send_selection("codex")
-                .unwrap()
-                .is_none()
-        );
+        assert!(application.runtime.history_send_selection("codex").unwrap() == Some(None));
         Self { root, application }
     }
 
@@ -235,7 +241,9 @@ for line in sys.stdin:
                         request_parameters: None,
                         pi_projection: None,
                     }],
+                    budget: None,
                     quota_limits: vec![],
+                    enabled: true,
                 },
             );
         }
@@ -264,8 +272,15 @@ fn restored_question_answers_with_the_recorded_native_model_without_a_velune_sen
     assert_eq!(params["model"], "synthetic-current");
     assert_eq!(params["effort"], "high");
     assert_eq!(params["approvalPolicy"], "never");
+    // Codex clients recognize an answer only by the question ID in this envelope.
+    let sent = params["input"][0]["text"].as_str().unwrap();
+    assert!(
+        sent.starts_with("<send_user_message_question_reply>")
+            && sent.contains("request_user_input_async"),
+        "{sent}"
+    );
     assert_eq!(
-        params["input"][0]["text"],
+        velune_agent_runtime::native::codex_question_reply_text(sent).unwrap(),
         "Synthetic question\n回答：Synthetic answer"
     );
     assert!(fixture.answer().is_err());
@@ -277,12 +292,12 @@ fn restored_question_answers_with_the_recorded_native_model_without_a_velune_sen
             .count(),
         1
     );
-    // The hidden state is durable even when the same native question is read
-    // again after reopening the application.
     let runtimes = fixture.application.runtime.runtime_instances.clone();
     let gateways = fixture.application.runtime.gateways.clone();
     let mut restored = fixture.application.runtime.native_snapshot().unwrap();
     restored.pending_interactions.push(RuntimeInteraction {
+        source: None,
+        tool_id: None,
         id: "codex-async:question".into(),
         kind: InteractionKind::AsyncUserInput {
             delivery: crate::conversation::AsyncQuestionDelivery::ConversationInput,
@@ -318,26 +333,20 @@ fn restored_question_answers_with_the_recorded_native_model_without_a_velune_sen
 #[test]
 fn unknown_question_model_does_not_borrow_the_new_conversation_default() {
     let mut fixture = Fixture::new("unknown", None);
-    let error = fixture.answer().unwrap_err();
+    let snapshot = fixture.answer().unwrap().snapshot.unwrap();
+    assert!(snapshot.pending_interactions.is_empty());
+    let requests = fixture.requests();
+    let resume = requests
+        .iter()
+        .find(|record| record["method"] == "thread/resume")
+        .unwrap();
+    assert!(resume["params"].get("model").is_none());
+    assert!(resume["params"].get("modelProvider").is_none());
     assert!(
-        error.to_string().contains("无法确认此问题所属会话的模型"),
-        "{error}"
-    );
-    assert!(
-        fixture
-            .requests()
+        requests
             .iter()
-            .all(|record| record["method"] != "turn/start")
-    );
-    assert_eq!(
-        fixture
-            .application
-            .runtime
-            .current_snapshot()
-            .unwrap()
-            .pending_interactions
-            .len(),
-        1
+            .any(|record| record["method"] == "turn/start"
+                && record["params"]["model"] == "synthetic-persisted")
     );
 }
 
@@ -395,7 +404,7 @@ fn confirmed_runtime_default_remains_a_valid_question_execution_selection() {
         .filter(|record| record["method"] == "turn/start")
         .collect();
     assert_eq!(turns.len(), 1);
-    assert_eq!(turns[0]["params"]["model"], "synthetic-default");
+    assert_eq!(turns[0]["params"]["model"], "synthetic-persisted");
     assert!(
         requests
             .iter()
@@ -407,26 +416,19 @@ fn confirmed_runtime_default_remains_a_valid_question_execution_selection() {
 fn ambiguous_api_model_does_not_choose_a_provider_for_the_question() {
     let mut fixture = Fixture::new("ambiguous", Some("shared-api-model"));
     fixture.add_api_models("shared-api-model");
-    let error = fixture.answer().unwrap_err();
+    let snapshot = fixture.answer().unwrap().snapshot.unwrap();
+    assert!(snapshot.pending_interactions.is_empty());
+    let requests = fixture.requests();
+    let resume = requests
+        .iter()
+        .find(|record| record["method"] == "thread/resume")
+        .unwrap();
+    assert!(resume["params"].get("modelProvider").is_none());
     assert!(
-        error.to_string().contains("无法确认此问题所属会话的模型"),
-        "{error}"
-    );
-    assert!(
-        fixture
-            .requests()
+        requests
             .iter()
-            .all(|record| record["method"] != "turn/start")
-    );
-    assert_eq!(
-        fixture
-            .application
-            .runtime
-            .current_snapshot()
-            .unwrap()
-            .pending_interactions
-            .len(),
-        1
+            .any(|record| record["method"] == "turn/start"
+                && record["params"]["model"] == "shared-api-model")
     );
 }
 
@@ -441,11 +443,15 @@ fn a_native_catalog_id_cannot_change_a_restored_questions_managed_provider() {
     let error = fixture
         .answer()
         .expect_err("provider must remain unresolved");
-    assert!(error.to_string().contains("提供商与模型"));
+    assert!(
+        error
+            .to_string()
+            .contains("synthetic missing gateway binding")
+    );
     assert!(fixture.requests().iter().all(|record| {
         !matches!(
             record["method"].as_str(),
-            Some("turn/start" | "thread/start" | "thread/fork" | "thread/resume")
+            Some("turn/start" | "thread/start" | "thread/fork")
         )
     }));
     assert_eq!(

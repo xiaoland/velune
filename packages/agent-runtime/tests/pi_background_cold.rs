@@ -1,5 +1,3 @@
-//! Opt-in regression through the installed Pi SDK and production Rust transport.
-//! The checked-in synthetic session is materialized in an isolated agent directory.
 use serde_json::{Value, json};
 use std::{
     io::{Read, Write},
@@ -83,6 +81,7 @@ fn start_session(config: Config, workspace: &Path, source: &Path) -> PiSession {
     let mut client = Client::spawn(config.clone()).unwrap();
     let (_, messages) = client.state().unwrap();
     let mut projection = PiProjection::new(ConversationSummary {
+        initiator: None,
         native_read_state: None,
         id: format!("synthetic:{}", source.display()),
         runtime_id: "synthetic".into(),
@@ -90,9 +89,11 @@ fn start_session(config: Config, workspace: &Path, source: &Path) -> PiSession {
         cwd: workspace.to_str().map(str::to_owned),
         created_at_unix_ms: None,
         updated_at_unix_ms: None,
+        native_activity: None,
         can_rename: false,
         can_delete: false,
         parent_conversation_id: None,
+        fork_parent_id: None,
     });
     projection.replace_history(&messages);
     let mut session = PiSession::new(config);
@@ -103,7 +104,7 @@ fn start_session(config: Config, workspace: &Path, source: &Path) -> PiSession {
 
 #[test]
 #[ignore = "requires VELUNE_TEST_PI_BINARY and VELUNE_TEST_NODE_BINARY"]
-fn absent_optional_plugins_do_not_timeout_cold_bridge_or_create_model_work() {
+fn real_pi_sdk_cold_start_without_optional_plugins_finishes_without_model_work() {
     let required = |key| {
         PathBuf::from(std::env::var_os(key).unwrap_or_else(|| {
             panic!("enabled SDK test requires {key}");
@@ -137,8 +138,6 @@ fn absent_optional_plugins_do_not_timeout_cold_bridge_or_create_model_work() {
     assert!(!session.turn_running());
     assert_eq!(session.snapshot().unwrap().run_state, RunState::Idle);
     session.stop().unwrap();
-    // Load a real SDK extension that rejects its Host API request. This is an
-    // injected plugin failure, not a mocked SDK or an absent-plugin timeout.
     let extensions = agent.join("extensions");
     std::fs::create_dir_all(&extensions).unwrap();
     std::fs::write(extensions.join("host-failure.ts"), r#"
@@ -164,7 +163,7 @@ export default function(pi) {
     assert!(!failed_host.turn_running());
     failed_host.stop().unwrap();
     let model_requests = model.requests.clone();
-    drop(model); // Drain queued loopback requests after both SDK processes have stopped.
+    drop(model);
     assert_eq!(
         model_requests.load(Ordering::SeqCst),
         0,

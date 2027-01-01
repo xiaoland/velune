@@ -1,0 +1,178 @@
+import Foundation
+
+extension ConversationModel {
+    var isRunning: Bool { snapshot?.actions.canCancel == true }
+    var stopAction: ComposerStopAction? { Self.stopAction(for: snapshot) }
+    var canForceEnd: Bool { stopAction?.kind == .forceEnd }
+    var stopTitle: String { canForceEnd ? L10n.text("强制结束") : L10n.text("停止") }
+    var stopHelp: String { canForceEnd ? L10n.text("强制结束运行连接，本轮结果未知，发送队列暂停（⌘.）") : L10n.text("停止当前生成（⌘.）") }
+
+    private static func stopAction(for snapshot: DeliveredSnapshot?) -> ComposerStopAction? {
+        resolveComposerStop(canCancel: snapshot?.actions.canCancel == true, stopping: snapshot?.runState == .stopping,
+                            recovering: false, dispatching: false, preparing: false)
+    }
+
+    func changeQueue(_ operation: SendQueueOperation, source: String, message: String? = nil, onSaved: (() -> Void)? = nil) {
+        guard let current = snapshot else {
+            failure = L10n.text("会话尚未就绪")
+            return
+        }
+        let key = message ?? "queue"
+        guard beginQueueChange(key) else {
+            failure = L10n.text("正在更新排队消息…")
+            return
+        }
+        act(source) {
+            defer { self.endQueueChange(key) }
+            do {
+                let requestedAt = self.transcriptVersion
+                self.apply(try await self.client.application(self.peer, operation: .conversationWrite) {
+                    try $0.sendQueue(runtimeId: current.contextRuntimeId, conversationId: current.conversation.id, operation: operation, submissionId: nil)
+                }, requestedAt: requestedAt)
+                onSaved?()
+            } catch {
+                self.failQueueChange(key, detail: conversationFailure(error))
+                self.report(error, source: source)
+            }
+        }
+    }
+
+    var canSendTemporaryMessage: Bool {
+        guard !loading, !busy, let current = snapshot, let next = composer.nextTurn,
+              !composer.needsAgentSelection, composer.composerFailure == nil,
+              next.canStart else { return false }
+        return current.followUp.canQueue || current.actions.canSend
+    }
+
+    func sendTemporaryMessage(_ input: String, delivered: @escaping () -> Void) {
+        let text = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty, canSendTemporaryMessage, let current = snapshot, let next = composer.nextTurn else { return }
+        let turn = ComposedTurn(text: text, effort: next.deliveryChoice?.effort, permissionMode: next.deliveryChoice?.permissionMode, attachments: [])
+        let submission = TurnSubmission(current.followUp.canQueue ? .queue : .send, runtime: next.runtimeId,
+                                        selection: next.deliveryModel, turn: turn)
+        act("发送消息") {
+            let requestedAt = self.transcriptVersion
+            do {
+                let reply = try await self.client.application(self.peer, operation: .send) {
+                    try submission.submit(in: current, submissionId: "submission:" + UUID().uuidString.lowercased(), via: $0)
+                }
+                self.apply(reply, requestedAt: requestedAt)
+            } catch let error as BindingError where error.deliveryAccepted {}
+            delivered()
+        }
+    }
+
+    var canResume: Bool {
+        guard !busy, let current = snapshot, current.followUp.canResume,
+              let next = composer.nextTurn else { return false }
+        return next.runtimeId == current.contextRuntimeId && next.canStart
+    }
+
+    func resume() {
+        guard canResume, let current = snapshot, let next = composer.nextTurn else { return }
+        let choice = composer.submissionChoice(for: next.runtimeId)
+        act("继续") {
+            let requestedAt = self.transcriptVersion
+            self.apply(try await self.client.application(self.peer, operation: .send) {
+                try $0.resumeTurn(runtimeId: current.contextRuntimeId, conversationId: current.conversation.id, selection: next.deliveryModel, effort: choice?.effort, permissionMode: choice?.permissionMode)
+            }, requestedAt: requestedAt)
+        }
+    }
+
+    func stopSubAgents() {
+        guard let current = snapshot, current.followUp.canStopSubAgents, beginStoppingSubAgents() else { return }
+        act("停止全部后台工作") {
+            defer { self.endStoppingSubAgents() }
+            let version = self.transcriptVersion
+            let result = try await self.client.application(self.peer, operation: .cancel) {
+                try $0.stopSubAgents(runtimeId: current.contextRuntimeId, conversationId: current.conversation.id)
+            }
+            self.apply(result, requestedAt: version)
+        }
+    }
+
+    func compact() {
+        guard let current = snapshot, current.followUp.canCompact else { return }
+        let selection = composer.selection
+        // A stop or interaction reply can release the work blocking compaction.
+        Task {
+            let version = transcriptVersion
+            do {
+                let result = try await client.application(peer, operation: .compact) {
+                    try $0.compactConversation(runtimeId: current.contextRuntimeId, conversationId: current.conversation.id, selection: selection)
+                }
+                apply(result, requestedAt: version)
+            } catch { report(error, source: "压缩上下文") }
+        }
+    }
+
+    func stop(_ observed: DeliveredSnapshot? = nil) {
+        guard let current = observed ?? snapshot, let target = current.stopTarget, target != pendingStop else { return }
+        let source = Self.stopAction(for: current)?.kind == .forceEnd ? "强制结束" : "停止"
+        pendingStop = target
+        act(source) {
+            defer { if self.pendingStop == target { self.pendingStop = nil } }
+            let version = self.transcriptVersion
+            let result = try await self.client.application(self.peer, operation: .cancel) {
+                try $0.cancelObservedTurn(runtimeId: current.contextRuntimeId, conversationId: current.conversation.id, turnId: target)
+            }
+            self.apply(result, requestedAt: version)
+        }
+    }
+
+    func releaseControl() {
+        guard let current = snapshot, current.followUp.controlHandoff == .canRelease else { return }
+        updateTurn("释放会话控制权", operation: .conversationWrite) {
+            try $0.setConversationHandoff(runtimeId: current.contextRuntimeId, conversationId: current.conversation.id, release: true)
+        }
+    }
+
+    func reclaimControl() {
+        guard let current = snapshot else { return }
+        let source: String
+        switch current.followUp.controlHandoff {
+        case .releasing: source = "取消交接"
+        case .released: source = "恢复 Velune 执行"
+        default: return
+        }
+        updateTurn(source, operation: .conversationWrite) {
+            try $0.setConversationHandoff(runtimeId: current.contextRuntimeId, conversationId: current.conversation.id, release: false)
+        }
+    }
+
+    private func updateTurn(_ source: String, operation: NativeOperation,
+                            _ perform: @escaping (VeluneApplication) throws -> SnapshotResult) {
+        act(source) {
+            let version = self.transcriptVersion
+            let result = try await self.client.application(self.peer, operation: operation, perform)
+            self.apply(result, requestedAt: version)
+        }
+    }
+
+    func reply(_ request: ConversationRequest, _ reply: RuntimeInteractionReply) {
+        guard requests.contains(where: { $0 === request }), !request.parentOnly, !request.submitted else { return }
+        request.beginReply(reply)
+        let runtime = request.runtime, conversation = request.conversation, id = request.interaction.id
+        objectWillChange.send()
+        act("回复代理请求") {
+            let requestedAt = self.transcriptVersion
+            do {
+                let result = try await self.client.application(self.peer, operation: .reply) {
+                    try $0.replyRuntimeInteraction(runtimeId: runtime, conversationId: conversation, interactionId: id, reply: reply)
+                }
+                request.finishReply()
+                self.settleRequest(request)
+                self.apply(result, requestedAt: requestedAt)
+            } catch {
+                if case .Diagnostic(_, let code, _, _, _, let failureClass, _)? = error as? BindingError,
+                   failureClass == .stale || code == "runtime_operation_completed" {
+                    request.finishReply()
+                    self.settleRequest(request)
+                } else {
+                    request.failReply(conversationFailure(error))
+                }
+                ProblemStore.shared.record(error, source: "回复代理请求", context: self.problemContext)
+            }
+        }
+    }
+}

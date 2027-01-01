@@ -12,13 +12,13 @@ fn native_codex_question(session: &mut NativeSession, id: i32, thread: &str) -> 
 }
 
 #[test]
-fn actual_codex_projection_reconciles_native_answers_and_keeps_unanswered_async_after_turn_end() {
+fn live_answers_and_new_turns_close_questions_but_a_finished_turn_keeps_them() {
     let mut f = Fixture::new();
     let session = &mut f.session;
     let question = async_question("ask");
     session.codex_item(&question, Some("turn"));
     assert_eq!(pending(session).len(), 1);
-    session.codex_item(&json!({"type":"userMessage","id":"ordinary","content":[{"type":"text","text":"An unrelated later input"}]}),Some("later"));
+    session.codex_item(&json!({"type":"userMessage","id":"ordinary","content":[{"type":"text","text":"An unrelated steer"}]}),Some("turn"));
     assert_eq!(pending(session).len(), 1);
     let payload = json!({"questionItemId":json!(["request_user_input_async","ask",0]).to_string(),"question":"Synthetic question?","answer":"Yes"});
     let text = format!(
@@ -54,6 +54,21 @@ fn actual_codex_projection_reconciles_native_answers_and_keeps_unanswered_async_
         1,
         "unanswered ConversationInput outlives the turn"
     );
+    let started = |turn: &str| json!({"method":"turn/started","params":{"threadId":"parent","turn":{"id":turn,"status":"inProgress"}}});
+    session.codex_handle_record(started("turn")).unwrap();
+    assert_eq!(pending(session).len(), 1);
+    session.codex_handle_record(started("next")).unwrap();
+    assert!(
+        pending(session).is_empty(),
+        "a new turn retires questions the user skipped"
+    );
+    session.codex_item(&async_question("still-open"), Some("turn"));
+    assert!(pending(session).is_empty());
+    session.codex_item(&async_question("cut-off"), Some("next"));
+    session
+        .codex_handle_record(json!({"method":"turn/completed","params":{"threadId":"parent","turn":{"id":"next","status":"interrupted"}}}))
+        .unwrap();
+    assert!(pending(session).is_empty());
 }
 
 #[test]
@@ -89,7 +104,7 @@ fn codex_resolved_requests_are_settled_before_parent_child_and_old_turn_filters(
             .is_err()
     );
     native_codex_question(session, 79, "parent");
-    session.fail_connection();
+    session.fail_connection("test");
     assert!(!session.has_pending_requests());
     assert_eq!(
         pending(session).len(),

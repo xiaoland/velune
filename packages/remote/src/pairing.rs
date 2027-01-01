@@ -1,55 +1,51 @@
-//! Directional, locally approved pairing bound to a single authenticated TLS connection.
 use crate::{
     identity::{random_bytes, random_id, validate_name},
-    paths::{ConnectionSlot, ObservedConnection},
+    paths::ObservedConnection,
     protocol::{Reply, Request},
-    service::ServiceState,
     *,
 };
 use serde::{Deserialize, Serialize};
+mod incoming;
 #[cfg(test)]
 mod tests;
+pub(crate) use incoming::PairingRegistry;
 use std::{
-    collections::BTreeMap,
-    sync::{Arc, Weak},
+    sync::Arc,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 const EXPORTER_LABEL: &[u8] = b"EXPORTER-Velune-Pairing-v3";
 const OFFER_LIMIT: usize = 1024;
+// Older readers assume every invitation host executes commands. They reject this suffix.
+const NO_EXECUTOR_SUFFIX: u8 = 3;
 const OFFER_URL_PREFIX: &str = "velune://pair/v3/";
 const FOLLOW_INTERVAL: Duration = Duration::from_secs(2);
 const FOLLOW_LIMIT: Duration = Duration::from_secs(600);
 
-/// Consent scope is bound into the invitation, TLS verification code and saved grant.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, uniffi::Enum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum PairingPermission {
     Control,
+    // Retired. Only decode old offers and verify historical trust signatures.
     TelemetryProfileRead,
 }
 impl PairingPermission {
-    fn code(self) -> u8 {
+    pub(crate) fn code(self) -> u8 {
         match self {
             Self::Control => 1,
             Self::TelemetryProfileRead => 2,
         }
     }
-    fn enabled(self, access: &crate::service::Access) -> bool {
-        match self {
-            Self::Control => access.ingress,
-            Self::TelemetryProfileRead => access.profile_ingress,
-        }
-    }
 }
 
-/// Only explicit encode exposes the single-use invitation secret. This value must not be logged.
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PairingOffer {
     version: u16,
     purpose: String,
-    pub permission: PairingPermission,
+    permission: PairingPermission,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    no_executor: bool,
     pub issuer: String,
     pub invite_id: String,
     token: [u8; 32],
@@ -59,14 +55,13 @@ pub struct PairingOffer {
 }
 impl PairingOffer {
     pub fn encode(&self) -> Result<String> {
+        self.validate()?;
         let encoded = serde_json::to_string(self).map_err(|_| RemoteError::InvalidInvitation)?;
         if encoded.len() > OFFER_LIMIT {
             return Err(RemoteError::FrameTooLarge);
         }
         Ok(encoded)
     }
-    /// Compact v3 URL. Control offers keep the original layout, while
-    /// telemetry offers append their permission code after the expiry.
     pub fn encode_url(&self) -> Result<String> {
         use base64::Engine as _;
         self.validate()?;
@@ -105,8 +100,8 @@ impl PairingOffer {
         }
         payload.push(0);
         payload.extend_from_slice(&self.expires_at_unix_seconds.to_le_bytes());
-        if self.permission != PairingPermission::Control {
-            payload.push(self.permission.code());
+        if self.no_executor {
+            payload.push(NO_EXECUTOR_SUFFIX);
         }
         let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(payload);
         if OFFER_URL_PREFIX.len() + encoded.len() > OFFER_LIMIT {
@@ -115,7 +110,6 @@ impl PairingOffer {
         Ok(format!("{OFFER_URL_PREFIX}{encoded}"))
     }
 
-    /// Decode either the legacy JSON invitation or the compact URL.
     pub fn decode(encoded: &str) -> Result<Self> {
         let encoded = encoded.trim();
         if encoded.len() > OFFER_LIMIT {
@@ -179,17 +173,19 @@ impl PairingOffer {
             return Err(RemoteError::InvalidInvitation);
         }
         let expires_at_unix_seconds = u64::from_le_bytes(take_bytes(&mut rest)?);
-        let permission = match rest {
-            [] => PairingPermission::Control,
+        let no_executor = match rest {
+            [] => false,
+            [NO_EXECUTOR_SUFFIX] => true,
             [code] if *code == PairingPermission::TelemetryProfileRead.code() => {
-                PairingPermission::TelemetryProfileRead
+                return Err(RemoteError::IncompatibleVersion);
             }
             _ => return Err(RemoteError::InvalidInvitation),
         };
         let offer = Self {
             version: PROTOCOL_VERSION,
             purpose: "velunePairing".into(),
-            permission,
+            permission: PairingPermission::Control,
+            no_executor,
             issuer,
             invite_id,
             token,
@@ -205,7 +201,10 @@ impl PairingOffer {
         Ok(offer)
     }
     fn validate(&self) -> Result<()> {
-        if self.version != PROTOCOL_VERSION || self.purpose != "velunePairing" {
+        if self.version != PROTOCOL_VERSION
+            || self.purpose != "velunePairing"
+            || self.permission != PairingPermission::Control
+        {
             return Err(RemoteError::IncompatibleVersion);
         }
         crate::store::parse_peer(&self.issuer)?;
@@ -228,10 +227,8 @@ pub enum PairingPhase {
     Expired,
     Disconnected,
 }
-/// Verification codes are derived locally; they are never accepted from a peer's response.
 #[derive(Clone, Serialize, Deserialize, uniffi::Record)]
 pub struct PairingStatus {
-    pub permission: PairingPermission,
     pub attempt_id: String,
     pub peer_id: String,
     pub name: String,
@@ -242,121 +239,18 @@ pub struct PairingStatus {
 #[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct PairingWireState {
     pub(crate) permission: PairingPermission,
+    // Absence identifies a legacy host. Its strict PairReady schema takes no contact.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) can_execute: Option<bool>,
     pub(crate) attempt_id: String,
     pub(crate) phase: PairingPhase,
     pub(crate) challenge: Option<[u8; 32]>,
     pub(crate) expires_at_unix_seconds: u64,
 }
-struct Window {
-    offer: PairingOffer,
-    deadline: Instant,
-    challenges: u8,
-}
-struct Candidate {
-    status: PairingStatus,
-    challenge: [u8; 32],
-    deadline: Instant,
-    generation: u64,
-    connection_id: u64,
-    connection: Weak<ConnectionSlot>,
-}
-#[derive(Default)]
-pub(crate) struct PairingRegistry {
-    window: Option<Window>,
-    candidates: BTreeMap<String, Candidate>,
-}
-impl PairingRegistry {
-    pub(crate) fn invalidate(&mut self, phase: PairingPhase) {
-        self.window = None;
-        for candidate in self.candidates.values_mut() {
-            if matches!(
-                candidate.status.phase,
-                PairingPhase::AwaitingReady | PairingPhase::AwaitingApproval
-            ) {
-                candidate.status.phase = phase;
-            }
-        }
-    }
-    pub(crate) fn invalidate_permission(
-        &mut self,
-        permission: PairingPermission,
-        phase: PairingPhase,
-    ) {
-        if self
-            .window
-            .as_ref()
-            .is_some_and(|w| w.offer.permission == permission)
-        {
-            self.window = None;
-        }
-        for candidate in self
-            .candidates
-            .values_mut()
-            .filter(|c| c.status.permission == permission)
-        {
-            if matches!(
-                candidate.status.phase,
-                PairingPhase::AwaitingReady | PairingPhase::AwaitingApproval
-            ) {
-                candidate.status.phase = phase;
-            }
-        }
-    }
-    pub(crate) fn revoke_permission(&mut self, peer: &str, permission: PairingPermission) {
-        self.candidates
-            .retain(|_, c| c.status.peer_id != peer || c.status.permission != permission);
-    }
-    fn refresh(&mut self) -> bool {
-        let mut changed = false;
-        let now = Instant::now();
-        for candidate in self.candidates.values_mut() {
-            if matches!(
-                candidate.status.phase,
-                PairingPhase::AwaitingReady | PairingPhase::AwaitingApproval
-            ) {
-                if candidate.deadline <= now {
-                    candidate.status.phase = PairingPhase::Expired;
-                    changed = true;
-                } else if candidate
-                    .connection
-                    .upgrade()
-                    .is_none_or(|slot| slot.status().closed)
-                {
-                    candidate.status.phase = PairingPhase::Disconnected;
-                    changed = true;
-                }
-            }
-        }
-        changed
-    }
-    pub(crate) fn statuses(&mut self) -> (Vec<PairingStatus>, bool) {
-        let changed = self.refresh();
-        (
-            self.candidates
-                .values()
-                .map(|candidate| candidate.status.clone())
-                .collect(),
-            changed,
-        )
-    }
-    pub(crate) fn disconnected(&mut self, connection_id: u64) {
-        for candidate in self
-            .candidates
-            .values_mut()
-            .filter(|candidate| candidate.connection_id == connection_id)
-        {
-            if matches!(
-                candidate.status.phase,
-                PairingPhase::AwaitingReady | PairingPhase::AwaitingApproval
-            ) {
-                candidate.status.phase = PairingPhase::Disconnected;
-            }
-        }
-    }
-}
 pub(crate) struct OutgoingPairing {
     pub(crate) client: Arc<RemoteClient>,
     pub(crate) status: PairingStatus,
+    ready_contact: Option<TrustContact>,
     invite_id: String,
 }
 
@@ -385,7 +279,6 @@ fn verification_code(
     invite: &str,
     attempt: &str,
     challenge: [u8; 32],
-    permission: PairingPermission,
 ) -> Result<String> {
     let issuer = crate::store::parse_peer(issuer)?;
     let controller = crate::store::parse_peer(controller)?;
@@ -396,7 +289,7 @@ fn verification_code(
     context[66..82].copy_from_slice(&raw_id(invite)?);
     context[82..98].copy_from_slice(&raw_id(attempt)?);
     context[98..130].copy_from_slice(&challenge);
-    context[130] = permission.code();
+    context[130] = PairingPermission::Control.code();
     let mut output = [0; 32];
     connection
         .export_keying_material(&mut output, EXPORTER_LABEL, &context)
@@ -407,349 +300,7 @@ fn verification_code(
             % 100_000_000
     ))
 }
-impl ServiceState {
-    pub(crate) fn pairing_disconnected(&self, id: u64) {
-        if let Ok(mut access) = self.access() {
-            access.pairing.disconnected(id);
-            self.store.touch();
-        }
-    }
-    pub(crate) fn dispatch_pairing(
-        &self,
-        generation: u64,
-        connection: &ObservedConnection,
-        slot: &Arc<ConnectionSlot>,
-        request: Request,
-    ) -> Reply {
-        self.try_dispatch_pairing(generation, connection, slot, request)
-            .unwrap_or_else(Reply::Error)
-    }
-    fn try_dispatch_pairing(
-        &self,
-        generation: u64,
-        connection: &ObservedConnection,
-        slot: &Arc<ConnectionSlot>,
-        request: Request,
-    ) -> Result<Reply> {
-        let peer = connection.remote_id().to_string();
-        let mut access = self.access()?;
-        Self::check_generation(&access, generation)?;
-        if !access.ingress && !access.profile_ingress {
-            return Err(RemoteError::Closed);
-        }
-        if access.pairing.refresh() {
-            self.store.touch();
-        }
-        if let Request::PairBegin {
-            invite_id,
-            token,
-            name,
-            permission,
-        } = request
-        {
-            validate_name(&name)?;
-            if !permission.enabled(&access) {
-                return Err(RemoteError::Unauthorized);
-            }
-            if let Some(candidate) = access.pairing.candidates.values().find(|candidate| {
-                candidate.connection_id == slot.status().connection_id
-                    && matches!(
-                        candidate.status.phase,
-                        PairingPhase::AwaitingReady | PairingPhase::AwaitingApproval
-                    )
-            }) {
-                if candidate.status.permission != permission {
-                    return Err(RemoteError::Unauthorized);
-                }
-                return Ok(Reply::Pairing(PairingWireState {
-                    permission,
-                    attempt_id: candidate.status.attempt_id.clone(),
-                    phase: candidate.status.phase,
-                    challenge: Some(candidate.challenge),
-                    expires_at_unix_seconds: candidate.status.expires_at_unix_seconds,
-                }));
-            }
-            let window = access
-                .pairing
-                .window
-                .as_mut()
-                .ok_or(RemoteError::InvalidInvitation)?;
-            if window.deadline <= Instant::now() {
-                return Err(RemoteError::ExpiredInvitation);
-            }
-            if window.offer.permission != permission
-                || window.offer.invite_id != invite_id
-                || window
-                    .offer
-                    .token
-                    .iter()
-                    .zip(token)
-                    .fold(0u8, |difference, (left, right)| difference | (left ^ right))
-                    != 0
-            {
-                return Err(RemoteError::InvalidInvitation);
-            }
-            if window.challenges >= 5 {
-                return Err(RemoteError::Capacity);
-            }
-            window.challenges += 1;
-            let attempt_id = random_id()?;
-            let challenge = random_bytes()?;
-            let status = PairingStatus {
-                permission,
-                verification_code: Some(verification_code(
-                    connection,
-                    &self.identity.id(),
-                    &peer,
-                    &invite_id,
-                    &attempt_id,
-                    challenge,
-                    permission,
-                )?),
-                attempt_id: attempt_id.clone(),
-                peer_id: peer,
-                name,
-                phase: PairingPhase::AwaitingReady,
-                expires_at_unix_seconds: window.offer.expires_at_unix_seconds,
-            };
-            let response = PairingWireState {
-                permission,
-                attempt_id: attempt_id.clone(),
-                phase: status.phase,
-                challenge: Some(challenge),
-                expires_at_unix_seconds: status.expires_at_unix_seconds,
-            };
-            let deadline = window.deadline;
-            access.pairing.candidates.insert(
-                attempt_id,
-                Candidate {
-                    status,
-                    challenge,
-                    deadline,
-                    generation,
-                    connection_id: slot.status().connection_id,
-                    connection: Arc::downgrade(slot),
-                },
-            );
-            self.store.touch();
-            return Ok(Reply::Pairing(response));
-        }
-        let (attempt_id, ready, cancel) = match request {
-            Request::PairReady { attempt_id } => (attempt_id, true, false),
-            Request::PairStatus { attempt_id } => (attempt_id, false, false),
-            Request::PairCancel { attempt_id } => (attempt_id, false, true),
-            _ => return Err(RemoteError::Protocol),
-        };
-        crate::protocol::validate_id(&attempt_id)?;
-        if let Some((permission, _grant)) = self.store.pairing_grant(&peer, &attempt_id)? {
-            return Ok(Reply::Pairing(PairingWireState {
-                permission,
-                attempt_id,
-                phase: PairingPhase::Granted,
-                challenge: None,
-                expires_at_unix_seconds: 0,
-            }));
-        }
-        let candidate = access
-            .pairing
-            .candidates
-            .get_mut(&attempt_id)
-            .ok_or(RemoteError::PairingUnavailable)?;
-        if candidate.status.peer_id != peer {
-            return Err(RemoteError::PairingUnavailable);
-        }
-        if candidate.status.phase == PairingPhase::Granted {
-            return Err(RemoteError::PairingUnavailable);
-        }
-        if matches!(
-            candidate.status.phase,
-            PairingPhase::AwaitingReady | PairingPhase::AwaitingApproval
-        ) && (candidate.generation != generation
-            || candidate.connection_id != slot.status().connection_id)
-        {
-            candidate.status.phase = PairingPhase::Disconnected;
-        }
-        if ready && candidate.status.phase == PairingPhase::AwaitingReady {
-            candidate.status.phase = PairingPhase::AwaitingApproval;
-        }
-        if cancel
-            && matches!(
-                candidate.status.phase,
-                PairingPhase::AwaitingReady | PairingPhase::AwaitingApproval
-            )
-        {
-            candidate.status.phase = PairingPhase::Rejected;
-        }
-        self.store.touch();
-        Ok(Reply::Pairing(PairingWireState {
-            permission: candidate.status.permission,
-            attempt_id,
-            phase: candidate.status.phase,
-            challenge: None,
-            expires_at_unix_seconds: candidate.status.expires_at_unix_seconds,
-        }))
-    }
-}
 impl RemoteAccessService {
-    pub fn create_invitation(&self, lifetime: Duration) -> Result<PairingOffer> {
-        self.create_scoped_invitation(lifetime, PairingPermission::Control)
-    }
-    pub fn create_telemetry_invitation(&self, lifetime: Duration) -> Result<PairingOffer> {
-        self.create_scoped_invitation(lifetime, PairingPermission::TelemetryProfileRead)
-    }
-    fn create_scoped_invitation(
-        &self,
-        lifetime: Duration,
-        permission: PairingPermission,
-    ) -> Result<PairingOffer> {
-        if lifetime.is_zero() || lifetime > Duration::from_secs(600) {
-            return Err(RemoteError::Configuration);
-        }
-        let mut access = self.state.access()?;
-        if access.closed {
-            return Err(RemoteError::Closed);
-        }
-        if permission == PairingPermission::TelemetryProfileRead {
-            if self
-                .state
-                .telemetry
-                .lock()
-                .map_err(|_| RemoteError::Unavailable)?
-                .is_none()
-            {
-                return Err(RemoteError::NoHandler);
-            }
-        } else if !permission.enabled(&access) {
-            return Err(RemoteError::Closed);
-        }
-        let endpoint = self.descriptor()?;
-        let offer = PairingOffer {
-            version: PROTOCOL_VERSION,
-            purpose: "velunePairing".into(),
-            permission,
-            issuer: endpoint.endpoint_id,
-            invite_id: random_id()?,
-            token: random_bytes()?,
-            expires_at_unix_seconds: unix_seconds()? + lifetime.as_secs(),
-            name: endpoint.name,
-            locator: DeviceLocator {
-                relay_urls: endpoint.relay_urls.into_iter().take(1).collect(),
-                direct_addresses: endpoint.direct_addresses.into_iter().take(2).collect(),
-                lookup_urls: endpoint.lookup_urls.into_iter().take(1).collect(),
-            },
-        };
-        offer.encode()?;
-        offer.encode_url()?;
-        if permission == PairingPermission::TelemetryProfileRead {
-            access.profile_ingress = true;
-        }
-        access.pairing.invalidate(PairingPhase::Expired);
-        access.pairing.candidates.clear();
-        access.pairing.window = Some(Window {
-            offer: offer.clone(),
-            deadline: Instant::now() + lifetime,
-            challenges: 0,
-        });
-        self.state.store.touch();
-        Ok(offer)
-    }
-    pub fn approve_pairing(&self, attempt: &str, peer: &str) -> Result<PairingStatus> {
-        let mut access = self.state.access()?;
-        if access.closed || (!access.ingress && !access.profile_ingress) {
-            return Err(RemoteError::Closed);
-        }
-        if let Some((permission, grant)) = self.state.store.pairing_grant(peer, attempt)? {
-            return Ok(PairingStatus {
-                permission,
-                attempt_id: attempt.into(),
-                peer_id: peer.into(),
-                name: grant.name,
-                phase: PairingPhase::Granted,
-                verification_code: access
-                    .pairing
-                    .candidates
-                    .get(attempt)
-                    .and_then(|candidate| candidate.status.verification_code.clone()),
-                expires_at_unix_seconds: 0,
-            });
-        }
-        if access.pairing.refresh() {
-            self.state.store.touch();
-        }
-        let candidate = access
-            .pairing
-            .candidates
-            .get(attempt)
-            .ok_or(RemoteError::PairingUnavailable)?;
-        if candidate.status.peer_id != peer
-            || candidate.status.phase != PairingPhase::AwaitingApproval
-            || access.generation != Some(candidate.generation)
-        {
-            return Err(RemoteError::PairingUnavailable);
-        }
-        if !candidate.status.permission.enabled(&access) {
-            return Err(RemoteError::Unauthorized);
-        }
-        let grant = IncomingControlGrant {
-            peer_id: peer.into(),
-            name: candidate.status.name.clone(),
-            attempt_id: attempt.into(),
-        };
-        match candidate.status.permission {
-            PairingPermission::Control => self.state.store.commit_grant(grant)?,
-            PairingPermission::TelemetryProfileRead => {
-                self.state.store.commit_profile_grant(grant)?
-            }
-        }
-        access.pairing.invalidate(PairingPhase::Expired);
-        let candidate = access
-            .pairing
-            .candidates
-            .get_mut(attempt)
-            .ok_or(RemoteError::PairingUnavailable)?;
-        candidate.status.phase = PairingPhase::Granted;
-        self.state.store.touch();
-        Ok(candidate.status.clone())
-    }
-    pub fn reject_pairing(&self, attempt: &str, peer: &str) -> Result<PairingStatus> {
-        let mut access = self.state.access()?;
-        if let Some((permission, grant)) = self.state.store.pairing_grant(peer, attempt)? {
-            return Ok(PairingStatus {
-                permission,
-                attempt_id: attempt.into(),
-                peer_id: peer.into(),
-                name: grant.name,
-                phase: PairingPhase::Granted,
-                verification_code: access
-                    .pairing
-                    .candidates
-                    .get(attempt)
-                    .and_then(|candidate| candidate.status.verification_code.clone()),
-                expires_at_unix_seconds: 0,
-            });
-        }
-        if access.pairing.refresh() {
-            self.state.store.touch();
-        }
-        let candidate = access
-            .pairing
-            .candidates
-            .get_mut(attempt)
-            .ok_or(RemoteError::PairingUnavailable)?;
-        if candidate.status.peer_id != peer || candidate.status.phase == PairingPhase::Granted {
-            return Err(RemoteError::PairingUnavailable);
-        }
-        if matches!(
-            candidate.status.phase,
-            PairingPhase::AwaitingReady | PairingPhase::AwaitingApproval
-        ) {
-            candidate.status.phase = PairingPhase::Rejected;
-        }
-        self.state.store.touch();
-        Ok(candidate.status.clone())
-    }
-    /// Begins pairing with the device that issued `offer`, then follows the
-    /// attempt until that device answers (see `follow_pairing`).
     pub async fn begin_pairing(self: &Arc<Self>, offer: &PairingOffer) -> Result<PairingStatus> {
         let status = self.begin_pairing_attempt(offer).await?;
         if matches!(
@@ -760,11 +311,6 @@ impl RemoteAccessService {
         }
         Ok(status)
     }
-    /// The issuing device answers on its own screen and never calls back, so
-    /// the pairing device asks until the answer arrives, which confirms the
-    /// contact for state observers, or until the attempt cannot be used. Only a
-    /// weak reference is held between attempts, so closing the service ends it.
-    /// Needs a Tokio runtime context.
     pub fn follow_pairing(self: &Arc<Self>, peer: String) {
         let service = Arc::downgrade(self);
         tokio::spawn(async move {
@@ -786,14 +332,11 @@ impl RemoteAccessService {
                         | RemoteError::PairingUnavailable
                         | RemoteError::Unauthorized,
                     ) => return,
-                    // The device may be briefly unreachable; ask again.
                     Err(_) => {}
                 }
             }
         });
     }
-    /// Resumes following the pairings this device began and has not seen
-    /// answered, as after a restart. Needs a Tokio runtime context.
     pub fn follow_unanswered_pairings(self: &Arc<Self>) -> Result<()> {
         let mut peers: std::collections::BTreeSet<_> = self
             .state
@@ -855,9 +398,26 @@ impl RemoteAccessService {
         else {
             return Err(RemoteError::Protocol);
         };
-        if challenge.permission != offer.permission {
+        if challenge.permission != offer.permission
+            || challenge.can_execute.unwrap_or(true) == offer.no_executor
+        {
             return Err(RemoteError::Protocol);
         }
+        let ready_contact = if challenge.can_execute.is_some() {
+            let descriptor = self.descriptor()?;
+            Some(TrustContact {
+                peer_id: descriptor.endpoint_id,
+                name: descriptor.name,
+                locator: DeviceLocator {
+                    relay_urls: descriptor.relay_urls,
+                    direct_addresses: descriptor.direct_addresses,
+                    lookup_urls: descriptor.lookup_urls,
+                },
+                can_execute: Some(self.state.can_execute()),
+            })
+        } else {
+            None
+        };
         let native = client.connection.native().ok_or(RemoteError::Closed)?;
         let code = verification_code(
             &native,
@@ -866,11 +426,9 @@ impl RemoteAccessService {
             &offer.invite_id,
             &challenge.attempt_id,
             challenge.challenge.ok_or(RemoteError::Protocol)?,
-            offer.permission,
         )?;
         drop(native);
         let status = PairingStatus {
-            permission: offer.permission,
             attempt_id: challenge.attempt_id.clone(),
             peer_id: offer.issuer.clone(),
             name: offer.name.clone(),
@@ -889,8 +447,7 @@ impl RemoteAccessService {
                 },
                 paused: false,
                 locator_source: LocatorSource::PairingOffer,
-                control_authorized: false,
-                pairing_permission: offer.permission,
+                hosts_sessions: false,
             })?;
             self.state
                 .outgoing
@@ -901,6 +458,7 @@ impl RemoteAccessService {
                     OutgoingPairing {
                         client: client.clone(),
                         status,
+                        ready_contact: ready_contact.clone(),
                         invite_id: offer.invite_id.clone(),
                     },
                 );
@@ -908,6 +466,7 @@ impl RemoteAccessService {
         let Reply::Pairing(ready) = client
             .rpc(Request::PairReady {
                 attempt_id: challenge.attempt_id,
+                contact: ready_contact,
             })
             .await?
         else {
@@ -924,20 +483,15 @@ impl RemoteAccessService {
             .map_err(|_| RemoteError::Unavailable)?;
         let contact = self.state.store.contact(peer)?;
         let pending = self.state.store.pending_pairing(peer)?;
-        let expected = pending
+        let attempt = pending
             .as_ref()
-            .map(|p| (&p.attempt_id, p.permission))
-            .or_else(|| {
-                outgoing
-                    .get(peer)
-                    .map(|p| (&p.status.attempt_id, p.status.permission))
+            .map(|p| &p.attempt_id)
+            .or_else(|| outgoing.get(peer).map(|p| &p.status.attempt_id))
+            .unwrap_or(match &contact.confirmation {
+                ContactConfirmation::Pending { attempt_id }
+                | ContactConfirmation::Confirmed { attempt_id } => attempt_id,
             });
-        let (attempt, permission) = expected.unwrap_or_else(|| {
-            let (ContactConfirmation::Pending { attempt_id }
-            | ContactConfirmation::Confirmed { attempt_id }) = &contact.confirmation;
-            (attempt_id, contact.pairing_permission)
-        });
-        if attempt != &wire.attempt_id || permission != wire.permission {
+        if attempt != &wire.attempt_id || wire.permission != PairingPermission::Control {
             return Err(RemoteError::PairingUnavailable);
         }
         if wire.phase == PairingPhase::Granted
@@ -952,10 +506,11 @@ impl RemoteAccessService {
             return Err(RemoteError::PairingUnavailable);
         }
         if wire.phase == PairingPhase::Granted {
-            self.state.store.confirm_pin(peer, &wire.attempt_id)?;
+            self.state
+                .store
+                .confirm_pin(peer, &wire.attempt_id, wire.can_execute)?;
             if (pending.is_some()
                 || matches!(contact.confirmation, ContactConfirmation::Pending { .. }))
-                && wire.permission == PairingPermission::Control
                 && let Some(controller) = self
                     .controllers
                     .lock()
@@ -974,7 +529,6 @@ impl RemoteAccessService {
                 .finish_ungranted_pairing(peer, &wire.attempt_id)?;
         }
         let status = PairingStatus {
-            permission: wire.permission,
             attempt_id: wire.attempt_id,
             peer_id: peer.into(),
             name: contact.name,
@@ -1009,12 +563,13 @@ impl RemoteAccessService {
                     pairing.client.clone(),
                     pairing.status.attempt_id.clone(),
                     pairing.status.phase,
+                    pairing.ready_contact.clone(),
                 )
             });
-        let (client, attempt_id, phase) = if let Some((client, attempt, phase)) =
-            active.filter(|(client, _, _)| !client.connection_status().closed)
+        let (client, attempt_id, phase, contact) = if let Some(active) =
+            active.filter(|(client, ..)| !client.connection_status().closed)
         {
-            (client, attempt, phase)
+            active
         } else {
             let attempt = if let Some(pending) = self.state.store.pending_pairing(peer)? {
                 pending.attempt_id
@@ -1037,12 +592,16 @@ impl RemoteAccessService {
                 ),
                 attempt,
                 PairingPhase::Disconnected,
+                None,
             )
         };
         let request = if cancel {
             Request::PairCancel { attempt_id }
         } else if phase == PairingPhase::AwaitingReady {
-            Request::PairReady { attempt_id }
+            Request::PairReady {
+                attempt_id,
+                contact,
+            }
         } else {
             Request::PairStatus { attempt_id }
         };

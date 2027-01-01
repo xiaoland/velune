@@ -1,19 +1,16 @@
+using System.Net.NetworkInformation;
 using System.Threading;
 using Microsoft.UI.Dispatching;
 
 namespace Velune;
 
-// The remote service's state, shared by every window. It changes on the UI
-// thread only.
 sealed class Hub(Core core, DispatcherQueue dispatcher)
 {
     public Core Core { get; } = core;
     public RemoteServiceSnapshot? State { get; private set; }
     public string Failure { get; private set; } = "";
-    // Changed runs on the UI thread after each new state.
     public event Action? Changed;
 
-    // Start opens the remote service and follows its state until the app quits.
     public void Start()
     {
         var thread = new Thread(Follow) { IsBackground = true, Name = "Velune remote state" };
@@ -22,10 +19,11 @@ sealed class Hub(Core core, DispatcherQueue dispatcher)
 
     void Follow()
     {
+        VeluneRemoteEndpoint endpoint;
         VeluneRemoteStateObserver observer;
         try
         {
-            var endpoint = Core.OpenEndpoint();
+            endpoint = Core.OpenEndpoint();
             Apply(endpoint.ReadState());
             observer = endpoint.ObserveState();
         }
@@ -33,30 +31,24 @@ sealed class Hub(Core core, DispatcherQueue dispatcher)
         {
             dispatcher.TryEnqueue(() =>
             {
-                Failure = "远程控制服务无法启动：" + Core.Describe(failure);
-                Problems.Report("启动远程控制服务", failure);
+                Failure = L10n.Text("远程控制服务无法启动：{value}", Core.Describe(failure));
+                Problems.Report(L10n.Text("启动远程控制服务"), failure);
                 Changed?.Invoke();
             });
             return;
         }
-        while (true)
+        void NetworkChanged(object? sender, EventArgs args) => endpoint.NetworkInterfacesChanged();
+        NetworkChange.NetworkAddressChanged += NetworkChanged;
+        try
         {
-            try
+            while (true)
             {
-                if (observer.Next(5_000) is { } next)
-                {
-                    Apply(next);
-                }
-            }
-            catch (BindingException.Closed)
-            {
-                return;
-            }
-            catch (BindingException)
-            {
-                Thread.Sleep(1_000);
+                try { Apply(observer.NextChange()); }
+                catch (BindingException.Diagnostic closed) when (closed.failureClass == FailureClass.Closed) { return; }
+                catch (BindingException) { Thread.Sleep(1_000); }
             }
         }
+        finally { NetworkChange.NetworkAddressChanged -= NetworkChanged; }
     }
 
     void Apply(RemoteServiceSnapshot state) => dispatcher.TryEnqueue(() =>
@@ -65,10 +57,16 @@ sealed class Hub(Core core, DispatcherQueue dispatcher)
         Changed?.Invoke();
     });
 
-    // Devices are the paired devices this PC can open: those the issuing
-    // device has confirmed.
     public IEnumerable<DeviceContact> Devices() =>
-        State?.Contacts.Where(contact => contact.ControlAuthorized && contact.Confirmation is ContactConfirmation.Confirmed) ?? [];
+        State?.Contacts.Where(contact => contact.HostsSessions && !contact.Paused && contact.Confirmation is ContactConfirmation.Confirmed) ?? [];
+
+    public string TrustedName(DeviceMember member)
+    {
+        if (string.IsNullOrWhiteSpace(member.Name)) return member.PeerId;
+        return State?.Members.Any(other => other.PeerId != member.PeerId && other.Name == member.Name) == true
+            ? L10n.Text("{0}（{1}）", member.Name, member.PeerId[..Math.Min(8, member.PeerId.Length)])
+            : member.Name;
+    }
 
     public string DeviceName(Device device)
     {
@@ -76,11 +74,9 @@ sealed class Hub(Core core, DispatcherQueue dispatcher)
         {
             return State?.Descriptor?.Name ?? Core.DeviceName();
         }
-        return State?.Contacts.FirstOrDefault(contact => contact.PeerId == device.PeerId)?.Name ?? "设备";
+        return State?.Contacts.FirstOrDefault(contact => contact.PeerId == device.PeerId)?.Name ?? L10n.Text("设备");
     }
 
-    // SetActivity tells the core which device the user looks at, so it keeps
-    // that connection ready.
     public void SetActivity(Device previous, Device current, bool foreground)
     {
         VeluneRemoteEndpoint endpoint;
@@ -107,13 +103,10 @@ sealed class Hub(Core core, DispatcherQueue dispatcher)
             }
             catch (BindingException)
             {
-                // The next state shows where the connection stands.
             }
         });
     }
 
-    // FormatCode groups the eight digits as four and four, as the other
-    // device shows them.
     public static string FormatCode(string? code) =>
         code is { Length: 8 } ? code[..4] + " " + code[4..] : code ?? "";
 }

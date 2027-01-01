@@ -1,17 +1,17 @@
 import Darwin
 import Foundation
 
-/// Owns only the public HTTPS transport. The application owns the listener,
-/// session grants and the separate token shown in HAPI's pairing QR.
 actor HapiRelay {
     private let directory: URL
-    private var operation = UUID()
+    private var operation = DispatchGroup.pendingCompletion()
     private var child: HapiRelayChild?
     private var retiring: HapiRelayChild?
 
     init(stateDirectory: URL) {
         directory = stateDirectory.appendingPathComponent("remote/hapi-relay", isDirectory: true)
     }
+
+    deinit { operation.leave() }
 
     func start(port: UInt16) async throws -> URL {
         stop()
@@ -61,7 +61,7 @@ actor HapiRelay {
                 return url
             }
         } catch {
-            if operation == request { stop() }
+            if operation === request { stop() }
             throw error
         }
     }
@@ -71,7 +71,8 @@ actor HapiRelay {
     }
 
     func stop() {
-        operation = UUID()
+        operation.leave()
+        operation = .pendingCompletion()
         retireChild()
     }
 
@@ -82,21 +83,31 @@ actor HapiRelay {
         self.child = nil
     }
 
-    private func waitForRetiring(_ request: UUID) async throws {
+    private func waitForRetiring(_ request: DispatchGroup) async throws {
         guard let retiring else { try check(request); return }
-        let deadline = ContinuousClock.now.advanced(by: .seconds(3))
-        while retiring.isRunning {
-            guard ContinuousClock.now < deadline else { throw HapiRelayError.stopping }
-            try await Task.sleep(for: .milliseconds(50))
-            try check(request)
+        if retiring.isRunning {
+            let deadline = ContinuousClock.now.advanced(by: .seconds(3))
+            try await withThrowingTaskGroup(of: Void.self) { group in
+                group.addTask { try await retiring.waitForExit() }
+                group.addTask {
+                    try await request.waitForCompletion()
+                    throw CancellationError()
+                }
+                group.addTask {
+                    try await Task.sleep(until: deadline, clock: .continuous)
+                    if retiring.isRunning { throw HapiRelayError.stopping }
+                }
+                defer { group.cancelAll() }
+                _ = try await group.next()
+            }
         }
         try check(request)
         if self.retiring === retiring { self.retiring = nil }
     }
 
-    private func check(_ request: UUID) throws {
+    private func check(_ request: DispatchGroup) throws {
         try Task.checkCancellation()
-        guard operation == request else { throw CancellationError() }
+        guard operation === request else { throw CancellationError() }
     }
 
     private static func preparePrivateDirectory(_ url: URL) throws {
@@ -188,27 +199,26 @@ private enum HapiRelayError: LocalizedError {
 
     var errorDescription: String? {
         switch self {
-        case .missingTool: "当前安装缺少 HAPI 中继组件"
-        case .storage: "无法读取或保护 HAPI 中继凭据"
-        case .issuance: "公共中继暂时无法签发凭据"
-        case .rateLimited: "公共中继暂时限制凭据签发，请稍后重试"
-        case .rejected: "公共中继拒绝了凭据"
-        case .launch: "无法启动 HAPI 中继组件"
-        case .exited: "HAPI 中继在就绪前退出"
-        case .timedOut: "等待 HAPI 中继启动超时"
-        case .stopping: "上一个 HAPI 中继仍在停止"
+        case .missingTool: L10n.text("当前安装缺少 HAPI 中继组件")
+        case .storage: L10n.text("无法读取或保护 HAPI 中继凭据")
+        case .issuance: L10n.text("公共中继暂时无法签发凭据")
+        case .rateLimited: L10n.text("公共中继暂时限制凭据签发，请稍后重试")
+        case .rejected: L10n.text("公共中继拒绝了凭据")
+        case .launch: L10n.text("无法启动 HAPI 中继组件")
+        case .exited: L10n.text("HAPI 中继在就绪前退出")
+        case .timedOut: L10n.text("等待 HAPI 中继启动超时")
+        case .stopping: L10n.text("上一个 HAPI 中继仍在停止")
         }
     }
 }
 
-/// The supervisor closes its exact child when the app's stdin pipe reaches
-/// EOF. This covers ordinary stop and the application's unexpected exit.
 private final class HapiRelayChild: @unchecked Sendable {
     private enum Event: Sendable {
         case ready(URL), rejected
     }
 
     private let process: Process
+    private let exited: DispatchGroup
     private let lifetime: FileHandle
     private let events: AsyncStream<Event>
 
@@ -224,10 +234,16 @@ private final class HapiRelayChild: @unchecked Sendable {
         process.standardInput = lifetime
         process.standardOutput = FileHandle.nullDevice
         process.standardError = logs
-        do { try process.run() } catch { throw HapiRelayError.launch }
+        let exited = DispatchGroup.pendingCompletion()
+        process.terminationHandler = { _ in exited.leave() }
+        do { try process.run() } catch {
+            exited.leave()
+            throw HapiRelayError.launch
+        }
         try? lifetime.fileHandleForReading.close()
         try? logs.fileHandleForWriting.close()
         self.process = process
+        self.exited = exited
         self.lifetime = lifetime.fileHandleForWriting
         let (events, continuation) = AsyncStream<Event>.makeStream(bufferingPolicy: .bufferingOldest(2))
         self.events = events
@@ -240,6 +256,8 @@ private final class HapiRelayChild: @unchecked Sendable {
     deinit { stop() }
 
     func stop() { try? lifetime.close() }
+
+    func waitForExit() async throws { try await exited.waitForCompletion() }
 
     func ready() async throws -> URL {
         try await withThrowingTaskGroup(of: URL.self) { group in
@@ -302,5 +320,21 @@ private final class HapiRelayChild: @unchecked Sendable {
               label.first != "-", label.last != "-", let url = URL(string: "https://\(host)")
         else { return nil }
         return .ready(url)
+    }
+}
+
+private extension DispatchGroup {
+    static func pendingCompletion() -> DispatchGroup {
+        let group = DispatchGroup()
+        group.enter()
+        return group
+    }
+
+    func waitForCompletion() async throws {
+        let (completion, continuation) = AsyncStream<Void>.makeStream()
+        notify(queue: .global(qos: .utility)) { continuation.finish() }
+        var iterator = completion.makeAsyncIterator()
+        _ = await iterator.next()
+        try Task.checkCancellation()
     }
 }

@@ -1,16 +1,20 @@
 #if VELUNE_DEV_CHECKS
 import AppKit
-import SwiftUI
 import Combine
 import VeluneBindings
 
-/// Synthetic, hidden checks: no application transport, scenes, hotkeys or posted input.
 @MainActor func composerControlsCheck() -> Never {
     NSApplication.shared.setActivationPolicy(.prohibited)
     func note(_ value: String) { FileHandle.standardError.write(Data((value + "\n").utf8)) }
     func settle() { RunLoop.main.run(until: Date().addingTimeInterval(0.1)) }
     let directory = URL(fileURLWithPath: ProcessInfo.processInfo.environment["VELUNE_CHECK_OUTPUT"] ?? "/tmp/velune-next-ux/composer", isDirectory: true)
     try! FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+
+    if CommandLine.arguments.contains("--check-composer-slash") { composerSlashChecks(directory: directory); exit(0) }
+
+    if CommandLine.arguments.contains("--check-execution-icon") { composerExecutionIconChecks(directory: directory); exit(0) }
+
+    if CommandLine.arguments.contains("--check-composer-wings") { composerWingChecks(directory: directory); exit(0) }
 
     if CommandLine.arguments.contains("--check-geometry") { composerGeometryChecks(directory: directory); exit(0) }
 
@@ -19,33 +23,56 @@ import VeluneBindings
     if CommandLine.arguments.contains("--check-visual-states") { composerVisualStateChecks(directory: directory); exit(0) }
 
     var appearance = AppearanceValues()
-    precondition(appearance.composerWidth(available: 420) == 420)
-    precondition(appearance.composerWidth(available: 800) == 600)
-    precondition(appearance.composerWidth(available: 1600) == 1200)
-    precondition(appearance.composerWidth(available: 1600, reserved: 448) == 1152)
+    func column(_ width: CGFloat) -> (x: CGFloat, width: CGFloat) {
+        appearance.composerColumn(in: NSRect(x: 0, y: 0, width: width, height: 300))
+    }
+    precondition(column(452) == (16, 420))
+    precondition(column(832) == (116, 600))
+    precondition(column(1632) == (216, 1200))
     appearance.composerWidthRatio = 0.5
-    precondition(appearance.composerWidth(available: 1600) == 800)
+    precondition(column(1632) == (416, 800))
     appearance.composerWidthRatio = 1
-    precondition(appearance.composerWidth(available: 1600) == 1600)
+    precondition(column(1632) == (16, 1600))
+    let screen = NSRect(x: -800, y: 40, width: 800, height: 600)
+    let oversized = NSRect(x: -860, y: 15, width: 1320, height: 910)
+    precondition(oversized.fitted(in: screen) == screen, "从宽屏移出的窗口应在小屏上完整可见")
+    for y: CGFloat in [60, 290, 520] {
+        let field = NSRect(x: -500, y: y, width: 530, height: 90)
+        let suggestions = ComposerCompletionPanel.frame(for: field, preferredHeight: 300, in: screen)
+        precondition(screen.contains(suggestions) && !field.intersects(suggestions) && suggestions.height > 0)
+        if y == 520 { precondition(suggestions.maxY < field.minY && suggestions.height == 300) }
+        if y == 60 { precondition(suggestions.minY > field.maxY && suggestions.height == 300) }
+    }
     let encoded = try! JSONEncoder().encode(appearance)
     precondition(try! JSONDecoder().decode(AppearanceValues.self, from: encoded) == appearance)
-    note("PASS composer width: 50/75/100%, narrow fit, symmetric side reservations, ratio round-trip")
+    note("PASS composer width: 50/75/100%, narrow fit, centered with symmetric margins, ratio round-trip")
 
-    // AppKit owns the real editor and its coordinator. Invoke the view directly;
-    // no event enters the system event queue or the user's focused window.
     KeyboardShortcutSettings.shared.load(home: nil) { _ in preconditionFailure("隐藏检查不写快捷键配置") }
     let model = ComposerModel()
-    model.restore("synthetic input", attachments: [])
+    model.fillIfEmpty("synthetic input", attachments: [])
     var sent = 0, steered = 0
-    let editor = NSHostingView(rootView: ComposerEditor(model: model, placeholder: "", submit: { sent += 1 }, steer: { steered += 1 }))
+    let editor = ComposerEditorController(model: model, submit: { sent += 1 }, steer: { steered += 1 })
     let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 640, height: 80), styleMask: [.borderless], backing: .buffered, defer: false)
-    window.contentView = editor
-    editor.layoutSubtreeIfNeeded(); settle()
-    guard let text = model.textView else { fatalError("隐藏原生输入框未创建") }
+    window.contentView = editor.scrollView
+    editor.scrollView.layoutSubtreeIfNeeded(); settle()
+    let text = editor.textView
+    precondition(window.makeFirstResponder(text))
     func key(_ modifiers: NSEvent.ModifierFlags = []) -> NSEvent {
         NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: modifiers, timestamp: 0,
                         windowNumber: window.windowNumber, context: nil, characters: "\r", charactersIgnoringModifiers: "\r", isARepeat: false, keyCode: 36)!
     }
+    let other = NSWindow(contentRect: window.frame, styleMask: .borderless, backing: .buffered, defer: false)
+    let suggestions = ComposerCompletion(kind: .reference, range: text.selectedRange(), items: [.init(id: "item", title: "提示")])
+    model.setCompletion(suggestions)
+    func escape(in host: NSWindow) -> Bool {
+        let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
+            windowNumber: host.windowNumber, context: nil, characters: "\u{1b}", charactersIgnoringModifiers: "\u{1b}",
+            isARepeat: false, keyCode: 53)!
+        return KeyRouter.route(event)
+    }
+    precondition(!escape(in: other) && model.completion != nil, "另一窗口的 Escape 不能关闭当前输入的补全")
+    precondition(escape(in: window) && model.completion == nil, "本窗口优先取消输入补全")
+    precondition(!escape(in: window), "候选已经取消后，Escape 应继续交给命令处理")
     KeyboardShortcutSettings.shared.setSendMode(.returnSends)
     text.keyDown(with: key())
     text.keyDown(with: key(.command))
@@ -56,105 +83,115 @@ import VeluneBindings
     text.keyDown(with: key([.command, .option]))
     precondition(sent == 2 && steered == 3)
     text.setMarkedText("合成组词", selectedRange: NSRange(location: 0, length: 4), replacementRange: text.selectedRange())
-    precondition(text.hasMarkedText())
+    precondition(text.hasMarkedText() && model.isComposing)
+    let picker = ExecutionPickerList(placeholder: "搜索模型", identifier: "synthetic-model")
+    picker.replace([.init(id: "first", title: "首个模型")])
+    let initialPickerRow = picker.table.selectedRow
+    var choseModel = false
+    picker.choose = { _ in choseModel = true }
+    for command in [#selector(NSResponder.moveDown(_:)), #selector(NSResponder.insertNewline(_:))] {
+        precondition(!picker.control(picker.search, textView: text, doCommandBy: command), "组字时方向键和回车应留给输入法")
+    }
+    precondition(!choseModel && picker.table.selectedRow == initialPickerRow)
     text.keyDown(with: key(.command))
     precondition(sent == 2 && steered == 3, "输入法组词不能触发提交")
     text.unmarkText()
+    precondition(!model.isComposing)
     text.isEditable = false
     text.keyDown(with: key(.command))
     precondition(sent == 2 && steered == 3, "禁用输入框不能提交")
     note("PASS native composer keys: Return/⌘Return/⌥⌘Return in both modes; marked text and disabled editor preserved")
 
-    // Keep native paste coverage after retiring the old two-owner UI check.
-    // A named pasteboard leaves the user's clipboard untouched.
-    let pasteStore = ConversationStore(device: DeviceStore(preview: true))
+    let pasteStorage = directory.appendingPathComponent("native-attachment-state", isDirectory: true)
+    let pasteTransport = Transport(stateDirectory: pasteStorage, telemetry: .failure(TransportError.unavailable),
+                                   remote: { throw TransportError.unavailable })
+    let pasteStore = ConversationStore(device: DeviceStore(transport: pasteTransport))
     model.attach(pasteStore); text.isEditable = true
     let beforePaste = model.submission
     let board = NSPasteboard(name: .init("local.velune.composer-check.\(UUID())"))
     defer { board.releaseGlobally() }
     let image = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 2, pixelsHigh: 2, bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)!
     image.bitmapData?.initialize(repeating: 0, count: image.bytesPerRow * image.pixelsHigh)
-    board.setData(image.representation(using: .png, properties: [:])!, forType: .png)
-    board.setString("image fallback", forType: .string)
-    precondition(text.readablePasteboardTypes.contains(.png) && text.readSelection(from: board, type: .png) && model.attachments.count == 1)
+    board.declareTypes([.png, .string], owner: nil)
+    precondition(board.setData(image.representation(using: .png, properties: [:])!, forType: .png))
+    precondition(board.setString("image fallback", forType: .string))
+    precondition(text.readablePasteboardTypes.contains(.png) && text.readSelection(from: board, type: .png))
+    precondition(model.attachments.count == 1, "粘贴 PNG 应在隔离附件目录创建一个文件")
     let file = directory.appendingPathComponent("synthetic-paste-\(UUID()).txt")
     try! Data("synthetic attachment".utf8).write(to: file)
     board.clearContents(); board.writeObjects([file as NSURL])
     precondition(text.readSelection(from: board, type: .fileURL) && model.attachments.count == 2 && model.submission == beforePaste)
+    precondition(text.acceptsFileDrops && !model.addAttachments([file, directory]), "重复文件和目录不能报告附加成功")
+    editor.allowsFileDrops = { false }
+    precondition(!text.acceptsFileDrops, "输入框不得绕过所在会话对文件拖入的限制")
+    editor.allowsFileDrops = nil
     for attachment in model.attachments { try? FileManager.default.removeItem(at: attachment) }
     note("PASS native PNG and Finder file paste use input attachments without replacing text or the user's clipboard")
 
-    for phase in [ComposerSubmission.Phase.sending, .resuming, .stopping, .blocked] {
-        let submission = ComposerSubmission(phase: phase, hasInput: true, isComposing: false, canSend: true, canQueue: true, canResume: true)
-        precondition(!submission.canSubmitDraft)
+    let draft = ComposerSubmission.Input(hasContent: true, isComposing: false)
+    let composing = ComposerSubmission.Input(hasContent: true, isComposing: true)
+    let empty = ComposerSubmission.Input(hasContent: false, isComposing: false)
+    for submission in [ComposerSubmission.pending(.sending), .pending(.queueing), .pending(.resuming), .stopping, .blocked] {
+        precondition(!submission.canSubmitDraft && !submission.canResume && !submission.enabled)
     }
-    precondition(!ComposerSubmission(phase: .running, hasInput: true, isComposing: true, canSend: true, canQueue: true, canResume: false).canSubmitDraft)
-    precondition(!ComposerSubmission(phase: .running, hasInput: true, isComposing: false, canSend: true, canQueue: false, canResume: false).canSubmitDraft)
-    precondition(!ComposerSubmission(phase: .running, hasInput: false, isComposing: false, canSend: true, canQueue: true, canResume: false).canSubmitDraft)
+    precondition(!composing.duringTurn(canQueue: true).canSubmitDraft)
+    precondition(!draft.duringTurn(canQueue: false).canSubmitDraft)
+    precondition(!empty.duringTurn(canQueue: true).canSubmitDraft)
+    precondition(draft.duringTurn(canQueue: true).action == .queue)
+    precondition(!composing.idle(canSend: true).canSubmitDraft)
     note("PASS submission admission: pending/stopping/blocked/composing/no-queue/empty states reject draft submission")
 
     ConversationStore.checkPendingSendCancellation { workspace in
         let store = workspace.focused.store
-        let composer = ComposerView(store: store, model: workspace.composer(for: workspace.focused), layout: workspace,
-            send: {}, steer: {}, submission: { ComposerSubmission(phase: .sending, hasInput: true, isComposing: false, canSend: false, canQueue: false, canResume: false) }, resume: {})
-        let host = NSHostingView(rootView: composer.applicationAppearance())
+        let composer = ComposerViewController(store: store, model: workspace.composer(for: workspace.focused), layout: workspace,
+            send: {}, steer: {}, submission: { .pending(.sending) }, resume: {})
+        let host = composer.view
         let pendingWindow = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 800, height: 230), styleMask: [.borderless], backing: .buffered, defer: false)
-        pendingWindow.contentView = host
+        pendingWindow.contentViewController = composer
+        composerCheckBackground(host)
         host.layoutSubtreeIfNeeded(); settle(); host.displayIfNeeded()
         if let bitmap = host.bitmapImageRepForCachingDisplay(in: host.bounds) {
             host.cacheDisplay(in: host.bounds, to: bitmap)
             try! bitmap.representation(using: .png, properties: [:])!.write(to: directory.appendingPathComponent("pending-send.png"))
         }
-        var nativeNodes: [String] = []
-        @MainActor func findStop(_ node: Any) -> (enabled: Bool, press: @MainActor () -> Bool)? {
-            var visited = Set<ObjectIdentifier>()
-            @MainActor func find(_ node: Any) -> (enabled: Bool, press: @MainActor () -> Bool)? {
-                guard let object = node as? NSObject, visited.insert(ObjectIdentifier(object)).inserted else { return nil }
-                if let button = node as? NSButton {
-                    nativeNodes.append("button: \(button.title)")
-                    if button.title == "停止" { return (button.isEnabled, { button.performClick(nil); return true }) }
-                }
-                if let element = node as? NSAccessibilityProtocol {
-                    nativeNodes.append("\(type(of: object)): \(element.accessibilityIdentifier() ?? "-") / \(element.accessibilityLabel() ?? "-")")
-                    if element.accessibilityIdentifier() == "composer-stop" { return (element.isAccessibilityEnabled(), { element.accessibilityPerformPress() }) }
-                    for child in element.accessibilityChildren() ?? [] { if let found = find(child) { return found } }
-                }
-                if let view = node as? NSView {
-                    for child in view.subviews { if let found = find(child) { return found } }
-                }
-                return nil
-            }
-            return find(node)
-        }
-        // In an unshown SwiftUI host the label is drawn inside the button and
-        // neither its title nor virtual AX identifier is exposed. The status
-        // row has stop immediately before send; use their actual native frames.
-        @MainActor func descendants(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(descendants) }
-        let trailingButtons = descendants(host).compactMap { $0 as? NSButton }
-            .filter { !($0 is NSPopUpButton) && !$0.isHiddenOrHasHiddenAncestor }
-            .sorted { host.convert($0.bounds, from: $0).midX < host.convert($1.bounds, from: $1).midX }
-        let nativeStop: (enabled: Bool, press: @MainActor () -> Bool)? = trailingButtons.count >= 2 ? {
-            let button = trailingButtons[trailingButtons.count - 2]
-            return (button.isEnabled, { button.performClick(nil); return true })
-        }() : nil
-        guard let stop = findStop(host) ?? nativeStop else { fatalError("未找到发送等待态的原生停止按钮：\(nativeNodes.joined(separator: " | "))") }
-        precondition(stop.enabled, "发送等待态停止按钮不能被isLoading禁用")
-        precondition(stop.press(), "原生停止按钮不能执行取消")
+        guard let stop = composerCheckButton(in: host, id: "composer-stop") else { fatalError("未找到发送等待态的原生停止按钮") }
+        precondition(stop.isEnabled, "发送等待态停止按钮不能被加载状态禁用")
+        stop.performClick(nil)
         precondition(!pendingWindow.isVisible)
     }
 
     ConversationStore.checkSubAgentControls { workspace, child in
         let context = workspace.composerContext(for: workspace.focused)
         let store = context.store
-        let composer = ComposerView(store: store, model: context.model, layout: workspace,
+        let composer = ComposerViewController(store: store, model: context.model, layout: workspace,
             send: context.send, steer: context.steer, submission: { context.submission() }, resume: context.resume)
-        let content = VStack {
-            if !child { LinkedAgentsView(store: store, inPopover: false, open: { _, _ in }).frame(height: 220) }
-            composer
-        }.applicationAppearance().background(Color(nsColor: .windowBackgroundColor))
-        let host = NSHostingView(rootView: content)
-        let native = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 800, height: child ? 160 : 390), styleMask: [.borderless], backing: .buffered, defer: false)
-        native.contentView = host
+        let size = NSSize(width: 800, height: child ? 160 : 390)
+        let controller = NSViewController()
+        let host = NSView(frame: NSRect(origin: .zero, size: size))
+        controller.view = host
+        let stack = NSStackView()
+        stack.orientation = .vertical
+        stack.alignment = .width
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        host.addSubview(stack)
+        NSLayoutConstraint.activate([
+            stack.topAnchor.constraint(equalTo: host.topAnchor),
+            stack.leadingAnchor.constraint(equalTo: host.leadingAnchor),
+            stack.trailingAnchor.constraint(equalTo: host.trailingAnchor),
+            stack.bottomAnchor.constraint(equalTo: host.bottomAnchor)
+        ])
+        if !child {
+            let linked = ToolContentFactory.make(.agents, window: workspace, presentation: .detached)
+            controller.addChild(linked)
+            stack.addArrangedSubview(linked.view)
+            linked.view.heightAnchor.constraint(equalToConstant: 220).isActive = true
+        }
+        controller.addChild(composer)
+        stack.addArrangedSubview(composer.view)
+        let native = NSWindow(contentRect: NSRect(origin: .zero, size: size), styleMask: [.borderless], backing: .buffered, defer: false)
+        native.contentViewController = controller
+        native.setContentSize(size)
+        composerCheckBackground(host)
         host.layoutSubtreeIfNeeded(); settle(); host.layoutSubtreeIfNeeded(); host.displayIfNeeded()
         if !child && store.inputAccess == .readOnly {
             guard let editor = context.model.textView, editor.isEditable else {
@@ -174,9 +211,35 @@ import VeluneBindings
         precondition(!native.isVisible)
     }
 
-    let device = DeviceStore(preview: true)
+    let device = DeviceStore.preview()
     let workspace = ConversationWindowModel(application: device, kind: .workspace)
     let input = workspace.composer(for: workspace.focused)
+    var actionState = draft.idle(canSend: true)
+    var actionLog: [String] = []
+    let actionComposer = ComposerViewController(store: workspace.focused.store, model: input, layout: workspace,
+        send: { actionLog.append("发送") }, steer: {}, submission: { actionState },
+        resume: { actionLog.append("继续") }, inputTab: workspace.focused)
+    let actionWindow = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 800, height: 230),
+        styleMask: [.borderless], backing: .buffered, defer: false)
+    actionWindow.contentViewController = actionComposer
+    func pressSubmit(_ title: String, sends: Bool) {
+        actionComposer.refresh()
+        actionComposer.view.layoutSubtreeIfNeeded()
+        guard let submit = composerCheckButton(in: actionComposer.view, id: "composer-submit") else { fatalError("未找到原生提交按钮") }
+        precondition(submit.title == title && submit.isEnabled == sends)
+        if !sends { precondition(submit.toolTip == title && submit.accessibilityHelp() == title) }
+        let oldCount = actionLog.count
+        submit.performClick(nil)
+        precondition(actionLog.count == oldCount + (sends ? 1 : 0))
+    }
+    pressSubmit("发送", sends: true)
+    actionState = empty.idle(canSend: true, canResume: true)
+    pressSubmit("继续", sends: true)
+    actionState = .pending(.sending)
+    pressSubmit("正在发送…", sends: false)
+    precondition(actionLog == ["发送", "继续"] && !actionWindow.isVisible)
+    note("PASS native submission control dispatches send and resume and disables pending acceptance")
+
     let beforeSelection = ModelSelection.managed(modelRecordKey: "sample-model")
     let target = ComposerContext(tab: workspace.focused, model: input)
     target.selectModel(beforeSelection)
@@ -193,23 +256,274 @@ import VeluneBindings
     note("PASS quota request follows model selection and invalidates a prior provider binding")
     composerQuotaPresentationChecks()
 
+    let capturedAt = Int64(Date.now.timeIntervalSince1970 * 1_000)
     let observation = QuotaObservation(freshness: .fresh, windows: [
-        QuotaWindowObservation(id: "kimi:limit_5h", modelIds: nil, usedPercent: 35, resetAtMs: 1_800_000_000_000, windowMs: 18_000_000, observedAtMs: 1_799_999_000_000, expiresAtMs: 1_800_000_000_000, pace: nil),
-        QuotaWindowObservation(id: "kimi:limit_7d", modelIds: nil, usedPercent: 20, resetAtMs: 1_800_500_000_000, windowMs: 604_800_000, observedAtMs: 1_799_999_000_000, expiresAtMs: 1_800_000_000_000, pace: nil)
+        QuotaWindowObservation(id: "kimi:limit_5h", modelIds: nil, usedPercent: 35, resetAtMs: capturedAt + 3_600_000,
+            windowMs: 18_000_000, observedAtMs: capturedAt - 60_000, expiresAtMs: capturedAt + 600_000, pace: nil),
+        QuotaWindowObservation(id: "kimi:limit_7d", modelIds: nil, usedPercent: 20, resetAtMs: capturedAt + 86_400_000,
+            windowMs: 604_800_000, observedAtMs: capturedAt - 60_000, expiresAtMs: capturedAt + 600_000, pace: nil)
     ], balances: [], available: true, refreshing: false, problem: nil)
     let account = ComposerQuotaEntry(id: "provider:synthetic:kimi", name: "Kimi For Coding", origin: .provider, observation: observation, limits: [], credits: nil)
-    let details = NSHostingView(rootView: StatusDetails(status: ConversationStatus(), accounts: [account], branch: nil, display: .used, quotaDisplay: .remaining)
-        .applicationAppearance().background(Color(nsColor: .windowBackgroundColor)))
-    let detailWindow = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 380, height: 520), styleMask: [.borderless], backing: .buffered, defer: false)
-    detailWindow.contentView = details
+    var sample = device.previewSnapshots["sample-0"]!
+    sample.usage.contextTokens = 12_000
+    sample.usage.contextWindow = 200_000
+    target.store.checkAccess.apply(sample)
+    let (modelPicker, _) = actionComposer.execution.checkPreparePickers()
+    actionComposer.refresh()
+    actionComposer.view.layoutSubtreeIfNeeded()
+    let status = actionComposer.execution.status
+    func descendants(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(descendants) }
+    func quotaEntry(_ view: NSView) -> NSButton? {
+        descendants(view).compactMap { $0 as? NSButton }.first { $0.title == "账户与额度…" && !$0.isHiddenOrHasHiddenAncestor }
+    }
+    guard let pin = composerCheckButton(in: actionComposer.view, id: "composer-status-contextUsage"),
+          quotaEntry(modelPicker.view) == nil, let more = modelPicker.options()?.more(),
+          let pickerEntry = more.item(withTitle: "账户与额度…"), pickerEntry.isEnabled else { fatalError("缺少会话状态或执行设置中的额度入口") }
+    pin.performClick(nil)
+    guard let detailController = status.checkDetails, let statusEntry = quotaEntry(detailController.view) else {
+        fatalError("会话状态应可直接打开账户与额度")
+    }
+    statusEntry.performClick(nil)
+    guard let quota = status.checkQuota else { fatalError("会话状态没有打开额度详情") }
+    let buttons = descendants(quota.view).compactMap { ($0 as? NSButton)?.title }
+    precondition(buttons.contains("重新读取额度") && buttons.contains("选择模型…"), "额度详情应保留重读和换模型操作")
+    more.performActionForItem(at: more.index(of: pickerEntry))
+    precondition(status.checkQuota != nil && status.checkQuota !== quota, "执行设置仍应能打开额度详情")
+    let quotaController = status.checkQuota as! ConversationStatusDetailsController
+    let quotaFixture = observation.windows[0]
+    let settingsForm = SettingsFormView(grouped: true)
+    QuotaPresentation.group(windows: [quotaFixture], limits: [], freshness: .fresh, display: .remaining, in: settingsForm)
+    let settingsWindow = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 370, height: 115),
+                                  styleMask: [.borderless], backing: .buffered, defer: false)
+    settingsWindow.contentView = SettingsControls.scroll(settingsForm, inset: 12)
+    settingsWindow.contentView?.layoutSubtreeIfNeeded()
+    let settingsGauge = descendants(settingsForm).compactMap { $0 as? QuotaGauge }.first
+    note("Settings quota gauge width: \(settingsGauge?.frame.width ?? -1), height: \(settingsGauge?.frame.height ?? -1)")
+    precondition((settingsGauge?.frame.width ?? 0) >= 48 && (settingsGauge?.frame.height ?? 0) > 0,
+                 "设置额度表单应为进度条分配可见尺寸")
+    quotaController.update(status: .init(), accounts: [account], branch: nil,
+                           display: .used, quotaDisplay: .remaining, quotaProblem: nil)
+    let quotaSize = quotaController.initialPopoverSize()
+    let quotaWindow = NSWindow(contentRect: NSRect(origin: .zero, size: quotaSize),
+                               styleMask: [.borderless], backing: .buffered, defer: false)
+    quotaWindow.contentViewController = quotaController
+    quotaWindow.setContentSize(quotaSize)
+    let quotaView = quotaController.view
+    func captureQuota(_ name: String, check: ((NSBitmapImageRep) -> Void)? = nil) {
+        for (appearance, suffix) in [(NSAppearance.Name.aqua, "light"), (.darkAqua, "dark")] {
+            quotaWindow.appearance = NSAppearance(named: appearance)
+            composerCheckBackground(quotaView)
+            quotaView.layoutSubtreeIfNeeded()
+            settle()
+            quotaView.layoutSubtreeIfNeeded()
+            guard let bitmap = quotaView.bitmapImageRepForCachingDisplay(in: quotaView.bounds) else {
+                preconditionFailure("无法绘制账户与额度面板")
+            }
+            quotaView.cacheDisplay(in: quotaView.bounds, to: bitmap)
+            try! bitmap.representation(using: .png, properties: [:])!.write(to: directory.appendingPathComponent("\(name)-\(suffix).png"))
+            check?(bitmap)
+        }
+    }
+    func gaugeColor(_ gauge: QuotaGauge, in bitmap: NSBitmapImageRep, at fraction: CGFloat, offset: CGFloat = 0) -> NSColor {
+        let rect = quotaView.convert(gauge.bounds, from: gauge)
+        let x = (rect.minX + rect.width * fraction) / quotaView.bounds.width
+        let y = (rect.midY + offset) / quotaView.bounds.height
+        return bitmap.colorAt(x: Int(x * CGFloat(bitmap.pixelsWide)),
+                              y: Int((quotaView.isFlipped ? y : 1 - y) * CGFloat(bitmap.pixelsHigh)))!.usingColorSpace(.sRGB)!
+    }
+    func luminance(_ color: NSColor) -> CGFloat {
+        zip([color.redComponent, color.greenComponent, color.blueComponent], [0.2126, 0.7152, 0.0722]).reduce(0) { sum, channel in
+            let (value, weight) = channel
+            return sum + weight * (value <= 0.04045 ? value / 12.92 : pow((value + 0.055) / 1.055, 2.4))
+        }
+    }
+    func colorDistance(_ first: NSColor, _ second: NSColor) -> CGFloat {
+        sqrt(pow(first.redComponent - second.redComponent, 2)
+            + pow(first.greenComponent - second.greenComponent, 2)
+            + pow(first.blueComponent - second.blueComponent, 2))
+    }
+    let gauges = descendants(quotaView).compactMap { $0 as? QuotaGauge }
+    let expectedMarkers = [0.2, 1.0 / 7.0]
+    precondition(gauges.count == 2 && zip(gauges, expectedMarkers).allSatisfy { gauge, expected in
+        gauge.timeMarker.map { abs($0 - expected) < 0.01 } == true
+    }, "新鲜窗口应在剩余方向投出时间竖线位置")
+    let currentTitles = descendants(quotaView).compactMap { ($0 as? NSTextField)?.stringValue }
+    let timeFields = descendants(quotaView).compactMap { $0 as? NSTextField }
+        .filter { $0.stringValue.contains("还剩") && $0.stringValue.contains("/") }
+    precondition(timeFields.count == 2 && timeFields.allSatisfy {
+        !$0.isHiddenOrHasHiddenAncestor && $0.bounds.width > 24 && $0.bounds.height >= 8
+    }, "新鲜窗口应显示可读的时间进度")
+    precondition(currentTitles.allSatisfy { !$0.contains("重置于") && $0 != "剩余 65%" && $0 != "剩余 80%" },
+                 "正常窗口不应重复方向或占用一行显示绝对重置时间")
+    precondition(gauges.allSatisfy { $0.toolTip?.contains("重置于") == true && $0.accessibilityHelp()?.contains("重置于") == true },
+                 "正常窗口的绝对重置时间应进入悬停提示和无障碍说明")
+    captureQuota("account-quota-current") { bitmap in
+        for gauge in gauges {
+            let fill = luminance(gaugeColor(gauge, in: bitmap, at: 0.35))
+            let track = luminance(gaugeColor(gauge, in: bitmap, at: 0.91))
+            let contrast = (max(fill, track) + 0.05) / (min(fill, track) + 0.05)
+            note("Quota fill/track contrast: \(contrast)")
+            precondition(contrast >= 3, "额度填充和轨道应清晰可辨")
+            if let marker = gauge.timeMarker {
+                let center = gaugeColor(gauge, in: bitmap, at: CGFloat(marker))
+                let side = gaugeColor(gauge, in: bitmap, at: CGFloat(marker) + 6 / gauge.frame.width)
+                precondition(colorDistance(center, side) > 0.08, "时间竖线应在填充内外都清楚可见")
+            }
+        }
+    }
+    precondition(gauges.count == 2 && gauges.allSatisfy { $0.frame.width >= 24 && $0.frame.height > 0 },
+                 "Account & Quota 应显示两个有有效布局的额度条")
+    precondition(descendants(quotaView).compactMap { ($0 as? NSButton)?.title }.allSatisfy { $0 != "历史…" },
+                 "账户与额度面板不应在每个窗口后重复历史按钮")
+    precondition(gauges.map(\.percent) == [65, 80], "额度条应与剩余百分比同向")
+    let now = Int64(Date.now.timeIntervalSince1970 * 1_000)
+    var capped = account
+    capped.limits = [QuotaLimit(windowId: observation.windows[1].id, maxUsedPercent: 100, dailyPercent: 14)]
+    capped.observation.windows[1].policy = QuotaPolicyObservation(routeName: "worker", dailyUsedPercent: 14,
+                                                                dailyResetAtMs: now + 3_600_000)
+    quotaController.update(status: .init(), accounts: [capped], branch: nil,
+                           display: .used, quotaDisplay: .remaining, quotaProblem: nil)
+    let notes = descendants(quotaView).compactMap { ($0 as? NSTextField)?.stringValue }.joined()
+    precondition(["已达每日上限", "今日已用 14% / 14%", "每日额度重置于", "路由「worker」"].allSatisfy { notes.contains($0) },
+                 "每日上限应显示具体原因、今日用量、重置时间和生效路由")
+    precondition(notes.contains("已达每日上限，今日已用 14% / 14%\n每日额度重置于"),
+                 "每日上限必须和今日读数一起显示，不能紧接周期重置时间")
+    quotaWindow.setContentSize(quotaController.initialPopoverSize())
+    captureQuota("account-quota-daily")
+    quotaWindow.setContentSize(quotaSize)
+    var risky = account
+    for (index, used) in [92.0, 100.0].enumerated() {
+        risky.observation.windows[index].usedPercent = used
+        risky.observation.windows[index].observedAtMs = now - 60_000
+        risky.observation.windows[index].expiresAtMs = now + 600_000
+        risky.observation.windows[index].resetAtMs = now + 1_800_000
+    }
+    quotaController.update(status: .init(), accounts: [risky], branch: nil,
+                           display: .used, quotaDisplay: .remaining, quotaProblem: nil)
+    quotaWindow.setContentSize(quotaController.initialPopoverSize())
+    let warningTitles = descendants(quotaController.view).compactMap { ($0 as? NSTextField)?.stringValue }
+    precondition(warningTitles.contains { $0.contains("本周期已用至少 90%") } && warningTitles.contains { $0.contains("已耗尽") },
+                 "新鲜的 92% 和 100% 窗口应有可读的风险提示")
+    precondition(warningTitles.contains { $0.contains("重置于") },
+                 "接近用尽或耗尽时应直接显示绝对重置时间")
+    let riskyGauges = descendants(quotaView).compactMap { $0 as? QuotaGauge }
+    precondition(riskyGauges.count == 2 && riskyGauges[1].percent == 0, "剩余模式必须保留耗尽窗口的零填充")
+    captureQuota("account-quota-limits") { bitmap in
+        let center = gaugeColor(riskyGauges[1], in: bitmap, at: 0.5)
+        let edge = gaugeColor(riskyGauges[1], in: bitmap, at: 0.5, offset: 2.5)
+        precondition(abs(center.redComponent - center.greenComponent) < 0.1 && edge.redComponent - edge.greenComponent > 0.2,
+                     "耗尽时应显示红色边框及未填充的轨道")
+    }
+    quotaController.update(status: .init(), accounts: [risky], branch: nil,
+                           display: .used, quotaDisplay: .used, quotaProblem: nil)
+    let usedGauges = descendants(quotaView).compactMap { $0 as? QuotaGauge }
+    let expectedUsedMarkers = [0.9, 167.5 / 168.0]
+    precondition(usedGauges.count == 2 && zip(usedGauges, expectedUsedMarkers).allSatisfy { gauge, expected in
+        gauge.timeMarker.map { abs($0 - expected) < 0.01 } == true
+    }, "已用模式的时间竖线应与填充方向一致")
+    captureQuota("account-quota-limits-used") { bitmap in
+        let orange = gaugeColor(usedGauges[0], in: bitmap, at: 0.5)
+        let red = gaugeColor(usedGauges[1], in: bitmap, at: 0.5)
+        precondition(orange.redComponent > orange.greenComponent && orange.greenComponent > orange.blueComponent,
+                     "接近用尽的填充应为橙色")
+        precondition(red.redComponent - red.greenComponent > 0.3, "已耗尽的填充应为红色")
+    }
+    risky.observation.freshness = .stale
+    quotaController.update(status: .init(), accounts: [risky], branch: nil,
+                           display: .used, quotaDisplay: .remaining, quotaProblem: nil)
+    quotaWindow.setContentSize(quotaController.initialPopoverSize())
+    let staleTitles = descendants(quotaController.view).compactMap { ($0 as? NSTextField)?.stringValue }
+    precondition(staleTitles.allSatisfy { !$0.contains("已耗尽") && !$0.contains("本周期已用至少 90%") },
+                 "过期读数不能触发当前风险提示")
+    precondition(riskyGauges.allSatisfy { $0.timeMarker != nil }, "窗口重置前，过期读数仍应显示时间竖线")
+    captureQuota("account-quota-history")
+    note("PASS quota progress, direction and freshness states")
+    quotaLayoutInvariantChecks(controller: quotaController, window: quotaWindow, account: account, settle: settle)
+    quotaController.update(status: .init(), accounts: [], branch: nil,
+                           display: .used, quotaDisplay: .remaining, quotaProblem: nil)
+    precondition(descendants(quotaController.view).allSatisfy { !($0 is QuotaGauge) },
+                 "没有额度观测时不应插入确定值额度条")
+    detailController.update(status: target.store.conversationStatus, accounts: [account], branch: nil,
+                            display: .used, quotaDisplay: .remaining, quotaProblem: nil)
+    let details = detailController.view
+    let detailSize = detailController.initialPopoverSize()
+    let detailWindow = NSWindow(contentRect: NSRect(origin: .zero, size: detailSize), styleMask: [.borderless], backing: .buffered, defer: false)
+    detailWindow.contentViewController = detailController
+    detailWindow.setContentSize(detailSize)
+    composerCheckBackground(details)
     details.layoutSubtreeIfNeeded(); settle()
     details.layoutSubtreeIfNeeded(); details.displayIfNeeded()
-    if let bitmap = details.bitmapImageRepForCachingDisplay(in: details.bounds) {
+    guard let scroll = details.subviews.compactMap({ $0 as? NSScrollView }).first,
+          let document = scroll.documentView else { fatalError("会话状态应包含可滚动的额度说明") }
+    let frame = scroll.contentView.convert(document.bounds, from: document)
+    let offset = scroll.contentView.isFlipped ? frame.minY - scroll.contentView.bounds.minY
+        : scroll.contentView.bounds.maxY - frame.maxY
+    precondition(abs(offset) < 1, "短额度说明应从标题下方开始，当前偏移 \(offset)")
+    precondition(document.bounds.height <= scroll.contentSize.height, "单个账户的状态明细应完整可见")
+    let labels = descendants(document).compactMap { ($0 as? NSTextField)?.stringValue }
+    precondition(labels.contains("上下文") && labels.contains(account.name) && labels.contains { $0.contains("65%") },
+                 "会话状态应同时显示上下文、当前账户和剩余额度")
+    let statusLabels = descendants(details).compactMap { $0 as? NSTextField }
+    let sizes = [(detailSize.width, ""), (360, "-narrow"), (detailSize.width, "-restored")]
+    for (width, suffix) in sizes {
+        detailWindow.setContentSize(NSSize(width: width, height: detailSize.height))
+        details.layoutSubtreeIfNeeded()
+        let leading = ["会话状态", "上下文", account.name].map { title in
+            let label = statusLabels.first { $0.stringValue == title }!
+            return details.convert(label.alignmentRect(forFrame: label.frame), from: label.superview).minX - details.bounds.minX
+        }
+        note("Conversation status at \(width) pt: title, context and account leading edges \(leading)")
+        precondition(leading.allSatisfy { abs($0 - 12) < 1 }, "会话状态标题与正文应共用 12 pt 左边距，实际为 \(leading)")
+        guard let bitmap = details.bitmapImageRepForCachingDisplay(in: details.bounds) else { fatalError("无法绘制会话状态") }
         details.cacheDisplay(in: details.bounds, to: bitmap)
-        try! bitmap.representation(using: .png, properties: [:])!.write(to: directory.appendingPathComponent("selected-provider-quota.png"))
-    } else { fatalError("无法绘制合成额度详情") }
+        try! bitmap.representation(using: .png, properties: [:])!.write(to: directory.appendingPathComponent("selected-provider-quota\(suffix).png"))
+    }
+    target.selectModel(beforeSelection)
+    input.fillIfEmpty("仅此轮忽略每日上限", attachments: [])
+    actionState = draft.idle(canSend: true)
+    let managed = ComposerContext(tab: workspace.focused, model: input)
+    let request = managed.composerQuotaRequest
+    guard let token = device.quotaStore.beginComposerRead(request, for: managed.store) else {
+        fatalError("无法注入合成的当日额度")
+    }
+    device.quotaStore.finishComposerRead(.success([capped]), request: request, token: token, for: managed.store)
+    actionComposer.refresh()
+    let once = "忽略每日上限并发送"
+    let submitButton = composerCheckButton(in: actionComposer.view, id: "composer-submit")
+    precondition(submitButton?.menu?.item(withTitle: once) != nil, "应能从发送按钮单次跳过每日上限")
+    status.showQuota(from: pin)
+    guard let inspector = status.checkQuota, let action = descendants(inspector.view).compactMap({ $0 as? NSButton })
+        .first(where: { $0.title == once }) else { fatalError("输入消息后应能从额度面板直接单次发送") }
+    let sendPanel = inspector as! ConversationStatusDetailsController
+    let sendWindow = NSWindow(contentRect: NSRect(origin: .zero, size: sendPanel.initialPopoverSize()),
+                              styleMask: [.borderless], backing: .buffered, defer: false)
+    sendWindow.contentViewController = sendPanel
+    sendWindow.setContentSize(sendPanel.initialPopoverSize())
+    composerCheckBackground(sendPanel.view)
+    sendPanel.view.layoutSubtreeIfNeeded()
+    precondition(action.frame.width >= action.fittingSize.width && !action.isHiddenOrHasHiddenAncestor,
+                 "额度面板内的一次性发送操作应完整可见")
+    if let bitmap = sendPanel.view.bitmapImageRepForCachingDisplay(in: sendPanel.view.bounds) {
+        sendPanel.view.cacheDisplay(in: sendPanel.view.bounds, to: bitmap)
+        try! bitmap.representation(using: .png, properties: [:])!.write(to: directory.appendingPathComponent("account-quota-send.png"))
+    }
+    action.performClick(nil)
+    precondition(input.isEmpty && managed.store.snapshot?.messages.count == sample.messages.count + 1,
+                 "一次性操作应只发送一次并消费本条草稿")
+    target.selectModel(afterSelection)
+    actionComposer.refresh()
+    precondition(submitButton?.menu?.item(withTitle: once) == nil, "切换回原生模型后不应保留额度操作")
+    sample.conversation.parentConversationID = "synthetic-parent"
+    target.store.checkAccess.apply(sample)
+    actionComposer.refresh()
+    pin.performClick(nil)
+    guard let childDetails = status.checkDetails else { fatalError("子会话应保留状态详情") }
+    precondition(quotaEntry(childDetails.view) == nil && modelPicker.options()?.more().item(withTitle: "账户与额度…") == nil,
+                 "子会话的执行设置和状态详情都不应提供账户额度入口")
+    precondition(descendants(childDetails.view).contains { ($0 as? NSButton)?.title == "自定义状态栏…" },
+                 "子会话应保留自定义状态栏入口")
     precondition(!window.isVisible && !detailWindow.isVisible && NSApp.activationPolicy() == .prohibited)
-    note("PASS generic quota details rendered with synthetic Kimi 5h/7d observations; no visible windows or application transport")
+    note("PASS native status and execution settings both open account quota; inline synthetic Kimi 5h/7d observations remain visible")
     exit(0)
 }
 
@@ -230,169 +544,18 @@ import VeluneBindings
                                       observation: observation, limits: [], credits: nil)
     precondition(recorded.isRecorded && recorded.title == "运行时会话记录中的限额")
 
-    let zone = TimeZone(secondsFromGMT: 8 * 3600)!
-    var calendar = Calendar(identifier: .gregorian)
-    calendar.timeZone = zone
-    let reset = calendar.date(from: DateComponents(year: 2026, month: 11, day: 3, hour: 9, minute: 7))!
-    let text = QuotaResetFormat.text(reset, timeZone: zone)
-    precondition(text.contains("2026") && text.contains("11") && text.contains("03") && text.contains("09:07"), text)
-    precondition(QuotaResetFormat.text(reset, timeZone: TimeZone(secondsFromGMT: 0)!).contains("01:07"), "Use the viewer's local timezone")
-    precondition(QuotaResetFormat.text(nil) == "重置时间未知")
-
-    let balance = ProviderAccountCredits(hasCredits: true, unlimited: false, balance: "12.7500")
-    let zero = ProviderAccountCredits(hasCredits: false, unlimited: false, balance: "0")
-    let unlimited = ProviderAccountCredits(hasCredits: true, unlimited: true, balance: nil)
-    let fixtures: [(String, ComposerQuotaCredits, String, String)] = [
-        ("balance", .init(observation: balance, stale: false, refreshing: false, failed: false), "12.7500", "12.7500 credits"),
-        ("zero", .init(observation: zero, stale: false, refreshing: false, failed: false), "0", "0 credits"),
-        ("unlimited", .init(observation: unlimited, stale: false, refreshing: false, failed: false), "不限量", "credits 不限量"),
-        ("stale-unlimited", .init(observation: unlimited, stale: true, refreshing: false, failed: false), "不限量（上次余额）", "credits 不限量（上次余额）"),
-        ("stale", .init(observation: balance, stale: true, refreshing: true, failed: false), "12.7500（上次余额）", "12.7500 credits（上次）"),
-        ("loading", .init(observation: nil, stale: false, refreshing: true, failed: false), "读取中…", "credits 读取中…"),
-        ("unknown", .init(observation: nil, stale: false, refreshing: false, failed: false), "未报告", "credits 未报告"),
-        ("failed", .init(observation: nil, stale: false, refreshing: false, failed: true), "暂时无法读取", "credits 暂时无法读取")
-    ]
-    for (name, credits, detail, compact) in fixtures {
-        precondition(credits.detailValue == detail && credits.compactValue == compact, "credits presentation: \(name)")
-    }
-    FileHandle.standardError.write(Data("PASS quota origin, limits, local reset times and credits presentation\n".utf8))
+    FileHandle.standardError.write(Data("PASS quota origin and limits\n".utf8))
 }
 
-/// Exercise the production inline editor over repeated layout/run-loop passes.
-@MainActor private func composerGeometryChecks(directory: URL) {
-    let device = DeviceStore(preview: true)
-    let workspace = ConversationWindowModel(application: device, kind: .workspace)
-    let model = workspace.composer(for: workspace.focused)
-    let composer = ComposerView(store: workspace.focused.store, model: model, layout: workspace,
-        send: {}, steer: {}, submission: { workspace.focused.submission(using: model) }, resume: {})
-    let host = NSHostingView(rootView: VStack(spacing: 0) { Spacer(minLength: 0); composer }
-        .applicationAppearance().background(Color(nsColor: .windowBackgroundColor)))
-    let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 800, height: 600), styleMask: [.borderless], backing: .buffered, defer: false)
-    window.contentView = host
-    var observations: [String] = []
-    var failures: [String] = []
-    var frameChanges = 0
-    var primaryText: ComposerTextView?
-    var settledHeights: [String: CGFloat] = [:]
+@MainActor func composerCheckBackground(_ view: NSView) {
+    view.wantsLayer = true
+    view.effectiveAppearance.performAsCurrentDrawingAppearance {
+        view.layer?.backgroundColor = NSColor.windowBackgroundColor.cgColor
+    }
+}
 
-    func capture(_ phase: String, host: NSView) {
-        // Hidden SwiftUI hosts may commit their first backing layer only after
-        // a display pass. Flush it before reading the offscreen bitmap.
-        host.layoutSubtreeIfNeeded(); host.display()
-        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
-        host.display()
-        guard let bitmap = host.bitmapImageRepForCachingDisplay(in: host.bounds) else { fatalError("Missing native geometry bitmap") }
-        host.cacheDisplay(in: host.bounds, to: bitmap)
-        try! bitmap.representation(using: .png, properties: [:])!.write(to: directory.appendingPathComponent("geometry-\(phase).png"))
-    }
-    @MainActor func findEditor(_ view: NSView) -> ComposerTextView? {
-        if let text = view as? ComposerTextView { return text }
-        return view.subviews.lazy.compactMap { findEditor($0) }.first
-    }
-    func sample(_ phase: String, secondHost: NSView? = nil, secondText: ComposerTextView? = nil, secondChanges: () -> Int = { 0 }) {
-        var settled: [String: [(height: CGFloat, y: CGFloat, expected: CGFloat)]] = [:]
-        let initialChanges = frameChanges
-        let initialSecondChanges = secondChanges()
-        var warmChanges = frameChanges
-        var warmSecondChanges = secondChanges()
-        for pass in 0..<30 {
-            host.layoutSubtreeIfNeeded()
-            secondHost?.layoutSubtreeIfNeeded()
-            RunLoop.main.run(until: Date().addingTimeInterval(0.015))
-            func record(_ text: ComposerTextView, host: NSView, phase: String, changes: Int) {
-                guard let scroll = text.enclosingScrollView, let container = text.textContainer, let manager = text.layoutManager else { fatalError("Missing production native scroll/text layout") }
-                manager.ensureLayout(for: container)
-                let usedHeight = manager.usedRect(for: container).height
-                let expected = min(max(ceil(usedHeight + text.textContainerInset.height * 2), ComposerTextView.minimumHeight), ComposerTextView.maximumHeight)
-                let y = host.convert(scroll.bounds, from: scroll).minY
-                observations.append("\(phase),\(pass),\(scroll.frame.height),\(scroll.contentSize.width),\(text.frame.width),\(container.containerSize.width),\(usedHeight),\(y),\(changes)")
-                if pass >= 10 { settled[phase, default: []].append((scroll.frame.height, y, expected)) }
-            }
-            if let text = primaryText ?? model.textView { record(text, host: host, phase: phase, changes: frameChanges - initialChanges) }
-            if let secondHost, let secondText { record(secondText, host: secondHost, phase: phase + "-secondary", changes: secondChanges() - initialSecondChanges) }
-            if pass == 9 { warmChanges = frameChanges; warmSecondChanges = secondChanges() }
-        }
-        for (name, frames) in settled {
-            guard let last = frames.last else { continue }
-            settledHeights[name] = last.height
-            if frames.contains(where: { abs($0.height - last.height) > 0.5 || abs($0.y - last.y) > 0.5 }) {
-                failures.append("\(name): geometry kept changing after initial settling")
-            }
-            if abs(last.height - last.expected) > 0.5 { failures.append("\(name): viewport \(last.height) disagrees with content \(last.expected)") }
-        }
-        if frameChanges - warmChanges > 2 { failures.append("\(phase): \(frameChanges - warmChanges) late native frame changes") }
-        if secondChanges() - warmSecondChanges > 2 { failures.append("\(phase): \(secondChanges() - warmSecondChanges) late secondary native frame changes") }
-        if ["typed-3", "deleted-1", "paste-long", "width-380"].contains(phase) { capture(phase, host: host) }
-    }
-    sample("empty")
-    guard let text = model.textView, let scroll = text.enclosingScrollView else { fatalError("Missing inline production editor") }
-    primaryText = text
-    scroll.postsFrameChangedNotifications = true
-    let observation = NotificationCenter.default.publisher(for: NSView.frameDidChangeNotification, object: scroll).sink { _ in frameChanges += 1 }
-    precondition(window.makeFirstResponder(text))
-    for line in 1...5 {
-        if line > 1 { text.insertText("\n", replacementRange: text.selectedRange()); sample("newline-\(line)") }
-        for character in line == 1 ? "first line" : "line \(line)" {
-            text.insertText(String(character), replacementRange: text.selectedRange())
-            RunLoop.main.run(until: Date().addingTimeInterval(0.005))
-        }
-        sample("typed-\(line)")
-    }
-    for line in (1...4).reversed() {
-        let string = text.string as NSString
-        let range = string.range(of: "\n", options: .backwards)
-        text.setSelectedRange(NSRange(location: range.location, length: string.length - range.location))
-        text.insertText("", replacementRange: text.selectedRange())
-        sample("deleted-\(line)")
-    }
-    let board = NSPasteboard(name: .init("local.velune.geometry.\(UUID())"))
-    defer { board.releaseGlobally() }
-    board.setString(String(repeating: "Long synthetic wrapped content with native paste. ", count: 160), forType: .string)
-    precondition(text.readSelection(from: board, type: .string))
-    sample("paste-long")
-    for width: CGFloat in [380, 1000, 520, 800] {
-        window.setContentSize(NSSize(width: width, height: 600))
-        sample("width-\(Int(width))")
-    }
-    window.makeFirstResponder(nil); sample("blur")
-    window.makeFirstResponder(text); sample("focus")
-    // A sheet or another pane may render the same input at another width.
-    // Both visible hosts need their own fitting height, regardless of focus.
-    model.clear(submitted: model.submission, attachments: [])
-    text.insertText(String(repeating: "native wrapped words ", count: 12), replacementRange: text.selectedRange())
-    sample("before-second-host")
-    let secondHost = NSHostingView(rootView: composer.applicationAppearance())
-    let secondWindow = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 360, height: 600), styleMask: [.borderless], backing: .buffered, defer: false)
-    secondWindow.contentView = secondHost
-    secondHost.layoutSubtreeIfNeeded()
-    guard let secondText = findEditor(secondHost), let secondScroll = secondText.enclosingScrollView else { fatalError("Missing second production editor") }
-    var secondaryFrameChanges = 0
-    secondScroll.postsFrameChangedNotifications = true
-    let secondaryObservation = NotificationCenter.default.publisher(for: NSView.frameDidChangeNotification, object: secondScroll).sink { _ in secondaryFrameChanges += 1 }
-    for width: CGFloat in [360, 520, 420] {
-        secondWindow.setContentSize(NSSize(width: width, height: 600))
-        sample("second-host-\(Int(width))", secondHost: secondHost, secondText: secondText, secondChanges: { secondaryFrameChanges })
-    }
-    precondition(secondWindow.makeFirstResponder(secondText))
-    sample("second-host-focused", secondHost: secondHost, secondText: secondText, secondChanges: { secondaryFrameChanges })
-    precondition(window.makeFirstResponder(text))
-    sample("first-host-refocused", secondHost: secondHost, secondText: secondText, secondChanges: { secondaryFrameChanges })
-    capture("second-host-primary", host: host); capture("second-host-secondary", host: secondHost)
-    secondWindow.contentView = nil
-    sample("second-host-removed")
-    let csv = "phase,pass,viewportHeight,viewportWidth,textWidth,containerWidth,usedHeight,viewportY,frameChanges\n" + observations.joined(separator: "\n")
-    try! csv.write(to: directory.appendingPathComponent("geometry.csv"), atomically: true, encoding: .utf8)
-    precondition(!window.isVisible && !secondWindow.isVisible && NSApp.activationPolicy() == .prohibited)
-    _ = observation; _ = secondaryObservation
-    if (settledHeights["typed-3"] ?? 0) <= (settledHeights["typed-1"] ?? 0) { failures.append("Third typed line did not grow inline editor") }
-    if settledHeights["paste-long"] != ComposerTextView.maximumHeight { failures.append("Long native paste did not reach bounded scrolling height") }
-    if (settledHeights["second-host-360-secondary"] ?? 0) <= (settledHeights["second-host-360"] ?? 0) { failures.append("Narrow simultaneous host did not get its own larger fitting height") }
-    try! failures.joined(separator: "\n").write(to: directory.appendingPathComponent("geometry-failures.txt"), atomically: true, encoding: .utf8)
-    if !failures.isEmpty {
-        FileHandle.standardError.write(Data((failures.joined(separator: "\n") + "\n").utf8))
-        exit(1)
-    }
-    FileHandle.standardError.write(Data("PASS inline native geometry: per-character typing/newlines/deletion/native paste/width/focus; simultaneous hosts fit independently at three widths, 30 layout passes per phase, no late native frame churn\n".utf8))
-    window.contentView = nil
+@MainActor func composerCheckButton(in view: NSView, id: String) -> NSButton? {
+    if let button = view as? NSButton, button.accessibilityIdentifier() == id, !button.isHiddenOrHasHiddenAncestor { return button }
+    return view.subviews.lazy.compactMap { composerCheckButton(in: $0, id: id) }.first
 }
 #endif

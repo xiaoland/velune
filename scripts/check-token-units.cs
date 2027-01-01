@@ -10,7 +10,6 @@ foreach (var (count, text) in examples)
 (string Text, uint Count)[] inputs = [(" 1.5m ", 1500000), ("1 k", 1000), ("1,000", 1000), ("100,000,000", 100000000), ("0.001K", 1), ("1.0000", 1)];
 foreach (var (text, count) in inputs) Check(TokenCount.Parse(text) == count);
 foreach (var text in new[] { "", "0", "-1", "+1", "1.2", "0.0001K", "1e3", "1KiB", "1,5M", "1,00", "NaN", "∞", "4.294967296B", "4294967296", "1.00000000000000000001M" }) Check(TokenCount.Parse(text) == null);
-// Padding and trimming depend on the first and last nonzero decimal places.
 foreach (uint scale in new uint[] { 1_000, 1_000_000, 1_000_000_000 })
 {
     for (uint firstPlace = 1; firstPlace < scale; firstPlace *= 10)
@@ -27,3 +26,5 @@ Check(!TokenCount.ValidLimits("1K", "1M"));
 Check(!TokenCount.ValidLimits("wrong", ""));
 Check(TokenCount.Rate(1500) == "1.5K");
 Console.WriteLine("C# token 单位与无损回读检查通过");
+
+namespace Velune { static class L10n { internal static string Text(string source) => source; } }

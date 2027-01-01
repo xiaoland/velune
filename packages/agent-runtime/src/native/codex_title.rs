@@ -1,5 +1,3 @@
-//! Codex's client-owned automatic naming: one isolated structured turn, then
-//! native metadata. It never becomes a user turn or a native sub-agent.
 use super::*;
 use std::time::{Duration, Instant};
 
@@ -12,6 +10,15 @@ pub(super) struct Title {
     hidden: std::collections::BTreeSet<String>,
     job: Option<Job>,
 }
+impl Title {
+    pub(super) fn next_deadline(&self) -> Option<Instant> {
+        self.job
+            .as_ref()
+            .filter(|job| !job.cancelled)
+            .map(|job| job.deadline)
+    }
+}
+
 struct Job {
     source: String,
     deadline: Instant,
@@ -89,8 +96,6 @@ impl NativeSession {
         options["developerInstructions"] = json!("");
         options["dynamicTools"] = json!([]);
         options["config"]["agents"] = json!({});
-        // Match the native client's isolated metadata request. A title has no
-        // reason to expose local tools, extensions, skills or configured MCP.
         for feature in [
             "apps",
             "code_mode",
@@ -127,8 +132,6 @@ impl NativeSession {
             .cloned()
             .unwrap_or_default();
         for name in &self.codex.title.mcp_servers {
-            // Host-injected servers exist only in this thread override; keep
-            // their transport fields so Codex can parse even a disabled entry.
             servers.entry(name.clone()).or_insert_with(|| json!({}))["enabled"] = json!(false);
         }
         options["config"]["mcp_servers"] = servers.into();
@@ -173,8 +176,6 @@ impl NativeSession {
             return;
         };
         match &job.phase {
-            // Keep the request identity until its late response so its thread
-            // can be detached without ever starting a model turn.
             Phase::Starting { .. } => {
                 job.cancelled = true;
                 self.codex.title.job = Some(job);
@@ -197,8 +198,6 @@ impl NativeSession {
         }
     }
 
-    /// Called before generic recovery and background-thread handling. Even
-    /// late metadata events must not leak into the parent transcript or work.
     pub(super) fn codex_title_record(&mut self, record: &Value) -> bool {
         let params = &record["params"];
         let method = record["method"].as_str();
@@ -349,8 +348,6 @@ impl NativeSession {
                 {
                     return true;
                 }
-                // Read immediately before the write: another client's native
-                // name is authoritative too, even if its event was missed.
                 if stored["name"]
                     .as_str()
                     .is_some_and(|name| !name.trim().is_empty())

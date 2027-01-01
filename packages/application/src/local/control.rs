@@ -1,7 +1,6 @@
-//! Native facts are shared across every logical view of a physical context.
 use super::*;
 use crate::conversation::{ConversationSnapshot, InputAccess};
-use velune_agent_runtime::control::Target;
+use velune_agent_runtime::control::{Probe, Target};
 
 mod observations;
 pub(super) use observations::ControlObservations;
@@ -30,38 +29,97 @@ impl CoreRuntime {
                 )
             })
             .unwrap_or((&view.context_runtime_id, &view.conversation.id));
-        let runtime = self
+        self.read_address_control_target(runtime_id, id)
+    }
+
+    pub(super) fn read_address_control_target(
+        &self,
+        runtime_id: &str,
+        id: &str,
+    ) -> Result<Option<Target>, RuntimeError> {
+        let saved = self
             .session
             .execution()
-            .filter(|configuration| configuration.runtime.id == runtime_id)
-            .map(|configuration| &configuration.runtime)
-            .map_or_else(|| self.runtime_instance(runtime_id), Ok)?;
+            .filter(|configuration| configuration.runtime.id == runtime_id);
+        let runtime = saved.map_or_else(
+            || {
+                self.resolve_runtime_address(runtime_id)
+                    .configured_instance()
+            },
+            |saved| Ok(&saved.runtime),
+        )?;
         if !velune_agent_runtime::control::reports_control(runtime.type_id) {
             return Ok(None);
         }
-        let context = self.execution_context(runtime)?;
+        let captured = saved.and_then(|saved| saved.captured.as_ref());
+        let configured;
+        let execution = match captured {
+            Some(captured) => &captured.execution,
+            None => {
+                configured = self.resolve_runtime_execution(runtime)?;
+                &configured
+            }
+        };
+        let (target, os_home) = self.runtime_location_from(runtime, execution)?;
+        let agent_dir = Self::native_agent_directory_from(
+            runtime,
+            &target,
+            &execution.home,
+            os_home.as_deref(),
+        )?
+        .ok_or_else(|| RuntimeError::invalid("此运行时没有原生配置目录"))?;
+        let probe = match runtime.type_id {
+            RuntimeKind::Codex166 => Probe::Codex,
+            RuntimeKind::DeepSeek => {
+                let node_binary = match captured {
+                    Some(captured) => captured.control_node.clone(),
+                    None => {
+                        setting_path_optional(self.checked_runtime(runtime)?.as_ref(), "nodeBinary")
+                    }
+                }
+                .unwrap_or_default();
+                let resources = if target.is_local() {
+                    self.options.resources_directory.clone()
+                } else {
+                    self.resolve_effective_remote_resources(
+                        &target,
+                        execution.remote_resources_directory.as_deref(),
+                    )?
+                };
+                Probe::DeepSeek {
+                    node_binary,
+                    resources,
+                }
+            }
+            _ => unreachable!("control support was checked"),
+        };
         let native_id = id
             .strip_prefix(&format!("{runtime_id}:"))
             .unwrap_or(id)
             .to_owned();
         Ok(Some(Target {
-            execution: context.target,
-            os_home: context.os_home,
-            kind: runtime.type_id,
-            agent_dir: context.agent_dir,
+            execution: target,
+            os_home,
+            agent_dir,
             native_id,
-            node_binary: setting_path_optional(runtime, "nodeBinary").unwrap_or_default(),
-            resources: context.resources,
+            probe,
         }))
     }
-    fn observed_input_access(&mut self) -> InputAccess {
+    pub(super) fn observed_input_access(&mut self) -> InputAccess {
         if self.current_handoff_is_released() {
             return InputAccess::Editable;
         }
-        self.observe_control_target(self.control_target())
+        let Some(view) = self.session.projected() else {
+            return InputAccess::Editable;
+        };
+        let runtime = view.context_runtime_id.clone();
+        let id = view.conversation.id.clone();
+        self.observe_control_target(&runtime, &id, self.control_target())
     }
     pub(super) fn observe_control_target(
         &mut self,
+        runtime: &str,
+        id: &str,
         target: Result<Option<Target>, RuntimeError>,
     ) -> InputAccess {
         let target = match target {
@@ -69,18 +127,64 @@ impl CoreRuntime {
             Err(_) => return InputAccess::ControlUnavailable,
             Ok(Some(target)) => target,
         };
-        // Views of this session share its native handle. A different runtime
-        // configuration parked here is another native client: do not borrow
-        // its model, account, MCP services or approval context implicitly.
-        if match &self.session.active_state {
-            ActiveState::Native(native) => native.owns_control(&target),
-            ActiveState::Pending(pending) => pending.owns_control(&target),
-            _ => false,
-        } {
-            self.control_observations.suspend(&target);
-            return InputAccess::Editable;
+        // A lock held by a writer that we are reconnecting to or closing is
+        // not evidence of an external controller. Suspend probes until the
+        // owner's operation settles, including parked sessions.
+        let transition = self.control_connection_transition(runtime, id);
+        match transition {
+            Ok(false) => {}
+            result => {
+                self.control_observations.suspend(&target);
+                return if result.is_ok() {
+                    InputAccess::CheckingControl
+                } else {
+                    InputAccess::ControlUnavailable
+                };
+            }
+        }
+        let sessions = std::iter::once(&self.session).chain(&self.parked);
+        for session in sessions {
+            match &session.active_state {
+                ActiveState::Native(native) if native.owns_control(&target) => {
+                    self.control_observations.suspend(&target);
+                    return InputAccess::Editable;
+                }
+                ActiveState::Pending(pending) if pending.owns_control(&target) => {
+                    self.control_observations.suspend(&target);
+                    return InputAccess::Editable;
+                }
+                ActiveState::Pending(_) if session.presents(id) => {
+                    self.control_observations.suspend(&target);
+                    return InputAccess::CheckingControl;
+                }
+                _ => {}
+            }
         }
         self.control_observations.access(target)
+    }
+
+    fn control_connection_transition(&self, runtime: &str, id: &str) -> Result<bool, RuntimeError> {
+        if self.conversation_reaping(runtime, id)? {
+            return Ok(true);
+        }
+        self.detached_turn_connection_pending(id)
+    }
+
+    // A user intent can be accepted while our writer is changing hands. The
+    // owner retains the command until it can execute against a settled session.
+    pub(super) fn control_transition_pending(&self, runtime: &str, id: &str) -> bool {
+        self.control_connection_transition(runtime, id)
+            .is_ok_and(|pending| pending)
+            || std::iter::once(&self.session)
+                .chain(&self.parked)
+                .any(|session| {
+                    session.presents(id)
+                        && matches!(session.active_state, ActiveState::Pending(_))
+                        && session.projected().is_some_and(|view| {
+                            self.read_control_target(view, session.logical_projection.as_ref())
+                                .is_ok_and(|target| target.is_some())
+                        })
+                })
     }
 
     pub(super) fn apply_input_access(&mut self, snapshot: &mut ConversationSnapshot) {
@@ -91,34 +195,60 @@ impl CoreRuntime {
             matches!(self.session.active_state, ActiveState::History(_)),
         );
     }
-    fn decorate_input_access(
+    pub(super) fn decorate_input_access(
         snapshot: &mut ConversationSnapshot,
-        mut access: InputAccess,
+        access: InputAccess,
         history: bool,
     ) {
-        if snapshot.conversation.parent_conversation_id.is_some() {
-            access = InputAccess::ReadOnly;
-        } else if snapshot.run_state == RunState::Elsewhere && access == InputAccess::Editable {
-            access = InputAccess::ExternalExecution;
-        } else if history && !snapshot.actions.can_send && access == InputAccess::Editable {
-            access = InputAccess::ReadOnly;
+        snapshot.actions.input_access = Self::resolved_input_access(
+            &snapshot.conversation,
+            &snapshot.run_state,
+            snapshot.actions.can_send,
+            access,
+            history,
+        );
+    }
+
+    pub(super) fn resolved_input_access(
+        conversation: &ConversationSummary,
+        run_state: &RunState,
+        native_can_send: bool,
+        access: InputAccess,
+        history: bool,
+    ) -> InputAccess {
+        if conversation.parent_conversation_id.is_some() {
+            return InputAccess::ReadOnly;
         }
-        snapshot.actions.input_access = access;
+        // An observation is evidence for exclusion only when it confirms a
+        // restriction. Unknown control stays unknown for handoff verification;
+        // input remains available and native acquisition enforces ownership.
+        let access = match access {
+            InputAccess::CheckingControl | InputAccess::ControlUnavailable => InputAccess::Editable,
+            access => access,
+        };
+        if access != InputAccess::Editable {
+            return access;
+        }
+        if *run_state == RunState::Elsewhere {
+            return InputAccess::ExternalExecution;
+        }
+        if history && !native_can_send {
+            return InputAccess::ReadOnly;
+        }
+        access
     }
     pub(super) fn control_held_elsewhere(&mut self) {
         if let Ok(Some(target)) = self.control_target() {
             self.control_observations.held_elsewhere(target);
         }
     }
-    /// All writers use the same admission, including queued and scheduled turns.
     pub(super) fn require_input_access(&mut self) -> Result<(), RuntimeError> {
         let Some(snapshot) = self.submission_context() else {
             return Ok(());
         };
-        self.check_handoff_input(&snapshot)?;
-        Self::check_input_access(snapshot.actions.input_access)
+        self.check_head_handoff(&snapshot)?;
+        Self::check_input_access(snapshot.input_access)
     }
-    /// Validate the observation already captured for a command's projection.
     pub(super) fn check_input_access(access: InputAccess) -> Result<(), RuntimeError> {
         let message = match access {
             InputAccess::Editable => return Ok(()),

@@ -1,4 +1,3 @@
-//! Read-only metadata discovery through the Pi SDK source adapter.
 use crate::model_projection::PiModelProjection;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -71,7 +70,6 @@ pub struct ImportedModel {
     pub pi_projection: Option<PiModelProjection>,
 }
 
-/// Allowlisted discovery phases; subprocess output cannot introduce arbitrary labels.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SourcePhase {
@@ -88,7 +86,6 @@ pub enum SourcePhase {
     Protocol,
     Unknown,
 }
-/// Safe diagnostic categories, distinct from SDK error messages and configuration values.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SourceDiagnosticCode {
@@ -143,8 +140,11 @@ impl SourceReadError {
         self.detail = detail.into();
         self
     }
+    pub fn diagnostic_code(&self) -> SourceDiagnosticCode {
+        self.diagnostic.code
+    }
     pub fn code(&self) -> &'static str {
-        match self.diagnostic.code {
+        match self.diagnostic_code() {
             SourceDiagnosticCode::InvalidSource => "invalid_source",
             SourceDiagnosticCode::StaleBinding => "stale_binding",
             SourceDiagnosticCode::InvalidSourceDirectory => "invalid_source_directory",
@@ -312,7 +312,7 @@ fn read_inner(source: &Source, resources_directory: &Path) -> Result<Snapshot, S
         )
         .with_detail(format!("helper 路径：{}", helper.display())));
     }
-    let output = crate::process_tree::command(node)
+    let output = velune_process::command(node)
         .arg(&helper)
         .arg("--source-json")
         .arg(serde_json::to_string(source).map_err(|error| {
@@ -327,8 +327,6 @@ fn read_inner(source: &Source, resources_directory: &Path) -> Result<Snapshot, S
             )
         })?;
     if !output.status.success() {
-        // The envelope supplies stable classification; the complete stderr is
-        // retained as the local user's actionable underlying cause.
         let diagnostic = (output.stderr.len() <= 8192)
             .then(|| serde_json::from_slice::<DiagnosticEnvelope>(&output.stderr).ok())
             .flatten()

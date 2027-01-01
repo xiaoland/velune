@@ -1,4 +1,3 @@
-//! The scalar MCP form subset expressible by the shared question card.
 use crate::conversation::*;
 use crate::native::{Error, Result};
 use serde_json::{Value, json};

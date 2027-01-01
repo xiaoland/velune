@@ -1,6 +1,3 @@
-//! Opt-in production Codex CLI integration using only a private synthetic home
-//! and a localhost Responses provider. Run explicitly with:
-//! `VELUNE_RUN_NATIVE_HANDOFF_E2E=1 VELUNE_CODEX_E2E_BIN=/path/to/codex cargo test -p velune-agent-runtime --test codex_handoff_summary -- --ignored --nocapture`
 #![cfg(unix)]
 use serde_json::{Value, json};
 use std::{
@@ -25,7 +22,6 @@ use velune_agent_runtime::{
         HandoffSummaryRequest, HandoffSummaryStatus, NativeConfig, NativeKind, NativeSession,
         RuntimeModel,
     },
-    process,
 };
 
 struct Scratch(PathBuf);
@@ -205,6 +201,7 @@ fn config(root: &Path, binary: PathBuf) -> NativeConfig {
     fs::create_dir_all(&projections).unwrap();
     NativeConfig {
         execution: ExecutionTarget::Local,
+        environment_settings: Default::default(),
         os_home: Some(home),
         kind: NativeKind::Codex166,
         binary,
@@ -216,6 +213,7 @@ fn config(root: &Path, binary: PathBuf) -> NativeConfig {
         auto_compaction: None,
         mcp_servers: vec![],
         session_agents: vec![],
+        session_resources: Default::default(),
     }
 }
 
@@ -348,6 +346,34 @@ impl Drop for ReadOnlyDirectory {
     }
 }
 
+fn run_in_scratch_home(binary: &std::path::Path) {
+    let home = Scratch::new();
+    let output = velune_process::command(std::env::current_exe().unwrap())
+        .env_clear()
+        .env("HOME", &home.0)
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HTTP_PROXY", "http://127.0.0.1:1")
+        .env("HTTPS_PROXY", "http://127.0.0.1:1")
+        .env("NO_PROXY", "127.0.0.1,localhost")
+        .env("DISABLE_TELEMETRY", "1")
+        .env("VELUNE_RUN_NATIVE_HANDOFF_E2E", "1")
+        .env("VELUNE_TEST_HANDOFF_CHILD", "1")
+        .env("VELUNE_CODEX_E2E_BIN", fs::canonicalize(binary).unwrap())
+        .args([
+            "--ignored",
+            "--exact",
+            "production_native_handoff_summary_uses_selected_tier_and_preserves_source",
+            "--nocapture",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
 #[test]
 #[ignore = "requires explicit isolated Codex CLI and localhost-only synthetic provider"]
 fn production_native_handoff_summary_uses_selected_tier_and_preserves_source() {
@@ -360,34 +386,9 @@ fn production_native_handoff_summary_uses_selected_tier_and_preserves_source() {
             .expect("set VELUNE_CODEX_E2E_BIN to the installed Codex CLI"),
     );
     if std::env::var_os("VELUNE_TEST_HANDOFF_CHILD").is_none() {
-        let home = Scratch::new();
-        let output = process::command(std::env::current_exe().unwrap())
-            .env_clear()
-            .env("HOME", &home.0)
-            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
-            .env("HTTP_PROXY", "http://127.0.0.1:1")
-            .env("HTTPS_PROXY", "http://127.0.0.1:1")
-            .env("NO_PROXY", "127.0.0.1,localhost")
-            .env("DISABLE_TELEMETRY", "1")
-            .env("VELUNE_RUN_NATIVE_HANDOFF_E2E", "1")
-            .env("VELUNE_TEST_HANDOFF_CHILD", "1")
-            .env("VELUNE_CODEX_E2E_BIN", fs::canonicalize(binary).unwrap())
-            .args([
-                "--ignored",
-                "--exact",
-                "production_native_handoff_summary_uses_selected_tier_and_preserves_source",
-                "--nocapture",
-            ])
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
+        run_in_scratch_home(&binary);
         return;
     }
-    // NativeSession::connect checks the installed version against the selected adapter.
     let scratch = Scratch::new();
     let provider = Provider::start();
     let root = &scratch.0;
@@ -465,8 +466,6 @@ shell_snapshot = false
     drop(append);
     let original_source = fs::read(&source_path).unwrap();
 
-    // An enabled MCP server in this private CODEX_HOME is an observable canary.
-    // It may be discovered and disabled for the temporary fork, but must never start.
     let canary = root.join("mcp-started");
     let mcp = root.join("mcp-canary.sh");
     fs::write(
@@ -553,8 +552,6 @@ shell_snapshot = false
     );
     assert!(!canary.exists(), "MCP started during selected-tier summary");
 
-    // Make archive fail after the owned fork has been verified and sampled.
-    // A successful summary remains usable and reports retained cleanup.
     let before_archive_count = provider.request_count();
     provider.delay_next(Duration::from_millis(1200));
     start_summary(&mut session, "archive-failure", &source_id, None);
@@ -601,7 +598,6 @@ shell_snapshot = false
     );
     assert_eq!(fs::read(&source_path).unwrap(), original_source);
 
-    // Source changes during sample invalidate the eventual Ready result.
     let before_mutation_count = provider.request_count();
     provider.delay_next(Duration::from_millis(1200));
     start_summary(&mut session, "changed", &source_id, None);
@@ -611,8 +607,6 @@ shell_snapshot = false
         before_mutation_count + 1,
         Duration::from_secs(30),
     );
-    // A blank JSONL record changes the native source fingerprint while
-    // preserving Codex's valid history semantics.
     let mutation = b"\n";
     let mut append = fs::OpenOptions::new()
         .append(true)
@@ -629,7 +623,6 @@ shell_snapshot = false
     assert_eq!(fs::read(&source_path).unwrap(), expected_changed_source);
     assert!(!canary.exists());
 
-    // A late response after cancellation must never become a successful summary.
     let before_cancel_count = provider.request_count();
     provider.delay_next(Duration::from_secs(3));
     start_summary(&mut session, "cancel", &source_id, None);
@@ -657,7 +650,6 @@ shell_snapshot = false
     assert!(!canary.exists());
     assert_eq!(provider.request_count(), baseline_http_requests + 6);
 
-    // A valid native compaction can take longer than thirty seconds.
     provider.delay_next(Duration::from_secs(34));
     start_summary(&mut session, "slow-compaction", &source_id, None);
     let slow = wait_terminal(&mut session, "slow-compaction", Duration::from_secs(65));

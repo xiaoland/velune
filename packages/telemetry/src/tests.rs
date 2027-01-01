@@ -104,7 +104,7 @@ fn configuration_io_lock_does_not_block_business_observation_or_profile_read() {
     let (tx, rx) = std::sync::mpsc::channel();
     let copy = owner.clone();
     let thread = std::thread::spawn(move || {
-        let mut op = copy.operation("list", None, false);
+        let mut op = copy.operation("list", None);
         op.complete(Outcome::Success);
         let _ = copy.saved_profile().unwrap();
         tx.send(()).unwrap();
@@ -126,7 +126,7 @@ fn invalid_development_profile_does_not_prevent_business_startup_or_explicit_off
         "development_configuration_unavailable"
     );
     assert!(!owner.snapshot().unwrap().applied);
-    let mut operation = owner.operation("list", None, false);
+    let mut operation = owner.operation("list", None);
     operation.complete(Outcome::Success);
     let off = owner.prepare(0, TelemetryPreference::Off, None).unwrap();
     owner.commit(&off.id).unwrap();
@@ -177,4 +177,102 @@ fn future_storage_is_never_overwritten() {
 }
 fn open_result(path: &Path) -> Result<Arc<ClientTelemetry>> {
     ClientTelemetry::open(path, TelemetryIdentity::new("test", "test")?, false, None)
+}
+
+#[test]
+fn status_observer_delivers_changes_and_can_cancel_an_idle_wait() {
+    let dir = tempfile::tempdir().unwrap();
+    let owner = open(dir.path(), None);
+    let observer = Arc::new(owner.observe_status());
+    assert_eq!(observer.next_change().unwrap().revision, 0);
+
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let reader = {
+        let observer = observer.clone();
+        std::thread::spawn(move || {
+            sender.send(observer.next_change()).unwrap();
+            sender.send(observer.next_change()).unwrap();
+        })
+    };
+    assert!(receiver.recv_timeout(Duration::from_millis(50)).is_err());
+    let pending = owner.prepare(0, TelemetryPreference::Off, None).unwrap();
+    let revision = owner.commit(&pending.id).unwrap();
+    assert_eq!(
+        receiver
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .unwrap()
+            .revision,
+        revision
+    );
+    observer.cancel();
+    assert!(matches!(
+        receiver.recv_timeout(Duration::from_secs(5)).unwrap(),
+        Err(Error::Closed)
+    ));
+    reader.join().unwrap();
+}
+
+#[test]
+fn only_saved_settings_are_shared_and_only_the_pending_commit_can_activate() {
+    let dir = tempfile::tempdir().unwrap();
+    let dev = dir.path().join("dev.json");
+    let mut override_profile = profile();
+    override_profile
+        .headers
+        .insert("authorization".into(), "Bearer dev-only".into());
+    config::write(&dev, &override_profile).unwrap();
+    let owner = open(dir.path(), Some(&dev));
+    let saved = owner.saved_settings().unwrap();
+    assert!(saved.profile.is_none());
+    assert!(saved.preference == TelemetryPreference::Unset);
+    assert!(owner.prepare_saved().unwrap().profile == Some(override_profile));
+    let candidate = owner
+        .prepare(saved.revision, TelemetryPreference::Off, Some(profile()))
+        .unwrap();
+    assert!(
+        owner
+            .pending_activation(candidate.revision)
+            .unwrap()
+            .is_none()
+    );
+    let rev = owner.commit(&candidate.id).unwrap();
+    assert!(owner.pending_activation(saved.revision).unwrap().is_none());
+    let to_apply = owner.pending_activation(rev).unwrap().unwrap();
+    assert_eq!(to_apply.id, candidate.id);
+    assert!(to_apply.profile.is_none());
+    let settings = owner.saved_settings().unwrap();
+    assert!(!settings.applied && settings.profile == Some(profile()));
+    owner.confirm_native(rev, true).unwrap();
+    assert!(owner.saved_settings().unwrap().applied);
+    assert!(owner.pending_activation(rev).unwrap().is_none());
+}
+
+#[test]
+fn service_profile_is_ephemeral_and_ignores_client_configuration() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("telemetry");
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("config.json");
+    std::fs::write(&path, b"unrelated").unwrap();
+    let open = |profile| {
+        ClientTelemetry::open_service(
+            root.path(),
+            TelemetryIdentity::new("host", "test").unwrap(),
+            profile,
+        )
+        .unwrap()
+    };
+    let owner = open(Some(profile()));
+    assert!(owner.active_revision().is_some());
+    assert!(!owner.snapshot().unwrap().development_override);
+    assert!(owner.snapshot().unwrap().applied);
+    assert!(owner.saved_settings().is_err());
+    owner.shutdown().unwrap();
+    drop(owner);
+    let owner = open(None);
+    assert!(owner.active_revision().is_none());
+    assert!(owner.snapshot().unwrap().endpoint.is_none());
+    assert_eq!(std::fs::read(path).unwrap(), b"unrelated");
+    owner.shutdown().unwrap();
 }

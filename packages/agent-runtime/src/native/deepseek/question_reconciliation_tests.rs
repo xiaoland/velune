@@ -18,7 +18,7 @@ fn deepseek_does_not_fabricate_question_forms_and_native_approval_loses_its_chan
         pending(session)[0].kind,
         InteractionKind::Approval { .. }
     ));
-    session.fail_connection();
+    session.fail_connection("test");
     assert!(pending(session).is_empty());
     assert!(
         session

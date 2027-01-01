@@ -8,14 +8,10 @@ using Windows.UI.Core;
 
 namespace Velune;
 
-// One open conversation: its transcript, the interaction it waits on and the
-// composer with the next turn's action row.
 public sealed partial class ConversationView : UserControl
 {
     internal Conversation Model { get; }
-    // The window showing it; a tab moved to another window takes it along.
     WorkspaceWindow window;
-    // The interaction shown, and the replies typed or chosen for it by question ID.
     (string Id, bool Busy)? shownInteraction;
     readonly Dictionary<string, string> answers = [];
     readonly Dictionary<string, string> chosen = [];
@@ -39,16 +35,17 @@ public sealed partial class ConversationView : UserControl
         SendButton.Click += (_, _) => Submit();
         RuntimeButton.Click += (_, _) => window.OpenSettings(SettingsPage.Runtimes);
         StopButton.Click += (_, _) => Model.Stop();
-        AgentMenu.Opening += (_, _) => FillAgentMenu();
-        PermissionMenu.Opening += (_, _) => FillPermissionMenu();
-        CwdMenu.Opening += (_, _) => FillCwdMenu();
+        AgentMenu.Opening += (_, _) =>
+        {
+            if (!window.IsClosed) FillAgentMenu();
+        };
+        ProjectButton.Click += (_, _) => ShowProjectPicker();
         Model.Changed += Render;
-        Loaded += (_, _) => Input.Focus(FocusState.Programmatic);
+        Loaded += (_, _) => { Model.SetVisible(true); Input.Focus(FocusState.Programmatic); };
+        Unloaded += (_, _) => Model.SetVisible(false);
         Render();
     }
 
-    // ComposerInPane puts the composer under the transcript, or takes it out
-    // for the composer's tool window, which shows the focused tab's.
     internal void ComposerInPane(bool inPane)
     {
         if (ComposerArea.Parent is Border host)
@@ -86,25 +83,34 @@ public sealed partial class ConversationView : UserControl
         else Send();
     }
 
+    bool submittingDraft;
+
     async void Send()
     {
         var text = Input.Text;
-        if (!Model.Submission.CanSubmitDraft || (string.IsNullOrWhiteSpace(text) && Model.Attached.Count == 0) || Model.Busy || Model.Next.Length == 0 || Model.Uploading > 0)
+        if (submittingDraft || (string.IsNullOrWhiteSpace(text) && Model.Attached.Count == 0) || Model.Busy || Model.Uploading > 0)
         {
             return;
         }
-        // Sending shows the whole list again, at its end.
-        if (outlineFolded)
+        submittingDraft = true;
+        try
         {
-            SetOutlineFolded(false, null);
+            if (!Model.Submission.CanSubmitDraft || Model.Next.Length == 0) return;
+            if (outlineFolded)
+            {
+                SetOutlineFolded(false, null);
+            }
+            ScrollToEnd();
+            if (await Model.Send(text) && Input.Text == text) SetInput("");
         }
-        ScrollToEnd();
-        if (await Model.Send(text) && Input.Text == text) SetInput("");
+        finally
+        {
+            submittingDraft = false;
+        }
     }
 
     void Render()
     {
-        // A change of the setting meanwhile turns the folded outline back.
         if (outlineFolded && Model.Configuration.Outline != OutlinePresentation.InPlace)
         {
             outlineFolded = false;
@@ -114,22 +120,25 @@ public sealed partial class ConversationView : UserControl
         ComposerPanel.Visibility = Visible(!subAgent);
         Spinner.IsActive = Model.Loading;
         var noRuntime = Model.Target.Unsent && window.Listing.Loaded && Model.Configuration.Runtimes.Count == 0;
-        Empty.Text = noRuntime ? "这台设备还没有可用的 Agent 运行时。Velune 通过 Agent 运行时执行会话。"
-            : Model.Loading || Model.Messages.Count > 0 ? ""
-            : Model.Snapshot != null ? "还没有消息。"
-            : Model.Target.Unsent ? "输入第一条消息开始会话。" : "无法读取这个会话，详见“问题”。";
+        Empty.Text = noRuntime ? L10n.Text("这台设备还没有可用的代理。")
+            : Model.Loading || Model.Messages.Count > 0 || Model.HasOlderHistory ? ""
+            : Model.Snapshot != null ? L10n.Text("还没有消息。")
+            : Model.Target.Unsent ? L10n.Text("输入第一条消息开始会话。") : L10n.Text("无法读取这个会话，详见“问题”。");
         RuntimeButton.Visibility = Visible(noRuntime);
         RenderTranscript();
         RenderInteraction();
 
-        AgentButton.Visibility = Visible(Model.Next.Length > 0);
-        AgentButton.Content = AgentTitle();
-        PermissionButton.Visibility = Visible(Model.Next.Length > 0 && (Model.NextTurn.PermissionModes.Length > 0 || Model.SessionOptions.Length > 0));
-        (PermissionButton.Content, var permissionTip) = PermissionTitle();
-        ToolTipService.SetToolTip(PermissionButton, permissionTip);
-        CwdButton.Visibility = Visible(Model.Target.Unsent);
-        CwdButton.Content = Model.Cwd.Length > 0 ? Listing.LastPart(Model.Cwd) : "工作目录";
-        ToolTipService.SetToolTip(CwdButton, Model.Cwd.Length > 0 ? Model.Cwd : "工作目录：留空时使用运行时的默认目录");
+        AgentButton.Visibility = Visible(Model.Target.Unsent || Model.Next.Length > 0);
+        AgentButton.IsEnabled = !Model.Target.Unsent || !Model.Busy;
+        var nextTurn = Model.NextTurn;
+        var effort = nextTurn.EffectiveEffort;
+        var modelName = nextTurn.ModelName;
+        if (modelName != null && effort != null) modelName = L10n.Text("{0}（{1}）", modelName, effort);
+        var summary = Model.ProjectIssue == null ? modelName ?? Model.Configuration.Runtime(Model.Next)?.Name : null;
+        AgentButtonSummary.Text = summary ?? L10n.Text("执行设置");
+        ProjectButton.Visibility = Visible(Model.Target.Unsent);
+        ProjectButton.IsEnabled = !Model.Busy;
+        ProjectButton.Content = Model.Target.Project is { } project ? ProjectName(project) : L10n.Text("无项目");
         RenderComposer();
     }
 
@@ -159,51 +168,70 @@ public sealed partial class ConversationView : UserControl
         firstAnswer = null;
         InteractionCard.Child = interaction.Kind switch
         {
-            InteractionKind.Approval approval => Approval(interaction.Id, approval),
-            InteractionKind.UserInput input => Questions(interaction.Id, input.Questions),
+            InteractionKind.Approval approval => Approval(interaction.Id, approval, interaction.Source),
+            InteractionKind.UserInput input => Questions(interaction.Id, input.Questions, interaction.Source),
             _ => null,
         };
         InteractionCard.Visibility = Visibility.Visible;
         TakeInteractionFocusRequest();
     }
 
-    UIElement Approval(string interactionID, InteractionKind.Approval approval)
+    // Only translate built-in choices. The agent owns any custom labels.
+    static string OptionLabel(InteractionOption option) => (option.Id, option.Label) switch
+    {
+        ("yes" or "value:true", "是") or ("no" or "value:false", "否")
+            or ("accept", "允许") or ("accept" or "allow", "允许这一次") or ("decline" or "deny", "拒绝")
+            or ("cancel", "取消") => L10n.Text(option.Label),
+        (_, "不填写（可选）") when option.Id.StartsWith("velune:elicitation:omit:", StringComparison.Ordinal) => L10n.Text(option.Label),
+        (_, "权限选项") when option.ApprovalKind != null => L10n.Text(option.Label),
+        _ => option.Label,
+    };
+
+    UIElement Approval(string interactionID, InteractionKind.Approval approval, InteractionSource? source)
     {
         var panel = new StackPanel { Spacing = 12 };
-        panel.Children.Add(new TextBlock { Text = approval.Title, Style = (Style)Application.Current.Resources["BodyStrongTextBlockStyle"], TextWrapping = TextWrapping.Wrap });
+        panel.Children.Add(new TextBlock { Text = L10n.Diagnostic(approval.Title), Style = (Style)Application.Current.Resources["BodyStrongTextBlockStyle"], TextWrapping = TextWrapping.Wrap });
+        if (source is { SubAgent: true })
+            panel.Children.Add(new TextBlock { Text = source.ConversationId, TextWrapping = TextWrapping.Wrap });
         if (approval.Detail.Trim().Length > 0)
         {
-            panel.Children.Add(new ScrollViewer { MaxHeight = 180, Content = Markdown.Code(approval.Detail, 12) });
+            var detail = approval.Detail is "请决定是否允许工具操作" or "请决定是否允许此工具操作" or "此请求需要在 Claude Code 中处理，你可以在这里取消。" ? L10n.Text(approval.Detail) : approval.Detail;
+            panel.Children.Add(new ScrollViewer { MaxHeight = 180, Content = Markdown.Code(detail, 12) });
         }
-        // Numbered as the keys that choose them while the card has the keyboard.
         var options = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
         foreach (var (option, index) in approval.Options.Select((option, index) => (option, index)))
         {
-            var button = new Button { Content = index < 9 ? $"{index + 1}  {option.Label}" : option.Label, IsEnabled = !Model.Busy };
-            Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(button, option.Label);
+            var label = OptionLabel(option);
+            var button = new Button { Content = approval.Mode == ApprovalMode.Standard && index < 9 ? $"{index + 1}  {label}" : label, IsEnabled = !Model.Busy };
+            Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(button, label);
             button.Click += (_, _) => Answer(interactionID, new RuntimeInteractionReply.Decision(option.Id));
             options.Children.Add(button);
-            firstAnswer ??= button;
+            if (approval.Mode == ApprovalMode.Standard || option.ApprovalKind == ApprovalOptionKind.RejectOnce)
+                firstAnswer ??= button;
         }
-        var cancel = new Button { Content = "取消请求", IsEnabled = !Model.Busy };
+        var cancel = new Button { Content = L10n.Text("取消请求"), IsEnabled = !Model.Busy };
         ToolTipService.SetToolTip(cancel, "Ctrl+Backspace");
         cancel.Click += (_, _) => Answer(interactionID, new RuntimeInteractionReply.Cancel());
+        firstAnswer ??= cancel;
         options.Children.Add(cancel);
         panel.Children.Add(options);
         return panel;
     }
 
-    UIElement Questions(string interactionID, InteractionQuestion[] questions)
+    UIElement Questions(string interactionID, InteractionQuestion[] questions, InteractionSource? source)
     {
         var panel = new StackPanel { Spacing = 12 };
-        var submit = new Button { Content = "提交", Style = (Style)Application.Current.Resources["AccentButtonStyle"] };
-        ToolTipService.SetToolTip(submit, "回答完毕后按 Enter");
+        if (source is { SubAgent: true })
+        {
+            panel.Children.Add(new TextBlock { Text = source.ConversationId, TextWrapping = TextWrapping.Wrap });
+        }
+        var submit = new Button { Content = L10n.Text("提交"), Style = (Style)Application.Current.Resources["AccentButtonStyle"] };
+        ToolTipService.SetToolTip(submit, L10n.Text("回答完毕后按 Enter"));
         void Check() => submit.IsEnabled = !Model.Busy && questions.All(question =>
             question.Options.Length == 0 ? answers.GetValueOrDefault(question.Id, "").Trim().Length > 0 : chosen.ContainsKey(question.Id));
         void Submit() => Answer(interactionID, new RuntimeInteractionReply.Answers(
             [.. questions.Select(question => new InteractionAnswer(question.Id,
                 [chosen.TryGetValue(question.Id, out var value) ? value : answers.GetValueOrDefault(question.Id, "")]))]));
-        // Enter in an answer submits once all are answered, else goes on to the next field.
         void Entered(KeyRoutedEventArgs e)
         {
             if (e.Key != VirtualKey.Enter)
@@ -222,7 +250,9 @@ public sealed partial class ConversationView : UserControl
         }
         foreach (var question in questions)
         {
-            panel.Children.Add(new TextBlock { Text = question.Text, Style = (Style)Application.Current.Resources["BodyStrongTextBlockStyle"], TextWrapping = TextWrapping.Wrap });
+            var prompt = question.Id == interactionID && (question.Text == "Pi 请求输入" || question.Text.StartsWith("Pi 请求输入\n", StringComparison.Ordinal))
+                ? L10n.Diagnostic(question.Text) : question.Text;
+            panel.Children.Add(new TextBlock { Text = prompt, Style = (Style)Application.Current.Resources["BodyStrongTextBlockStyle"], TextWrapping = TextWrapping.Wrap });
             if (question.Options.Length == 0)
             {
                 if (question.Secret)
@@ -246,21 +276,20 @@ public sealed partial class ConversationView : UserControl
             var options = new RadioButtons { MaxColumns = 4 };
             foreach (var option in question.Options)
             {
-                options.Items.Add(option.Label);
+                options.Items.Add(OptionLabel(option));
             }
-            if (chosen.TryGetValue(question.Id, out var label))
+            if (chosen.TryGetValue(question.Id, out var selected))
             {
-                options.SelectedItem = label;
+                options.SelectedIndex = Array.FindIndex(question.Options, option => option.Id == selected);
             }
             options.SelectionChanged += (_, _) =>
             {
-                if (options.SelectedItem is string picked)
+                if (options.SelectedIndex is var index and >= 0)
                 {
-                    chosen[question.Id] = picked;
+                    chosen[question.Id] = question.Options[index].Id;
                 }
                 Check();
             };
-            // 1–9 choose an option and go on to the next field.
             options.KeyDown += (_, e) =>
             {
                 if (Plain && Digit(e.Key) is { } digit && digit <= Math.Min(question.Options.Length, 9))
@@ -270,44 +299,17 @@ public sealed partial class ConversationView : UserControl
                     MoveFocusOn();
                 }
             };
-            ToolTipService.SetToolTip(options, $"按 1–{Math.Min(question.Options.Length, 9)} 选择");
+            ToolTipService.SetToolTip(options, L10n.Text("按 1–{value} 选择", Math.Min(question.Options.Length, 9)));
             panel.Children.Add(options);
             firstAnswer ??= options;
         }
         submit.Click += (_, _) => Submit();
-        var cancel = new Button { Content = "取消", IsEnabled = !Model.Busy };
+        var cancel = new Button { Content = L10n.Text("取消"), IsEnabled = !Model.Busy };
         ToolTipService.SetToolTip(cancel, "Ctrl+Backspace");
         cancel.Click += (_, _) => Answer(interactionID, new RuntimeInteractionReply.Cancel());
         panel.Children.Add(new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, Children = { submit, cancel } });
         Check();
         return panel;
-    }
-
-    // AgentTitle names the next turn's runtime, model and, when its model
-    // takes one, reasoning level.
-    string AgentTitle()
-    {
-        var parts = new List<string> { Model.Configuration.Runtime(Model.Next)?.Name ?? "选择运行时", Model.ModelName() };
-        if (Model.NextTurn.Efforts.Length > 0 && (Model.NextTurn.Effort ?? Model.NextTurn.CurrentEffort) is { } effort)
-        {
-            parts.Add(effort);
-        }
-        return string.Join(" · ", parts);
-    }
-
-    (string Title, string Tooltip) PermissionTitle()
-    {
-        if (Model.NextTurn.PermissionModes.Length == 0)
-        {
-            return ("会话选项", "ACP Agent 为此会话提供的选项");
-        }
-        var mode = Model.NextTurn.PermissionMode;
-        var current = Model.NextTurn.CurrentPermissionMode;
-        var title = (mode ?? current)?.Label ?? "运行时默认权限";
-        var tooltip = mode != null
-            ? "权限模式：" + mode.Label + "。" + mode.Detail
-            : Model.NextTurn.HasCurrent ? "权限模式：沿用会话当前的模式" : "权限模式：由运行时使用自己的默认模式";
-        return (title, tooltip);
     }
 
     static MenuFlyoutItem Item(string text, Action chosen, bool enabled = true)
@@ -326,69 +328,123 @@ public sealed partial class ConversationView : UserControl
 
     static MenuFlyoutItem Heading(string text) => new() { Text = text, IsEnabled = false };
 
-    // FillAgentMenu offers the next turn's runtime, model and reasoning
-    // level, a submenu each, titled with the choice.
     void FillAgentMenu()
     {
         AgentMenu.Items.Clear();
-        var runtimeName = Model.Configuration.Runtime(Model.Next)?.Name ?? "选择运行时";
-        // An unchosen part follows the conversation's current one, or is the runtime's own.
-        var unchosen = Model.NextTurn.HasCurrent ? "沿用当前" : "运行时默认";
+        var runtimeName = Model.ProjectIssue != null ? L10n.Text("选择代理") : Model.Configuration.Runtime(Model.Next)?.Name ?? L10n.Text("选择代理");
 
-        var runtimes = new MenuFlyoutSubItem { Text = "运行时：" + runtimeName };
-        foreach (var runtime in Model.Configuration.Runtimes)
-        {
-            runtimes.Items.Add(Choice("runtime", runtime.Name, runtime.Id == Model.Next, () => Model.ChooseRuntime(runtime.Id)));
-        }
-        runtimes.Items.Add(new MenuFlyoutSeparator());
+        FillExecutionDevice();
+        if (Model.ProjectIssue == null && Model.Configuration.Catalog.Environment(Model.Next) is { } environment)
+            AgentMenu.Items.Add(Heading(L10n.Text("运行环境：") + environment.DisplayName()));
+
+        var runtimes = new MenuFlyoutSubItem { Text = L10n.Text("代理：") + runtimeName };
+        Ui.AddAgentChoices(runtimes.Items, Model.Configuration, Model.ExecutionAgents, runtime =>
+            Choice("runtime", runtime.Name, runtime.Id == Model.Next, () => Model.ChooseRuntime(runtime.Id)));
+        if (runtimes.Items.Count > 0) runtimes.Items.Add(new MenuFlyoutSeparator());
         if (Model.Device.IsLocal)
-        {
-            runtimes.Items.Add(Item("资源库…", window.Shell.OpenLibrary));
-        }
-        runtimes.Items.Add(Item("Agent 运行时设置…", () => window.OpenSettings(SettingsPage.Runtimes)));
+            runtimes.Items.Add(Item(L10n.Text("资源库…"), window.Shell.OpenLibrary));
+        runtimes.Items.Add(Item(L10n.Text("代理设置…"), () => window.OpenSettings(SettingsPage.Runtimes)));
         AgentMenu.Items.Add(runtimes);
+        if (Model.ProjectIssue != null) return;
 
         var modelName = Model.ModelName();
-        var models = new MenuFlyoutSubItem { Text = "模型：" + modelName };
-        FillModels(models.Items, modelName);
+        var models = new MenuFlyoutSubItem { Text = L10n.Text("模型：") + modelName };
+        FillModels(models.Items);
         AgentMenu.Items.Add(models);
 
         var levels = Model.NextTurn.Efforts;
-        if (levels.Length == 0)
+        if (levels.Length > 0)
         {
-            return;
+            var effort = Model.NextTurn.EffectiveEffort;
+            var efforts = new MenuFlyoutSubItem { Text = effort is { } selected ? L10n.Text("推理强度：") + selected : L10n.Text("推理强度") };
+            foreach (var level in levels)
+            {
+                efforts.Items.Add(Choice("effort", level, effort == level, () => Model.Choose(new TurnChoiceChange.Effort(level))));
+            }
+            AgentMenu.Items.Add(efforts);
         }
-        var effort = Model.NextTurn.Effort;
-        var efforts = new MenuFlyoutSubItem { Text = "推理强度：" + (effort ?? Model.NextTurn.CurrentEffort ?? unchosen) };
-        var first = Model.NextTurn.CurrentEffort is { } current ? "沿用当前（" + current + "）" : unchosen;
-        efforts.Items.Add(Choice("effort", first, effort == null, () => Model.Choose(new TurnChoiceChange.Effort(null))));
-        foreach (var level in levels)
+
+        if (Model.NextTurn.PermissionModes.Length > 0)
         {
-            efforts.Items.Add(Choice("effort", level, effort == level, () => Model.Choose(new TurnChoiceChange.Effort(level))));
+            var permission = new MenuFlyoutSubItem { Text = L10n.Text("权限：") + (Model.NextTurn.PermissionMode is { } mode ? L10n.Text(mode.Label) : L10n.Text("代理默认")) };
+            FillPermissionModes(permission.Items);
+            AgentMenu.Items.Add(permission);
         }
-        AgentMenu.Items.Add(efforts);
+        if (Model.SessionOptions.Length > 0)
+        {
+            var session = new MenuFlyoutSubItem { Text = L10n.Text("会话选项") };
+            FillSessionOptions(session.Items);
+            AgentMenu.Items.Add(session);
+        }
     }
 
-    // FillModels lists no choice first (the conversation's current model, or
-    // the runtime's default), then the runtime's own models, before the
-    // models Velune's providers serve.
-    void FillModels(IList<MenuFlyoutItemBase> items, string modelName)
+    void FillExecutionDevice()
+    {
+        var label = L10n.Text("执行设备：") + window.Hub.DeviceName(Model.Device);
+        var devices = Model.Target.Unsent
+            ? window.Hub.Devices().Select(contact => (Name: contact.Name, Device: new Device(contact.PeerId)))
+                .Prepend((Name: window.Hub.DeviceName(Device.Local), Device: Device.Local))
+                .Where(entry => entry.Device != Model.Device).ToArray()
+            : Array.Empty<(string Name, Device Device)>();
+        if (devices.Length == 0)
+        {
+            AgentMenu.Items.Add(Heading(label));
+            return;
+        }
+
+        var menu = new MenuFlyoutSubItem { Text = label };
+        menu.Items.Add(Heading(L10n.Text("在其他设备打开新窗口")));
+        foreach (var (name, device) in devices)
+            menu.Items.Add(Item(name, () => OpenDraftOnDevice(device)));
+        AgentMenu.Items.Add(menu);
+    }
+
+    async void OpenDraftOnDevice(Device device)
+    {
+        var origin = window;
+        var dialog = new ContentDialog
+        {
+            Title = L10n.Text("在其他设备打开新窗口"),
+            Content = Ui.TwoLines(L10n.Text("执行设备：") + origin.Hub.DeviceName(device),
+                L10n.Text("正文将复制到新窗口，新草稿从「无项目」开始。原窗口保留草稿、项目和附件。"), wrap: true),
+            PrimaryButtonText = L10n.Text("打开新窗口"),
+            CloseButtonText = L10n.Text("取消"),
+        };
+        try
+        {
+            if (await origin.ShowDialog(dialog) != ContentDialogResult.Primary ||
+                window != origin || !Model.Target.Unsent || Model.Busy)
+                return;
+            if (!device.IsLocal && !origin.Hub.Devices().Any(contact => contact.PeerId == device.PeerId))
+            {
+                Problems.Report(L10n.Text("打开新窗口"), L10n.Text("目标设备当前不可用。"), device);
+                return;
+            }
+            if (FlushDraft()) origin.OpenDraftOnDevice(device, Input.Text);
+        }
+        catch (Exception failure)
+        {
+            Problems.Report(L10n.Text("打开新窗口"), failure, device);
+        }
+    }
+
+    void FillModels(IList<MenuFlyoutItemBase> items)
     {
         switch (Model.NextCatalog)
         {
             case { Loading: true }:
-                items.Add(Heading("正在读取运行时的模型…"));
+                items.Add(Heading(L10n.Text("正在读取代理的模型…")));
                 break;
             case { Failure.Length: > 0 } failed:
-                items.Add(Heading("无法读取运行时的模型：" + failed.Failure));
+                items.Add(Heading(L10n.Text("无法读取代理的模型：{value}", failed.Failure)));
                 break;
         }
-        var chosenModel = Model.NextTurn.Choice.Model;
-        var first = Model.NextTurn.HasCurrent && Model.NextTurn.Model != null ? "沿用当前（" + modelName + "）" : "运行时默认";
-        items.Add(Choice("model", first, chosenModel == null, () => Model.Choose(new TurnChoiceChange.Model(null))));
+        var shownModel = Model.NextTurn.Model;
+        if (shownModel == null)
+            items.Add(Choice("model", L10n.Text("代理默认"), true, () => { }));
         var choices = Model.NextTurn.Models;
         void Pick(RuntimeModel model) =>
-            items.Add(Choice("model", model.Name, Equals(model.Selection, chosenModel), () => Model.Choose(new TurnChoiceChange.Model(model.Selection))));
+            items.Add(Choice("model", model.Name, Equals(model.Selection, shownModel), () => Model.Choose(new TurnChoiceChange.Model(model.Selection))));
         foreach (var model in choices.Where(model => model.Selection is not ModelSelection.Managed))
         {
             Pick(model);
@@ -396,7 +452,7 @@ public sealed partial class ConversationView : UserControl
         if (choices.Any(model => model.Selection is ModelSelection.Managed))
         {
             items.Add(new MenuFlyoutSeparator());
-            items.Add(Heading("Velune 提供商"));
+            items.Add(Heading(L10n.Text("Velune 提供商")));
             foreach (var model in choices.Where(model => model.Selection is ModelSelection.Managed))
             {
                 Pick(model);
@@ -404,106 +460,114 @@ public sealed partial class ConversationView : UserControl
         }
         items.Add(new MenuFlyoutSeparator());
         FillModelAutoCompaction(items);
-        items.Add(Item("重新读取模型", () => Model.LoadCatalog(Model.Next, true), Model.NextCatalog is not { Loading: true }));
-        items.Add(Item("AI 提供商设置…", () => window.OpenSettings(SettingsPage.Providers)));
+        items.Add(Item(L10n.Text("重新读取模型"), () => Model.LoadCatalog(Model.Next, true), Model.NextCatalog is not { Loading: true }));
+        items.Add(Item(L10n.Text("AI 提供商设置…"), () => window.OpenSettings(SettingsPage.Providers)));
     }
 
-    // FillPermissionMenu offers what the next turn may do, among the runtime
-    // type's modes in its own names. A mode is the session's state in the
-    // runtime: choosing none keeps the current one.
-    void FillPermissionMenu()
-    {
-        PermissionMenu.Items.Clear();
-        if (Model.NextTurn.PermissionModes.Length > 0)
-        {
-            FillPermissionModes();
-        }
-        FillSessionOptions();
-    }
-
-    void FillPermissionModes()
+    void FillPermissionModes(IList<MenuFlyoutItemBase> items)
     {
         var mode = Model.NextTurn.PermissionMode;
-        var current = Model.NextTurn.CurrentPermissionMode;
-        var first = current != null ? "沿用当前（" + current.Label + "）" : Model.NextTurn.HasCurrent ? "沿用当前" : "运行时默认";
-        PermissionMenu.Items.Add(Choice("permission", first, mode == null, () => Model.Choose(new TurnChoiceChange.PermissionMode(null))));
+        if (mode == null)
+            items.Add(Choice("permission", L10n.Text("代理默认"), true, () => { }));
         foreach (var option in Model.NextTurn.PermissionModes)
         {
-            var item = Choice("permission", option.Label, mode?.Id == option.Id, () => Model.Choose(new TurnChoiceChange.PermissionMode(option.Id)));
-            ToolTipService.SetToolTip(item, option.Detail);
-            PermissionMenu.Items.Add(item);
+            var item = Choice("permission", L10n.Text(option.Label), mode?.Id == option.Id, () => Model.Choose(new TurnChoiceChange.PermissionMode(option.Id)));
+            ToolTipService.SetToolTip(item, L10n.Text(option.Detail));
+            items.Add(item);
         }
     }
 
-    // FillCwdMenu offers where an unsent conversation works. This PC's
-    // folders are browsed; another device's are typed, as they exist only on it.
-    void FillCwdMenu()
-    {
-        CwdMenu.Items.Clear();
-        if (Model.Device.IsLocal)
-        {
-            CwdMenu.Items.Add(Item("选择目录…", Browse));
-        }
-        else
-        {
-            CwdMenu.Items.Add(Item("输入目录…", EnterCwd));
-        }
-        if (Model.Cwd.Length > 0)
-        {
-            CwdMenu.Items.Add(Item("使用运行时默认目录", () => SetCwd("")));
-        }
-        if (Model.Configuration.WorkingDirectoryProjects.TryGetValue(Model.Next, out var projects))
-        {
-            var directories = projects.SelectMany(project => project.Directories).Distinct(StringComparer.Ordinal).ToArray();
-            if (directories.Length == 0) return;
-            CwdMenu.Items.Add(new MenuFlyoutSeparator());
-            CwdMenu.Items.Add(Heading("项目目录"));
-            foreach (var path in directories)
-            {
-                CwdMenu.Items.Add(Choice("cwd", path, path == Model.Cwd, () => SetCwd(path)));
-            }
-        }
-    }
+    string ProjectName(string id) => window.Listing.Projects.FirstOrDefault(project => project.Path == id)?.Name
+        ?? Model.Configuration.DirectoryProjects.Values.SelectMany(projects => projects)
+            .FirstOrDefault(project => project.Project == id)?.Name
+        ?? Listing.LastPart(id);
 
-    void SetCwd(string cwd)
+    async void ShowProjectPicker()
     {
-        Model.Cwd = cwd;
-        Render();
-    }
-
-    async void Browse()
-    {
-        if (await window.PickFolder() is { } path)
-        {
-            SetCwd(path);
-        }
-    }
-
-    // EnterCwd takes an absolute path on the device the conversation runs
-    // on; the device checks it when the conversation starts.
-    async void EnterCwd()
-    {
-        var input = new TextBox { Text = Model.Cwd, PlaceholderText = "绝对路径" };
+        var projects = window.Listing.Projects.Select(project => project.Path)
+            .Concat(Model.Configuration.DirectoryProjects.Values.SelectMany(known => known).Select(project => project.Project))
+            .Distinct(StringComparer.Ordinal)
+            .Select(id => (Id: id, Name: ProjectName(id)))
+            .OrderBy(project => project.Name, StringComparer.CurrentCultureIgnoreCase).ToArray();
+        var search = new TextBox { PlaceholderText = L10n.Text("搜索项目名") };
+        var list = new ListView { SelectionMode = ListViewSelectionMode.Single, MinHeight = 120, MaxHeight = 340 };
+        var panel = new StackPanel { Spacing = 8, Children = { search, list } };
         var dialog = new ContentDialog
         {
-            XamlRoot = XamlRoot,
-            Title = "新会话的工作目录",
-            Content = new StackPanel
-            {
-                Spacing = 12,
-                Children =
-                {
-                    new TextBlock { Text = "输入那台设备上的绝对路径；留空使用运行时的默认目录。", TextWrapping = TextWrapping.Wrap },
-                    input,
-                },
-            },
-            PrimaryButtonText = "使用",
-            CloseButtonText = "取消",
-            DefaultButton = ContentDialogButton.Primary,
+            Title = L10n.Text("选择项目"), Content = panel,
+            PrimaryButtonText = L10n.Text("选择"), SecondaryButtonText = L10n.Text("管理项目"), CloseButtonText = L10n.Text("取消"),
         };
-        if (await dialog.ShowAsync() == ContentDialogResult.Primary)
+        void Filter()
         {
-            SetCwd(input.Text.Trim());
+            list.Items.Clear();
+            var query = search.Text.Trim();
+            if (L10n.Text("无项目").Contains(query, StringComparison.CurrentCultureIgnoreCase))
+                list.Items.Add(new ListViewItem { Content = L10n.Text("无项目") });
+            foreach (var project in projects.Where(project => project.Name.Contains(query, StringComparison.CurrentCultureIgnoreCase)))
+                list.Items.Add(new ListViewItem { Content = project.Name, Tag = project.Id });
+            list.SelectedItem = list.Items.OfType<ListViewItem>().FirstOrDefault(item => (string?)item.Tag == Model.Target.Project);
         }
+        list.SelectionChanged += (_, _) => dialog.IsPrimaryButtonEnabled = list.SelectedItem != null;
+        search.TextChanged += (_, _) => Filter();
+        dialog.IsPrimaryButtonEnabled = false;
+        Filter();
+
+        var result = await window.ShowDialog(dialog);
+        if (!Model.Target.Unsent) return;
+        if (result == ContentDialogResult.Primary && list.SelectedItem is ListViewItem picked)
+        {
+            var project = (string?)picked.Tag;
+            if (Model.Target.Project == project) return;
+            Model.SelectProject(project);
+            window.Shell.Changed();
+        }
+        else if (result == ContentDialogResult.Secondary)
+        {
+            ManageProject();
+        }
+    }
+
+    async void ManageProject()
+    {
+        var project = Model.Target.Project;
+        var owner = Model.DirectoryOwner;
+        var local = Model.Configuration.Catalog.UsesLocalPaths(Model.Device, Model.Next);
+        var exact = new TextBox { Header = L10n.Text("仅本次使用的目录"), Text = Model.Target.DraftDirectory ?? "", PlaceholderText = L10n.Text("留空使用项目目录或代理默认目录") };
+        var panel = new StackPanel { Spacing = 8, Children = { exact } };
+        var error = Ui.Error();
+        var dialog = new ContentDialog
+        {
+            Title = project != null ? L10n.Text("管理项目 · {value}", ProjectName(project)) : L10n.Text("管理项目"),
+            Content = panel, PrimaryButtonText = L10n.Text("使用目录"), CloseButtonText = L10n.Text("取消"),
+            SecondaryButtonText = project != null && window.Listing.Projects.Any(known => known.Path == project) ? L10n.Text("编辑项目") : "",
+        };
+        if (local)
+        {
+            var browse = new Button { Content = L10n.Text("浏览…") };
+            browse.Click += async (_, _) =>
+            {
+                try
+                {
+                    if (await window.PickFolder() is { } picked) exact.Text = picked;
+                }
+                catch (Exception failure) { Ui.Show(error, Core.Describe(failure)); }
+            };
+            panel.Children.Add(browse);
+        }
+        panel.Children.Add(error);
+        dialog.PrimaryButtonClick += (_, args) =>
+        {
+            var candidate = exact.Text.Trim();
+            if (candidate.Length == 0 || Path.IsPathFullyQualified(candidate) || (!local && candidate.StartsWith('/'))) return;
+            args.Cancel = true;
+            Ui.Show(error, L10n.Text("请填写绝对路径。"));
+        };
+        var result = await window.ShowDialog(dialog);
+        if (result == ContentDialogResult.Secondary && project != null)
+            window.EditProject(project);
+        if (result != ContentDialogResult.Primary || !Model.Target.Unsent || Model.DirectoryOwner != owner) return;
+        var path = exact.Text.Trim();
+        Model.SelectProject(Model.Target.Project, path.Length > 0 ? path : null);
+        window.Shell.Changed();
     }
 }

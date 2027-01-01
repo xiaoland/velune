@@ -1,5 +1,4 @@
 #!/usr/bin/env node
-// Real Pi + pi-subagents, private state and a loopback-only synthetic model.
 import assert from "node:assert/strict";
 import {spawn} from "node:child_process";
 import {createServer} from "node:http";
@@ -18,8 +17,6 @@ const pi = argument("--pi") ?? process.env.VELUNE_TEST_PI_BINARY ?? find("pi");
 const plugin = resolve(argument("--subagents") ?? join(homedir(), ".pi/agent/npm/node_modules/pi-subagents"));
 assert(pi, "Pass --pi /absolute/path/to/pi");
 const installation = resolvePiSdk({binary:resolve(pi), runtimeTypeId:"pi-1.0"});
-// Direct extension registration below uses the same SDK-bound converter as
-// the production RPC host.
 process.env.VELUNE_PI_SDK_PACKAGE_ROOT = installation.packageDirectory;
 const pluginVersion = JSON.parse(await readFile(join(plugin, "package.json"), "utf8")).version;
 const root = await mkdtemp(join(tmpdir(), "velune-pi-child-host-"));
@@ -102,8 +99,6 @@ const stopRPC = async () => {
 };
 let stderr="";
 try {
-  // Exercise the real extension's route ownership directly: the parent's
-  // explicit sync changes only that instance, not a previously launched child.
   const previousSelection = process.env.VELUNE_PI_SELECTION_FILE;
   const previousModels = process.env.VELUNE_PI_MODELS_PATH;
   process.env.VELUNE_PI_SELECTION_FILE=selection; process.env.VELUNE_PI_MODELS_PATH=models;
@@ -182,8 +177,6 @@ try {
   await send({type:"prompt",message:"/velune-test-registration-disposal "+initialState.data.sessionId});
   await wait(event=>event.type==="extension_ui_request"&&event.statusKey==="velune.test.child-disposal"&&JSON.parse(event.statusText??"{}").oldDisposed&&JSON.parse(event.statusText).independentKept);
   await stopRPC();
-  // A loaded older optional plugin without the public registration export
-  // must not prevent ordinary Pi requests from running.
   const legacy=join(root,"legacy-subagents");await mkdir(legacy);
   await writeFile(join(legacy,"package.json"),JSON.stringify({name:"pi-subagents",type:"module",exports:{".":"./index.mjs"}}));
   await writeFile(join(legacy,"index.mjs"),"export default () => {};\n");
@@ -201,7 +194,7 @@ try {
   assert.equal(text(plainReply.content),"SYNTHETIC_CHILD_OK");
   if(failure)throw failure;
   const result={passed:true,piVersion:installation.version,subagentsVersion:pluginVersion,realModelCalls:0,loopbackRequests:requests,foregroundAndNestedVirtualRoute:true,parallelVirtualRouteAndDiscovery:true,detachedSdkHostAndVirtualRoute:true,childRouteIsolatedFromParentSelection:true,sessionRegistrationDisposalIsolated:true,asyncRunnerExitObserved:true,olderOptionalPluginPreservesOrdinaryPi:true,currentLayoutDiscovery:true,discoveredChildCount:linked.length};
-  const output=resolve(argument("--output")??join(repository,"target/checks/pi-child-host"));await mkdir(output,{recursive:true});await writeFile(join(output,"result.json"),JSON.stringify(result,null,2)+"\n");
+  const output=resolve(argument("--output")??join(repository,"build-output/checks/pi-child-host"));await mkdir(output,{recursive:true});await writeFile(join(output,"result.json"),JSON.stringify(result,null,2)+"\n");
   console.log(JSON.stringify(result));
   passed = true;
 } catch(error) {
@@ -213,6 +206,5 @@ try {
 } finally {
   await stopRPC();
   await new Promise(resolve=>server.close(resolve));
-  // Keep failed state for exact-process diagnosis; no real state is involved.
   if(passed)await rm(root,{recursive:true,force:true});
 }

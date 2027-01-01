@@ -1,13 +1,14 @@
-//! Short-lived ownership of a newly written, not-yet-linked native import.
 use super::*;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
-pub type OwnedImport = (
-    ImportedConversation,
-    BTreeMap<String, Vec<String>>,
-    ImportOwnership,
-);
+/// A new native copy, its message provenance and the proof required to clean it up.
+#[derive(Debug)]
+pub struct OwnedImport {
+    pub conversation: ImportedConversation,
+    pub origins: BTreeMap<String, Vec<String>>,
+    pub ownership: ImportOwnership,
+}
 
 #[derive(Debug)]
 pub struct ImportOwnership {
@@ -39,9 +40,6 @@ impl ImportOwnership {
         matches!(&self.imported, ImportedConversation::Codex { thread_id } if thread_id == id)
     }
 
-    /// The indexing child may append settings metadata but may never generate
-    /// model input/output. A changed prefix or other appended records means
-    /// another writer owns the source: leave it recoverable and refuse cleanup.
     pub(crate) fn refresh_after_materialize(
         &mut self,
         config: &crate::history::HistoryConfig,
@@ -80,8 +78,7 @@ impl ImportOwnership {
         if config.execution != self.execution {
             return Err(Error::new("导入副本所有权不属于此执行设备"));
         }
-        let mut command = config.execution.python();
-        command.args(["-c", r#"
+        let mut command = config.execution.python_helper("verify_owned_import.py", r#"
 import hashlib, os, stat, sys
 path, expected, action = sys.argv[1:]
 info = os.lstat(path)
@@ -101,7 +98,12 @@ try:
         print(canonical)
 finally:
     pass
-"#]).arg(&self.path).arg(&self.digest).arg(if unlink {"unlink"} else {"verify"});
+"#);
+        command
+            .command
+            .arg(&self.path)
+            .arg(&self.digest)
+            .arg(if unlink { "unlink" } else { "verify" });
         let output = config
             .execution
             .output(command, None, config.os_home.as_deref())
@@ -117,8 +119,6 @@ finally:
     }
 }
 
-/// Call only before the new source's logical association is committed. On any
-/// source change, retain it and return its recovery path instead of deleting it.
 pub fn cleanup_owned_import(
     config: &crate::history::HistoryConfig,
     ownership: &ImportOwnership,
