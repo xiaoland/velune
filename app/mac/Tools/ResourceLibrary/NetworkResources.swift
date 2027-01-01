@@ -133,9 +133,8 @@ struct LibraryResourceKey: Hashable {
     func refresh(manual: Bool = false) {
         if manual { directory.refresh(reidentify: false) }
         for source in nodes where !source.store.isPreview {
-            if !source.library.isRefreshing || manual {
-                source.library.reload(manual: manual, statusesOnly: !includeNative)
-            }
+            // The current read may predate a write. Let the library coalesce follow-up reads.
+            source.library.reload(manual: manual, statusesOnly: !includeNative)
         }
     }
 

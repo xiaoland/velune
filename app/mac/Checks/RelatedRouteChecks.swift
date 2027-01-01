@@ -52,9 +52,13 @@ extension Wave4SettingsCheck {
 
     static func waitForRelatedChange(_ window: NSWindow, _ message: String, until ready: () -> Bool) {
         let deadline = Date().addingTimeInterval(12)
-        while !ready() && Date() < deadline { settle(window) }
-        settle(window)
-        require(ready(), "\(message) \(nativeCheckText(in: window.contentView!).suffix(12))")
+        // A queued refresh can start while AppKit processes the preceding result.
+        repeat {
+            let wasReady = ready()
+            settle(window)
+            if wasReady && ready() { return }
+        } while Date() < deadline
+        fail("\(message) \(nativeCheckText(in: window.contentView!).suffix(12))")
     }
 
     /// Back this flow with the real core. A simulator that removes a provider
