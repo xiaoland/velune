@@ -98,7 +98,9 @@ pub fn prepare(
             if !args.len().is_multiple_of(2) {
                 return Err(invalid());
             }
-            args.chunks_exact(2)
+            args.as_chunks::<2>()
+                .0
+                .iter()
                 .map(|pair| [pair[0].clone(), pair[1].replace('\\', "/")])
                 .collect()
         };

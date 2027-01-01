@@ -4,17 +4,16 @@ The queue is advisory coordination between copies of this script.  It never
 replaces the per-worktree build lock or the host-wide resource scheduler, and it
 only records local process ownership so crashed holders do not pin a request.
 """
-import fcntl
 import hashlib
 import json
 import os
 import signal
 import time
 import uuid
-from contextlib import contextmanager
 from pathlib import Path
 
 import process_identity
+from build_lock import FileLock
 
 TERMINAL = {"done", "failed", "canceled", "stale"}
 ACTIVE = {"waiting", "running"}
@@ -46,16 +45,8 @@ def write_json(path, value):
     os.replace(temporary, path)
 
 
-@contextmanager
 def state_lock(state_dir):
-    state_dir = Path(state_dir)
-    state_dir.mkdir(parents=True, exist_ok=True)
-    with (state_dir / "state.lock").open("a+") as handle:
-        fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
-        try:
-            yield
-        finally:
-            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+    return FileLock(Path(state_dir) / "state.lock")
 
 
 def pid_alive(pid, start):

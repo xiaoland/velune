@@ -135,7 +135,7 @@ pub enum Library {
     /// 在目标节点分发源节点的 read_template 结果。更新已有副本时传目标版本 if_version。
     DistributeTemplate {
         source_device_id: String,
-        template: ResourceTemplate,
+        template: Box<ResourceTemplate>,
         if_version: Option<String>,
         #[serde(default)]
         targets: Vec<LibraryTarget>,

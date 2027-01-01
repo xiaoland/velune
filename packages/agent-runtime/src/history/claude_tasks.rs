@@ -365,10 +365,10 @@ impl ClaudeTasks {
             if task.kind == "local_bash" || task.kind == "task" {
                 task.kind = entry.kind.label().into();
             }
-            if task.title == "后台任务" || task.title == "task" || task.title == "local_bash" {
-                if let Some(title) = &entry.title {
-                    task.title = title.clone();
-                }
+            if matches!(task.title.as_str(), "后台任务" | "task" | "local_bash")
+                && let Some(title) = &entry.title
+            {
+                task.title = title.clone();
             }
             task.can_read_output |= entry.can_read();
         }

@@ -195,7 +195,7 @@ impl CoreRuntime {
                 encode(
                     self.distribute_resource_template(
                         source_device_id,
-                        template,
+                        *template,
                         if_version,
                         apply_targets(targets)?,
                         initial_rule,
