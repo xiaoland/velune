@@ -1,8 +1,5 @@
-//! One bounded text generation, for application features without agent tools.
-//! The caller resolves provider, model and credentials; this boundary owns
-//! the native request and response shapes. No routing or hidden retries.
 use crate::gemini;
-use eventsource_stream::Eventsource;
+use eventsource_stream2::Eventsource;
 use futures_util::StreamExt;
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
@@ -71,8 +68,6 @@ pub async fn generate(
             serde_json::from_slice(body.body.get()).map_err(|_| NativeErrorKind::ProviderFailure)?
         }
         NativeOutput::Stream(_) => {
-            // A completed Responses stream includes its final response.
-            // Gemini delivers the text in candidate parts across the stream.
             if !matches!(protocol, Protocol::Responses | Protocol::Gemini) {
                 return Err(NativeErrorKind::ProviderFailure);
             }

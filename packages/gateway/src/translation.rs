@@ -1,6 +1,5 @@
-//! Cross-protocol delivery. Native transport remains in the provider adapters.
 use crate::runtime::{WireEvent, send_json};
-use eventsource_stream::Eventsource;
+use eventsource_stream2::Eventsource;
 use futures_util::{StreamExt, stream};
 use serde_json::json;
 use tokio::sync::mpsc;
@@ -26,8 +25,6 @@ pub(super) fn upstream_headers(mut headers: Vec<Header>, target: Protocol) -> Ve
             .iter()
             .any(|header| header.name.eq_ignore_ascii_case("anthropic-version"))
     {
-        // Only synthesized for a cross-protocol Messages request. Native
-        // Messages callers keep their explicit API version unchanged.
         headers.push(Header {
             name: "anthropic-version".into(),
             value: "2023-06-01".into(),
@@ -78,25 +75,14 @@ pub(super) async fn deliver(
     streaming: bool,
     mut receiver: mpsc::Receiver<WireEvent>,
     sender: mpsc::Sender<WireEvent>,
-) {
-    for note in plan.notes() {
-        tracing::info!(
-            event = "gateway_translation_note",
-            code = note.code,
-            field = note.field,
-            phase = "request"
-        );
-    }
-    // Scheduling handles an attempt that failed before delivering any response.
+) -> bool {
     let Some(first) = receiver.recv().await else {
-        return;
+        return false;
     };
     let WireEvent::Headers(meta) = first else {
         interrupted(&sender, false, "upstream_headers_missing").await;
-        return;
+        return false;
     };
-    // HTTP failures retain the upstream status and body. They are not a
-    // successful LLM output to be translated into another business protocol.
     if !(200..300).contains(&meta.status) || !streaming {
         let mut bytes = Vec::new();
         while let Some(event) = receiver.recv().await {
@@ -104,7 +90,7 @@ pub(super) async fn deliver(
                 WireEvent::Body(chunk) => bytes.extend(chunk),
                 _ => {
                     interrupted(&sender, false, "upstream_body_interrupted").await;
-                    return;
+                    return false;
                 }
             }
         }
@@ -117,7 +103,7 @@ pub(super) async fn deliver(
                 },
             )
             .await;
-            return;
+            return false;
         }
         let body = match serde_json::from_slice(&bytes)
             .ok()
@@ -126,7 +112,7 @@ pub(super) async fn deliver(
             Some(value) => value,
             None => {
                 interrupted(&sender, false, "invalid_upstream_json").await;
-                return;
+                return false;
             }
         };
         for note in plan.notes() {
@@ -137,7 +123,7 @@ pub(super) async fn deliver(
                 phase = "response"
             );
         }
-        send_json(
+        return send_json(
             &sender,
             ResponseBody {
                 meta: converted_meta(meta, false),
@@ -145,7 +131,6 @@ pub(super) async fn deliver(
             },
         )
         .await;
-        return;
     }
 
     let bytes = stream::unfold(receiver, |mut receiver| async move {
@@ -162,43 +147,41 @@ pub(super) async fn deliver(
         Ok(translator) => translator,
         Err(_) => {
             interrupted(&sender, false, "translation_stream_initialization_failed").await;
-            return;
+            return false;
         }
     };
-    let mut committed = false;
     let mut meta = Some(converted_meta(meta, true));
     while let Some(event) = events.next().await {
         let output = match event {
             Ok(event) => translator.push_event(&event.event, &event.data),
             Err(_) => {
-                interrupted(&sender, committed, "upstream_stream_interrupted").await;
-                return;
+                interrupted(&sender, meta.is_none(), "upstream_stream_interrupted").await;
+                return false;
             }
         };
         let output = match output {
             Ok(bytes) => bytes,
             Err(_) => {
-                interrupted(&sender, committed, "invalid_upstream_event").await;
-                return;
+                interrupted(&sender, meta.is_none(), "invalid_upstream_event").await;
+                return false;
             }
         };
         if !output.is_empty() {
-            if let Some(meta) = meta.take() {
-                if sender.send(WireEvent::Headers(meta)).await.is_err() {
-                    return;
-                }
-                committed = true;
+            if let Some(meta) = meta.take()
+                && sender.send(WireEvent::Headers(meta)).await.is_err()
+            {
+                return false;
             }
             if sender.send(WireEvent::Body(output)).await.is_err() {
-                return;
+                return false;
             }
         }
     }
     let output = match translator.finish() {
         Ok(bytes) => bytes,
         Err(_) => {
-            interrupted(&sender, committed, "upstream_terminal_missing").await;
-            return;
+            interrupted(&sender, meta.is_none(), "upstream_terminal_missing").await;
+            return false;
         }
     };
     for note in translator.notes() {
@@ -209,12 +192,10 @@ pub(super) async fn deliver(
             phase = "stream"
         );
     }
-    if let Some(meta) = meta.take()
+    if let Some(meta) = meta
         && sender.send(WireEvent::Headers(meta)).await.is_err()
     {
-        return;
+        return false;
     }
-    if !output.is_empty() {
-        let _ = sender.send(WireEvent::Body(output)).await;
-    }
+    output.is_empty() || sender.send(WireEvent::Body(output)).await.is_ok()
 }

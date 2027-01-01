@@ -1,38 +1,39 @@
-# Contributing to Velune
+# 参与贡献
 
-Velune is in beta. Bug reports, focused documentation fixes, and discussion of user problems are welcome. For a proposed feature, describe the problem and who it affects before investing in an implementation; an issue or discussion is not a commitment to build it.
+## 分支与评审
 
-## Before opening a pull request
+从 `develop` 开始。审查后的源码快照可通过 PR 进入 `main`，不要求每次同步都发版。版本与安装包通过独立的发布流程管理。热修复从 `main` 提交 PR，发行后把变更回流 `develop`。一次 PR 聚焦一个用户或维护问题，说明改动、证据覆盖范围与待决定事项。
 
-- Discuss larger features or changes to product behavior before investing in an implementation. Small, focused improvements and reproducible bug fixes can go directly to a pull request.
-- Send feature pull requests to `develop`. `main` is reserved for promotion, release, and hotfix pull requests.
-- Velune's own source is licensed under AGPL-3.0-only; see [`LICENSE`](LICENSE). By submitting a contribution for inclusion, you make your contribution to Velune available under that license. You retain your copyright; this does not relicense third-party material, which keeps its own terms.
-- No CLA or DCO sign-off process is required. Submit only work you have the right to license under these terms. Identify third-party material and its license, and do not include material whose terms conflict with the project license.
+涉及真实账户或历史时遵守[数据与凭据约定](docs/development/validation.md#数据与凭据)。
 
-## Development and verification
+## 更新文档
 
-Start with `svc --help`, `svc status`, and the [development guide](docs/development.md). Follow the relevant platform README and existing `svc` entry points for setup and builds.
+按读者的问题选择目录。一个主题可以有多个入口，同一条规则只在一处维护。
 
-Use synthetic credentials, conversations, and projects. Verify the layers affected by your change and include the evidence that answers the relevant acceptance question. A focused UI change does not require rebuilding and rechecking all four platforms; shared interface or behavior changes may affect more consumers. Record platform limitations instead of implying broader verification.
-
-Do not commit real account state, tokens, API keys, payment data, Harness histories, or session records. Do not post raw diagnostics publicly. Remove secrets and personal data before sharing a diagnostic excerpt; see the [development data boundary](docs/development.md#隔离验证与敏感数据).
-
-## Pull requests
-
-Keep each pull request focused. Explain the user problem, what changed, and how you checked it. Link relevant discussions or issues when available. Update the owning documentation when a durable product behavior or development rule changes. Never include secrets, real session data, or unredacted diagnostics in a patch or screenshot.
-
-## Documentation audiences
-
-Choose the reader before choosing a file:
-
-| Reader and purpose | Owner |
+| 读者想知道 | 放在哪里 |
 | --- | --- |
-| Product users installing, configuring, or using Velune | Root READMEs and [`docs/usage.md`](docs/usage.md) |
-| Contributors building, testing, releasing, or debugging | [`docs/development.md`](docs/development.md) and its topic pages |
-| Developers understanding a unit or a cross-unit contract | Unit README/TDD and [`docs/product-tdd/`](docs/product-tdd/index.md) |
-| Product and implementation work referring to behavior requirements | [`docs/prd/`](docs/prd/index.md) |
-| Coding agents following task authority, collaboration, or automation constraints | Root or scoped `AGENTS.md` |
+| 怎样使用功能、填写配置或解决操作问题 | [用户手册](docs/manual/index.md) |
+| 产品在什么条件下应当怎样做，权限和限制是什么 | [产品需求](docs/prd/index.md) |
+| 怎样构建、部署、诊断运行实例或恢复数据 | [部署与维护](docs/deployment/index.md) |
+| 怎样安排布局、交互和视觉层级 | [界面设计](DESIGN.md)与[评审方法](docs/design/interface-review.md) |
+| 从哪段代码读起，如何复现和验证 | [开发与验证](docs/development/index.md) |
 
-User instructions describe the task and visible result. Developer documentation describes prerequisites, commands, implementation, and diagnostic limits. Coding-agent instructions describe how the agent must operate. A build command can be necessary for a user-facing source-install workflow; its purpose and reader determine placement, not the mere presence of technical terms. Product agents and Harnesses are domain concepts, not coding-agent instructions.
+例如，怎样试算模型路由见[操作示例](docs/manual/model-routing.md#用-worker-分配日常任务)，试算会不会推进轮询见[选择依据](docs/prd/models-and-usage.md#选择依据)。新增页面时更新对应目录，暂存后运行 `python3 -B scripts/check-doc-links.py` 检查相对链接和标题锚点。
 
-Keep each rule at one owner and link to it elsewhere. PRD owns product behavior; Product TDD owns cross-unit contracts; unit README/TDD owns internal design. Documentation indexes route readers rather than duplicating the rules. Merge superseded statements at their owner and preserve source links; resolve unclear differences before presenting them as current truth. Historical sources and task evidence are not current operating instructions. Beluna is an independent sister project.
+## 客户端翻译
+
+macOS、iOS、Android 和 Windows 共用 [英文](app/i18n/Velune-en.json) 和 [繁体中文（台湾）](app/i18n/Velune-zh-Hant-TW.json) 词表。[界面语言](docs/prd/interaction.md#界面语言)选项使用各语言的自称。简体中文原文既是查找键，也是缺少译文时的回退文本。
+
+在界面上用 `L10n.text("添加设备")`，C# 用 `L10n.Text("添加设备")`，WinUI XAML 用 `{local:Translate Source='添加设备'}`。翻译完整句子。单个动态值用 `L10n.text("启用 {value}", name)`，多个用 `L10n.text("{0}（{1}）", title, count)`。译文可以调换参数顺序，参数里的花括号按原文显示。
+
+用户内容、设备和模型名称、协议值、持久化标识及搜索别名保持原样。不要用译文判断操作状态。
+
+核心传来的内置诊断只在显示时调用 `L10n.diagnostic`，C# 用 `L10n.Diagnostic`。固定消息按原文查找，含参数的消息在词表中使用 `@diagnostic:无法读取图片 {0}：{1}` 这样的完整模板。未匹配的消息和参数保留原文。
+
+修改文案时同步更新两份词表，运行 `python3 -B scripts/check-client-i18n.py` 检查客户端源码、两份词表的键、空译文和占位符。Mac 的 `appkit-bootstrap` 验收会在隔离实例中切换语言，重新启动并验证菜单与恢复跟随系统的行为。
+
+## 公开问题
+
+报告用户场景、影响和复现条件。偶发问题也可记录已观察到的事实与缺失证据。建议先说明需求和现有做法。关闭问题前，说明处置结果或仍可用的追踪入口。发布版回归注明影响范围和可核实的修复版本。
+
+[提交公开问题](https://github.com/xiaoland/velune/issues) · [私下通报漏洞](SECURITY.md)

@@ -1,36 +1,134 @@
 use crate::conversation::{
     ConversationActions, ConversationSnapshot, ConversationSummary, ExecutionKind, Message,
-    MessageBlock, MessageRole, RunState, ToolState, TurnOutcome, first_user_text,
+    MessageBlock, MessageRole, ModelSelection, RunState, ToolState, TurnOutcome, TurnSettings,
+    TurnUsage, first_user_text,
 };
+use crate::execution::ExecutionTarget;
 use serde_json::Value;
+use std::path::Path;
+
+mod events;
+mod history;
+mod tools;
+use history::message_from_pi;
+pub(crate) use history::validate_pi_executions;
+use tools::{
+    apply_tool_result, is_background_task_notification, is_custom_message, is_work_notification,
+    update_tool,
+};
 
 #[derive(Debug, Default, PartialEq, Eq)]
 enum Lifecycle {
     #[default]
     Idle,
+    Starting,
     Running,
+    Stopping,
     Ended,
     Closed,
+}
+
+pub struct PiResumeContext {
+    pub conversation: ConversationSummary,
+    previous_ids: std::collections::BTreeSet<String>,
+    latest_user: Option<String>,
+    next_message_id: u64,
+    executions: crate::conversation::Executions,
+    retained_reply_ids: Vec<String>,
+    sub_agents: Vec<crate::conversation::SubAgent>,
+    confirmations: Vec<crate::conversation::MessageIdentityConfirmation>,
+}
+
+impl PiResumeContext {
+    pub fn from_snapshot(source: &ConversationSnapshot) -> Self {
+        let next_message_id = source
+            .messages
+            .iter()
+            .filter_map(|message| {
+                [
+                    "pi-unconfirmed-",
+                    "message-",
+                    "notice-",
+                    "pi-diagnostic-",
+                    "prompt-error-",
+                    "pi-compaction-",
+                ]
+                .into_iter()
+                .find_map(|prefix| message.id.strip_prefix(prefix)?.parse::<u64>().ok())
+            })
+            .max()
+            .map_or(0, |id| id.saturating_add(1));
+        let latest_user = source
+            .messages
+            .iter()
+            .rev()
+            .find(|message| message.role == MessageRole::User)
+            .map(|message| message.id.clone());
+        let mut executions = source.executions.clone();
+        executions.current = None;
+        Self {
+            conversation: source.conversation.clone(),
+            previous_ids: source
+                .messages
+                .iter()
+                .map(|message| message.id.clone())
+                .collect(),
+            latest_user,
+            next_message_id,
+            executions,
+            retained_reply_ids: source.retained_reply_ids.clone(),
+            sub_agents: source.sub_agents.clone(),
+            confirmations: source.message_identity_confirmations.clone(),
+        }
+    }
 }
 
 #[derive(Debug, Default)]
 pub struct PiProjection {
     pub snapshot: Option<ConversationSnapshot>,
+    session_file: Option<std::path::PathBuf>,
     next_message_id: u64,
+    previous_ids: std::collections::BTreeSet<String>,
+    previous_latest_user: Option<String>,
     active_message_id: Option<String>,
     active_native_message: Option<Value>,
     next_native_identity: Option<String>,
     history_synchronized: bool,
-    /// The current or latest turn ended a model response with an error.
     terminal: Option<TurnOutcome>,
     lifecycle: Lifecycle,
     failed_message_id: Option<String>,
+    usage_before_failed_reply: Option<(String, Option<TurnUsage>)>,
     manual_compaction: Option<String>,
     compaction_notice: Option<Message>,
     compaction_aborted: bool,
 }
 
 impl PiProjection {
+    pub fn set_session_file(&mut self, path: &Path) {
+        self.session_file = Some(path.to_owned());
+    }
+
+    pub(crate) fn session_file(&self) -> Option<&Path> {
+        self.session_file.as_deref()
+    }
+
+    pub(crate) fn session_reference(
+        &self,
+        runtime_id: &str,
+        previous: Option<&str>,
+        frame: &Value,
+        path: &str,
+    ) -> String {
+        let explicit = crate::history::pi_reference(runtime_id, None, path);
+        if let Some(previous) = previous
+            && (previous == explicit
+                || (frame["sessionId"].is_null() && self.session_file() == Some(Path::new(path))))
+        {
+            return previous.to_owned();
+        }
+        crate::history::pi_reference(runtime_id, frame["sessionId"].as_str(), path)
+    }
+
     pub fn new(conversation: ConversationSummary) -> Self {
         Self {
             snapshot: Some(ConversationSnapshot {
@@ -60,7 +158,10 @@ impl PiProjection {
                     can_switch: true,
                 },
             }),
+            session_file: None,
             next_message_id: 0,
+            previous_ids: Default::default(),
+            previous_latest_user: None,
             active_message_id: None,
             active_native_message: None,
             next_native_identity: None,
@@ -68,82 +169,116 @@ impl PiProjection {
             terminal: None,
             lifecycle: Lifecycle::Idle,
             failed_message_id: None,
+            usage_before_failed_reply: None,
             manual_compaction: None,
             compaction_notice: None,
             compaction_aborted: false,
         }
     }
 
-    /// Seed a resumed live view with the history already shown for this source.
-    /// The next native snapshot still owns reconciliation and edit admission.
-    pub fn from_history(source: &ConversationSnapshot) -> Self {
-        let mut projection = Self::new(source.conversation.clone());
-        let snapshot = projection.snapshot.as_mut().expect("history projection");
-        snapshot.messages.clone_from(&source.messages);
-        snapshot
-            .executions
-            .restore(&source.executions, &snapshot.messages);
-        snapshot
-            .work_notification_ids
-            .clone_from(&source.work_notification_ids);
-        snapshot
-            .retained_reply_ids
-            .clone_from(&source.retained_reply_ids);
-        snapshot.sub_agents.clone_from(&source.sub_agents);
-        snapshot
-            .message_identity_confirmations
-            .clone_from(&source.message_identity_confirmations);
-        // A previous live connection can leave local notices in a kept history.
-        // Reserve their numbers before replaying this connection's first events.
-        projection.next_message_id = source
-            .messages
-            .iter()
-            .filter_map(|message| {
-                [
-                    "pi-unconfirmed-",
-                    "message-",
-                    "notice-",
-                    "pi-diagnostic-",
-                    "prompt-error-",
-                    "pi-compaction-",
-                ]
-                .into_iter()
-                .find_map(|prefix| message.id.strip_prefix(prefix)?.parse::<u64>().ok())
-            })
-            .max()
-            .map_or(0, |id| id.saturating_add(1));
+    pub fn resume(source: PiResumeContext) -> Self {
+        let mut projection = Self::new(source.conversation);
+        let snapshot = projection.snapshot.as_mut().expect("fresh Pi projection");
+        snapshot.executions = source.executions;
+        snapshot.retained_reply_ids = source.retained_reply_ids;
+        snapshot.sub_agents = source.sub_agents;
+        snapshot.message_identity_confirmations = source.confirmations;
+        projection.previous_ids = source.previous_ids;
+        projection.previous_latest_user = source.latest_user;
+        projection.next_message_id = source.next_message_id;
         projection
     }
 
-    /// Pi records a failed model response as an assistant message and keeps
-    /// the conversation usable; this tells such a turn from a completed one.
+    pub(crate) fn reset_resume_boundary(&mut self) {
+        self.previous_ids.clear();
+        self.previous_latest_user = None;
+    }
+
     pub fn turn_failed(&self) -> bool {
         self.terminal == Some(TurnOutcome::Failed)
     }
 
-    /// An accepted prompt may still be waiting for the runtime to start.
     pub fn begin_turn(&mut self) {
+        self.usage_before_failed_reply = None;
         self.compaction_notice = None;
         self.terminal = None;
         if let Some(snapshot) = &mut self.snapshot {
             snapshot.executions.begin(ExecutionKind::UserTurn, false);
         }
-        if !matches!(self.lifecycle, Lifecycle::Running | Lifecycle::Closed) {
+        if !self.turn_running() && self.can_sync_history() {
             self.lifecycle = Lifecycle::Idle;
+            self.show_running();
         }
     }
 
-    /// A preflight question can precede the prompt acknowledgement. A later
-    /// rejection ends that attempt without marking the transport disconnected.
+    pub(crate) fn show_running(&mut self) {
+        if let Some(snapshot) = &mut self.snapshot {
+            snapshot.run_state = RunState::Running;
+            snapshot.actions.can_send = false;
+            snapshot.actions.can_cancel = true;
+        }
+    }
+
+    pub(crate) fn turn_running(&self) -> bool {
+        matches!(
+            self.lifecycle,
+            Lifecycle::Starting | Lifecycle::Running | Lifecycle::Stopping
+        )
+    }
+
+    pub(crate) fn acknowledge_abort(&mut self, activity_id: Option<&str>) {
+        if matches!(self.lifecycle, Lifecycle::Starting | Lifecycle::Running)
+            && let Some(snapshot) = &mut self.snapshot
+            && snapshot.executions.current.as_ref().map(|a| a.id.as_str()) == activity_id
+        {
+            self.lifecycle = Lifecycle::Stopping;
+            snapshot.run_state = RunState::Stopping;
+            snapshot.actions.can_send = false;
+            snapshot.actions.can_cancel = false;
+            snapshot.revision += 1;
+        }
+    }
+
+    pub(crate) fn can_steer(&self) -> bool {
+        self.lifecycle == Lifecycle::Running && self.manual_compaction.is_none()
+    }
+
+    pub(crate) fn acknowledge_prompt(&mut self, data: &Value) {
+        if self.turn_running() {
+            return;
+        }
+        match data["disposition"].as_str() {
+            Some("handled") => {
+                if self.turn_ended() {
+                    self.begin_turn();
+                }
+                self.finish_unstarted_prompt(TurnOutcome::Completed);
+            }
+            Some("queued") => self.show_idle(),
+            _ => {
+                if self.turn_ended() {
+                    self.begin_turn();
+                }
+                self.lifecycle = Lifecycle::Starting;
+                self.show_running();
+            }
+        }
+    }
+
     pub(crate) fn reject_prompt(&mut self, detail: &str) {
-        self.terminal = Some(TurnOutcome::Failed);
-        self.lifecycle = Lifecycle::Ended;
         self.history_synchronized = false;
+        let turn_running = self.turn_running();
+        if !turn_running {
+            self.terminal = Some(TurnOutcome::Failed);
+            self.lifecycle = Lifecycle::Ended;
+        }
         if let Some(snapshot) = &mut self.snapshot {
             snapshot.executions.finish(Some(TurnOutcome::Failed));
-            snapshot.run_state = RunState::Failed;
-            snapshot.actions.can_send = true;
-            snapshot.actions.can_cancel = false;
+            if !turn_running {
+                snapshot.run_state = RunState::Failed;
+                snapshot.actions.can_send = true;
+                snapshot.actions.can_cancel = false;
+            }
             snapshot.messages.push(Message {
                 id: format!("prompt-error-{}", self.next_message_id),
                 role: MessageRole::System,
@@ -154,6 +289,9 @@ impl PiProjection {
                 turn_settings: None,
                 turn_usage: None,
                 branch_point: None,
+                agent_source: None,
+                phase: None,
+                delivery: Default::default(),
                 completed: true,
             });
             self.next_message_id += 1;
@@ -161,25 +299,35 @@ impl PiProjection {
         }
     }
 
-    pub(crate) fn finish_handled_prompt(&mut self) {
-        self.terminal = Some(TurnOutcome::Completed);
-        self.lifecycle = Lifecycle::Ended;
-        self.invalidate_history();
+    pub(crate) fn finish_unstarted_prompt(&mut self, outcome: TurnOutcome) {
         if let Some(snapshot) = &mut self.snapshot {
-            snapshot.executions.finish(Some(TurnOutcome::Completed));
-            snapshot.run_state = RunState::Idle;
+            snapshot.executions.finish(Some(outcome));
+        }
+        if !self.turn_running() {
+            self.terminal = Some(outcome);
+            self.lifecycle = Lifecycle::Ended;
+            self.invalidate_history();
+            self.show_idle();
+        }
+    }
+
+    fn show_idle(&mut self) {
+        if let Some(snapshot) = &mut self.snapshot {
+            snapshot.run_state = if self.terminal == Some(TurnOutcome::Failed) {
+                RunState::Failed
+            } else {
+                RunState::Idle
+            };
             snapshot.actions.can_send = true;
             snapshot.actions.can_cancel = false;
             snapshot.revision += 1;
         }
     }
 
-    /// Completion stays observable until the next accepted prompt.
     pub fn turn_ended(&self) -> bool {
         matches!(self.lifecycle, Lifecycle::Ended | Lifecycle::Closed)
     }
 
-    /// A terminal transport failure leaves the current projection readable.
     pub fn can_sync_history(&self) -> bool {
         self.lifecycle != Lifecycle::Closed
     }
@@ -214,633 +362,6 @@ impl PiProjection {
 
     pub fn history_synchronized(&self) -> bool {
         self.history_synchronized
-    }
-
-    /// Native child identities persist independently of the current active work set.
-    /// Missing metadata (including ordinary get_messages responses) proves nothing
-    /// about identities observed previously.
-    pub(crate) fn update_sub_agents(&mut self, records: &Value, overwrite: bool) {
-        if let Some(snapshot) = &mut self.snapshot
-            && merge_sub_agents(snapshot, records, overwrite)
-        {
-            snapshot.revision = snapshot.revision.saturating_add(1);
-        }
-    }
-
-    pub fn replace_history(&mut self, response: &Value) {
-        if self.lifecycle == Lifecycle::Closed {
-            return;
-        }
-        let Some(mut snapshot) = self.snapshot.take() else {
-            return;
-        };
-        let messages = response["data"]["messages"]
-            .as_array()
-            .or_else(|| response["messages"].as_array());
-        let Some(messages) = messages else {
-            self.snapshot = Some(snapshot);
-            return;
-        };
-        merge_sub_agents(&mut snapshot, &response["subAgents"], true);
-        let mut projected: Vec<Message> = Vec::new();
-        let mut work_notification_ids = Vec::new();
-        // The user message that starts the turn the following replies belong to.
-        let mut turn = None;
-        // Pi's estimate of every reply so far, by its price list.
-        let mut cost = 0.0;
-        for (index, message) in messages.iter().enumerate() {
-            let work_notification = is_work_notification(message);
-            if message["role"] == "toolResult" {
-                apply_tool_result(&mut projected, message, message["id"].as_str());
-            } else if let Some(mut message) = message_from_pi(message, format!("message-{index}")) {
-                if message.role == MessageRole::User {
-                    message.turn_settings = Some(crate::conversation::TurnSettings::default());
-                    turn = Some(projected.len());
-                }
-                if work_notification {
-                    work_notification_ids.push(message.id.clone());
-                }
-                projected.push(message);
-            }
-            // Pi records the model on each reply; the turn's is its first reply's.
-            if message["role"] == "assistant"
-                && let Some(model) = message["model"].as_str().filter(|model| !model.is_empty())
-                && let Some(settings) =
-                    turn.and_then(|index| projected[index].turn_settings.as_mut())
-                && settings.model.is_none()
-            {
-                settings.model = Some(model.to_owned());
-                // Pi's native catalogs key models by provider and id.
-                // Keep that identity for history editing; a bare id is
-                // not an explicit catalog selection. Velune's virtual
-                // routes are resolved from their managed request metadata.
-                settings.model_selection = message["provider"]
-                    .as_str()
-                    .filter(|provider| {
-                        !provider.is_empty() && !matches!(*provider, "velune" | "velune-gateway")
-                    })
-                    .map(|provider| crate::conversation::ModelSelection::Native {
-                        provider_id: Some(provider.to_owned()),
-                        model_id: model.to_owned(),
-                    });
-            }
-            if message["role"] == "assistant" {
-                cost += message["usage"]["cost"]["total"].as_f64().unwrap_or(0.0);
-            }
-            if message["role"] == "assistant"
-                && let Some(index) = turn
-                && message["usage"].is_object()
-            {
-                let mut usage = pi_usage(&message["usage"]);
-                // A model without a price costs 0 in Pi's estimate: unknown, not free.
-                usage.session_cost_micro_usd = crate::conversation::micro_usd(cost);
-                match &mut projected[index].turn_usage {
-                    Some(total) => total.add(&usage),
-                    total => *total = Some(usage),
-                }
-            }
-        }
-        self.history_synchronized = true;
-        let mut confirmed: std::collections::BTreeSet<_> = snapshot
-            .message_identity_confirmations
-            .iter()
-            .map(|confirmation| confirmation.previous_id.clone())
-            .collect();
-        if let Some(confirmations) = response["identityConfirmations"].as_array() {
-            for confirmation in confirmations {
-                let confirmation = serde_json::from_value::<
-                    crate::conversation::MessageIdentityConfirmation,
-                >(confirmation.clone())
-                .expect("Pi client validates identity confirmations at the RPC boundary");
-                if confirmed.insert(confirmation.previous_id.clone()) {
-                    snapshot.message_identity_confirmations.push(confirmation);
-                }
-            }
-        }
-        let native_ids: std::collections::BTreeSet<_> = projected
-            .iter()
-            .map(|message| message.id.as_str())
-            .collect();
-        snapshot
-            .message_identity_confirmations
-            .retain(|confirmation| native_ids.contains(confirmation.current_id.as_str()));
-        retain_diagnostics(
-            &snapshot.messages,
-            &mut projected,
-            &snapshot.message_identity_confirmations,
-        );
-        if let Some(notice) = &self.compaction_notice {
-            projected.push(notice.clone());
-        }
-        snapshot
-            .executions
-            .confirm(&snapshot.message_identity_confirmations);
-        snapshot.messages = projected;
-        snapshot.work_notification_ids = work_notification_ids;
-        if let Some(ids) = response["retainedReplyIds"]
-            .as_array()
-            .or_else(|| response["data"]["retainedReplyIds"].as_array())
-        {
-            snapshot.retained_reply_ids = ids
-                .iter()
-                .filter_map(Value::as_str)
-                .map(str::to_owned)
-                .collect();
-        }
-        // Live get_messages has no native tombstone metadata. Retain the hints
-        // restored from the SDK history read and follow identity confirmations.
-        for confirmation in &snapshot.message_identity_confirmations {
-            for id in &mut snapshot.retained_reply_ids {
-                if *id == confirmation.previous_id {
-                    *id = confirmation.current_id.clone();
-                }
-            }
-        }
-        snapshot
-            .retained_reply_ids
-            .retain(|id| snapshot.messages.iter().any(|message| message.id == *id));
-        snapshot.executions.retain(&snapshot.messages);
-        let visible: std::collections::BTreeSet<_> = snapshot
-            .messages
-            .iter()
-            .map(|message| message.id.as_str())
-            .collect();
-        let claimed: std::collections::BTreeSet<_> = snapshot
-            .executions
-            .records
-            .iter()
-            .flat_map(|record| record.message_ids.iter().cloned())
-            .collect();
-        let mut start = 0;
-        for (index, native) in messages.iter().enumerate() {
-            if let Some(outcome) = pi_outcome(native) {
-                let ids: Vec<_> = messages[start..=index]
-                    .iter()
-                    .filter_map(|m| m["id"].as_str())
-                    .filter(|id| visible.contains(id) && !claimed.contains(*id))
-                    .map(str::to_owned)
-                    .collect();
-                if !ids.is_empty() {
-                    snapshot.executions.history(
-                        format!("pi-history-{index}"),
-                        ExecutionKind::UserTurn,
-                        ids,
-                        Some(outcome),
-                    );
-                }
-                start = index + 1;
-            }
-        }
-        refresh_title(&mut snapshot);
-        snapshot.revision = snapshot.revision.saturating_add(1);
-        self.snapshot = Some(snapshot);
-    }
-
-    pub fn set_conversation(&mut self, conversation: ConversationSummary) {
-        if let Some(snapshot) = self.snapshot.as_mut() {
-            if snapshot.conversation.id != conversation.id {
-                snapshot.sub_agents.clear();
-            }
-            snapshot.conversation = conversation;
-            snapshot.revision = snapshot.revision.saturating_add(1);
-        }
-    }
-
-    pub fn apply_event(&mut self, event: &Value) {
-        if self.lifecycle == Lifecycle::Closed {
-            return;
-        }
-        let Some(mut snapshot) = self.snapshot.take() else {
-            return;
-        };
-        let before = snapshot.messages.len();
-        match event["type"].as_str().unwrap_or_default() {
-            "agent_start" | "turn_start" => {
-                if event["type"] == "agent_start" {
-                    self.terminal = None;
-                    self.lifecycle = Lifecycle::Running;
-                }
-                snapshot.run_state = RunState::Running;
-                snapshot.actions.can_send = false;
-                snapshot.actions.can_cancel = true;
-            }
-            "message_update" => {
-                // Pi 1.0.2 JSON/RPC deliberately omits cumulative `message` and
-                // `partial`. Reconstruct its native content from ordered deltas.
-                if let (Some(id), Some(native)) =
-                    (&self.active_message_id, &mut self.active_native_message)
-                {
-                    apply_assistant_delta(native, &event["assistantMessageEvent"]);
-                    if let Some(mut message) = message_from_pi(native, id.clone()) {
-                        message.completed = event["type"] == "message_end"
-                            || message.role != MessageRole::Assistant;
-                        if let Some(existing) = snapshot.messages.iter_mut().find(|m| m.id == *id) {
-                            *existing = message;
-                        } else {
-                            snapshot.messages.push(message);
-                        }
-                    }
-                }
-            }
-            "message_start" | "message_end" => {
-                let native = &event["message"];
-                if event["type"] == "message_end" && native["role"] == "assistant" {
-                    self.terminal = pi_outcome(native);
-                }
-                if native["role"] == "toolResult" {
-                    if event["type"] == "message_start" {
-                        self.active_message_id = self.next_native_identity.take();
-                    }
-                    apply_tool_result(
-                        &mut snapshot.messages,
-                        native,
-                        self.active_message_id.as_deref(),
-                    );
-                    if event["type"] == "message_end" {
-                        self.active_message_id = None;
-                    }
-                } else {
-                    let id = if event["type"] == "message_start" {
-                        let id = self
-                            .next_native_identity
-                            .take()
-                            .or_else(|| native["id"].as_str().map(str::to_owned))
-                            .unwrap_or_else(|| {
-                                let id = format!("pi-unconfirmed-{}", self.next_message_id);
-                                self.next_message_id += 1;
-                                id
-                            });
-                        self.active_message_id = Some(id.clone());
-                        self.active_native_message =
-                            (native["role"] == "assistant").then(|| native.clone());
-                        id
-                    } else {
-                        self.active_message_id
-                            .clone()
-                            .unwrap_or_else(|| format!("message-{}", self.next_message_id))
-                    };
-                    if let Some(mut message) = message_from_pi(native, id.clone()) {
-                        snapshot
-                            .work_notification_ids
-                            .retain(|known| known != &message.id);
-                        if is_work_notification(native) {
-                            snapshot.work_notification_ids.push(message.id.clone());
-                        }
-                        if event["type"] == "message_end" && native["role"] == "assistant" {
-                            self.failed_message_id =
-                                (self.terminal == Some(TurnOutcome::Failed)).then(|| id.clone());
-                        }
-                        message.completed = event["type"] == "message_end"
-                            || message.role != MessageRole::Assistant;
-                        if let Some(existing) = snapshot.messages.iter_mut().find(|m| m.id == id) {
-                            *existing = message;
-                        } else {
-                            snapshot.messages.push(message);
-                        }
-                    }
-                    if event["type"] == "message_end" {
-                        self.active_message_id = None;
-                        self.active_native_message = None;
-                    }
-                }
-            }
-            "tool_execution_start" | "tool_execution_update" | "tool_execution_end" => {
-                let id = event["toolCallId"].as_str();
-                let state = match event["type"].as_str() {
-                    Some("tool_execution_end") if event["isError"] == true => ToolState::Failed,
-                    Some("tool_execution_end") => ToolState::Completed,
-                    _ => ToolState::Running,
-                };
-                let output = text_content(
-                    event
-                        .get("result")
-                        .or_else(|| event.get("partialResult"))
-                        .unwrap_or(&Value::Null),
-                );
-                if !update_tool(&mut snapshot.messages, id, state.clone(), output.clone()) {
-                    snapshot.messages.push(Message {
-                        turn_settings: None,
-                        turn_usage: None,
-                        branch_point: None,
-                        completed: true,
-                        id: format!("tool-{}", id.unwrap_or_default()),
-                        role: MessageRole::Tool,
-                        timestamp_unix_ms: None,
-                        blocks: vec![MessageBlock::Tool {
-                            tool_id: id.map(str::to_owned),
-                            title: event["toolName"].as_str().unwrap_or("工具").into(),
-                            state,
-                            output,
-                            conversation_id: None,
-                        }],
-                    });
-                }
-            }
-            "extension_ui_request"
-                if event["method"] == "setStatus"
-                    && event["statusKey"] == "velune.message-identity" =>
-            {
-                self.next_native_identity = event["statusText"].as_str().map(str::to_owned);
-                self.snapshot = Some(snapshot);
-                return;
-            }
-            "extension_ui_request"
-                if event["method"] == "setStatus"
-                    && event["statusKey"] == "velune.session-metadata" =>
-            {
-                let Some(metadata) = event["statusText"]
-                    .as_str()
-                    .and_then(|text| serde_json::from_str::<Value>(text).ok())
-                else {
-                    tracing::warn!(target: "velune_agent_runtime", event="pi_projection_metadata_invalid");
-                    snapshot.run_state = RunState::Failed;
-                    snapshot.actions.can_send = false;
-                    snapshot.messages.push(Message {
-                        turn_settings: None,
-                        turn_usage: None,
-                        branch_point: None,
-                        completed: true,
-                        id: format!("notice-{}", self.next_message_id),
-                        role: MessageRole::System,
-                        timestamp_unix_ms: None,
-                        blocks: vec![MessageBlock::Notice {
-                            text: "运行时会话元数据格式无效".into(),
-                        }],
-                    });
-                    self.next_message_id += 1;
-                    snapshot.revision += 1;
-                    self.snapshot = Some(snapshot);
-                    return;
-                };
-                if let Some(path) = metadata["sessionFile"].as_str() {
-                    let id = format!("{}:{path}", snapshot.conversation.runtime_id);
-                    if snapshot.conversation.id != id {
-                        snapshot.sub_agents.clear();
-                    }
-                    snapshot.conversation.id = id;
-                }
-                snapshot.conversation.cwd = metadata["cwd"].as_str().map(str::to_owned);
-                snapshot.conversation.created_at_unix_ms = metadata["createdUnixMs"].as_i64();
-                snapshot.conversation.title =
-                    crate::conversation::conversation_title(metadata["name"].as_str(), None);
-                self.history_synchronized = false;
-            }
-            "session_info_changed" => {
-                snapshot.conversation.title = crate::conversation::conversation_title(
-                    event["name"].as_str(),
-                    first_user_text(&snapshot.messages),
-                );
-            }
-            "compaction_start" => {
-                self.compaction_aborted = false;
-                self.compaction_status(&mut snapshot, "正在压缩上下文".into(), false);
-            }
-            "compaction_end" => {
-                self.compaction_aborted = event["aborted"] == true;
-                let succeeded = event["result"].is_object();
-                let text = if self.compaction_aborted {
-                    "上下文压缩已取消".into()
-                } else if let Some(error) = event["errorMessage"].as_str() {
-                    format!("上下文压缩失败：{error}")
-                } else if succeeded {
-                    "上下文已压缩".into()
-                } else {
-                    "上下文未压缩".into()
-                };
-                self.compaction_status(&mut snapshot, text, true);
-
-                self.history_synchronized = false;
-            }
-            "response"
-                if event["command"] == "compact"
-                    && event["id"].as_str() == self.manual_compaction.as_deref() =>
-            {
-                let failed = event["success"] != true && !self.compaction_aborted;
-                if failed
-                    && self
-                        .compaction_notice
-                        .as_ref()
-                        .is_none_or(|message| !message.completed)
-                {
-                    self.compaction_status(
-                        &mut snapshot,
-                        format!(
-                            "上下文压缩失败：{}",
-                            event["error"].as_str().unwrap_or("运行时未提供原因")
-                        ),
-                        true,
-                    );
-                }
-                self.manual_compaction = None;
-                self.terminal = Some(if self.compaction_aborted {
-                    TurnOutcome::Cancelled
-                } else if failed {
-                    TurnOutcome::Failed
-                } else {
-                    TurnOutcome::Completed
-                });
-                self.lifecycle = Lifecycle::Ended;
-                snapshot.executions.finish(self.terminal);
-                snapshot.run_state = RunState::Idle;
-                snapshot.actions.can_send = true;
-                snapshot.actions.can_cancel = false;
-                self.history_synchronized = false;
-            }
-            "agent_settled" => {
-                if self.manual_compaction.is_some() {
-                    self.snapshot = Some(snapshot);
-                    return;
-                }
-                if self.lifecycle != Lifecycle::Running {
-                    self.snapshot = Some(snapshot);
-                    return;
-                }
-                // Pi 1.1+ also reports cancellation before an assistant message
-                // exists, for example while a before_agent_start hook runs.
-                if event["aborted"] == true {
-                    self.terminal = Some(TurnOutcome::Cancelled);
-                }
-                self.lifecycle = Lifecycle::Ended;
-                snapshot.executions.finish(self.terminal);
-                for message in &mut snapshot.messages {
-                    message.completed = true;
-                }
-                self.history_synchronized = false;
-                snapshot.run_state = if self.terminal == Some(TurnOutcome::Failed) {
-                    RunState::Failed
-                } else {
-                    RunState::Idle
-                };
-                snapshot.actions.can_send = true;
-                snapshot.actions.can_cancel = false;
-                self.active_message_id = None;
-                self.active_native_message = None;
-                self.next_native_identity = None;
-            }
-            "auto_retry_start" => {
-                if let Some(id) = self.failed_message_id.take() {
-                    snapshot.messages.retain(|message| message.id != id);
-                }
-                self.terminal = None;
-                let text = event["errorMessage"]
-                    .as_str()
-                    .unwrap_or("Pi 请求失败")
-                    .to_owned();
-                let message = Message {
-                    id: "pi-auto-retry".into(),
-                    role: MessageRole::System,
-                    timestamp_unix_ms: None,
-                    blocks: vec![MessageBlock::RuntimeFailure {
-                        failure: crate::conversation::RuntimeFailureKind::Other,
-                        detail: text,
-                        retry: Some(crate::conversation::RuntimeRetry::Native),
-                    }],
-                    completed: false,
-                    turn_settings: None,
-                    turn_usage: None,
-                    branch_point: None,
-                };
-                snapshot.executions.attach(&message.id);
-                if let Some(old) = snapshot.messages.iter_mut().find(|m| m.id == message.id) {
-                    *old = message;
-                } else {
-                    snapshot.messages.push(message);
-                }
-            }
-            "auto_retry_end" => {
-                snapshot
-                    .messages
-                    .retain(|message| message.id != "pi-auto-retry");
-            }
-            "extension_error" => {
-                let event_name = event["event"].as_str().unwrap_or_default();
-                let text = format!(
-                    "Pi 扩展错误：{}\n扩展路径：{}\n事件：{}",
-                    event["error"].as_str().unwrap_or("上游未提供错误详情"),
-                    event["extensionPath"].as_str().unwrap_or_default(),
-                    event_name
-                );
-                let startup = event_name == "session_start" && self.lifecycle == Lifecycle::Idle;
-                self.diagnostic(&mut snapshot, text, startup);
-            }
-            "velune_error" | "velune_closed" => {
-                let compacting = self.manual_compaction.is_some();
-                let error = event["error"]
-                    .as_str()
-                    .unwrap_or("Pi 控制连接已关闭，请重新连接。");
-                if compacting
-                    || self
-                        .compaction_notice
-                        .as_ref()
-                        .is_some_and(|message| !message.completed)
-                {
-                    self.compaction_status(
-                        &mut snapshot,
-                        format!("上下文压缩已中断：{error}"),
-                        true,
-                    );
-                }
-                self.manual_compaction = None;
-                self.lifecycle = Lifecycle::Closed;
-                self.terminal = Some(TurnOutcome::Failed);
-                snapshot.run_state = RunState::Failed;
-                snapshot.actions.can_send = false;
-                snapshot.actions.can_cancel = false;
-                snapshot
-                    .messages
-                    .retain(|message| message.id != "pi-auto-retry");
-                for message in &mut snapshot.messages {
-                    message.completed = true;
-                    for block in &mut message.blocks {
-                        if let MessageBlock::Tool { state, .. } = block
-                            && matches!(state, ToolState::Pending | ToolState::Running)
-                        {
-                            *state = ToolState::Failed;
-                        }
-                    }
-                }
-                if !compacting {
-                    self.diagnostic(&mut snapshot, error.into(), false);
-                }
-                for message in &snapshot.messages[before.min(snapshot.messages.len())..] {
-                    snapshot.executions.attach(&message.id);
-                }
-                snapshot.executions.finish(Some(TurnOutcome::Failed));
-            }
-            _ => {
-                self.snapshot = Some(snapshot);
-                return;
-            }
-        }
-        for message in &snapshot.messages[before.min(snapshot.messages.len())..] {
-            snapshot.executions.attach(&message.id);
-        }
-        refresh_title(&mut snapshot);
-        snapshot.revision = snapshot.revision.saturating_add(1);
-        self.snapshot = Some(snapshot);
-    }
-
-    fn diagnostic(&mut self, snapshot: &mut ConversationSnapshot, text: String, startup: bool) {
-        let message = Message {
-            id: format!("pi-diagnostic-{}", self.next_message_id),
-            role: MessageRole::System,
-            timestamp_unix_ms: None,
-            blocks: vec![MessageBlock::Notice { text }],
-            completed: true,
-            turn_settings: None,
-            turn_usage: None,
-            branch_point: None,
-        };
-        self.next_message_id += 1;
-        if startup {
-            // Startup diagnostics belong to the connection, including after a rewind.
-            let index = snapshot
-                .messages
-                .iter()
-                .position(|message| !message.id.starts_with("pi-diagnostic-"))
-                .unwrap_or(snapshot.messages.len());
-            snapshot.messages.insert(index, message);
-        } else {
-            snapshot.messages.push(message);
-        }
-    }
-
-    fn compaction_status(
-        &mut self,
-        snapshot: &mut ConversationSnapshot,
-        text: String,
-        completed: bool,
-    ) {
-        let id = self
-            .compaction_notice
-            .as_ref()
-            .filter(|message| !message.completed)
-            .map(|message| message.id.clone())
-            .unwrap_or_else(|| {
-                self.next_message_id += 1;
-                format!("pi-compaction-{}", self.next_message_id)
-            });
-        let message = Message {
-            id,
-            role: MessageRole::System,
-            timestamp_unix_ms: None,
-            blocks: vec![MessageBlock::ContextCompaction { text }],
-            completed,
-            turn_settings: None,
-            turn_usage: None,
-            branch_point: None,
-        };
-        if let Some(old) = snapshot
-            .messages
-            .iter_mut()
-            .find(|old| old.id == message.id)
-        {
-            *old = message.clone();
-        } else {
-            snapshot.messages.push(message.clone());
-        }
-        snapshot.executions.attach(&message.id);
-        self.compaction_notice = Some(message);
     }
 }
 
@@ -898,8 +419,6 @@ fn apply_assistant_delta(message: &mut Value, event: &Value) {
     let Some(content) = message["content"].as_array_mut() else {
         return;
     };
-    // The fixed protocol indexes blocks consecutively; an invalid index cannot
-    // allocate an unbounded sparse message or silently attach to another block.
     if index > content.len() {
         tracing::error!(target: "velune_agent_runtime", event="pi_stream_block_index_invalid", index, expected_max=content.len(), detail="Pi 流式块索引跳过已有内容范围");
         return;
@@ -938,7 +457,7 @@ fn apply_assistant_delta(message: &mut Value, event: &Value) {
                 serde_json::json!({"type":"toolCall","id":event["id"],"name":event["toolName"]})
         }
         Some("toolcall_end") => *block = event["toolCall"].clone(),
-        _ => {} // Tool argument fragments are not a separate presentation block.
+        _ => {}
     }
 }
 
@@ -970,329 +489,80 @@ fn text_content(value: &Value) -> Option<String> {
             .join("\n")
     })
 }
-fn update_tool(
-    messages: &mut [Message],
-    id: Option<&str>,
-    state: ToolState,
-    output: Option<String>,
-) -> bool {
-    let Some(id) = id else {
-        return false;
-    };
-    for message in messages.iter_mut().rev() {
-        for block in &mut message.blocks {
-            if let MessageBlock::Tool {
-                tool_id,
-                state: current,
-                output: current_output,
-                ..
-            } = block
-                && tool_id.as_deref() == Some(id)
-            {
-                *current = state;
-                if output.is_some() {
-                    *current_output = output;
-                }
-                return true;
-            }
-        }
+
+fn add_usage(total: &mut Option<TurnUsage>, usage: TurnUsage) {
+    match total {
+        Some(total) => total.add(&usage),
+        None => *total = Some(usage),
     }
-    false
-}
-/// Pi tool results carry images the tool read as content blocks next to the
-/// text; a block without data has nothing to show.
-fn image_blocks(content: &Value) -> Vec<MessageBlock> {
-    content
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|block| block["type"] == "image")
-        .map(|block| match block["data"].as_str() {
-            Some(data) => MessageBlock::Image {
-                media_type: block["mimeType"].as_str().map(str::to_owned),
-                source: crate::conversation::ImageSource::Data { data: data.into() },
-            },
-            None => MessageBlock::Notice {
-                text: "图片".into(),
-            },
-        })
-        .collect()
-}
-fn apply_tool_result(messages: &mut Vec<Message>, native: &Value, identity: Option<&str>) {
-    let id = native["toolCallId"].as_str();
-    let state = if native["isError"] == true {
-        ToolState::Failed
-    } else {
-        ToolState::Completed
-    };
-    let output = text_content(&native["content"]);
-    let images = image_blocks(&native["content"]);
-    if !update_tool(messages, id, state.clone(), output.clone()) {
-        let mut blocks = vec![MessageBlock::Tool {
-            tool_id: id.map(str::to_owned),
-            title: native["toolName"].as_str().unwrap_or("工具").into(),
-            state,
-            output,
-            conversation_id: None,
-        }];
-        blocks.extend(images);
-        messages.push(Message {
-            turn_settings: None,
-            turn_usage: None,
-            branch_point: None,
-            completed: true,
-            id: identity
-                .map(str::to_owned)
-                .unwrap_or_else(|| format!("tool-result-{}", messages.len())),
-            role: MessageRole::Tool,
-            timestamp_unix_ms: native["timestamp"].as_i64(),
-            blocks,
-        });
-    } else {
-        attach_tool_images(messages, id, &images);
-    }
-}
-/// A tool result can arrive twice for one call (message start and end); adding
-/// an image again must not duplicate it. Images only ever attach to the
-/// message holding the matching tool call, which may carry other calls' blocks.
-fn attach_tool_images(messages: &mut [Message], id: Option<&str>, images: &[MessageBlock]) {
-    let Some(id) = id else { return };
-    if images.is_empty() {
-        return;
-    }
-    for message in messages.iter_mut().rev() {
-        let owns_call = message.blocks.iter().any(|block| {
-            matches!(block, MessageBlock::Tool { tool_id, .. } if tool_id.as_deref() == Some(id))
-        });
-        if !owns_call {
-            continue;
-        }
-        for image in images {
-            let duplicate = message.blocks.iter().any(|existing| existing == image);
-            if !duplicate {
-                message.blocks.push(image.clone());
-            }
-        }
-        return;
-    }
-}
-// Pi migrates legacy hookMessage records to custom without changing semantics.
-fn is_custom_message(message: &Value) -> bool {
-    matches!(message["role"].as_str(), Some("custom" | "hookMessage"))
 }
 
-/// Group Pi's subagent notification namespace with work, regardless of whether
-/// it reports a result, asks for a decision, or needs attention. Grouping does
-/// not resolve a request or change its native role/content.
-fn is_work_notification(message: &Value) -> bool {
-    is_custom_message(message)
-        && message["customType"].as_str().is_some_and(|kind| {
-            kind == "background-task-notification"
-                || kind.starts_with("subagent-")
-                || kind.starts_with("subagent_")
-        })
-}
-
-fn is_background_task_notification(message: &Value) -> bool {
-    is_custom_message(message) && message["customType"] == "background-task-notification"
-}
-
-fn message_from_pi(message: &Value, fallback_id: String) -> Option<Message> {
-    if is_custom_message(message) && message["display"] == false {
-        return None;
-    }
-    let role = match message["role"].as_str()? {
-        "user" => MessageRole::User,
-        "assistant" => MessageRole::Assistant,
-        "toolResult" => MessageRole::Tool,
-        "custom" | "hookMessage" | "bashExecution" => MessageRole::Client,
-        _ => MessageRole::System,
-    };
-    let id = message["id"]
-        .as_str()
-        .map(str::to_owned)
-        .unwrap_or(fallback_id);
-    let mut blocks = Vec::new();
-    match message["role"].as_str() {
-        Some("compactionSummary" | "branchSummary") => {
-            let title = if message["role"] == "branchSummary" {
-                "分支摘要"
-            } else {
-                "上下文已压缩"
-            };
-            let summary = message["summary"]
-                .as_str()
-                .filter(|summary| !summary.trim().is_empty());
-            blocks.push(MessageBlock::ContextCompaction {
-                text: summary
-                    .map_or_else(|| title.into(), |summary| format!("{title}\n\n{summary}")),
-            });
-        }
-        Some("bashExecution") => {
-            // A local !/!! command is a client operation, never an assistant
-            // tool call or a new user/model execution. Do not read fullOutputPath.
-            let command = message["command"].as_str().unwrap_or_default();
-            blocks.push(MessageBlock::Tool {
-                tool_id: None,
-                title: format!("本地命令：{command}"),
-                state: if message["cancelled"] == true
-                    || message["exitCode"].as_i64().is_some_and(|code| code != 0)
-                {
-                    ToolState::Failed
-                } else {
-                    ToolState::Completed
-                },
-                output: Some(message["output"].as_str().unwrap_or_default().into()),
-                conversation_id: None,
-            });
-            if message["cancelled"] == true {
-                blocks.push(MessageBlock::Notice {
-                    text: "命令已取消".into(),
-                });
-            } else if let Some(code) = message["exitCode"].as_i64() {
-                blocks.push(MessageBlock::Notice {
-                    text: format!("退出码：{code}"),
-                });
-            }
-            if message["truncated"] == true {
-                let text = message["fullOutputPath"]
-                    .as_str()
-                    .filter(|path| !path.is_empty())
-                    .map_or_else(
-                        || "输出已截断".into(),
-                        |path| format!("输出已截断；完整输出：{path}"),
-                    );
-                blocks.push(MessageBlock::Notice { text });
-            }
-            if message["excludeFromContext"] == true {
-                blocks.push(MessageBlock::Notice {
-                    text: "未加入模型上下文".into(),
-                });
-            }
-        }
-        _ => {}
-    }
-    if let Some(content) = message["content"].as_array() {
-        for block in content {
-            match block["type"].as_str().unwrap_or_default() {
-                "text"
-                    if block["text"]
-                        .as_str()
-                        .is_some_and(|text| !text.trim().is_empty()) =>
-                {
-                    blocks.push(MessageBlock::Text {
-                        text: block["text"].as_str().unwrap_or_default().into(),
-                    })
-                }
-                "thinking"
-                    if block["thinking"]
-                        .as_str()
-                        .is_some_and(|text| !text.trim().is_empty()) =>
-                {
-                    blocks.push(MessageBlock::Reasoning {
-                        text: block["thinking"].as_str().unwrap_or_default().into(),
-                    })
-                }
-                "toolCall" => blocks.push(MessageBlock::Tool {
-                    tool_id: block["id"].as_str().map(str::to_owned),
-                    title: block["name"].as_str().unwrap_or("工具").into(),
-                    state: ToolState::Pending,
-                    output: None,
-                    conversation_id: None,
-                }),
-                "image" => blocks.push(match block["data"].as_str() {
-                    Some(data) => MessageBlock::Image {
-                        media_type: block["mimeType"].as_str().map(str::to_owned),
-                        source: crate::conversation::ImageSource::Data { data: data.into() },
-                    },
-                    None => MessageBlock::Notice {
-                        text: "图片".into(),
-                    },
-                }),
-                _ => {}
-            }
-        }
-    } else if let Some(text) = message["content"]
-        .as_str()
-        .filter(|text| !text.trim().is_empty())
-    {
-        blocks.push(MessageBlock::Text { text: text.into() });
-    }
-    if let Some(error) = message["errorMessage"]
-        .as_str()
-        .filter(|error| !error.trim().is_empty())
-    {
-        blocks.push(MessageBlock::Notice { text: error.into() });
-    } else if message["role"] == "assistant" && message["stopReason"] == "error" {
-        blocks.push(MessageBlock::Notice {
-            text: "Pi 请求失败（上游未提供错误详情）。".into(),
-        });
-    }
-    if is_background_task_notification(message) {
-        blocks = blocks
-            .into_iter()
-            .map(|block| match block {
-                MessageBlock::Text { text } => MessageBlock::Notice { text },
-                block => block,
-            })
-            .collect();
-    }
-    (!blocks.is_empty()).then(|| Message {
-        turn_settings: None,
-        turn_usage: None,
-        branch_point: None,
-        completed: true,
-        id,
-        role,
-        timestamp_unix_ms: message["timestamp"].as_i64(),
-        blocks,
-    })
-}
-
-/// Pi counts input without cache reads and writes, and reasoning, when the
-/// provider reports it, within output. A reply's request holds its input and
-/// output, which is where the context stands after it.
-fn pi_usage(usage: &Value) -> crate::conversation::TurnUsage {
+fn pi_usage(usage: &Value) -> TurnUsage {
     let read = usage["cacheRead"].as_u64();
     let write = usage["cacheWrite"].as_u64();
+    let output = usage["output"].as_u64();
     let input = usage["input"]
         .as_u64()
-        .map(|input| input + read.unwrap_or(0) + write.unwrap_or(0));
-    let output = usage["output"].as_u64();
-    crate::conversation::TurnUsage {
+        .zip(read)
+        .zip(write)
+        .and_then(|((input, read), write)| input.checked_add(read)?.checked_add(write))
+        .or_else(|| usage["totalTokens"].as_u64()?.checked_sub(output?));
+    TurnUsage {
         input_tokens: input,
         cache_read_tokens: read,
         cache_write_tokens: write,
         output_tokens: output,
         reasoning_tokens: usage["reasoning"].as_u64(),
-        context_tokens: input.zip(output).map(|(input, output)| input + output),
+        context_tokens: input
+            .zip(output)
+            .and_then(|(input, output)| input.checked_add(output)),
         ..Default::default()
     }
 }
 
-fn pi_outcome(message: &Value) -> Option<TurnOutcome> {
+pub(crate) fn pi_outcome(message: &Value) -> Option<TurnOutcome> {
     if message["role"] != "assistant" {
         return None;
     }
-    match message["stopReason"].as_str() {
-        Some("stop") => Some(TurnOutcome::Completed),
-        Some("error") => Some(TurnOutcome::Failed),
-        Some("aborted") => Some(TurnOutcome::Cancelled),
+    let reason = message["stopReason"].as_str()?;
+    // Pi runs tool calls even if the provider reports stop or length.
+    if matches!(reason, "stop" | "length")
+        && message["content"]
+            .as_array()
+            .is_some_and(|blocks| blocks.iter().any(|block| block["type"] == "toolCall"))
+    {
+        return None;
+    }
+    pi_terminal_outcome(reason)
+}
+
+fn pi_terminal_outcome(reason: &str) -> Option<TurnOutcome> {
+    match reason {
+        "stop" => Some(TurnOutcome::Completed),
+        "error" | "length" => Some(TurnOutcome::Failed),
+        "aborted" => Some(TurnOutcome::Cancelled),
         _ => None,
     }
 }
 
-/// The bridge has already validated native parentage. Do not infer it from
-/// background tasks: they can link a conversation without being sub-agents.
-fn merge_sub_agents(snapshot: &mut ConversationSnapshot, records: &Value, overwrite: bool) -> bool {
+fn merge_sub_agents(
+    execution: &ExecutionTarget,
+    snapshot: &mut ConversationSnapshot,
+    records: &Value,
+    overwrite: bool,
+) -> bool {
     let Some(records) = records.as_array() else {
         return false;
     };
-    let mut changed = false;
+    let mut agents = if overwrite {
+        Vec::new()
+    } else {
+        snapshot.sub_agents.clone()
+    };
     for record in records {
         let Some(path) = record["sessionFile"]
             .as_str()
-            .filter(|path| std::path::Path::new(path).is_absolute())
+            .filter(|path| execution.validate_path(Path::new(path)).is_ok())
         else {
             continue;
         };
@@ -1312,21 +582,22 @@ fn merge_sub_agents(snapshot: &mut ConversationSnapshot, records: &Value, overwr
             title: title.chars().take(512).collect(),
             failed: record["failed"] == true,
         };
-        if let Some(known) = snapshot
-            .sub_agents
+        if let Some(known) = agents
             .iter_mut()
             .find(|known| known.conversation_id == agent.conversation_id)
         {
             if overwrite && *known != agent {
                 *known = agent;
-                changed = true;
             }
         } else {
-            snapshot.sub_agents.push(agent);
-            changed = true;
+            agents.push(agent);
         }
     }
-    changed
+    if snapshot.sub_agents == agents {
+        return false;
+    }
+    snapshot.sub_agents = agents;
+    true
 }
 
 #[cfg(test)]

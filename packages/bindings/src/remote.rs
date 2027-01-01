@@ -1,23 +1,38 @@
-//! Remote assembly owns transport resources; the application owner keeps business work alive.
 use crate::*;
 use std::{path::Path, sync::Arc, time::Duration};
-use velune_application_api::{ApplicationReply, ExecutionContext, Revision};
 use velune_remote::{
     ConnectionStatus, Controller, ControllerStatus, DeviceIdentity, DeviceStore, DiscoveryConfig,
-    EndpointConfig, EndpointDescriptor, NetworkSettingsUpdate, NetworkState, PairingPermission,
-    PairingStatus, PathPolicy, PlatformNetworkSnapshot, RelayConfig, RelayCredentialEdit,
-    RemoteAccessService, RemoteServiceSnapshot,
+    EndpointConfig, EndpointDescriptor, NetworkSettingsUpdate, NetworkState, PairingStatus,
+    PathPolicy, PlatformNetworkSnapshot, RelayConfig, RelayCredentialEdit, RemoteAccessService,
+    RemoteServiceSnapshot,
 };
+mod port_forward;
+mod service_owner;
+
+mod application;
+#[cfg(feature = "local-runtime")]
+mod application_handler;
+#[cfg(feature = "local-runtime")]
+use application_handler::ApplicationHandler;
+mod transcript;
+pub(crate) use application::RemoteApplication;
+pub use transcript::VeluneTranscriptCache;
 #[cfg(unix)]
 mod cli;
 #[cfg(all(unix, feature = "external-control"))]
 mod control_ingress;
 #[cfg(all(unix, feature = "external-control"))]
 mod hapi;
-#[cfg(all(unix, feature = "external-control"))]
+#[cfg(feature = "external-control")]
+mod mcp_configuration;
+#[cfg(all(test, unix, feature = "external-control"))]
+mod mcp_fixture;
+#[cfg(feature = "external-control")]
 mod session_control;
 #[cfg(all(unix, feature = "external-control"))]
 mod session_control_http;
+#[cfg(feature = "external-control")]
+mod session_share;
 
 #[derive(Clone, uniffi::Record)]
 pub struct BindingRemoteOptions {
@@ -30,10 +45,8 @@ pub struct BindingRemoteOptions {
     pub bind_addresses: Vec<String>,
     pub request_timeout_ms: u64,
 }
-/// A one-time pairing credential, exposed only for the user's explicit transfer.
 #[derive(Clone, uniffi::Record)]
 pub struct BindingRemoteInvitation {
-    pub permission: PairingPermission,
     pub encoded: String,
     pub expires_at_unix_seconds: u64,
     pub issuer: String,
@@ -59,7 +72,7 @@ impl VeluneRemoteEndpoint {
             .owner
             .control_ingress
             .as_ref()
-            .ok_or(BindingError::Unavailable)?;
+            .ok_or_else(BindingError::unavailable)?;
         let share = self.owner.runtime.block_on(ingress.start(
             control_ingress::Protocol::Hapi,
             port,
@@ -79,7 +92,7 @@ impl VeluneRemoteEndpoint {
             .owner
             .control_ingress
             .as_ref()
-            .ok_or(BindingError::Unavailable)?;
+            .ok_or_else(BindingError::unavailable)?;
         Ok(ingress.active_id(control_ingress::Protocol::Hapi)?)
     }
 
@@ -88,7 +101,7 @@ impl VeluneRemoteEndpoint {
             .owner
             .control_ingress
             .as_ref()
-            .ok_or(BindingError::Unavailable)?;
+            .ok_or_else(BindingError::unavailable)?;
         Ok(ingress.stop_matching(control_ingress::Protocol::Hapi, Some(&share_id))?)
     }
 }
@@ -99,113 +112,81 @@ pub(crate) fn parse_addresses(
     addresses
         .into_iter()
         .map(|address| {
-            address.parse().map_err(|_| BindingError::Invalid {
-                detail: "远控绑定或拨号地址无效".into(),
-            })
+            address
+                .parse()
+                .map_err(|_| BindingError::invalid("远控绑定或拨号地址无效"))
         })
         .collect()
 }
-fn remote_failure_kind(error: velune_remote::RemoteError) -> BindingFailureKind {
-    use velune_remote::RemoteError;
-    match error {
-        RemoteError::Unauthorized | RemoteError::PeerMismatch => BindingFailureKind::Unauthorized,
-        RemoteError::ConfigurationConflict => BindingFailureKind::Conflict,
-        RemoteError::Timeout | RemoteError::ServerRestarted => BindingFailureKind::OutcomeUnknown,
-        RemoteError::PairingUnavailable
-        | RemoteError::PendingRequests
-        | RemoteError::Configuration
-        | RemoteError::InvalidInvitation
-        | RemoteError::ExpiredInvitation
-        | RemoteError::InvalidRequestId
-        | RemoteError::RequestIdConflict => BindingFailureKind::Invalid,
-        RemoteError::IdentityStorage | RemoteError::StateStorage => BindingFailureKind::Io,
-        RemoteError::Closed => BindingFailureKind::Closed,
-        RemoteError::Protocol | RemoteError::IncompatibleVersion | RemoteError::FrameTooLarge => {
-            BindingFailureKind::Contract
+fn decode_pairing_offer(encoded: &str) -> Result<velune_remote::PairingOffer, BindingError> {
+    velune_remote::PairingOffer::decode(encoded).map_err(|error| {
+        if error == velune_remote::RemoteError::InvalidInvitation {
+            let mut failure = Failure::rejected_input("配对邀请", error.to_string());
+            failure.code = error.code().into();
+            failure.phase = "remote".into();
+            failure.into()
+        } else {
+            error.into()
         }
-        RemoteError::Randomness
-        | RemoteError::Unavailable
-        | RemoteError::Capacity
-        | RemoteError::NoHandler => BindingFailureKind::Connection,
-    }
+    })
 }
+
+fn telemetry_failure(error: velune_remote::RemoteError, writing: bool) -> BindingError {
+    let operation = if writing {
+        "bindings.telemetry.save"
+    } else {
+        "bindings.telemetry.read"
+    };
+    let mut binding = remote_failure(error, writing).with_title(operation);
+    let BindingError::Diagnostic {
+        detail,
+        user_facing: copy,
+        ..
+    } = &mut binding;
+    if matches!(
+        error,
+        velune_remote::RemoteError::Timeout | velune_remote::RemoteError::ServerRestarted
+    ) {
+        let (message, action) = if writing {
+            (
+                "无法确认对方是否已保存。请重新读取遥测配置，再决定是否重试。",
+                RecoveryAction::Refresh,
+            )
+        } else {
+            (
+                "未能读取遥测配置。请确认对方的 Velune 正在运行，并已允许远程控制。",
+                RecoveryAction::Retry,
+            )
+        };
+        *detail = message.into();
+        copy.explanation = LocalizedText::plain(message);
+        copy.recovery = vec![action];
+    }
+    binding
+}
+
+fn remote_failure(error: velune_remote::RemoteError, may_have_executed: bool) -> BindingError {
+    use velune_remote::RemoteError::*;
+    let mut failure = match error {
+        InvalidForwardTarget => Failure::rejected_input("目标服务", error.to_string()),
+        InvalidServicePort => Failure::rejected_input("本机服务端口", error.to_string()),
+        InvalidListenPort => Failure::rejected_input("监听端口", error.to_string()),
+        PortForwardLoop => Failure::rejected_input("端口转发", error.to_string()),
+        _ => Failure::new(error.class(may_have_executed), error.to_string()),
+    }
+    .with_code(error.code());
+    failure.phase = "remote".into();
+    failure.into()
+}
+
 impl From<velune_remote::RemoteError> for BindingError {
     fn from(error: velune_remote::RemoteError) -> Self {
-        Self::Diagnostic {
-            kind: remote_failure_kind(error),
-            detail: error.to_string(),
-            code: error.code().into(),
-            phase: "remote".into(),
-            operation_id: String::new(),
-        }
+        remote_failure(error, false)
     }
 }
 
-/// Runtime leases can finish on a Tokio worker; the final release must not block that worker.
-pub(crate) struct RemoteRuntime {
-    runtime: Option<tokio::runtime::Runtime>,
-}
-impl RemoteRuntime {
-    pub(crate) fn new() -> Result<Arc<Self>, BindingError> {
-        Ok(Arc::new(Self {
-            runtime: Some(
-                tokio::runtime::Builder::new_multi_thread()
-                    .worker_threads(2)
-                    .enable_all()
-                    .build()
-                    .map_err(|_| BindingError::Unavailable)?,
-            ),
-        }))
-    }
-}
-impl std::ops::Deref for RemoteRuntime {
-    type Target = tokio::runtime::Runtime;
-    fn deref(&self) -> &Self::Target {
-        self.runtime
-            .as_ref()
-            .expect("runtime remains present until its final drop")
-    }
-}
-impl Drop for RemoteRuntime {
-    fn drop(&mut self) {
-        if let Some(runtime) = self.runtime.take() {
-            runtime.shutdown_background();
-        }
-    }
-}
-
-#[cfg(feature = "local-runtime")]
-struct ApplicationHandler {
-    application: ApplicationService,
-    _runtime: Arc<RemoteRuntime>,
-}
-#[cfg(feature = "local-runtime")]
-impl velune_remote::Handler for ApplicationHandler {
-    fn execute(
-        &self,
-        context: velune_remote::RequestContext,
-        command: Command,
-    ) -> velune_remote::HandlerFuture<'_> {
-        let application = self.application.clone();
-        Box::pin(async move {
-            let view = ClientViewId(format!("{}:{}", context.peer_id, context.view.0));
-            let dispatch = tracing::dispatcher::get_default(Clone::clone);
-            let span = tracing::Span::current();
-            tokio::task::spawn_blocking(move || {
-                tracing::dispatcher::with_default(&dispatch, || {
-                    span.in_scope(|| application.execute_checked(view, context.execution, command))
-                })
-            })
-            .await
-            .map_err(|_| {
-                Failure::new(
-                    velune_application_api::FailureKind::Unavailable,
-                    "执行端核心不可用",
-                )
-            })?
-        })
-    }
-}
+mod executor;
+pub(crate) use executor::RemoteRuntime;
 
 #[derive(Clone, uniffi::Record)]
 pub struct BindingRemoteNetworkOptions {
@@ -242,6 +223,7 @@ impl BindingRemoteNetworkOptions {
     }
 }
 pub(crate) struct ServiceOwner {
+    device_id: String,
     telemetry: Arc<velune_telemetry::ClientTelemetry>,
     service: Arc<RemoteAccessService>,
     runtime: Arc<RemoteRuntime>,
@@ -249,85 +231,14 @@ pub(crate) struct ServiceOwner {
     local_control: Mutex<Option<cli::LocalControl>>,
     #[cfg(all(unix, feature = "external-control"))]
     control_ingress: Option<control_ingress::ControlIngress>,
+    #[cfg(feature = "external-control")]
+    shared_application: Option<ApplicationService>,
     #[cfg(feature = "local-runtime")]
     identity_file: String,
     #[cfg(feature = "local-runtime")]
     state_file: String,
     #[cfg(feature = "local-runtime")]
     device_name: String,
-}
-impl ServiceOwner {
-    fn bind(
-        options: BindingRemoteOptions,
-        runtime: Arc<RemoteRuntime>,
-        handler: Option<Arc<dyn velune_remote::Handler>>,
-        telemetry: Arc<velune_telemetry::ClientTelemetry>,
-        #[cfg(all(unix, feature = "external-control"))] application: Option<ApplicationService>,
-    ) -> Result<Arc<Self>, BindingError> {
-        let config = BindingRemoteNetworkOptions::from(&options).config()?;
-        let identity = DeviceIdentity::load_or_create(
-            Path::new(&options.identity_file),
-            options.device_name.clone(),
-        )?;
-        let store = Arc::new(DeviceStore::open(Path::new(&options.state_file))?);
-        velune_remote::ensure_debug_subscriber();
-        let service = Arc::new(runtime.block_on(RemoteAccessService::bind(
-            identity,
-            config.clone(),
-            store,
-            handler,
-        ))?);
-        service.attach_telemetry(telemetry.clone())?;
-        {
-            let _context = runtime.enter();
-            service.follow_unanswered_pairings()?;
-        }
-        Ok(Arc::new(Self {
-            runtime,
-            service,
-            telemetry,
-            #[cfg(unix)]
-            local_control: Mutex::new(None),
-            #[cfg(all(unix, feature = "external-control"))]
-            control_ingress: application.map(control_ingress::ControlIngress::new),
-            #[cfg(feature = "local-runtime")]
-            identity_file: options.identity_file,
-            #[cfg(feature = "local-runtime")]
-            state_file: options.state_file,
-            #[cfg(feature = "local-runtime")]
-            device_name: options.device_name,
-        }))
-    }
-    #[cfg(feature = "local-runtime")]
-    fn reuse(&self, options: &BindingRemoteOptions) -> Result<(), BindingError> {
-        if self.identity_file != options.identity_file
-            || self.state_file != options.state_file
-            || self.device_name != options.device_name
-        {
-            return Err(BindingError::Invalid {
-                detail: "同一应用执行核心只能装配一份设备身份与远控状态存储".into(),
-            });
-        }
-        if self.service.descriptor().is_err() {
-            self.runtime.block_on(self.service.retry_network())?;
-        }
-        Ok(())
-    }
-    pub(crate) fn close(&self) -> Result<(), BindingError> {
-        #[cfg(all(unix, feature = "external-control"))]
-        if let Some(ingress) = &self.control_ingress {
-            ingress.stop(control_ingress::Protocol::Hapi)?;
-            ingress.stop(control_ingress::Protocol::Canonical)?;
-        }
-        #[cfg(unix)]
-        self.local_control
-            .lock()
-            .map_err(|_| BindingError::Unavailable)?
-            .take();
-        self.runtime
-            .block_on(self.service.close())
-            .map_err(Into::into)
-    }
 }
 
 #[derive(uniffi::Object)]
@@ -336,13 +247,10 @@ pub struct VeluneRemoteEndpoint {
 }
 #[uniffi::export]
 impl VeluneRemoteEndpoint {
-    /// Safe settings and observed reachability; bearer values are never returned.
     pub fn read_network_state(&self) -> Result<NetworkState, BindingError> {
         Ok(self.owner.service.network_state()?)
     }
 
-    /// Replace relay choices and the complete qualification table, preserving all other settings.
-    /// A stale editor is rejected before retiring the active network generation.
     pub fn apply_relay_settings(
         &self,
         expected_revision: u64,
@@ -358,26 +266,9 @@ impl VeluneRemoteEndpoint {
         if saved.revision != expected_revision {
             return Err(velune_remote::RemoteError::ConfigurationConflict.into());
         }
-        Ok(self
-            .owner
-            .runtime
-            .block_on(self.owner.service.apply_network(NetworkSettingsUpdate {
-                expected_revision,
-                config: EndpointConfig {
-                    relay,
-                    relay_credentials: Vec::new(),
-                    discovery: saved.discovery,
-                    local_discovery: saved.local_discovery,
-                    path_policy: saved.path_policy,
-                    bind_addresses: saved.bind_addresses,
-                    request_timeout: Duration::from_millis(saved.request_timeout_ms),
-                },
-                credentials,
-                restore_lookup_urls: Vec::new(),
-            }))?)
+        Ok(self.owner.apply_relay_settings(saved, relay, credentials)?)
     }
 
-    /// Retry the saved target after an application failure, without changing the target revision.
     pub fn retry_network(&self) -> Result<NetworkState, BindingError> {
         Ok(self
             .owner
@@ -385,22 +276,33 @@ impl VeluneRemoteEndpoint {
             .block_on(self.owner.service.retry_network())?)
     }
 
-    pub fn allow_telemetry_profile(&self, peer_id: String) -> Result<(), BindingError> {
-        Ok(self.owner.service.allow_telemetry_profile(&peer_id)?)
-    }
-    pub fn revoke_telemetry_profile(&self, peer_id: String) -> Result<(), BindingError> {
-        Ok(self.owner.service.revoke_telemetry_profile(&peer_id)?)
-    }
-    pub fn read_telemetry_profile(
+    pub fn read_telemetry_settings(
         &self,
         peer_id: String,
-    ) -> Result<Option<velune_telemetry::TelemetryProfile>, BindingError> {
-        Ok(self
-            .owner
+    ) -> Result<velune_telemetry::TelemetrySettings, BindingError> {
+        self.owner
             .runtime
-            .block_on(self.owner.service.read_telemetry_profile(&peer_id))?)
+            .block_on(self.owner.service.read_telemetry_settings(&peer_id))
+            .map_err(|error| telemetry_failure(error, false))
     }
-    /// Exposes pairing commands to the owning OS user, using this endpoint's live service.
+
+    pub fn update_telemetry_settings(
+        &self,
+        peer_id: String,
+        expected_revision: u64,
+        preference: velune_telemetry::TelemetryPreference,
+        profile: Option<velune_telemetry::TelemetryProfile>,
+    ) -> Result<velune_telemetry::TelemetrySettings, BindingError> {
+        self.owner
+            .runtime
+            .block_on(self.owner.service.update_telemetry_settings(
+                &peer_id,
+                expected_revision,
+                preference,
+                profile,
+            ))
+            .map_err(|error| telemetry_failure(error, true))
+    }
     pub fn start_local_control(&self, directory: String) -> Result<(), BindingError> {
         #[cfg(unix)]
         {
@@ -408,7 +310,7 @@ impl VeluneRemoteEndpoint {
                 .owner
                 .local_control
                 .lock()
-                .map_err(|_| BindingError::Unavailable)?;
+                .map_err(|_| BindingError::unavailable())?;
             if control.is_none() {
                 *control = Some(cli::LocalControl::bind(&self.owner, Path::new(&directory))?);
             }
@@ -417,12 +319,9 @@ impl VeluneRemoteEndpoint {
         #[cfg(not(unix))]
         {
             let _ = directory;
-            Err(BindingError::Unsupported {
-                detail: "此平台尚未提供本地 CLI".into(),
-            })
+            Err(BindingError::unsupported("此平台尚未提供本地 CLI"))
         }
     }
-    /// Local applications cache one service/runtime for their actual business owner, not a window.
     #[uniffi::constructor]
     pub fn open(
         options: BindingRemoteOptions,
@@ -451,25 +350,27 @@ impl VeluneRemoteEndpoint {
         )?;
         for path in [&options.identity_file, &options.state_file] {
             if !Path::new(path).is_absolute() {
-                return Err(BindingError::Invalid {
-                    detail: "设备身份和远控状态文件必须使用绝对路径".into(),
-                });
+                return Err(BindingError::invalid(
+                    "设备身份和远控状态文件必须使用绝对路径",
+                ));
             }
         }
         #[cfg(feature = "local-runtime")]
         if let Some(application) = application.as_ref() {
-            let local = match application.lock()?.as_ref().ok_or(BindingError::Closed)? {
+            let local = match application
+                .lock()?
+                .as_ref()
+                .ok_or_else(BindingError::closed)?
+            {
                 Backend::Local(service) => service.clone(),
                 _ => {
-                    return Err(BindingError::Unsupported {
-                        detail: "远控入口需要本设备的执行核心".into(),
-                    });
+                    return Err(BindingError::unsupported("远控入口需要本设备的执行核心"));
                 }
             };
             let mut cached = application
                 .remote_service
                 .lock()
-                .map_err(|_| BindingError::Unavailable)?;
+                .map_err(|_| BindingError::unavailable())?;
             if let Some(owner) = cached.as_ref() {
                 owner.reuse(&options)?;
                 return Ok(Arc::new(Self {
@@ -477,40 +378,35 @@ impl VeluneRemoteEndpoint {
                 }));
             }
             let runtime = RemoteRuntime::new()?;
-            let handler = Arc::new(ApplicationHandler {
-                application: local.clone(),
-                _runtime: runtime.clone(),
-            });
+            let handler = Arc::new(ApplicationHandler::new(local.clone(), runtime.clone()));
             if telemetry
                 .as_ref()
                 .is_some_and(|owner| !Arc::ptr_eq(owner, &application.diagnostics.telemetry))
             {
-                return Err(BindingError::Invalid {
-                    detail: "本机执行核心与远控端点必须共用遥测 owner".into(),
-                });
+                return Err(BindingError::invalid(
+                    "本机执行核心与远控端点必须共用遥测 owner",
+                ));
             }
             let owner = ServiceOwner::bind(
                 options,
                 runtime,
                 Some(handler),
                 application.diagnostics.telemetry.clone(),
-                #[cfg(all(unix, feature = "external-control"))]
+                #[cfg(feature = "external-control")]
                 Some(local),
             )?;
             *cached = Some(owner.clone());
             return Ok(Arc::new(Self { owner }));
         }
         if application.is_some() {
-            return Err(BindingError::Unsupported {
-                detail: "此构建未链接本机执行核心".into(),
-            });
+            return Err(BindingError::unsupported("此构建未链接本机执行核心"));
         }
         let telemetry = if let Some(telemetry) = telemetry {
             telemetry
         } else {
             let home = Path::new(&options.identity_file)
                 .parent()
-                .ok_or(BindingError::Unavailable)?;
+                .ok_or_else(BindingError::unavailable)?;
             let platform = if cfg!(target_os = "android") {
                 "android"
             } else if cfg!(target_os = "ios") {
@@ -530,7 +426,7 @@ impl VeluneRemoteEndpoint {
             RemoteRuntime::new()?,
             None,
             telemetry,
-            #[cfg(all(unix, feature = "external-control"))]
+            #[cfg(feature = "external-control")]
             None,
         )?;
         Ok(Arc::new(Self { owner }))
@@ -538,7 +434,6 @@ impl VeluneRemoteEndpoint {
 }
 #[uniffi::export]
 impl VeluneRemoteEndpoint {
-    /// A returned sequence confirms notification only, not successful path recovery.
     pub fn report_network_change(
         &self,
         snapshot: PlatformNetworkSnapshot,
@@ -562,33 +457,22 @@ impl VeluneRemoteEndpoint {
             .service
             .create_invitation(Duration::from_secs(lifetime_seconds))?;
         Ok(BindingRemoteInvitation {
-            permission: invitation.permission,
-            encoded: invitation.encode_url()?,
-            expires_at_unix_seconds: invitation.expires_at_unix_seconds,
-            issuer: invitation.issuer,
-        })
-    }
-    pub fn create_telemetry_invitation(
-        &self,
-        lifetime_seconds: u64,
-    ) -> Result<BindingRemoteInvitation, BindingError> {
-        let invitation = self
-            .owner
-            .service
-            .create_telemetry_invitation(Duration::from_secs(lifetime_seconds))?;
-        Ok(BindingRemoteInvitation {
-            permission: invitation.permission,
             encoded: invitation.encode_url()?,
             expires_at_unix_seconds: invitation.expires_at_unix_seconds,
             issuer: invitation.issuer,
         })
     }
     pub fn begin_pairing(&self, encoded: String) -> Result<PairingStatus, BindingError> {
-        let offer = velune_remote::PairingOffer::decode(&encoded)?;
-        Ok(self
-            .owner
-            .runtime
-            .block_on(self.owner.service.begin_pairing(&offer))?)
+        crate::diagnostics::Diagnostics::with_telemetry(self.owner.telemetry.clone()).run(
+            "bindings.begin_pairing",
+            || {
+                let offer = decode_pairing_offer(&encoded)?;
+                Ok(self
+                    .owner
+                    .runtime
+                    .block_on(self.owner.service.begin_pairing(&offer))?)
+            },
+        )
     }
     pub fn pairing_status(&self, peer_id: String) -> Result<PairingStatus, BindingError> {
         Ok(self
@@ -627,12 +511,20 @@ impl VeluneRemoteEndpoint {
         peer_id: String,
         view_id: String,
     ) -> Result<Arc<VeluneApplication>, BindingError> {
+        self.connect_with_transcript_cache(peer_id, view_id, VeluneTranscriptCache::new())
+    }
+    pub fn connect_with_transcript_cache(
+        &self,
+        peer_id: String,
+        view_id: String,
+        transcripts: Arc<VeluneTranscriptCache>,
+    ) -> Result<Arc<VeluneApplication>, BindingError> {
         crate::diagnostics::Diagnostics::with_telemetry(self.owner.telemetry.clone()).run(
             "bindings.remote.connect",
             || {
                 let controller = self.owner.service.controller(&peer_id)?;
                 self.owner.runtime.block_on(controller.connect())?;
-                self.application(controller, view_id)
+                self.application(controller, view_id, transcripts)
             },
         )
     }
@@ -642,12 +534,10 @@ impl VeluneRemoteEndpoint {
         selected: bool,
         foreground: bool,
     ) -> Result<(), BindingError> {
-        // Activity can start the device's recovery task, which needs the runtime.
         let _context = self.owner.runtime.enter();
         self.owner
             .service
-            .controller(&peer_id)?
-            .set_activity(selected, foreground)
+            .set_controller_activity(&peer_id, selected, foreground)
             .map_err(Into::into)
     }
     pub fn controller_status(&self, peer_id: String) -> Result<ControllerStatus, BindingError> {
@@ -656,10 +546,14 @@ impl VeluneRemoteEndpoint {
     pub fn read_state(&self) -> Result<RemoteServiceSnapshot, BindingError> {
         Ok(self.owner.service.read_state()?)
     }
+    pub fn network_interfaces_changed(&self) {
+        self.owner.service.network_interfaces_changed();
+    }
     pub fn observe_state(&self) -> Arc<VeluneRemoteStateObserver> {
         Arc::new(VeluneRemoteStateObserver {
             runtime: self.owner.runtime.clone(),
-            observer: tokio::sync::Mutex::new(self.owner.service.observe_state()),
+            observer: Arc::new(tokio::sync::Mutex::new(self.owner.service.observe_state())),
+            cancelled: tokio::sync::watch::channel(false).0,
         })
     }
     pub fn forget_device(&self, peer_id: String) -> Result<(), BindingError> {
@@ -674,71 +568,49 @@ impl VeluneRemoteEndpoint {
             .revoke_control(&peer_id)
             .map_err(Into::into)
     }
-    /// Stop being controlled without closing outgoing control or replacing the business incarnation.
+    pub fn set_device_enabled(&self, peer_id: String, enabled: bool) -> Result<(), BindingError> {
+        let _context = self.owner.runtime.enter();
+        self.owner
+            .service
+            .set_device_enabled(&peer_id, enabled)
+            .map_err(Into::into)
+    }
     pub fn set_control_ingress(&self, enabled: bool) -> Result<(), BindingError> {
         self.owner
             .service
             .set_control_ingress(enabled)
             .map_err(Into::into)
     }
-    /// Final service shutdown waits for accepted completion bookkeeping; ingress uses its own toggle.
     pub fn shutdown(&self) -> Result<(), BindingError> {
         self.owner.close()
     }
 }
-impl VeluneRemoteEndpoint {
-    fn application(
-        &self,
-        controller: Arc<Controller>,
-        view_id: String,
-    ) -> Result<Arc<VeluneApplication>, BindingError> {
-        validate_client_view_id(&view_id)?;
-        let info = controller.connection_info()?;
-        let remote = Arc::new(RemoteApplication {
-            owner: self.owner.clone(),
-            controller,
-            view: ClientViewId(view_id),
-            state: Mutex::new(RemoteState {
-                descriptor: info.descriptor,
-                expected: None,
-                observed: None,
-                user_epoch: 0,
-                connection_epoch: info.epoch,
-                closed: false,
-            }),
-        });
-        // Seed the editor revision through an existing lightweight observation. Reading
-        // configuration here would scan native history before the caller's first list.
-        // Unlike activity reads, this remains available during native authentication.
-        let initial = remote.request_reply(Command::ReadComposerOwner)?;
-        remote.state()?.expected = Some(initial.revision);
-        Ok(remote_proxy(remote))
-    }
-}
-fn remote_proxy(remote: Arc<RemoteApplication>) -> Arc<VeluneApplication> {
-    let diagnostics = diagnostics::Diagnostics::with_telemetry(remote.owner.telemetry.clone());
-    let client_view = remote.view.clone();
-    Arc::new(VeluneApplication {
-        client_view,
-        owns_backend: true,
-        application: Arc::new(Mutex::new(Some(Backend::Remote(remote)))),
-        diagnostics,
-        trace_carrier: None,
-        composer_authority: None,
-        #[cfg(feature = "local-runtime")]
-        remote_service: Arc::new(Mutex::new(None)),
-    })
-}
 #[derive(uniffi::Object)]
 pub struct VeluneRemoteStateObserver {
     runtime: Arc<RemoteRuntime>,
-    observer: tokio::sync::Mutex<velune_remote::RemoteStateObserver>,
+    observer: Arc<tokio::sync::Mutex<velune_remote::RemoteStateObserver>>,
+    cancelled: tokio::sync::watch::Sender<bool>,
 }
 #[uniffi::export]
 impl VeluneRemoteStateObserver {
+    pub fn cancel(&self) {
+        self.cancelled.send_replace(true);
+    }
+    pub fn next_change(&self) -> Result<RemoteServiceSnapshot, BindingError> {
+        let mut cancelled = self.cancelled.subscribe();
+        let observer = self.observer.clone();
+        Ok(self.runtime.run_owned(move || async move {
+            let mut observer = observer.lock().await;
+            tokio::select! {
+                result = observer.next_change() => result,
+                _ = cancelled.wait_for(|cancelled| *cancelled) => Err(velune_remote::RemoteError::Closed),
+            }
+        })?)
+    }
     pub fn next(&self, timeout_ms: u64) -> Result<Option<RemoteServiceSnapshot>, BindingError> {
-        Ok(self.runtime.block_on(async {
-            self.observer
+        let observer = self.observer.clone();
+        Ok(self.runtime.run_owned(move || async move {
+            observer
                 .lock()
                 .await
                 .next(Duration::from_millis(timeout_ms))
@@ -746,164 +618,168 @@ impl VeluneRemoteStateObserver {
         })?)
     }
 }
-pub(crate) struct RemoteApplication {
-    owner: Arc<ServiceOwner>,
-    view: ClientViewId,
-    controller: Arc<Controller>,
-    state: Mutex<RemoteState>,
+#[derive(uniffi::Record)]
+pub struct ConfigurationEditor {
+    pub configuration: velune_application_api::ConfigurationSnapshot,
+    pub application: Arc<VeluneApplication>,
 }
-struct RemoteState {
-    descriptor: EndpointDescriptor,
-    expected: Option<Revision>,
-    observed: Option<Revision>,
-    // Only explicit editor changes advance this epoch, so old replies cannot replace a new form's base.
-    user_epoch: u64,
-    connection_epoch: u64,
-    closed: bool,
-}
-struct RequestContext {
-    execution: ExecutionContext,
-    user_epoch: u64,
-    connection_epoch: u64,
-}
-impl RemoteApplication {
-    pub(crate) fn with_client_view(&self, view_id: String) -> Result<Arc<Self>, BindingError> {
-        self.context()?;
-        let state = self.state()?;
-        Ok(Arc::new(Self {
-            owner: self.owner.clone(),
-            controller: self.controller.clone(),
-            view: ClientViewId(view_id),
-            state: Mutex::new(RemoteState {
-                descriptor: state.descriptor.clone(),
-                expected: state.expected,
-                observed: state.observed,
-                user_epoch: state.user_epoch,
-                connection_epoch: state.connection_epoch,
-                closed: false,
-            }),
-        }))
-    }
-    fn state(&self) -> Result<MutexGuard<'_, RemoteState>, BindingError> {
-        self.state.lock().map_err(|_| BindingError::Unavailable)
-    }
-    fn context(&self) -> Result<RequestContext, BindingError> {
-        let info = self.controller.connection_info()?;
-        let mut state = self.state()?;
-        if state.closed {
-            return Err(BindingError::Closed);
-        }
-        if state.descriptor.incarnation != info.descriptor.incarnation {
-            state.expected = None;
-            state.user_epoch = state.user_epoch.wrapping_add(1);
-        }
-        state.descriptor = info.descriptor;
-        state.connection_epoch = info.epoch;
-        Ok(RequestContext {
-            execution: ExecutionContext {
-                expected_revision: state.expected,
-            },
-            user_epoch: state.user_epoch,
-            connection_epoch: info.epoch,
-        })
-    }
-    fn observe(
-        &self,
-        context: &RequestContext,
-        revision: Revision,
-        mutation: bool,
-    ) -> Result<(), BindingError> {
-        let current_epoch = self
-            .controller
-            .connection_info()
-            .ok()
-            .map(|info| info.epoch);
-        let mut state = self.state()?;
-        if !state.closed
-            && current_epoch == Some(context.connection_epoch)
-            && state.connection_epoch == context.connection_epoch
-        {
-            if state.observed.is_none_or(|current| revision.0 > current.0) {
-                state.observed = Some(revision);
-            }
-            if mutation
-                && state.user_epoch == context.user_epoch
-                && state.expected.is_none_or(|current| revision.0 > current.0)
-            {
-                state.expected = Some(revision);
-            }
-        }
-        Ok(())
-    }
-    pub(crate) fn request(&self, command: Command) -> Result<Response, BindingError> {
-        self.request_reply(command).map(|reply| reply.response)
-    }
-    fn request_reply(&self, command: Command) -> Result<ApplicationReply, BindingError> {
-        let mutation = command.changes_shared_state();
-        let context = self.context()?;
-        let result = self.owner.runtime.block_on(self.controller.request(
-            self.view.clone(),
-            context.execution.clone(),
-            command,
-        ));
-        match result {
-            Ok(reply) => {
-                self.observe(&context, reply.revision, mutation)?;
-                Ok(reply)
-            }
-            Err(error) => match error.failure {
-                velune_remote::CallFailure::Business(failure) => {
-                    if let Some(revision) = failure.current_revision {
-                        self.observe(&context, revision, false)?;
-                    }
-                    Err((*failure).into())
-                }
-                velune_remote::CallFailure::Transport(failure) => {
-                    Err(BindingError::RemoteRequest {
-                        kind: remote_failure_kind(failure),
-                        detail: failure.to_string(),
-                        code: failure.code().into(),
-                        request_id: error.request_id.map(Box::new),
-                        operation_id: String::new(),
-                    })
-                }
-                velune_remote::CallFailure::ResultUnavailable => Err(BindingError::RemoteRequest {
-                    kind: BindingFailureKind::OutcomeUnknown,
-                    detail: "请求结果已不可用；不得自动重发".into(),
-                    code: "result_unavailable".into(),
-                    request_id: error.request_id.map(Box::new),
-                    operation_id: String::new(),
-                }),
-            },
-        }
-    }
-    pub(crate) fn close(&self) -> Result<(), BindingError> {
-        self.state()?.closed = true;
-        Ok(())
-    }
-}
-impl VeluneApplication {
-    fn remote_backend(&self) -> Result<Arc<RemoteApplication>, BindingError> {
-        let state = self.lock()?;
-        match state.as_ref().ok_or(BindingError::Closed)? {
-            Backend::Remote(remote) => Ok(remote.clone()),
-            #[cfg(feature = "local-runtime")]
-            Backend::Local(_) => Err(BindingError::Unsupported {
-                detail: "此操作需要远控连接".into(),
-            }),
-        }
-    }
-}
-
 #[uniffi::export]
 impl VeluneApplication {
+    pub fn configuration_editor(&self) -> Result<ConfigurationEditor, BindingError> {
+        self.diagnostics.run_context(
+            "bindings.configuration_editor",
+            self.trace_carrier.as_ref(),
+            || self.remote_backend()?.configuration_editor(),
+        )
+    }
     pub fn connection_status(&self) -> Result<ConnectionStatus, BindingError> {
-        let remote = self.remote_backend()?;
-        Ok(remote.controller.connection_status()?)
+        self.remote_backend()?.connection_status()
     }
 }
 
 #[cfg(test)]
-mod application_tests;
-#[cfg(test)]
 mod network_settings_tests;
+
+#[cfg(test)]
+mod runtime_tests {
+    use super::*;
+
+    #[test]
+    fn repeated_ffi_calls_poll_on_shared_workers_from_a_small_stack() {
+        let runtime = RemoteRuntime::new().unwrap();
+        std::thread::Builder::new()
+            .stack_size(512 * 1024)
+            .spawn(move || {
+                let mut workers = std::collections::HashSet::new();
+                for _ in 0..8 {
+                    let worker = runtime.run_owned(|| async {
+                        // Stand in for a debug dial future larger than the FFI stack.
+                        let mut frame = [0_u8; 600 * 1024];
+                        std::hint::black_box(&mut frame);
+                        tokio::task::yield_now().await;
+                        std::hint::black_box(&frame);
+                        std::thread::current().id()
+                    });
+                    assert_ne!(worker, std::thread::current().id());
+                    workers.insert(worker);
+                }
+                assert!(workers.len() <= 2);
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+}
+
+#[test]
+fn remote_telemetry_read_timeout_has_remote_phase() {
+    let error = telemetry_failure(velune_remote::RemoteError::Timeout, false);
+    let BindingError::Diagnostic { phase, .. } = error;
+    assert_eq!(phase, "remote");
+}
+
+#[test]
+fn telemetry_read_failure_is_not_an_unconfirmed_write() {
+    use velune_remote::RemoteError;
+    for error in [RemoteError::Timeout, RemoteError::ServerRestarted] {
+        for (writing, class, action) in [
+            (false, FailureClass::Unavailable, RecoveryAction::Retry),
+            (true, FailureClass::OutcomeUnknown, RecoveryAction::Refresh),
+        ] {
+            let BindingError::Diagnostic {
+                failure_class,
+                user_facing,
+                ..
+            } = telemetry_failure(error, writing);
+            assert_eq!(failure_class, class);
+            assert_eq!(user_facing.recovery, [action]);
+        }
+    }
+    assert!(matches!(
+        telemetry_failure(RemoteError::ConfigurationConflict, true),
+        BindingError::Diagnostic {
+            failure_class: FailureClass::Stale,
+            code,
+            phase,
+            ..
+        } if code == "configuration_conflict" && phase == "remote"
+    ));
+}
+
+#[test]
+fn all_remote_errors_keep_their_code_class_and_phase() {
+    use velune_remote::RemoteError::*;
+    let errors = [
+        Configuration,
+        ConfigurationConflict,
+        McpGatewayConflict {
+            current_revision: 12,
+        },
+        IdentityStorage,
+        StateStorage,
+        PairingUnavailable,
+        Randomness,
+        InvalidInvitation,
+        ExpiredInvitation,
+        Unauthorized,
+        PeerMismatch,
+        Unavailable,
+        Timeout,
+        Protocol,
+        IncompatibleVersion,
+        ApplicationWireMismatch {
+            local: 39,
+            peer: 38,
+        },
+        ApplicationWireUnreported { local: 39 },
+        ServerRestarted,
+        InvalidRequestId,
+        RequestIdConflict,
+        Capacity,
+        FrameTooLarge,
+        Closed,
+        IngressDisabled,
+        PortForwardDisabled,
+        InvalidForwardTarget,
+        InvalidServicePort,
+        InvalidListenPort,
+        ListenPortUnavailable,
+        PortForwardLoop,
+        NoHandler,
+    ];
+    for error in errors {
+        assert!(
+            matches!(
+                BindingError::from(error),
+                BindingError::Diagnostic { code, phase, failure_class, .. }
+                if code == error.code() && phase == "remote" && failure_class == error.class(false)
+            ),
+            "{error:?}"
+        );
+        for writing in [false, true] {
+            assert!(
+                matches!(
+                    telemetry_failure(error, writing),
+                    BindingError::Diagnostic { code, phase, failure_class, .. }
+                    if code == error.code() && phase == "remote" && failure_class == error.class(writing)
+                ),
+                "telemetry {error:?}, writing={writing}"
+            );
+        }
+    }
+}
+
+#[test]
+fn invalid_invitation_keeps_remote_phase_and_pairing_field() {
+    let error = match decode_pairing_offer("invalid invitation") {
+        Ok(_) => panic!("invalid invitation was accepted"),
+        Err(error) => error,
+    };
+    assert!(matches!(
+        error,
+        BindingError::Diagnostic {
+            code, phase, failure_class: FailureClass::RejectedInput, user_facing: copy, ..
+        } if code == "invalid_invitation" && phase == "remote"
+            && copy.explanation.args.iter().any(|arg| arg == "配对邀请")
+    ));
+}

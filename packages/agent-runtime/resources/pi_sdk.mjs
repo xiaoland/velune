@@ -1,4 +1,3 @@
-// Every Pi operation binds to the explicitly selected external installation.
 import { readFileSync, realpathSync, openSync, readSync, closeSync } from "node:fs";
 import { dirname, join, resolve, isAbsolute } from "node:path";
 import { createRequire } from "node:module";
@@ -8,8 +7,6 @@ const adapters = {
   "pi-1.0": {packageName:"@earendil-works/pi-coding-agent",minimum:[1,0,2],below:[1,5,0],aiPackage:"@earendil-works/pi-ai"},
 };
 
-// The adapter's range as version.rs declares it: from `minimum` (no
-// prerelease) up to, not including, `below` and its prereleases.
 function inRange(version, {minimum, below}) {
   const match = /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/.exec(version);
   if (!match) return false;
@@ -56,8 +53,6 @@ function owningPackage(cli) {
   }
 }
 
-// Only read a known npm/pnpm launcher's literal CLI target. Never execute or
-// evaluate the shell wrapper, its NODE_PATH, or any other environment setting.
 export function resolvePiInstallation(binary) {
   try { return resolveInstallation(binary); }
   catch (error) { fail(error.code ?? "sdk_resolution_failed", `configuredBinary=${binary}`, error); }
@@ -74,7 +69,6 @@ function resolveInstallation(binary) {
   try { const bytes = Buffer.alloc(32768); const count = readSync(descriptor, bytes, 0, bytes.length, 0); header = bytes.subarray(0,count).toString("utf8"); }
   finally { closeSync(descriptor); }
   if (!/^#![^\n]*\b(?:ba)?sh(?:\s|$)/.test(header)) fail("sdk_source_not_found", `launcher header unsupported: ${binary}`);
-  // Windows node.exe branches do not determine the native Node CLI target.
   const branches = header.split("\n").filter(line => /^\s*exec (?:"\$basedir\/node"|node) /.test(line));
   const targets = branches.map(line => {
     const match = /^\s*exec\s+(?:"\$basedir\/node"|node)\s+"([^"\n]+)"\s+"\$@"\s*$/.exec(line);
@@ -104,8 +98,6 @@ export function resolvePiSdk({binary, runtimeTypeId, sdkVersion}) {
     importSdk:() => import(pathToFileURL(resolve(directory,entry)).href),
     importModule:(path) => import(pathToFileURL(join(directory,path)).href),
     importAi:() => {
-      // Use Node's dependency search roots from this installation, never from
-      // the app's resource directory or a different configured runtime.
       const require = createRequire(join(directory,"package.json"));
       for (const root of require.resolve.paths(adapter.aiPackage) ?? []) {
         let dependency;

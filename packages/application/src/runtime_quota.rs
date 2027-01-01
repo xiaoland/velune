@@ -1,4 +1,3 @@
-//! Native login observations have no provider routing, cap, alert or history policy.
 use crate::native_quota_source::Capture;
 use crate::{QuotaFreshness, QuotaObservation, QuotaWindowObservation, RuntimeQuotaStatus};
 use std::{
@@ -6,24 +5,33 @@ use std::{
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
+use velune_agent_runtime::probe::ProbeBudget;
 use velune_gateway::QuotaWindow;
 
 const TTL_MS: i64 = 60_000;
 const MAX_INFLIGHT: usize = 4;
+const QUERY_TIMEOUT: Duration = Duration::from_secs(30);
 
 struct Entry {
     capture: Capture,
     token: Arc<()>,
-    cancel: tokio::sync::watch::Sender<bool>,
+    query: Option<ProbeBudget>,
     windows: Vec<QuotaWindow>,
-    running: bool,
     retry_at: Instant,
     problem: Option<String>,
+}
+impl Drop for Entry {
+    fn drop(&mut self) {
+        if let Some(query) = &self.query {
+            query.cancel();
+        }
+    }
 }
 impl Entry {
     fn fresh(&self) -> bool {
         let now = crate::local::unix_ms_now();
-        !self.windows.is_empty()
+        self.problem.is_none()
+            && !self.windows.is_empty()
             && self
                 .windows
                 .iter()
@@ -44,6 +52,7 @@ impl Entry {
                     .windows
                     .iter()
                     .map(|window| QuotaWindowObservation {
+                        policy: None,
                         id: window.id.clone(),
                         model_ids: window.model_ids.clone(),
                         used_percent: window.used_percent,
@@ -56,7 +65,7 @@ impl Entry {
                     .collect(),
                 balances: Vec::new(),
                 available: None,
-                refreshing: self.running,
+                refreshing: self.query.is_some(),
                 problem: self.problem.clone(),
             },
         }
@@ -69,33 +78,50 @@ struct State {
     inflight: usize,
     stopped: bool,
 }
-#[derive(Default)]
 pub(crate) struct RuntimeQuota {
     state: Mutex<State>,
+    changes: crate::data_changes::DataChanges,
+    #[cfg(test)]
+    refreshed: std::sync::Condvar,
 }
 impl RuntimeQuota {
-    /// Configuration changes and deletion revoke pending observations immediately.
+    pub(crate) fn new(changes: crate::data_changes::DataChanges) -> Self {
+        Self {
+            state: Mutex::default(),
+            changes,
+            #[cfg(test)]
+            refreshed: std::sync::Condvar::new(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn wait_for_refresh(&self, runtime_id: &str) {
+        let state = self.state.lock().expect("runtime quota");
+        let (_state, timeout) = self
+            .refreshed
+            .wait_timeout_while(state, QUERY_TIMEOUT * 2, |state| {
+                state
+                    .entries
+                    .get(runtime_id)
+                    .is_some_and(|entry| entry.query.is_some())
+            })
+            .expect("runtime quota");
+        assert!(
+            !timeout.timed_out(),
+            "runtime quota worker did not complete"
+        );
+    }
+
     pub(crate) fn retain(&self, bindings: &BTreeMap<String, Capture>) {
         self.state
             .lock()
             .expect("runtime quota")
             .entries
-            .retain(|id, entry| {
-                let keep = bindings
-                    .get(id)
-                    .is_some_and(|capture| capture == &entry.capture);
-                if !keep {
-                    let _ = entry.cancel.send(true);
-                }
-                keep
-            });
+            .retain(|id, entry| bindings.get(id) == Some(&entry.capture));
     }
     pub(crate) fn stop(&self) {
         let mut state = self.state.lock().expect("runtime quota");
         state.stopped = true;
-        for entry in state.entries.values() {
-            let _ = entry.cancel.send(true);
-        }
         state.entries.clear();
     }
     pub(crate) fn query(
@@ -111,9 +137,7 @@ impl RuntimeQuota {
         let capture = match capture {
             Ok(capture) => capture,
             Err((freshness, problem)) => {
-                if let Some(entry) = state.entries.remove(runtime_id) {
-                    let _ = entry.cancel.send(true);
-                }
+                state.entries.remove(runtime_id);
                 return Ok(RuntimeQuotaStatus {
                     runtime_id: runtime_id.to_owned(),
                     observation: QuotaObservation {
@@ -131,9 +155,8 @@ impl RuntimeQuota {
             .entries
             .get(runtime_id)
             .is_some_and(|entry| entry.capture != capture)
-            && let Some(entry) = state.entries.remove(runtime_id)
         {
-            let _ = entry.cancel.send(true);
+            state.entries.remove(runtime_id);
         }
         let now = Instant::now();
         let available = state.inflight < MAX_INFLIGHT;
@@ -143,37 +166,25 @@ impl RuntimeQuota {
             .or_insert_with(|| Entry {
                 capture: capture.clone(),
                 token: Arc::new(()),
-                cancel: tokio::sync::watch::channel(false).0,
+                query: None,
                 windows: Vec::new(),
-                running: false,
                 retry_at: now,
                 problem: None,
             });
-        if !entry.running && available && (refresh || (!entry.fresh() && now >= entry.retry_at)) {
-            entry.running = true;
+        if entry.query.is_none()
+            && available
+            && (refresh || (!entry.fresh() && now >= entry.retry_at))
+        {
+            let budget = ProbeBudget::new(QUERY_TIMEOUT);
+            entry.query = Some(budget.clone());
             let token = Arc::clone(&entry.token);
-            let mut cancel = entry.cancel.subscribe();
             let id = runtime_id.to_owned();
             let service = Arc::clone(self);
             state.inflight += 1;
             let spawned = std::thread::Builder::new()
                 .name("native-login-quota".into())
                 .spawn(move || {
-                    let result = tokio::runtime::Builder::new_current_thread()
-                        .enable_all()
-                        .build()
-                        .map_err(|_| ())
-                        .and_then(|runtime| {
-                            runtime.block_on(async {
-                                if *cancel.borrow() {
-                                    return Err(());
-                                }
-                                tokio::select! {
-                                    value = capture.read(TTL_MS) => value,
-                                    _ = cancel.changed() => Err(()),
-                                }
-                            })
-                        });
+                    let result = capture.read(TTL_MS, &budget);
                     let mut state = service.state.lock().expect("runtime quota");
                     state.inflight -= 1;
                     if state.stopped {
@@ -186,7 +197,7 @@ impl RuntimeQuota {
                     else {
                         return;
                     };
-                    entry.running = false;
+                    entry.query = None;
                     match result {
                         Ok(windows) => {
                             entry.windows = windows;
@@ -197,6 +208,11 @@ impl RuntimeQuota {
                             entry.retry_at = Instant::now() + Duration::from_secs(30);
                         }
                     }
+                    service
+                        .changes
+                        .publish(velune_application_api::DataTopic::ProviderQuota);
+                    #[cfg(test)]
+                    service.refreshed.notify_all();
                 });
             if spawned.is_err() {
                 state.inflight -= 1;
@@ -204,7 +220,7 @@ impl RuntimeQuota {
                     .entries
                     .get_mut(runtime_id)
                     .expect("registered runtime quota");
-                entry.running = false;
+                entry.query = None;
                 entry.problem = Some("无法启动登录额度读取".into());
                 entry.retry_at = now + Duration::from_secs(30);
             }

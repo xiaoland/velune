@@ -1,11 +1,9 @@
-//! Local LLM ingress. Same-protocol traffic remains native; cross-protocol
-//! routing uses request-scoped best-effort translation. A model route fails
-//! over to its next member only before anything has reached the caller.
 mod attempts;
 mod credentials;
 mod failover;
 mod ingress;
 mod routes;
+pub use routes::preview_route;
 mod wire;
 
 pub use credentials::{
@@ -15,7 +13,7 @@ pub use credentials::{
 pub(crate) use wire::{WireEvent, send_json};
 
 use crate::{
-    analytics::SharedAnalyticsSink,
+    analytics::{AnalyticsContext, SharedAnalyticsSink},
     config::GatewayConfig,
     scheduling::{QuotaSource, SchedulingState, SessionIdentity, UnknownQuotaSource},
 };
@@ -26,7 +24,7 @@ use std::{
     collections::BTreeMap,
     net::TcpListener,
     sync::{
-        Arc, RwLock,
+        Arc, Mutex, RwLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     thread::{self, JoinHandle},
@@ -35,7 +33,7 @@ use std::{
 use tokio::sync::oneshot;
 use velune_ai_provider::{
     HttpClient,
-    antigravity::AntigravityPool,
+    acp_cli::AcpPool,
     claude_code::{ClaudeCodePool, Continuation},
 };
 
@@ -61,7 +59,11 @@ impl TelemetryContext {
         kind: velune_telemetry::SpanKind,
     ) -> Option<velune_telemetry::Operation> {
         let owner = self.owner.as_ref()?;
-        let mut operation = owner.operation_with_kind(name, kind, self.parent.as_ref(), false);
+        let mut operation = owner.operation_with_kind(
+            name,
+            kind,
+            velune_telemetry::TraceParent::Local(self.parent.as_ref()),
+        );
         if self.parent.is_none() {
             operation.correlation_gap(velune_telemetry::CorrelationGap::MissingParent);
         } else if self.parent_revision != operation.revision() {
@@ -71,18 +73,17 @@ impl TelemetryContext {
     }
 }
 
-/// Shared execution resources, independently owned from any individual Runner.
 #[derive(Clone, Default)]
 pub struct ExecutionBackends {
     pub claude_code: Arc<ClaudeCodePool>,
-    pub antigravity: Arc<AntigravityPool>,
+    pub acp_cli: Arc<AcpPool>,
     bindings: Arc<std::sync::Mutex<BTreeMap<(String, String), String>>>,
 }
 impl ExecutionBackends {
     pub fn with_claude_cache_directory(directory: std::path::PathBuf) -> Self {
         Self {
             claude_code: Arc::new(ClaudeCodePool::with_cache_directory(directory)),
-            antigravity: Default::default(),
+            acp_cli: Default::default(),
             bindings: Default::default(),
         }
     }
@@ -90,7 +91,7 @@ impl ExecutionBackends {
     pub fn fork(&self) -> Self {
         Self {
             claude_code: Arc::new(self.claude_code.fork()),
-            antigravity: Default::default(),
+            acp_cli: Default::default(),
             bindings: Default::default(),
         }
     }
@@ -99,7 +100,6 @@ impl ExecutionBackends {
         serde_json::to_string(&(gateway_id, &session.namespace, &session.id))
             .expect("session tuple")
     }
-    /// Begin an explicitly new user turn; pending or running work must be cancelled first.
     pub fn begin_user_turn(
         &self,
         gateway_id: &str,
@@ -107,19 +107,17 @@ impl ExecutionBackends {
     ) -> Result<(), velune_ai::InvalidContract> {
         let session = Self::session_key(gateway_id, session);
         self.claude_code.begin_user_turn(&session)?;
-        self.antigravity.begin_user_turn(&session)
+        self.acp_cli.begin_user_turn(&session)
     }
-    /// Cancel session execution, including tools waiting after the HTTP response ended.
     pub fn cancel_session(&self, gateway_id: &str, session: &SessionIdentity) {
         let session = Self::session_key(gateway_id, session);
         self.claude_code.cancel_session(&session);
-        self.antigravity.cancel_session(&session);
+        self.acp_cli.cancel_session(&session);
     }
-    /// Settle an outer turn, cancelling unfinished execution while preserving idle sessions.
     pub fn finish_user_turn(&self, gateway_id: &str, session: &SessionIdentity) {
         let session = Self::session_key(gateway_id, session);
         self.claude_code.finish_user_turn(&session);
-        self.antigravity.finish_user_turn(&session);
+        self.acp_cli.finish_user_turn(&session);
     }
     fn resolve_continuation(
         &self,
@@ -127,11 +125,9 @@ impl ExecutionBackends {
         ids: &[String],
     ) -> Result<Continuation, velune_ai::InvalidContract> {
         let owner = self
-            .antigravity
+            .acp_cli
             .tool_result_owner(session.unwrap_or_default(), ids)?;
         if !matches!(owner, Continuation::None) {
-            // Carry the matched binding through candidate selection even if a
-            // concurrent continuation claims the pending call first.
             return Ok(owner);
         }
         let Some(session) = session else {
@@ -141,7 +137,7 @@ impl ExecutionBackends {
         Ok(
             match (
                 self.claude_code.continuation(session),
-                self.antigravity.continuation(session),
+                self.acp_cli.continuation(session),
             ) {
                 (Continuation::None, owner) | (owner, Continuation::None) => owner,
                 _ => Continuation::Invalidated,
@@ -156,12 +152,12 @@ impl ExecutionBackends {
             .remove(&(gateway_id.into(), provider_id.into()))
         {
             self.claude_code.invalidate(&binding);
-            self.antigravity.invalidate(&binding);
+            self.acp_cli.invalidate(&binding);
         }
     }
     pub fn shutdown(&self) {
         self.claude_code.shutdown();
-        self.antigravity.shutdown();
+        self.acp_cli.shutdown();
         self.bindings.lock().expect("backend bindings").clear();
     }
     fn register(&self, gateway: &str, provider: &str, epoch: u64) -> String {
@@ -171,15 +167,54 @@ impl ExecutionBackends {
             && previous != binding
         {
             self.claude_code.invalidate(&previous);
-            self.antigravity.invalidate(&previous);
+            self.acp_cli.invalidate(&previous);
         }
         binding
     }
 }
 
+/// Shared services and initial context installed before the first request.
+pub struct RunnerLaunch {
+    pub resolver: Arc<dyn CredentialResolver>,
+    pub aliases: BTreeMap<String, String>,
+    pub health: SchedulingState,
+    pub quotas: Arc<dyn QuotaSource>,
+    pub backends: ExecutionBackends,
+    pub observation: RunnerObservation,
+}
+
+#[derive(Default)]
+pub struct RunnerObservation {
+    pub analytics: Option<SharedAnalyticsSink>,
+    pub context: AnalyticsContext,
+    pub telemetry: Option<Arc<velune_telemetry::ClientTelemetry>>,
+}
+
+impl RunnerLaunch {
+    pub fn new(resolver: Arc<dyn CredentialResolver>) -> Self {
+        Self {
+            resolver,
+            aliases: BTreeMap::new(),
+            health: SchedulingState::default(),
+            quotas: Arc::new(UnknownQuotaSource),
+            backends: ExecutionBackends::default(),
+            observation: RunnerObservation::default(),
+        }
+    }
+}
+
+struct AvailabilityState {
+    ignore_daily_for: Option<String>,
+    active_turns: usize,
+    current: GatewayConfig,
+    pending: Option<GatewayConfig>,
+}
+
 pub struct Runner {
     telemetry: Arc<RwLock<TelemetryContext>>,
-    config: GatewayConfig,
+    analytics_context: Arc<RwLock<AnalyticsContext>>,
+    availability: Arc<Mutex<AvailabilityState>>,
+    aliases: RwLock<BTreeMap<String, String>>,
     routes: Arc<RwLock<BTreeMap<String, Route>>>,
     endpoint: String,
     token: String,
@@ -187,8 +222,25 @@ pub struct Runner {
     stop: Option<oneshot::Sender<()>>,
     handle: Option<JoinHandle<()>>,
 }
+
+fn availability_neutral(mut config: GatewayConfig) -> GatewayConfig {
+    for provider in &mut config.providers {
+        provider.enabled = true;
+    }
+    for route in &mut config.routes {
+        route.enabled = true;
+    }
+    config
+}
+
 impl Runner {
-    /// Bind an actual session/turn owner. Requests capture this value once at admission.
+    pub fn set_analytics_context(&self, context: AnalyticsContext) {
+        *self
+            .analytics_context
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = context;
+    }
+
     pub fn set_telemetry(
         &self,
         owner: Option<Arc<velune_telemetry::ClientTelemetry>>,
@@ -201,61 +253,150 @@ impl Runner {
             parent_revision: revision,
         };
     }
-    /// Replace only runtime aliases. In-flight calls retain their captured target.
-    /// Target configurations, credentials and the ingress token stay unchanged.
+    fn install_routes(&self, config: &GatewayConfig) -> Result<(), Box<dyn std::error::Error>> {
+        let aliases = self
+            .aliases
+            .read()
+            .map_err(|_| GatewayError("gateway alias lock"))?
+            .clone();
+        let next = build_routes(config, &aliases)?;
+        *self
+            .routes
+            .write()
+            .map_err(|_| GatewayError("gateway route lock"))? = next;
+        Ok(())
+    }
+
     pub fn replace_aliases(
         &self,
         aliases: BTreeMap<String, String>,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let next = build_routes(&self.config, &aliases)?;
+        let config = self
+            .availability
+            .lock()
+            .map_err(|_| GatewayError("gateway availability lock"))?
+            .current
+            .clone();
+        let next = build_routes(&config, &aliases)?;
         *self
             .routes
             .write()
-            .map_err(|_| GatewayError("gateway alias lock"))? = next;
+            .map_err(|_| GatewayError("gateway route lock"))? = next;
+        *self
+            .aliases
+            .write()
+            .map_err(|_| GatewayError("gateway alias lock"))? = aliases;
         Ok(())
     }
+
+    /// Replace only the availability switches of a running configuration.
+    /// Routing, endpoints, credentials and provider identities are immutable;
+    /// callers restart the gateway for those changes. While a user turn is
+    /// active the replacement is retained and installed at the next turn
+    /// boundary, so an in-progress turn keeps the member list it started with.
+    pub fn replace_availability(
+        &self,
+        config: GatewayConfig,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        config.validate().map_err(GatewayError)?;
+        let comparable = availability_neutral(config.clone());
+        let mut state = self
+            .availability
+            .lock()
+            .map_err(|_| GatewayError("gateway availability lock"))?;
+        let desired = state
+            .pending
+            .clone()
+            .unwrap_or_else(|| state.current.clone());
+        if availability_neutral(desired) != comparable {
+            return Err(Box::new(GatewayError(
+                "gateway availability replacement cannot change routing",
+            )));
+        }
+        if state.active_turns == 0 {
+            self.install_routes(&config)?;
+            state.current = config;
+            state.pending = None;
+        } else {
+            state.pending = (state.current != config).then_some(config);
+        }
+        Ok(())
+    }
+
+    pub fn begin_user_turn(&self) -> Result<(), Box<dyn std::error::Error>> {
+        self.begin_turn(None)
+    }
+
+    /// Limit the exception to this runner, this logical model and this user turn.
+    pub fn begin_turn(
+        &self,
+        ignore_daily_for: Option<&str>,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let mut state = self
+            .availability
+            .lock()
+            .map_err(|_| GatewayError("gateway availability lock"))?;
+        if state.active_turns != 0
+            && (ignore_daily_for.is_some() || state.ignore_daily_for.is_some())
+        {
+            return Err(Box::new(GatewayError(
+                "已有轮次使用此网关，无法单独忽略每日上限",
+            )));
+        }
+        if let Some(config) = state.pending.clone() {
+            self.install_routes(&config)?;
+            state.current = config;
+            state.pending = None;
+        }
+        state.ignore_daily_for = ignore_daily_for.map(str::to_owned);
+        state.active_turns += 1;
+        Ok(())
+    }
+
+    /// A foreground turn can finish before the runtime releases its background work.
+    pub fn clear_daily_exception(&self) {
+        let mut state = self.availability.lock().unwrap_or_else(|e| e.into_inner());
+        state.ignore_daily_for = None;
+    }
+
+    pub fn finish_user_turn(&self) {
+        let mut state = self.availability.lock().unwrap_or_else(|e| e.into_inner());
+        state.active_turns = state.active_turns.saturating_sub(1);
+        if state.active_turns != 0 {
+            return;
+        }
+        state.ignore_daily_for = None;
+        if let Some(config) = state.pending.clone() {
+            match self.install_routes(&config) {
+                Ok(()) => {
+                    state.current = config;
+                    state.pending = None;
+                }
+                Err(error) => {
+                    tracing::warn!(target: "velune_gateway", event = "gateway_availability_apply_failed", detail = %error);
+                }
+            }
+        }
+    }
+
     pub fn start(
         config: GatewayConfig,
-        credential_resolver: Arc<dyn CredentialResolver>,
-        aliases: BTreeMap<String, String>,
-    ) -> Result<Self, Box<dyn std::error::Error>> {
-        Self::start_with_analytics(
-            config,
-            credential_resolver,
-            aliases,
-            None,
-            SchedulingState::default(),
-        )
-    }
-    pub fn start_with_analytics(
-        config: GatewayConfig,
-        credential_resolver: Arc<dyn CredentialResolver>,
-        aliases: BTreeMap<String, String>,
-        analytics: Option<SharedAnalyticsSink>,
-        health: SchedulingState,
-    ) -> Result<Self, Box<dyn std::error::Error>> {
-        Self::start_with_scheduling(
-            config,
-            credential_resolver,
-            aliases,
-            analytics,
-            health,
-            Arc::new(UnknownQuotaSource),
-            None,
-            ExecutionBackends::default(),
-        )
-    }
-    #[allow(clippy::too_many_arguments)]
-    pub fn start_with_scheduling(
-        config: GatewayConfig,
-        credential_resolver: Arc<dyn CredentialResolver>,
-        aliases: BTreeMap<String, String>,
-        analytics: Option<SharedAnalyticsSink>,
-        health: SchedulingState,
-        quotas: Arc<dyn QuotaSource>,
+        launch: RunnerLaunch,
         session: Option<SessionIdentity>,
-        backends: ExecutionBackends,
     ) -> Result<Self, Box<dyn std::error::Error>> {
+        let RunnerLaunch {
+            resolver,
+            aliases,
+            health,
+            quotas,
+            backends,
+            observation:
+                RunnerObservation {
+                    analytics,
+                    context,
+                    telemetry: owner,
+                },
+        } = launch;
         if session.as_ref().is_some_and(|session| {
             session.namespace.trim().is_empty() || session.id.trim().is_empty()
         }) {
@@ -265,6 +406,7 @@ impl Runner {
         }
         config.validate().map_err(GatewayError)?;
         let routes = Arc::new(RwLock::new(build_routes(&config, &aliases)?));
+        let aliases = RwLock::new(aliases);
         let listener = TcpListener::bind("127.0.0.1:0")?;
         listener.set_nonblocking(true)?;
         let address = listener.local_addr()?;
@@ -294,12 +436,24 @@ impl Runner {
                 )
             })
             .collect();
-        let telemetry = Arc::new(RwLock::new(TelemetryContext::default()));
+        let telemetry = Arc::new(RwLock::new(TelemetryContext {
+            owner,
+            ..Default::default()
+        }));
+        let analytics_context = Arc::new(RwLock::new(context));
+        let availability = Arc::new(Mutex::new(AvailabilityState {
+            ignore_daily_for: None,
+            active_turns: 0,
+            current: config.clone(),
+            pending: None,
+        }));
         let state = Arc::new(Ingress {
+            availability: availability.clone(),
             telemetry: telemetry.clone(),
+            analytics_context: analytics_context.clone(),
             routes: routes.clone(),
             token: token.clone(),
-            resolver: credential_resolver,
+            resolver,
             client,
             request_epoch: u64::from_le_bytes(epoch),
             next_request: AtomicU64::new(1),
@@ -326,8 +480,6 @@ impl Runner {
                     let listener = match tokio::net::TcpListener::from_std(listener) { Ok(value)=>value,Err(_)=>return };
                     let router = ingress::router(state);
                     tracing::info!(event="gateway_started");
-                    // Dropping the server stops admission; dropping this executor aborts
-                    // connection/dispatch tasks, including their kill-on-drop helpers.
                     tokio::select! { result = axum::serve(listener,router) => { if result.is_err() { tracing::warn!(event="gateway_listener_failed"); } }, _ = stopped => {} }
                     tracing::info!(event="gateway_stopped");
                 });
@@ -335,7 +487,9 @@ impl Runner {
         })?;
         Ok(Self {
             telemetry,
-            config,
+            analytics_context,
+            availability,
+            aliases,
             routes,
             endpoint: format!("http://127.0.0.1:{}/v1", address.port()),
             token,

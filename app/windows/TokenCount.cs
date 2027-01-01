@@ -5,9 +5,8 @@ namespace Velune;
 
 static class TokenCount
 {
-    internal const string InputError = "Token 数须为正整数，可用 K、M、B（如 272K、1.5M），且不超过 4.294967295B；最大输出不能超过上下文窗口。";
+    internal static readonly string InputError = L10n.Text("Token 数须为正整数，可用 K、M、B（如 272K、1.5M），且不超过 4.294967295B；最大输出不能超过上下文窗口。");
 
-    // 显示值也会填入编辑器，保留余数才能让未修改的配置无损保存。
     internal static string Format(ulong count)
     {
         foreach (var (scale, suffix) in new[] { (1_000_000_000UL, "B"), (1_000_000UL, "M"), (1_000UL, "K") })

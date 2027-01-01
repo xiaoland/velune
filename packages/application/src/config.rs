@@ -1,9 +1,17 @@
-//! Application-owned provider configuration and private adapter integration metadata.
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use velune_agent_runtime::model_projection::PiModelProjection;
 pub use velune_application_api::config::*;
+
+fn enabled_by_default() -> bool {
+    true
+}
+
+fn is_enabled(value: &bool) -> bool {
+    *value
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ProviderModel {
@@ -14,7 +22,6 @@ pub struct ProviderModel {
     pub context_window: Option<u32>,
     pub max_output_tokens: Option<u32>,
     pub reasoning_levels: Option<Vec<String>>,
-    /// Extra fields merged into every upstream request body for this model.
     pub request_parameters: Option<BTreeMap<String, String>>,
     pub pi_projection: Option<PiModelProjection>,
 }
@@ -35,9 +42,13 @@ pub struct ProviderDefinition {
     #[serde(default)]
     pub(crate) billing: crate::billing::Configuration,
     pub models: Vec<ProviderModel>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub budget: Option<velune_ai::ProviderBudget>,
     pub quota_limits: Vec<QuotaLimit>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub codex_client_version: Option<String>,
+    #[serde(default = "enabled_by_default", skip_serializing_if = "is_enabled")]
+    pub enabled: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -50,8 +61,6 @@ pub struct GatewayConfig {
     pub routes: Vec<ModelRoute>,
 }
 
-/// The provider and model are resolved together so callers cannot repeat the
-/// lookup and introduce a second, potentially divergent missing-model branch.
 pub struct ResolvedProviderModel<'a> {
     provider: &'a ProviderDefinition,
     model: &'a ProviderModel,
@@ -67,7 +76,6 @@ impl<'a> ResolvedProviderModel<'a> {
     }
 }
 
-/// Association metadata only. Native sessions remain the authority for content.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct ConversationLink {
@@ -83,16 +91,10 @@ pub(crate) struct ConversationSegmentReference {
     pub cwd: Option<String>,
     pub cutoff: Option<ConversationCutoff>,
     pub handoff: Option<ConversationHandoff>,
-    /// The segment begins with translated effective model context; display
-    /// continues to use the original sealed transcript segments.
     #[serde(default)]
     pub imported: Option<ConversationImport>,
-    /// Display tombstones for records removed from a rebuilt native context.
-    /// The source itself remains immutable for recovery.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub excluded_message_ids: Vec<String>,
-    /// Stable logical display identities mapped to this imported tail's exact
-    /// native prompt identities. Enables repeated deletions after reconstruction.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub message_origins: std::collections::BTreeMap<String, Vec<String>>,
     pub deleted: bool,
@@ -100,10 +102,7 @@ pub(crate) struct ConversationSegmentReference {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct ConversationImport {
-    /// Native display records seeded by import, hidden from the joined
-    /// transcript so compact summaries and retained content are not repeated.
     pub prefix: ConversationCutoff,
-    /// A portable-summary maintenance receipt; no summary or prompt content.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub summary_work_id: Option<String>,
 }
@@ -156,19 +155,41 @@ impl GatewayConfig {
     }
 
     pub(crate) fn authentication_revision(&self, key: &str) -> u64 {
-        self.resolve_dispatch(key)
+        self.resolve_configured(key)
             .map_or(0, |resolved| resolved.provider.authentication.generation)
     }
-    /// The provider models a selection key dispatches to: a route's members,
-    /// or the provider model itself.
     pub(crate) fn members(&self, key: &str) -> Vec<String> {
-        self.route(key)
-            .map_or_else(|| vec![key.to_owned()], |route| route.members.clone())
+        self.member_paths(key)
+            .into_iter()
+            .map(|(key, _)| key)
+            .collect()
+    }
+    pub(crate) fn member_paths<'a>(&'a self, key: &str) -> Vec<(String, Vec<&'a ModelRoute>)> {
+        let mut pending = vec![(key, Vec::new())];
+        let mut seen = std::collections::BTreeSet::new();
+        let mut leaves = Vec::new();
+        while let Some((key, mut path)) = pending.pop() {
+            if !seen.insert(key) {
+                continue;
+            }
+            if let Some(route) = self.route(key) {
+                path.push(route);
+                pending.extend(
+                    route
+                        .members
+                        .iter()
+                        .rev()
+                        .map(|member| (member.as_str(), path.clone())),
+                );
+            } else {
+                leaves.push((key.to_owned(), path));
+            }
+        }
+        leaves
     }
     pub fn route(&self, key: &str) -> Option<&ModelRoute> {
         self.routes.iter().find(|route| route.record_key == key)
     }
-    /// Every key a conversation can select: provider models, then routes.
     pub(crate) fn selectable_keys(&self) -> impl Iterator<Item = &str> {
         self.providers
             .iter()
@@ -176,22 +197,39 @@ impl GatewayConfig {
             .map(|m| m.record_key.as_str())
             .chain(self.routes.iter().map(|r| r.record_key.as_str()))
     }
-    /// Remove route members whose provider model no longer exists, and routes
-    /// left without members.
     pub(crate) fn prune_routes(&mut self) {
-        let models = self
-            .providers
-            .iter()
-            .flat_map(|p| &p.models)
-            .map(|m| m.record_key.clone())
-            .collect::<std::collections::BTreeSet<_>>();
-        for route in &mut self.routes {
-            route.members.retain(|key| models.contains(key));
-            route.weights.retain(|key, _| route.members.contains(key));
+        loop {
+            let keys = self
+                .selectable_keys()
+                .map(str::to_owned)
+                .collect::<std::collections::BTreeSet<_>>();
+            let before = self.routes.len();
+            for r in &mut self.routes {
+                r.members.retain(|k| keys.contains(k));
+                r.weights.retain(|k, _| keys.contains(k));
+                r.standby.retain(|k| keys.contains(k));
+            }
+            self.routes.retain(|r| !r.members.is_empty());
+            if before == self.routes.len() {
+                break;
+            }
         }
-        self.routes.retain(|route| !route.members.is_empty());
+        self.prune_route_limits(None);
     }
-    /// Generate private record keys only for newly-created records. Native provider IDs remain unchanged.
+    pub(crate) fn prune_route_limits(&mut self, except: Option<&str>) {
+        for i in 0..self.routes.len() {
+            let route = &self.routes[i];
+            if route.quota_limits.is_empty() || except == Some(route.record_key.as_str()) {
+                continue;
+            }
+            let keys = self.members(&route.record_key);
+            self.routes[i].quota_limits.retain(|id, _| {
+                self.providers
+                    .iter()
+                    .any(|p| &p.id == id && p.models.iter().any(|m| keys.contains(&m.record_key)))
+            });
+        }
+    }
     pub(crate) fn assign_record_keys(&mut self) {
         for model in self.providers.iter_mut().flat_map(|p| &mut p.models) {
             if model.record_key.is_empty() {
@@ -204,18 +242,12 @@ impl GatewayConfig {
             }
         }
     }
-    /// Return the stable physical model identity used by a Pi catalog.
-    ///
-    /// The logical model remains the gateway request key. This identity binds
-    /// the complete provider target without including bearer material or the
-    /// Node executable path, so changing a provider target or account generation cannot
-    /// reuse an incompatible Pi model entry.
     pub fn pi_binding_id(
         &self,
         model_record_key: &str,
         authentication_revision: u64,
     ) -> Result<String, &'static str> {
-        let resolved = self.resolve_dispatch(model_record_key)?;
+        let resolved = self.resolve_configured(model_record_key)?;
         let provider = resolved.provider();
         let binding = resolved.model();
         let identity = PiBindingIdentity {
@@ -241,9 +273,6 @@ impl GatewayConfig {
                 .provider_model_id
                 .strip_prefix("models/")
                 .unwrap_or(&binding.provider_model_id);
-            // Pi infers Gemini's thinking and tool parameter formats from the model name.
-            // Its two Flash aliases require an exact ID, so keep the corresponding family
-            // marker in the routing alias as well.
             let family_marker = match model_id.to_ascii_lowercase().as_str() {
                 "gemini-flash-latest" | "gemini-flash-lite-latest" => "--gemini-3-flash",
                 _ => "",
@@ -253,17 +282,49 @@ impl GatewayConfig {
         Ok(format!("vln_{digest:x}"))
     }
 
-    /// Resolve model ownership from the already validated application
-    /// configuration. A route resolves to its first member, whose protocol
-    /// and model parameters the runtime is given. Each dispatch translates
-    /// from that ingress protocol to the selected member's own protocol.
     pub fn resolve_dispatch(
         &self,
         model_record_key: &str,
     ) -> Result<ResolvedProviderModel<'_>, &'static str> {
-        let model_record_key = self
-            .route(model_record_key)
-            .map_or(model_record_key, |route| route.members[0].as_str());
+        let summary = crate::GatewaySummary::from(self);
+        let unavailable = |key: &str| {
+            velune_application_api::managed_model_unavailability(
+                &summary.providers,
+                &summary.routes,
+                key,
+            )
+        };
+        use velune_application_api::ManagedModelUnavailableReason as Reason;
+        match unavailable(model_record_key) {
+            Some(Reason::ProviderDisabled) => return Err("provider is disabled"),
+            Some(Reason::RouteDisabled) => return Err("model route is disabled"),
+            Some(Reason::NoAvailableMembers) => return Err("model route has no available target"),
+            Some(Reason::Missing) | None => {}
+        }
+        // A route may lead with a member whose provider is disabled.
+        let keys = self.members(model_record_key);
+        let key = keys
+            .iter()
+            .find(|key| unavailable(key).is_none())
+            .or(keys.first())
+            .ok_or("model route has no target")?;
+        self.configured_member(key)
+    }
+
+    /// The model a key names, whether or not it may run now. Descriptions and stable
+    /// identities use this; anything that starts a request uses `resolve_dispatch`.
+    pub(crate) fn resolve_configured(
+        &self,
+        model_record_key: &str,
+    ) -> Result<ResolvedProviderModel<'_>, &'static str> {
+        let keys = self.members(model_record_key);
+        self.configured_member(keys.first().ok_or("model route has no target")?)
+    }
+
+    fn configured_member(
+        &self,
+        model_record_key: &str,
+    ) -> Result<ResolvedProviderModel<'_>, &'static str> {
         self.providers
             .iter()
             .find_map(|provider| {
@@ -296,13 +357,11 @@ struct PiBindingIdentity<'a> {
     request_parameters: Option<&'a BTreeMap<String, String>>,
 }
 
-/// The versioned runtime registry owns support; family IDs never grant capabilities.
 pub(crate) fn runtime_protocols(kind: RuntimeKind) -> Vec<Protocol> {
     velune_agent_runtime::version::variant(kind)
         .supported_protocols
         .to_vec()
 }
-/// Select the wire protocol the runtime speaks, preferring native passthrough.
 pub(crate) fn runtime_ingress(kind: RuntimeKind, upstream: &Protocol) -> Option<Protocol> {
     let protocols = runtime_protocols(kind);
     protocols
@@ -312,7 +371,23 @@ pub(crate) fn runtime_ingress(kind: RuntimeKind, upstream: &Protocol) -> Option<
         .cloned()
 }
 
-/// Runtimes with a gateway ingress can reach all provider protocols.
+pub(crate) fn availability_neutral(gateways: &[GatewayConfig]) -> Vec<GatewayConfig> {
+    let mut gateways = gateways.to_vec();
+    for gateway in &mut gateways {
+        for provider in &mut gateway.providers {
+            provider.enabled = true;
+        }
+        for route in &mut gateway.routes {
+            route.enabled = true;
+        }
+    }
+    gateways
+}
+
+pub(crate) fn availability_only_change(previous: &[GatewayConfig], next: &[GatewayConfig]) -> bool {
+    previous != next && availability_neutral(previous) == availability_neutral(next)
+}
+
 pub(crate) fn runtime_provider_protocols(kind: RuntimeKind) -> Vec<Protocol> {
     if runtime_protocols(kind).is_empty() {
         return Vec::new();
@@ -321,7 +396,6 @@ pub(crate) fn runtime_provider_protocols(kind: RuntimeKind) -> Vec<Protocol> {
 }
 
 impl GatewayConfig {
-    /// Strip adapter metadata at the application-to-gateway boundary.
     pub fn to_gateway_config(&self) -> Result<velune_gateway::GatewayConfig, crate::Error> {
         Ok(velune_gateway::GatewayConfig {
             id: self.id.clone(),
@@ -339,14 +413,8 @@ impl GatewayConfig {
                         request_profile: gateway_request_profile(p.request_profile),
                         codex_client_version: p.codex_request_version().map(str::to_owned),
                         credential_ref: Some(p.credential_reference()),
-                        quota_limits: p
-                            .quota_limits
-                            .iter()
-                            .map(|limit| velune_gateway::QuotaLimit {
-                                window_id: limit.window_id.clone(),
-                                max_used_percent: limit.max_used_percent,
-                            })
-                            .collect(),
+                        budget: p.budget.clone(),
+                        quota_limits: p.quota_limits.clone(),
                         models: p
                             .models
                             .iter()
@@ -364,87 +432,76 @@ impl GatewayConfig {
                                     .unwrap_or_default(),
                             })
                             .collect(),
+                        enabled: p.enabled,
                     })
                 })
                 .collect::<Result<Vec<_>, crate::Error>>()?,
-            routes: self
-                .routes
-                .iter()
-                .map(|route| velune_gateway::ModelRoute {
-                    record_key: route.record_key.clone(),
-                    name: route.name.clone(),
-                    members: route.members.clone(),
-                    strategy: gateway_routing_strategy(route.strategy),
-                    weights: route.weights.clone(),
-                    sticky: route.sticky,
-                })
-                .collect(),
+            routes: self.routes.clone(),
         })
     }
 }
 
-/// Velune's own organization of the conversation list, kept apart from the
-/// runtimes' sessions: what the user pinned, archived (where the runtime
-/// has no archive), read, or moved, and the projects the user shaped.
+/// Fields written by earlier versions (project membership and creation evidence)
+/// are ignored on read and dropped on the next write.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct ConversationOrganization {
-    /// Application-generated titles for runtimes without native renaming.
-    /// A native title always takes precedence.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::local::agent_files::empty_origins"
+    )]
+    pub(crate) file_origins:
+        std::cell::RefCell<BTreeMap<String, crate::local::agent_files::FileOrigin>>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub generated_titles: BTreeMap<String, String>,
-    /// Activity at or before this time counts as read without a mark: the
-    /// conversations that existed before read state was first recorded.
     pub read_baseline_unix_ms: i64,
+    /// First activation of the attention model; failures before it are treated as settled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attention_baseline_unix_ms: Option<i64>,
     pub conversations: Vec<ConversationMarks>,
-    /// Projects with a name or more folders than their primary one; any
-    /// other working directory is a project of its own.
     pub projects: Vec<ProjectRecord>,
 }
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ConversationMarks {
-    /// The conversation's public identity in the list.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub dismissed_failures: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initiator: Option<velune_conversation::ConversationInitiator>,
     #[serde(rename = "conversationID")]
     pub conversation_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pinned_at_unix_ms: Option<i64>,
-    /// Archived by Velune; a runtime's own archive is not recorded here.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub archived_at_unix_ms: Option<i64>,
-    /// The conversation's last activity when the user last saw it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seen_activity_unix_ms: Option<i64>,
-    /// Marked unread by the user, whatever the activity.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub marked_unread: bool,
-    /// Native async questions explicitly answered or dismissed in Velune.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub resolved_async_questions: Vec<String>,
-    /// The project, by its primary folder, the user moved the conversation
-    /// to; its working directory is unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project: Option<String>,
 }
 impl ConversationMarks {
     pub fn is_empty(&self) -> bool {
-        self.pinned_at_unix_ms.is_none()
+        self.initiator.is_none()
+            && self.pinned_at_unix_ms.is_none()
             && self.archived_at_unix_ms.is_none()
             && self.seen_activity_unix_ms.is_none()
             && !self.marked_unread
             && self.project.is_none()
             && self.resolved_async_questions.is_empty()
+            && self.dismissed_failures.is_empty()
     }
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ProjectRecord {
-    /// Identifies the project; new conversations in it are offered this folder.
     pub primary_folder: String,
-    /// The user's name for it in the list; none shows the folder's name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
-    /// Its other folders, whose conversations belong to it as well.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub folders: Vec<String>,
 }
@@ -455,36 +512,32 @@ impl ProjectRecord {
 }
 impl ProviderDefinition {
     pub(crate) fn effective_quota_source(&self) -> ProviderQuotaSource {
-        if self.quota_source == ProviderQuotaSource::None
-            && matches!(
-                self.execution_backend,
-                ExecutionBackend::AntigravityCli { .. }
-            )
-        {
-            // Legacy Antigravity settings predate the manual quota command.
-            return ProviderQuotaSource::AntigravityCliUsage;
+        use ProviderQuotaSource as Source;
+        match (&self.execution_backend, self.quota_source) {
+            (ExecutionBackend::AntigravityCli { .. }, Source::None) => Source::AntigravityCliUsage,
+            (ExecutionBackend::DevinCli { .. }, Source::None) => Source::DevinCliUsage,
+            (_, source) => source,
         }
-        self.quota_source
     }
 
     pub(crate) fn credential_reference(&self) -> String {
-        if let ExecutionBackend::AntigravityCli {
-            binary,
-            ssh_destination,
-        } = &self.execution_backend
-        {
-            // The gateway receives a credential reference without the
-            // executable or SSH destination. Reject a reference issued for an
-            // earlier binding even when the rest of the route is unchanged.
-            let target =
-                serde_json::to_vec(&(binary, ssh_destination)).expect("Antigravity target tuple");
-            let digest = Sha256::digest(target);
-            return format!(
-                "antigravity/{}/{digest:x}/{}",
-                self.authentication.generation, self.id
-            );
-        }
-        self.id.clone()
+        let (kind, binary, destination) = match &self.execution_backend {
+            ExecutionBackend::AntigravityCli {
+                binary,
+                ssh_destination,
+            } => ("antigravity", binary, ssh_destination),
+            ExecutionBackend::DevinCli {
+                binary,
+                ssh_destination,
+            } => ("devin", binary, ssh_destination),
+            _ => return self.id.clone(),
+        };
+        let target = serde_json::to_vec(&(binary, destination)).expect("CLI target tuple");
+        let digest = Sha256::digest(target);
+        format!(
+            "{kind}/{}/{digest:x}/{}",
+            self.authentication.generation, self.id
+        )
     }
 
     pub(crate) fn effective_codex_client_version(&self) -> &str {
@@ -515,9 +568,6 @@ impl ProviderDefinition {
         {
             return Err("额度查询认证配置无效");
         }
-        // Switching collection off preserves private query credentials. Only
-        // the selected Ark collector can consume them; switching invalidates
-        // the account confirmation in QuotaAuthentication::apply.
         let source = self.authentication.source();
         if let crate::provider_authentication::AuthenticationMaterial::ClaudeCli {
             credential_id,
@@ -543,7 +593,6 @@ impl ProviderDefinition {
         {
             return Err("沿用的 Claude Code 登录位置无效");
         }
-        // Model request adaptation and quota collection have independent contracts.
         if self.request_profile == RequestProfile::KimiCoding
             && (self.execution_backend != ExecutionBackend::Http
                 || self.protocol != Protocol::Messages
@@ -585,6 +634,9 @@ impl ProviderDefinition {
                 if source == Auth::ClaudeCli {
                     return Err("Claude CLI 认证必须由 Claude CLI 执行后端消费");
                 }
+                if source == Auth::DevinCli {
+                    return Err("Devin 订阅只能通过 Devin CLI 调用。");
+                }
                 if source == Auth::AntigravityCli {
                     return Err("Antigravity CLI 登录必须绑定到 Antigravity CLI 执行后端");
                 }
@@ -617,7 +669,7 @@ impl ProviderDefinition {
                 binary,
                 ssh_destination,
             } => {
-                crate::antigravity_cli::validate_target(binary, ssh_destination.as_deref())?;
+                crate::acp_subscription::validate_target(binary, ssh_destination.as_deref())?;
                 if source != Auth::AntigravityCli
                     || self.protocol != Protocol::Messages
                     || self.request_profile != RequestProfile::Native
@@ -632,6 +684,22 @@ impl ProviderDefinition {
                     );
                 }
             }
+            ExecutionBackend::DevinCli {
+                binary,
+                ssh_destination,
+            } => {
+                crate::acp_subscription::validate_target(binary, ssh_destination.as_deref())?;
+                if source != Auth::DevinCli
+                    || self.protocol != Protocol::Messages
+                    || self.request_profile != RequestProfile::Native
+                    || !self.endpoint.is_empty()
+                    || self.effective_quota_source() != ProviderQuotaSource::DevinCliUsage
+                {
+                    return Err(
+                        "Devin 订阅使用 Messages、Devin CLI 登录和订阅额度，服务地址须留空。",
+                    );
+                }
+            }
         }
         match self.quota_source {
             ProviderQuotaSource::CodexUsage if source != Auth::CodexOAuth => {
@@ -639,6 +707,9 @@ impl ProviderDefinition {
             }
             ProviderQuotaSource::ClaudeCliUsage if source != Auth::ClaudeCli => {
                 Err("Claude CLI 额度来源需要 Claude CLI 认证")
+            }
+            ProviderQuotaSource::DevinCliUsage if source != Auth::DevinCli => {
+                Err("Devin 订阅使用 Messages、Devin CLI 登录和订阅额度，服务地址须留空。")
             }
             ProviderQuotaSource::AntigravityCliUsage if source != Auth::AntigravityCli => {
                 Err("Antigravity CLI 额度只支持 Antigravity 订阅")
@@ -685,7 +756,9 @@ pub(crate) fn gateway_execution_backend(
         ExecutionBackend::ClaudeCli { binary } => velune_gateway::ExecutionBackend::ClaudeCli {
             binary: binary.clone(),
         },
-        ExecutionBackend::AntigravityCli { .. } => velune_gateway::ExecutionBackend::AntigravityCli,
+        ExecutionBackend::AntigravityCli { .. } | ExecutionBackend::DevinCli { .. } => {
+            velune_gateway::ExecutionBackend::AcpCli
+        }
     }
 }
 pub(crate) fn gateway_request_profile(value: RequestProfile) -> velune_gateway::RequestProfile {
@@ -696,16 +769,6 @@ pub(crate) fn gateway_request_profile(value: RequestProfile) -> velune_gateway::
         RequestProfile::ArkCoding => velune_gateway::RequestProfile::ArkCoding,
     }
 }
-fn gateway_routing_strategy(value: RoutingStrategy) -> velune_gateway::RoutingStrategy {
-    match value {
-        RoutingStrategy::Smart => velune_gateway::RoutingStrategy::Smart,
-        RoutingStrategy::Order => velune_gateway::RoutingStrategy::Order,
-        RoutingStrategy::Rotate => velune_gateway::RoutingStrategy::Rotate,
-        RoutingStrategy::Weight => velune_gateway::RoutingStrategy::Weight,
-    }
-}
-
-/// Only first-party Coding targets authorize the subscription metadata requests.
 pub(crate) fn kimi_region(endpoint: &str) -> Option<&'static str> {
     match endpoint {
         "https://api.kimi.com/coding/" | "https://api.kimi.com/coding" => Some("mainland-cn"),
@@ -714,8 +777,6 @@ pub(crate) fn kimi_region(endpoint: &str) -> Option<&'static str> {
     }
 }
 
-/// API-key users may configure the protocol's /v1 base explicitly. Quota
-/// requests still use a fixed official service, never the supplied URL itself.
 pub(crate) fn kimi_quota_region(endpoint: &str) -> Option<&'static str> {
     kimi_region(endpoint).or_else(|| {
         endpoint

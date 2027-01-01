@@ -1,27 +1,9 @@
 import Foundation
-import SwiftUI
+import Combine
 import VeluneBindings
 
-struct HapiShareTarget: Identifiable, Sendable {
-    let conversationID: String
-    let runtimeID: String
-    let title: String
-    var id: String { conversationID }
-
-    init(_ conversation: Conversation) {
-        conversationID = conversation.id
-        runtimeID = conversation.runtimeID
-        title = conversation.title
-    }
-
-    @MainActor static func local(_ conversation: Conversation, device: DeviceStore) -> Self? {
-        guard DeviceHub.shared?.localStore === device, conversation.parentConversationID == nil else { return nil }
-        return Self(conversation)
-    }
-}
-
 struct HapiPairing {
-    let target: HapiShareTarget
+    let target: LocalSessionShareTarget
     let origin: URL
     let grant: BindingHapiShare
 
@@ -37,7 +19,6 @@ struct HapiPairing {
     }
 }
 
-/// One share for the whole app. Windows display it and can close without revoking it.
 @MainActor final class HapiSharing: ObservableObject {
     nonisolated static let port: UInt16 = 33430
 
@@ -55,7 +36,7 @@ struct HapiPairing {
         relay = HapiRelay(stateDirectory: stateDirectory)
     }
 
-    func start(_ target: HapiShareTarget, existingOrigin: URL?) {
+    func start(_ target: LocalSessionShareTarget, existingOrigin: URL?) {
         guard !busy, pairing == nil else { return }
         busy = true
         errorMessage = nil
@@ -65,7 +46,7 @@ struct HapiPairing {
             do {
                 let created = try await perform { endpoint in
                     guard try endpoint.activeHapiShareId() == nil else {
-                        throw TransportError.rejected("已有 HAPI 共享。请先结束它，再开启本次共享。")
+                        throw TransportError.rejected(L10n.text("已有 HAPI 共享。请先结束它，再开启本次共享。"))
                     }
                     return try endpoint.startHapiShare(port: Self.port, runtimeId: target.runtimeID, conversationId: target.conversationID)
                 }
@@ -76,7 +57,7 @@ struct HapiPairing {
                 else { origin = try await relay.start(port: Self.port) }
                 try await HapiOriginCheck.verify(origin, shareID: created.id)
                 guard try await perform({ try $0.activeHapiShareId() }) == created.id else {
-                    throw TransportError.rejected("会话共享已结束，请重新开启。")
+                    throw TransportError.rejected(L10n.text("会话共享已结束，请重新开启。"))
                 }
                 try Task.checkCancellation()
                 pairing = HapiPairing(target: target, origin: origin, grant: created)
@@ -126,7 +107,7 @@ struct HapiPairing {
                     if active == id { try? await perform { try $0.stopHapiShare(shareId: id) } }
                     await relay.stop()
                     pairing = nil
-                    errorMessage = running ? "会话共享已结束。" : "HAPI 中继已断开，共享已结束。"
+                    errorMessage = running ? L10n.text("会话共享已结束。") : L10n.text("HAPI 中继已断开，共享已结束。")
                     return
                 }
             }
@@ -163,7 +144,6 @@ private final class HapiOriginCheck: NSObject, URLSessionTaskDelegate, @unchecke
         config.urlCredentialStorage = nil
         let session = URLSession(configuration: config, delegate: HapiOriginCheck(), delegateQueue: nil)
         defer { session.invalidateAndCancel() }
-        // Initial ACME issuance can take longer than bringing up the tunnel.
         for attempt in 0..<5 {
             if attempt > 0 { try await Task.sleep(for: .seconds(1)) }
             let url = origin.appending(path: "health")
@@ -179,6 +159,6 @@ private final class HapiOriginCheck: NSObject, URLSessionTaskDelegate, @unchecke
             if let health = try? JSONDecoder().decode(Health.self, from: data),
                health.status == "ok", health.protocolVersion == 1, health.veluneShareId == shareID { return }
         }
-        throw TransportError.rejected("HTTPS 地址未连到本次 Velune 共享。请检查中继连接或 HTTPS 转发后重试。")
+        throw TransportError.rejected(L10n.text("HTTPS 地址未连到本次 Velune 共享。请检查中继连接或 HTTPS 转发后重试。"))
     }
 }

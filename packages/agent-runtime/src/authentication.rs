@@ -1,5 +1,3 @@
-//! Interactive authentication belongs to the selected source adapter. The core
-//! retains only UI events; credentials are written by the SDK to its source.
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -14,7 +12,6 @@ use std::{
 };
 use velune_conversation::authentication::{AuthenticationEvent, LoginProgress};
 
-/// Non-secret Pi authentication-source coordinates provided by application composition.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Source {
@@ -62,7 +59,7 @@ impl Login {
             return Err("authentication source adapter is unavailable".into());
         }
         let device_id = device_id(home)?;
-        let mut child = crate::process_tree::command(node)
+        let mut child = velune_process::command(node)
             .arg(helper)
             .arg("--operation")
             .arg("login")
@@ -109,8 +106,6 @@ impl Login {
         std::thread::spawn(move || {
             let mut reader = BufReader::new(output);
             loop {
-                // Authentication events are newline-delimited JSON; preserve
-                // the complete event so the source adapter owns its payload shape.
                 let mut bytes = Vec::new();
                 let read = Read::by_ref(&mut reader).read_until(b'\n', &mut bytes);
                 match read {
@@ -176,7 +171,6 @@ impl Login {
             None
         };
         if let Some(exit_status) = exit_status {
-            // Drain after exit: the reader may still be delivering its final line.
             match self
                 .events
                 .recv_timeout(std::time::Duration::from_millis(50))
@@ -263,7 +257,6 @@ impl Drop for Login {
     }
 }
 
-/// Start the source adapter's interactive login; one runs at a time.
 pub fn start(
     session: &mut Option<Login>,
     resources: &Path,
@@ -280,7 +273,6 @@ pub fn start(
     })
 }
 
-/// The source adapter's own description of its login, as the adapter writes it.
 pub fn inspect(resources: &Path, source: &Source) -> Result<Value, String> {
     let node = source
         .settings
@@ -295,7 +287,7 @@ pub fn inspect(resources: &Path, source: &Source) -> Result<Value, String> {
     } else {
         resources.join("pi_auth.mjs")
     };
-    let output = crate::process_tree::command(node)
+    let output = velune_process::command(node)
         .arg(helper)
         .arg("--operation")
         .arg("inspect")
@@ -351,7 +343,6 @@ pub fn cancel(session: &mut Option<Login>) -> LoginProgress {
     }
 }
 
-// The host identifier is ordinary installation metadata, not an account credential.
 fn device_id(home: &Path) -> Result<String, String> {
     let path = home.join("authentication-host-id");
     match std::fs::read_to_string(&path) {

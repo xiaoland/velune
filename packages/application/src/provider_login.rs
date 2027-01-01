@@ -1,4 +1,3 @@
-//! Provider login adapters share progress and staging semantics without sharing secrets.
 use velune_conversation::authentication::LoginProgress;
 pub(crate) enum Login {
     Codex(crate::subscription_auth::Login),

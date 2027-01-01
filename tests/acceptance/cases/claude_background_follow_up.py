@@ -1,10 +1,3 @@
-"""Claude background Bash survives a foreground result, a follow-up reuses the
-live child, and the native task callback arrives as its own reply. Real Claude
-Code CLI under sandbox-exec, loopback model, private HOME; native credentials.
-
-The managed variant (claude_background_follow_up_managed) routes the same
-turns through the Velune gateway.
-"""
 from __future__ import annotations
 
 import json
@@ -24,11 +17,15 @@ RUNTIME = "acceptance-claude"
 MODEL = "claude-sonnet-4-6"
 NATIVE_TOKEN = "synthetic-claude-native-token"
 MANAGED_TOKEN = "synthetic-claude-managed-token"
+NATIVE_PROMPT = "SYNTHETIC-NATIVE-ROUTE"
 FIRST = "SYNTHETIC-BASH-FIRST-INPUT"
 SECOND = "SYNTHETIC-BASH-SECOND-INPUT"
-REPLY = {"first": "SYNTHETIC-BASH-FIRST-REPLY",
+THIRD = "SYNTHETIC-BASH-THIRD-INPUT"
+REPLY = {"native": "SYNTHETIC-NATIVE-REPLY",
+         "first": "SYNTHETIC-BASH-FIRST-REPLY",
          "second": "SYNTHETIC-BASH-SECOND-REPLY",
-         "callback": "SYNTHETIC-BASH-CALLBACK-REPLY"}
+         "callback": "SYNTHETIC-BASH-CALLBACK-REPLY",
+         "third": "SYNTHETIC-BASH-THIRD-REPLY"}
 TASK_TITLE = "Controlled background Bash"
 TOOL_USE_ID = "toolu_01VeluneBackgroundBash"
 COMMAND = ("touch started; for attempt in {1..1200}; do "
@@ -61,8 +58,6 @@ def response(model, stage):
 
 
 class MessagesProvider:
-    """Anthropic Messages endpoint whose second reply and task callback are
-    held until the case releases them."""
 
     def __init__(self, project, timeout):
         self.requests = []
@@ -83,10 +78,14 @@ class MessagesProvider:
                 body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
                 last_user = next(item for item in reversed(body["messages"]) if item["role"] == "user")
                 content = json.dumps(last_user["content"])
-                if "<task-notification>" in content and TOOL_USE_ID in content:
+                if NATIVE_PROMPT in content:
+                    stage = "native"
+                elif "<task-notification>" in content and TOOL_USE_ID in content:
                     stage = "callback"
                 elif SECOND in content:
                     stage = "second"
+                elif THIRD in content:
+                    stage = "third"
                 elif TOOL_USE_ID in content and '"type": "tool_result"' in content:
                     stage = "first"
                 elif FIRST in content:
@@ -97,7 +96,10 @@ class MessagesProvider:
                     self.send_error(400, "no recognized fixture input")
                     return
                 fixture.requests.append({"stage": stage, "model": body["model"],
-                    "managed": path.startswith("/managed/") and self.headers.get("x-api-key") == MANAGED_TOKEN,
+                    "effort": body.get("output_config", {}).get("effort"),
+                    "route": path,
+                    "authenticated": (self.headers.get("authorization") == f"Bearer {NATIVE_TOKEN}"
+                                      if path == "/v1/messages" else self.headers.get("x-api-key") == MANAGED_TOKEN),
                     "bash_started": (project / "started").exists(),
                     "bash_completed": (project / "completed").exists()})
                 gate = None
@@ -133,10 +135,8 @@ class MessagesProvider:
         self.thread.join()
 
 
-def wrapper(binary, root, port):
-    """Record the exact child PID and exec Claude with network limited to the
-    fixture, so the CLI owns that PID while stream-json stays connected."""
-    sandbox = f'(version 1)(allow default)(deny network*)(allow network-outbound (remote ip "localhost:{port}"))'
+def wrapper(binary, root):
+    sandbox = '(version 1)(allow default)(deny network*)(allow network-outbound (remote ip "localhost:*"))'
     path = root / "claude"
     path.write_text(f"""#!/bin/sh
 printf '%s %s\\n' "$$" "$*" >> {shlex.quote(str(root / "launches"))}
@@ -161,22 +161,22 @@ def managed_selection(app, api, conversation, port):
     return conversation.ModelSelection.MANAGED(model_record_key=saved.models[0].record_key)
 
 
-def run(ctx: Context, managed: bool = False) -> None:
+def run(ctx: Context) -> None:
     if sys.platform != "darwin":
         raise Skip("needs sandbox-exec to confine the real Claude CLI to the fixture")
     b = ctx.bindings
     api, conversation = b.application_api, b.conversation
     project = ctx.isolated.project
     provider = MessagesProvider(project, ctx.timeout)
+    shell = ctx.isolated.root / "bash"
+    shell.write_text('#!/bin/sh\nexec /bin/bash --noprofile --norc "$@"\n')
+    shell.chmod(0o700)
     os.environ.update(CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC="1", DISABLE_AUTOUPDATER="1",
-                      SHELL="/bin/bash", TERM="dumb")
-    if not managed:
-        os.environ.update(ANTHROPIC_BASE_URL=f"http://127.0.0.1:{provider.port}",
-                          ANTHROPIC_AUTH_TOKEN=NATIVE_TOKEN)
-    # Velune allocates its gateway port independently of the provider.
-    binary = wrapper(ctx.tool("claude"), ctx.isolated.root, "*" if managed else provider.port)
+                      SHELL=str(shell), TERM="dumb")
+    os.environ.update(ANTHROPIC_BASE_URL=f"http://127.0.0.1:{provider.port}",
+                      ANTHROPIC_AUTH_TOKEN=NATIVE_TOKEN)
+    binary = wrapper(ctx.tool("claude"), ctx.isolated.root)
     ctx.facts["claude"] = subprocess.check_output([str(binary), "--version"], text=True).strip()
-    ctx.facts["managed"] = managed
 
     options = b.bindings.BindingOptions(home_directory=str(ctx.isolated.state),
                                         resources_directory=str(ctx.isolated.resources))
@@ -207,7 +207,6 @@ def run(ctx: Context, managed: bool = False) -> None:
                      and (not output_ready or task.can_read_output)), None)
 
     def until(label, observe):
-        """Wait for a non-snapshot condition and return what it observed."""
         found = None
 
         def ready(_snapshot):
@@ -239,15 +238,24 @@ def run(ctx: Context, managed: bool = False) -> None:
 
     try:
         app.upsert_runtime_with_execution(runtime, execution)
-        if managed:
-            model = managed_selection(app, api, conversation, provider.port)
+        driver.key = app.create_conversation(RUNTIME, str(project), model).snapshot.conversation.id
+        submit(NATIVE_PROMPT)
+        driver.wait("native credentials did not deliver a reply",
+                    lambda s: REPLY["native"] in texts(s) and s.run_state.name == "IDLE", requests)
+        native_request, = provider.requests
+        assert native_request["route"] == "/v1/messages" and native_request["authenticated"], native_request
+        assert native_request["model"] == MODEL, native_request
+        ctx.passed("native_endpoint_and_credentials_deliver_the_selected_model")
+
+        model = managed_selection(app, api, conversation, provider.port)
         driver.key = app.create_conversation(RUNTIME, str(project), model).snapshot.conversation.id
         submit(FIRST)
         driver.wait("first foreground result missing",
                     lambda s: REPLY["first"] in texts(s) and finished(), requests)
         first_sequence = check_finished(1)
-        running = until("Bash should survive the first foreground result", lambda: background("RUNNING"))
-        assert (project / "started").exists() and not (project / "completed").exists()
+        running = until("Bash should begin and survive the first foreground result",
+                        lambda: (project / "started").is_file() and background("RUNNING"))
+        assert not (project / "completed").exists()
         first_pid, = launches()
         ctx.passed("background_bash_outlives_foreground_result")
 
@@ -275,19 +283,33 @@ def run(ctx: Context, managed: bool = False) -> None:
         assert check_finished(2)[:1] == first_sequence
         assert launches() == [first_pid] and not exited(first_pid)
         assert REPLY["callback"] not in texts(driver.read())
+        turn = api.ComposedTurn(text=THIRD, effort=None, permission_mode="bypassPermissions", attachments=[])
+        operation = api.SendQueueOperation.ADD(source_runtime_id=RUNTIME, target_runtime_id=RUNTIME,
+                                               selection=model, turn=turn)
+        submitted = app.send_queue(RUNTIME, driver.key, operation, submission_id="during-claude-callback")
+        assert submitted.submission_receipt.is_QUEUED(), submitted.submission_receipt
+        assert submitted.snapshot.follow_up.waiting.name == "DELIVERY_CONFIRMATION"
+        assert submitted.snapshot.follow_up.queue[0].operation_id
+        assert launches() == [first_pid] and not any(request["stage"] == "third" for request in provider.requests)
+        ctx.passed("queue_dispatches_during_a_running_callback")
+
         provider.release_callback.set()
-        final = driver.wait("callback should deliver a separate reply",
-                            lambda s: REPLY["callback"] in texts(s) and s.run_state.name == "IDLE", requests)
+        final = driver.wait("callback and queued turn should deliver separate replies",
+                            lambda s: REPLY["callback"] in texts(s) and REPLY["third"] in texts(s)
+                            and s.run_state.name == "IDLE", requests)
         until("Claude should release its child after the callback settles", lambda: exited(first_pid))
         assert [text for text in texts(final) if text in {*REPLY.values(), FIRST, SECOND}] == [
-            FIRST, REPLY["first"], SECOND, REPLY["second"], REPLY["callback"]]
+            FIRST, REPLY["first"], SECOND, REPLY["second"], REPLY["callback"], REPLY["third"]]
         assert [block.text for message in final.messages if message.role.name == "USER"
-                for block in message.blocks if block.is_text()] == [FIRST, SECOND]
-        check_finished(2)
+                for block in message.blocks if block.is_text()] == [FIRST, SECOND, THIRD]
+        check_finished(3)
+        ctx.facts["session_launches"] = launches()
         assert launches() == [first_pid], launches()
-        assert [request["stage"] for request in provider.requests] == ["bash", "first", "second", "callback"]
-        assert all(request["managed"] == managed and request["model"] == MODEL for request in provider.requests)
-        ctx.passed("callback_is_a_separate_reply_on_the_same_child")
+        assert [request["stage"] for request in provider.requests] == [
+            "native", "bash", "first", "second", "callback", "third"]
+        assert all(request["route"] == "/managed/v1/messages" and request["authenticated"]
+                   and request["model"] == MODEL for request in provider.requests[1:])
+        ctx.passed("callback_and_queued_turn_receive_separate_replies_on_the_same_child")
         driver.close_when_idle()
     except BaseException:
         (project / "release").touch()

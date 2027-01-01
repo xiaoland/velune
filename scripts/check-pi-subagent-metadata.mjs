@@ -1,4 +1,3 @@
-// Production Pi bridge, native-shaped records and synthetic files only.
 import assert from "node:assert/strict";
 import {mkdtemp, mkdir, writeFile, rm, symlink} from "node:fs/promises";
 import {tmpdir} from "node:os";
@@ -13,6 +12,7 @@ const child = join(root, "parent", oldID, "run-0", "session.jsonl");
 await mkdir(join(root, "parent", oldID, "run-0"), {recursive:true});
 await writeFile(child, JSON.stringify({type:"session",id:"native-child",parentSession:parent}) + "\n");
 const entries = [];
+let branch = entries;
 function launch(id, args, suffix) {
   entries.push({id:`call-${suffix}`,type:"message",message:{role:"assistant",content:[{type:"toolCall",id:`tool-${suffix}`,name:"subagent",arguments:args}]}},
     {id:`result-${suffix}`,type:"message",message:{role:"toolResult",toolName:"subagent",toolCallId:`tool-${suffix}`,details:{runId:id,asyncId:id,results:[]}}});
@@ -40,7 +40,7 @@ bus.on("pi-background-tasks:host:request:v1", request => {
 });
 install({events:bus,getAllTools:() => [{name:"subagent"}],getCommands:() => [],
   registerCommand:(name, command) => commands.set(name, command),on:(name, hook) => { hooks.set(name, hook); return () => hooks.delete(name); }});
-const context = {sessionManager:{getSessionFile:() => parent,getEntries:() => entries},ui:{setStatus:(_key,text) => frames.push(JSON.parse(text))}};
+const context = {sessionManager:{getSessionFile:() => parent,getBranch:() => branch, getEntries:() => entries},ui:{setStatus:(_key,text) => frames.push(JSON.parse(text))}};
 const send = value => commands.get("velune-background-work").handler(Buffer.from(JSON.stringify(value)).toString("base64url"), context);
 async function until(condition) {
   const end = Date.now() + 1000;
@@ -73,13 +73,19 @@ try {
   assert.equal(frames.at(-1).children[0].canStop, false);
   broken = false;
 
-  // The parent/run can report work after its sole child has completed.
   runs = [{id:resumedID,kind:"subagent",label:"worker",state:"running",children:[{kind:"step",state:"complete"}]}];
   await send({operation:"snapshot"});
   assert.deepEqual(frames.at(-1).children, []);
   assert.equal(frames.at(-1).childrenUnknown, false);
   assert.equal(frames.at(-1).subAgents.length, 1, "Historical identity is independent of activity");
   assert.equal(frames.at(-1).tasks[0].status, "running", "Ordinary background work remains independent");
+
+  branch = [];
+  await send({operation:"snapshot"});
+  assert.deepEqual(frames.at(-1).subAgents, [], "Inactive leaves must not supply child links");
+  branch = entries;
+  await send({operation:"snapshot"});
+  assert.equal(frames.at(-1).subAgents.length, 1);
 
   holdNext = true;
   const pending = send({operation:"snapshot"});
@@ -93,14 +99,13 @@ try {
   await pending;
   assert.deepEqual(frames.at(-1).children, [], "A late observation cannot resurrect completed work");
 
-  // Session switches reuse the installed extension, not its parent-owned data.
   holdNext = true;
   held = undefined;
   const oldParentRead = send({operation:"snapshot"});
   await until(() => held);
   const oldParentReply = held;
   const parentB = join(root, "parent-b.jsonl");
-  const contextB = {sessionManager:{getSessionFile:() => parentB,getEntries:() => []},ui:context.ui};
+  const contextB = {sessionManager:{getSessionFile:() => parentB,getBranch:() => []},ui:context.ui};
   hooks.get("session_start")({}, contextB);
   runs = [];
   await commands.get("velune-background-work").handler(Buffer.from('{"operation":"snapshot"}').toString("base64url"), contextB);
@@ -115,8 +120,6 @@ try {
   assert.equal(frames.at(-1).parentSessionFile, parent);
   assert.equal(frames.at(-1).subAgents.length, 1, "Returning to A must restore A's native identities without duplicates");
 
-  // Also cover a switch without a B command: polling's continuation must
-  // not stamp A's last background-task frame with B's owner.
   holdNext = true;
   held = undefined;
   bus.emit("subagent:child-status", {});

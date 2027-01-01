@@ -1,0 +1,76 @@
+name: Xcode 27 模拟器编译缓存对照
+
+on: workflow_dispatch
+
+permissions:
+  contents: read
+
+jobs:
+  simulator:
+    runs-on: xcode-27
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        cache: [clang, clang-and-swift-dependencies, clang-and-swift]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: 对照两棵工作树的首包和单个 Swift 文件改动后的增量构建
+        env:
+          CACHE_MODE: ${{ matrix.cache }}
+        run: |
+          set -euo pipefail
+          xcodebuild -version | tee "$RUNNER_TEMP/xcode-version"
+          grep -Eq '^Xcode 27([.]|$)' "$RUNNER_TEMP/xcode-version"
+          rustup target add aarch64-apple-ios-sim
+          git worktree add --detach "$RUNNER_TEMP/second" HEAD
+          marker=velune-cache-edit-probe
+          has_edit() {
+            grep -aq "$marker" "$app/Velune" ||
+              { [[ -f "$app/Velune.debug.dylib" ]] && grep -aq "$marker" "$app/Velune.debug.dylib"; }
+          }
+          build() {
+            local log="$RUNNER_TEMP/$1.log" swift=YES
+            local flags=(-showBuildTimingSummary COMPILER_INDEX_STORE_ENABLE=NO INDEX_ENABLE_DATA_STORE=NO)
+            if [[ "$CACHE_MODE" == clang-and-swift-dependencies ]]; then
+              # Xcode 按目标展开变量，应用保留增量编译。
+              flags+=(VELUNE_CACHE_Velune=NO)
+              swift='$(VELUNE_CACHE_$(TARGET_NAME):default=YES)'
+            fi
+            if [[ "$CACHE_MODE" != clang ]]; then
+              flags+=("SWIFT_ENABLE_COMPILE_CACHE=$swift" "SWIFT_ENABLE_PREFIX_MAPPING=$swift"
+                "SWIFT_ENABLE_PROJECT_PREFIX_MAPPING=$swift" CLANG_ENABLE_PROJECT_PREFIX_MAPPING=YES
+                "SWIFT_OTHER_PREFIX_MAPPINGS=\"$(pwd -P)=/^velune\"")
+            fi
+            echo "开始构建 $CACHE_MODE / $1"
+            if ! bash scripts/build-ios.sh iphonesimulator --profile dev -onlyUsePackageVersionsFromResolvedFile "${flags[@]}" >"$log" 2>&1; then
+              grep -E '(^| )error:' "$log" | tail -30 || true
+              tail -40 "$log"
+              return 1
+            fi
+            app=$(python3 -B scripts/build-support.py verify-ios-simulator-build)
+            {
+              echo "### $CACHE_MODE / $1"
+              echo '```'
+              python3 -c 'import json; print("构建耗时（秒）", json.load(open("build-output/build-state/results/ios-dev.json"))["duration_seconds"])'
+              grep -E 'hits /|^SwiftCompile .*seconds|^PhaseScriptExecution .*seconds' "$log" || true
+              awk '/swiftc .*-module-name / {
+                target = /-module-name Velune / ? "Velune" : "依赖"
+                total[target]++
+                if (/-cache-compile-job/) enabled[target]++
+              } END {
+                for (t in total) printf "%s 启用缓存的 swiftc 命令 %d/%d\n", t, enabled[t], total[t]
+              }' "$log"
+              echo "App Intents 元数据提取次数 $(grep -c '^ExtractAppIntentsMetadata ' "$log" || true)"
+              echo '```'
+            } | tee -a "$GITHUB_STEP_SUMMARY"
+          }
+          build seed
+          cd "$RUNNER_TEMP/second"
+          build second
+          if has_edit; then exit 1; fi
+          sed -i '' "s/bubble[.]left[.]and[.]text[.]bubble[.]right/$marker/" app/ios/Sources/Settings/SettingsViewController.swift
+          build edit
+          has_edit

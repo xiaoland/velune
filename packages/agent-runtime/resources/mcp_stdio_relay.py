@@ -1,8 +1,3 @@
-"""Relay MCP stdio to Velune's JSON-mode loopback HTTP broker using Python 3.
-
-VELUNE_MCP_ENDPOINT and VELUNE_MCP_TOKEN are supplied by the runtime owner.
-This is a child transport, with no task state, retries, or SSE support.
-"""
 import http.client
 import json
 import os
@@ -98,7 +93,6 @@ class Relay:
             try:
                 write_bytes(1, payload.encode("utf-8") + b"\n")
             except OSError:
-                # A disconnected stdio parent cannot consume any further result.
                 self.stop()
                 os._exit(0)
 
@@ -130,7 +124,6 @@ class Relay:
                       "Invalid JSON-RPC input", -32600)
             return
         expects_response = valid_request and "id" in message
-        # Each POST waits independently, so a pending wait never blocks cancel/status.
         threading.Thread(target=self.forward, args=(message, expects_response), daemon=True).start()
 
     def forward(self, message, expects_response):
@@ -223,7 +216,6 @@ def main():
         for line in sys.stdin.buffer:
             relay.accept(line)
     finally:
-        # Workers are daemon threads: EOF also ends a blocked connect/read immediately.
         relay.stop()
     return 0
 

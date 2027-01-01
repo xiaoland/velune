@@ -4,7 +4,6 @@ import OpenTelemetrySdk
 import VeluneBindings
 #endif
 
-/// SDK feedback stays local; backend messages and exception bodies never enter this state.
 final class NativeExporterFeedback: @unchecked Sendable {
     private let binding: VeluneTelemetry
     private let revision: UInt64

@@ -1,12 +1,4 @@
 #!/usr/bin/env python3
-"""Writes licence notices for the crates linked into a client Rust library.
-
-MIT, Apache-2.0, BSD and similar licences ask that their notices travel with
-binary copies. All four platform build scripts use this collector with their
-library's target and features; workspace crates are Velune's own and are skipped.
-
-Usage: scripts/android-licenses.py <features> <output file> [Rust target]
-"""
 import hashlib
 import json
 import os
@@ -37,7 +29,6 @@ def main() -> None:
     nodes = {node["id"]: node for node in metadata["resolve"]["nodes"]}
     start = next(id for id in workspace if packages[id]["name"] == "velune-bindings")
 
-    # Normal dependencies only: build scripts and dev-dependencies never reach the APK.
     linked, pending = set(), [start]
     while pending:
         id = pending.pop()
@@ -72,8 +63,6 @@ def main() -> None:
     for crate in crates:
         source = crate.get("repository") or ""
         lines.append(f"- {crate['name']} {crate['version']} — {crate.get('license') or crate.get('license_file') or '未声明'}" + (f" — {source}" if source else ""))
-    # Crates published without a licence file get the standard text of the licence they declare;
-    # of alternatives (“MIT OR Apache-2.0”), Apache-2.0 is used, as its text needs no holder.
     standard: dict[str, list[str]] = {}
     for crate in missing:
         expression = crate.get("license") or ""

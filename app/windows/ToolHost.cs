@@ -7,18 +7,12 @@ using Windows.Graphics;
 
 namespace Velune;
 
-// A tool window outside its workspace window's areas: floating over it as
-// a tool palette (above it, minimized with it, off the taskbar), or a
-// window of its own. Closing it hides the tool.
 sealed class ToolHost : Window
 {
     readonly WorkspaceWindow owner;
     readonly Border slot = new();
-    // Closed by a change of the layout rather than by the user.
     bool replacing;
     bool closed;
-    // A floating window snapped to its owner keeps its distance from the
-    // owner's nearest edges as the owner moves or resizes.
     (bool FromRight, int X, bool FromBottom, int Y)? snap;
 
     public Tool Tool { get; }
@@ -41,8 +35,8 @@ sealed class ToolHost : Window
             Background = new SolidColorBrush(Microsoft.UI.Colors.Transparent),
             BorderThickness = new Thickness(0),
         };
-        ToolTipService.SetToolTip(placeButton, "位置");
-        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(placeButton, name + "的位置");
+        ToolTipService.SetToolTip(placeButton, L10n.Text("位置"));
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(placeButton, L10n.Text("{value}位置", name));
         var menu = new MenuFlyout();
         menu.Opening += (_, _) =>
         {
@@ -102,7 +96,6 @@ sealed class ToolHost : Window
         };
     }
 
-    // Locate puts the window where it was, else beside its owner's right edge.
     void Locate(Bounds? bounds)
     {
         if (bounds is { } saved && DisplayArea.GetFromRect(new RectInt32(saved.X, saved.Y, saved.Width, saved.Height), DisplayAreaFallback.None) != null)
@@ -122,8 +115,6 @@ sealed class ToolHost : Window
 
     public bool Closing => closed;
 
-    // Replace closes the window for a change of the layout; its content
-    // leaves it first, to go where the layout puts it.
     public void Replace()
     {
         replacing = true;
@@ -143,7 +134,6 @@ sealed class ToolHost : Window
 
     public bool Snapped => snap != null;
 
-    // OwnerMoved follows the owner when snapped to it.
     public void OwnerMoved(RectInt32 window)
     {
         if (snap is not var (fromRight, x, fromBottom, y) || closed)

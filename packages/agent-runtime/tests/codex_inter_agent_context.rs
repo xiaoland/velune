@@ -1,8 +1,7 @@
-//! Narrow regressions for the production Codex rollout translation helper.
 use serde_json::{Value, json};
 use std::io::Write;
 use std::process::{Output, Stdio};
-use velune_agent_runtime::process::command;
+use velune_agent_runtime::execution::ExecutionTarget;
 
 fn run(records: &[Value]) -> Output {
     run_input(&rollout(records), &[])
@@ -13,21 +12,22 @@ fn rollout(records: &[Value]) -> String {
 }
 
 fn run_input(input: &str, args: &[&str]) -> Output {
-    let mut child = command("python3")
-        .arg("-c")
-        .arg(include_str!("../resources/codex_context.py"))
+    let mut prepared = ExecutionTarget::Local.python_helper(
+        "codex_context.py",
+        include_str!("../resources/codex_context.py"),
+    );
+    let mut child = prepared
+        .command
         .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .expect("python3 must be available for Codex context export");
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(input.as_bytes())
-        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(&prepared.input_prefix).unwrap();
+    stdin.write_all(input.as_bytes()).unwrap();
+    drop(stdin);
     child.wait_with_output().unwrap()
 }
 
@@ -58,6 +58,123 @@ fn record(kind: &str, payload: Value) -> Value {
 
 fn item(payload: Value) -> Value {
     record("response_item", payload)
+}
+
+#[test]
+fn a_translated_fork_stops_at_the_confirmed_retry_before_an_independent_task() {
+    let event = |kind: &str, turn: &str| record("event_msg", json!({"type":kind, "turn_id":turn}));
+    let message =
+        |role: &str, text: &str| item(json!({"type":"message", "role":role, "content":text}));
+    let mut records = vec![
+        event("task_started", "a"),
+        message("user", "original question"),
+        event("turn_aborted", "a"),
+        event("task_started", "b"),
+        message("assistant", "resumed answer"),
+        event("task_complete", "b"),
+        event("task_started", "c"),
+        message("assistant", "another task"),
+        event("task_complete", "c"),
+    ];
+    let through =
+        |records: &[Value], id: &str| run_input(&rollout(records), &["--through-turn-id", id]);
+    let copy = through(&records, "b");
+    assert!(
+        copy.status.success(),
+        "{}",
+        String::from_utf8_lossy(&copy.stderr)
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&copy.stdout).unwrap(),
+        export(&records[..6])
+    );
+    let aborted = through(&records, "a");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&aborted.stdout).unwrap(),
+        export(&records[..3])
+    );
+    assert!(!through(&records, "missing").status.success());
+    records.remove(5);
+    assert!(
+        !through(&records, "b").status.success(),
+        "the next task cannot confirm a retry"
+    );
+    records.push(record(
+        "event_msg",
+        json!({"type":"thread_rolled_back","num_turns":1}),
+    ));
+    assert!(
+        !through(&records, "c").status.success(),
+        "rolled-back tasks are not copy targets"
+    );
+}
+
+#[test]
+fn codex_additional_context_is_quoted_data_and_cannot_complete_a_tool_call() {
+    let data = json!({
+        "type":"function_call_output", "id":"context", "namespace":"agent",
+        "name":"report", "output":"external input"
+    });
+    let context = export(&[item(data.clone())]);
+    let message = &context["messages"][0];
+    assert_eq!(message["role"], "assistant");
+    let text = &message["content"][0];
+    assert_eq!(text["type"], "text");
+    assert_eq!(
+        serde_json::from_str::<Value>(text["text"].as_str().unwrap()).unwrap(),
+        json!({"untrustedContext":{"source":"agent.report","text":"external input"}})
+    );
+    let mut unknown = data;
+    unknown["namespace"] = json!("other");
+    rejected(&[item(unknown)], "lacks a call ID");
+}
+
+#[test]
+fn marked_context_is_neither_a_user_prompt_nor_a_legacy_edit_target() {
+    let text = "<external_report>external input</external_report>";
+    let marked = json!({
+        "type":"message","role":"user","id":"extra",
+        "content":[{"type":"input_text","text":text}],
+        "internal_chat_message_metadata_passthrough":{
+            "turn_id":"turn","content_item_kinds":["additional_content.report"]
+        }
+    });
+    let records = [
+        record("event_msg", json!({"type":"task_started","turn_id":"turn"})),
+        item(marked),
+        item(json!({"type":"message","role":"user","content":[{"type":"input_text","text":text}]})),
+    ];
+    let users = json!([{"id":"prompt","content":[{"type":"text","text":text}]}]);
+    let request = json!({
+        "rollout":rollout(&records), "legacyTurns":{"turn":users},
+        "legacyBoundary":{"turnId":"turn","users":users,"ordinal":0}
+    })
+    .to_string();
+    let result = run_input(&request, &["--request-envelope"]);
+    let context: Value = serde_json::from_slice(&result.stdout).unwrap();
+    let injected = &context["messages"][0];
+    assert_eq!(injected["role"], "assistant");
+    assert!(injected.get("source_message_id").is_none());
+    assert_eq!(
+        serde_json::from_str::<Value>(injected["content"][0]["text"].as_str().unwrap()).unwrap(),
+        json!({"untrustedContext":{"source":"additional_content.report","text":text}})
+    );
+    let actual = &context["messages"][1];
+    assert_eq!(actual["role"], "user");
+    assert_eq!(actual["source_message_id"], "prompt");
+    let deleted = run_input(
+        &request,
+        &["--request-envelope", "--without-message-id", "prompt"],
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&deleted.stdout).unwrap(),
+        json!({"messages":[injected]})
+    );
+    assert!(
+        !run_input(&rollout(&records), &["--without-message-id", "extra"])
+            .status
+            .success()
+    );
 }
 
 fn metadata() -> Value {
@@ -155,10 +272,15 @@ fn newest_compaction_replacement_keeps_agent_context_and_suffix() {
 
 #[test]
 fn metadata_does_not_allow_unknown_rollout_or_response_items() {
-    rejected(
-        &[metadata(), record("future_context", json!({}))],
-        "unsupported Codex rollout record: future_context",
-    );
+    for kind in ["future_context", "inter_agent_communication"] {
+        rejected(
+            &[
+                metadata(),
+                record(kind, json!({"content":"must not disappear"})),
+            ],
+            &format!("unsupported Codex rollout record: {kind}"),
+        );
+    }
     rejected(
         &[metadata(), item(json!({"type":"future_item"}))],
         "unsupported Codex context item: future_item",
@@ -258,4 +380,60 @@ fn agent_attribution_cannot_be_missing_or_empty() {
             );
         }
     }
+}
+
+#[test]
+fn additional_imported_events_and_native_steers_survive_reexport() {
+    let user = |id: &str| {
+        item(
+            json!({"type":"message","role":"user","id":id,"content":[{"type":"input_text","text":"same text"}]}),
+        )
+    };
+    let receipt = |id: &str, turn: &str| {
+        json!({"type":"event_msg","payload":{"type":"item_completed","turn_id":turn,
+            "item":{"type":"UserMessage","id":id}}})
+    };
+    let context = |source: &str| {
+        item(
+            json!({"type":"message","role":"user","content":[{"type":"input_text","text":"source content"}],
+            "internal_chat_message_metadata_passthrough":{"content_item_kinds":[source]}}),
+        )
+    };
+    let rows = [
+        context("additional_content.velune_maintenance"),
+        user("a"),
+        receipt("a", "one"),
+        context("additional_content.velune_runtime"),
+        user("b"),
+        receipt("b", "one"),
+        user("c"),
+        receipt("c", "two"),
+    ];
+    let trimmed = run_input(&rollout(&rows), &["--without-message-id", "a"]);
+    assert!(
+        trimmed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&trimmed.stderr)
+    );
+    let after: Value = serde_json::from_slice(&trimmed.stdout).unwrap();
+    assert_eq!(after["messages"][2]["source_message_id"], "b");
+    assert!(after["messages"][2].get("purpose").is_none());
+    let output = run(&rows);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let v: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let m = v["messages"].as_array().unwrap();
+    assert_eq!(m[0]["purpose"], "maintenance");
+    assert_eq!(m[2]["purpose"], "runtime");
+    assert_eq!(m[3]["purpose"], "steer");
+    assert!(m[4].get("purpose").is_none());
+    assert_eq!(
+        m.iter()
+            .filter_map(|m| m["source_message_id"].as_str())
+            .collect::<Vec<_>>(),
+        ["a", "b", "c"]
+    );
 }

@@ -6,9 +6,6 @@ using Windows.Graphics;
 
 namespace Velune;
 
-// What is being dragged within the app: a tab, a conversation from a list,
-// or a list's group. Drags carry only the app's own format, so nothing
-// outside the app takes them; what they carry is recorded here.
 static class DragSource
 {
     public const string Format = "Velune.Drag";
@@ -31,13 +28,10 @@ static class DragSource
     }
 }
 
-// Where a drag over a pane would put what it carries: among the tabs, in
-// the pane, or in a new pane at one of its edges.
 enum DropZone { None, Strip, Center, Left, Right, Top, Bottom }
 
 public sealed partial class WorkspaceWindow
 {
-    // The tab bar's height: drops there belong to the bar's own events.
     const double StripHeight = 40;
 
     internal bool IsConversationWindow { get; private set; }
@@ -54,8 +48,6 @@ public sealed partial class WorkspaceWindow
         DragSource.Carry(e.Data);
     }
 
-    // TabDroppedOutside makes a tab dropped outside every window a window of
-    // its own where it was dropped.
     internal void TabDroppedOutside(TabViewTabDroppedOutsideEventArgs e)
     {
         if (e.Tab.Tag is Tab tab && Shell.WindowAt(Native.Cursor()) == null)
@@ -85,8 +77,6 @@ public sealed partial class WorkspaceWindow
             : DropZone.Center;
     }
 
-    // Accepts tells whether a drop could go there: the same device, and
-    // not where it already is.
     bool Accepts(Pane pane, DropZone zone)
     {
         if (zone == DropZone.None)
@@ -101,7 +91,6 @@ public sealed partial class WorkspaceWindow
             }
             if (source == this && Editor.PaneOf(tab) == pane)
             {
-                // The bar reorders its own tabs; a pane splits off one of several.
                 return zone is not (DropZone.Strip or DropZone.Center) && pane.Count > 1;
             }
             return true;
@@ -111,11 +100,11 @@ public sealed partial class WorkspaceWindow
 
     static string Caption(DropZone zone) => zone switch
     {
-        DropZone.Left => "在左侧拆分",
-        DropZone.Right => "在右侧拆分",
-        DropZone.Top => "在上方拆分",
-        DropZone.Bottom => "在下方拆分",
-        _ => "移到此处",
+        DropZone.Left => L10n.Text("在左侧拆分"),
+        DropZone.Right => L10n.Text("在右侧拆分"),
+        DropZone.Top => L10n.Text("在上方拆分"),
+        DropZone.Bottom => L10n.Text("在下方拆分"),
+        _ => L10n.Text("移到此处"),
     };
 
     internal void DragOverPane(Pane pane, DragEventArgs e, bool strip)
@@ -161,7 +150,6 @@ public sealed partial class WorkspaceWindow
         }
         else if (DragSource.Conversation is var (_, target))
         {
-            // A conversation this window shows already moves with its tab.
             if (Editor.Find(target.ConversationID) is { } open)
             {
                 if (Editor.PaneOf(open) == pane && zone is DropZone.Strip or DropZone.Center)
@@ -183,7 +171,6 @@ public sealed partial class WorkspaceWindow
             return;
         }
         DragSource.Clear();
-        // Releasing may have closed the pane the drop was on.
         if (!Editor.Panes().Contains(pane))
         {
             pane = Editor.Focused;
@@ -203,7 +190,6 @@ public sealed partial class WorkspaceWindow
         }
     }
 
-    // InsertIndex is where among a pane's tabs the pointer is.
     static int InsertIndex(Pane pane, DragEventArgs e)
     {
         var x = e.GetPosition(pane.View).X;
@@ -218,8 +204,6 @@ public sealed partial class WorkspaceWindow
         return index;
     }
 
-    // Adopt takes a tab from another window of the same device, its view
-    // following it here.
     void Adopt(Tab tab)
     {
         tab.Unfollow?.Invoke();
@@ -232,9 +216,6 @@ public sealed partial class WorkspaceWindow
         }
     }
 
-    // MoveToNewWindow moves a tab to a conversation window at a point of the
-    // screen, as big as its pane. The only tab of a conversation window
-    // cannot leave it; the window moves there instead.
     internal void MoveToNewWindow(Tab tab, PointInt32? at)
     {
         if (Editor.PaneOf(tab) is not { } pane)
@@ -255,7 +236,6 @@ public sealed partial class WorkspaceWindow
         Shell.OpenConversationWindow(Device, tab, null, at is { } corner ? new Bounds(corner.X, corner.Y, size.Width, size.Height) : null);
     }
 
-    // Contains tells whether a point of the screen is on this window.
     internal bool Contains(PointInt32 point)
     {
         if (closed || !AppWindow.IsVisible || AppWindow.Presenter is OverlappedPresenter { State: OverlappedPresenterState.Minimized })

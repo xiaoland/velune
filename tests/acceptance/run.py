@@ -1,10 +1,4 @@
 #!/usr/bin/env python3
-"""Run the replayable acceptance cases against one build of the bindings.
-
-Each case runs in its own process with a private HOME and Velune state, and
-the run writes a manifest under target/verification/acceptance/. See
-tests/acceptance/README.md.
-"""
 from __future__ import annotations
 
 import argparse
@@ -25,8 +19,8 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[1]
 CASES = HERE / "cases"
-DEFAULT_BINDINGS = REPO / "target/acceptance/bindings"
-RESULTS = REPO / "target/verification/acceptance"
+DEFAULT_BINDINGS = REPO / "build-output/acceptance/bindings"
+RESULTS = REPO / "build-output/verification/acceptance"
 TOOLS = ("codex", "claude", "pi", "node")
 
 
@@ -45,29 +39,43 @@ def tool_version(path: Path, search_path: str) -> str | None:
                                   env={"HOME": home, "PATH": search_path})
         except (OSError, subprocess.TimeoutExpired):
             return None
-    # CLIs may print warnings first; record the line that carries a version.
     lines = [line.strip() for line in (done.stdout + "\n" + done.stderr).splitlines() if line.strip()]
     return next((line for line in lines if re.search(r"\d+\.\d+", line)), lines[0] if lines else None)
 
 
+def native_source() -> str:
+    return subprocess.check_output(
+        [sys.executable, "scripts/build-support.py", "native-source", "python"], cwd=REPO, text=True).strip()
+
+
 def build(out: Path) -> None:
-    """Build the host bindings library and generate matching Python modules."""
-    subprocess.run(["cargo", "build", "--locked", "-p", "velune-bindings"], cwd=REPO, check=True)
-    library = next(path for name in ("libvelune_bindings.dylib", "libvelune_bindings.so")
-                   if (path := REPO / "target/host-rust/debug" / name).exists())
-    if out.exists():
-        shutil.rmtree(out)
-    out.mkdir(parents=True)
-    subprocess.run(["cargo", "run", "--locked", "--target-dir", "target/build-tools", "-p", "velune-build-tools",
-                    "--bin", "velune-bindgen", "--", "generate", "--library", str(library), "--no-format",
-                    "--language", "python", "--out-dir", str(out)], cwd=REPO, check=True)
-    shutil.copy2(library, out / library.name)
+    source = native_source()
+    command = ["cargo", "build", "--locked", "-p", "velune-bindings", "--message-format=json-render-diagnostics"]
+    libraries = set()
+    with subprocess.Popen(command, cwd=REPO, stdout=subprocess.PIPE, text=True) as cargo:
+        for line in cargo.stdout:
+            if not line.startswith("{"):
+                print(line, end="", flush=True)
+                continue
+            message = json.loads(line)
+            if (message.get("reason") == "compiler-artifact"
+                    and Path(message["manifest_path"]) == REPO / "packages/bindings/Cargo.toml"):
+                libraries.update(Path(path) for path in message["filenames"]
+                                 if Path(path).name in ("libvelune_bindings.dylib", "libvelune_bindings.so"))
+        if cargo.wait():
+            raise subprocess.CalledProcessError(cargo.returncode, command)
+    if len(libraries) != 1:
+        raise ValueError("cargo must report one host bindings library")
+    library = libraries.pop()
+    out.mkdir(parents=True, exist_ok=True)
+    support = [sys.executable, "scripts/build-support.py"]
+    subprocess.run([*support, "copy", str(library), str(out / library.name)], cwd=REPO, check=True)
+    subprocess.run([*support, "bindgen", "--library", str(out / library.name),
+                    "--language", "python", "--out-dir", str(out), "--artifact", str(out / library.name),
+                    "--native-source", source], cwd=REPO, check=True)
 
 
 def worker(name: str, config: dict, result_path: Path, root: Path) -> int:
-    """Run one case in this process inside `root`. Called by the parent with -I;
-    the parent removes `root` after this process exits, when no background
-    writer of the application can still be adding files to it."""
     sys.path.insert(0, str(HERE))
     from velune_acceptance import Context, Skip, bindings, isolation
 
@@ -88,7 +96,7 @@ def worker(name: str, config: dict, result_path: Path, root: Path) -> int:
         result["status"] = "passed"
     except Skip as skipped:
         result["status"], result["reason"] = "skipped", str(skipped)
-    except BaseException as error:  # Report every failure in the manifest.
+    except BaseException as error:
         result["error"] = f"{type(error).__name__}: {error}"
         result["traceback"] = traceback.format_exc()
     result["seconds"] = round(time.monotonic() - started, 2)
@@ -110,7 +118,8 @@ def worker_result(name: str, path: Path, returncode: int, log: Path) -> dict:
     except FileNotFoundError:
         result = {"case": name, "status": "failed", "error": f"worker produced no result; see {log.name}"}
     except (OSError, ValueError) as error:
-        result = {"case": name, "status": "failed", "error": f"invalid worker result: {error}; see {log.name}"}
+        result = {"case": name, "status": "failed", "error": f"worker produced an invalid result: {error}; see {log.name}"}
+    result["worker_returncode"] = returncode
     if returncode != 0:
         result["status"] = "failed"
         detail = f"worker exited with {returncode}; see {log.name}"
@@ -122,35 +131,46 @@ def worker_result(name: str, path: Path, returncode: int, log: Path) -> dict:
 def main() -> int:
     if len(sys.argv) == 6 and sys.argv[1] == "_worker":
         return worker(sys.argv[2], json.loads(sys.argv[3]), Path(sys.argv[4]), Path(sys.argv[5]))
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description='Run the replayable acceptance cases against one build of the bindings.\n\nEach case runs in its own process with a private HOME and Velune state, and\nthe run writes a manifest under build-output/verification/acceptance/. See\ntests/acceptance/README.md.\n')
     parser.add_argument("cases", nargs="*", help=f"cases to run (default: all of {', '.join(discover())})")
     parser.add_argument("--build", action="store_true", help="build the bindings library and Python modules first")
-    parser.add_argument("--bindings", type=Path, default=DEFAULT_BINDINGS,
-                        help="directory with matching velune_*.py modules and the bindings library")
+    parser.add_argument("--bindings", type=Path,
+                        help="explicit bindings directory for comparison (default: current checkout bindings)")
     parser.add_argument("--resources", type=Path, help="a build's runtime resources (default: source helpers)")
     for tool in TOOLS:
         parser.add_argument(f"--{tool}", type=Path, help=f"absolute path of an installed {tool} CLI")
     parser.add_argument("--timeout", type=float, default=15.0, help="per-step timeout in seconds")
     parser.add_argument("--label", default="", help="free-form build label recorded in the manifest")
     args = parser.parse_args()
+    if sys.version_info < (3, 11):
+        parser.error("the acceptance runner requires Python 3.11 or newer")
 
     known = discover()
     unknown = sorted(set(args.cases) - set(known))
     if unknown:
         parser.error(f"unknown cases: {', '.join(unknown)}")
+    directory = (args.bindings or DEFAULT_BINDINGS).expanduser().resolve()
     if args.build:
-        build(args.bindings)
+        build(directory)
     sys.path.insert(0, str(HERE))
-    from velune_acceptance import bindings
+    from velune_acceptance import provenance
 
     tools = {tool: str(getattr(args, tool).expanduser().resolve(strict=True))
              for tool in TOOLS if getattr(args, tool) is not None}
     tool_search_path = "/usr/bin:/bin"
     if "node" in tools:
         tool_search_path = os.pathsep.join((str(Path(tools["node"]).parent), tool_search_path))
-    config = {"bindings": str(args.bindings.expanduser().resolve(strict=True)),
+    config = {"bindings": str(directory),
               "resources": str(args.resources.expanduser().resolve(strict=True)) if args.resources else None,
               "tools": tools, "timeout": args.timeout}
+    try:
+        inputs = provenance.capture(directory, Path(config["resources"]) if config["resources"] else None, HERE)
+    except (OSError, ValueError) as error:
+        parser.error(f"{error}; run tests/acceptance/run.py --build or supply a matching --bindings directory")
+    if args.build or args.bindings is None:
+        generation = inputs["bindings"]["generation"]
+        if generation is None or generation["receipt"].get("native_source") != json.loads(native_source()):
+            parser.error("bindings are stale for the current native inputs; run tests/acceptance/run.py --build")
 
     run_id = datetime.datetime.now(datetime.UTC).strftime("%Y%m%dT%H%M%SZ") + "-" + secrets.token_hex(3)
     out = RESULTS / run_id
@@ -158,23 +178,21 @@ def main() -> int:
     manifest = {
         "run": run_id,
         "source": {"head": git("rev-parse", "HEAD"), "dirty": bool(git("status", "--porcelain")), "label": args.label},
-        "bindings_sha256": bindings.digest(bindings.library(Path(config["bindings"]))),
+        "bindings_sha256": inputs["bindings"]["library"]["sha256"],
+        "inputs": inputs,
         "tools": {tool: {"path": path, "version": tool_version(Path(path), tool_search_path)}
                   for tool, path in tools.items()},
         "cases": [],
     }
-    for name in args.cases or known:
+    for name in dict.fromkeys(args.cases or known):
         result_path = out / f"{name}.json"
         log_path = out / f"{name}.log"
-        root = Path(tempfile.mkdtemp(prefix=f"velune-acceptance-{name}-")).resolve()
-        try:
-            with log_path.open("w") as log:
-                done = subprocess.run([sys.executable, "-I", str(Path(__file__).resolve()), "_worker", name,
-                                       json.dumps(config), str(result_path), str(root)],
-                                      cwd=HERE, stdout=log, stderr=subprocess.STDOUT,
-                                      env={"PATH": os.environ.get("PATH", "")})
-        finally:
-            shutil.rmtree(root)
+        with tempfile.TemporaryDirectory(prefix=f"velune-acceptance-{name}-") as temporary, log_path.open("w") as log:
+            root = Path(temporary).resolve()
+            done = subprocess.run([sys.executable, "-I", str(Path(__file__).resolve()), "_worker", name,
+                                   json.dumps(config), str(result_path), str(root)],
+                                  cwd=HERE, stdout=log, stderr=subprocess.STDOUT,
+                                  env={"PATH": os.environ.get("PATH", "")})
         result = worker_result(name, result_path, done.returncode, log_path)
         manifest["cases"].append({key: value for key, value in result.items() if key != "traceback"})
         mark = {"passed": "PASS", "skipped": "SKIP", "failed": "FAIL"}[result["status"]]

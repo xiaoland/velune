@@ -1,6 +1,5 @@
 use serde::{Deserialize, Serialize};
 
-/// Transport errors deliberately contain no request body, credentials, paths, or upstream errors.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
 #[serde(rename_all = "camelCase")]
 pub enum RemoteError {
@@ -8,14 +7,14 @@ pub enum RemoteError {
     Configuration,
     #[error("连接设置已被另一调用修改，请重新读取")]
     ConfigurationConflict,
+    #[error("MCP 网关已被另一调用修改，当前修订号为 {current_revision}")]
+    McpGatewayConflict { current_revision: u64 },
     #[error("无法读取或安全保存设备身份")]
     IdentityStorage,
     #[error("远控状态无法读取或保存；不兼容格式需要显式迁移，应用不会自动清空旧状态")]
     StateStorage,
     #[error("配对事务未授权、已失效或不可查询")]
     PairingUnavailable,
-    #[error("请先处理此设备的未决请求")]
-    PendingRequests,
     #[error("无法生成设备随机材料")]
     Randomness,
     #[error("配对邀请无效或已使用")]
@@ -34,6 +33,10 @@ pub enum RemoteError {
     Protocol,
     #[error("远控协议版本不兼容")]
     IncompatibleVersion,
+    #[error("对端 wire {peer}，本机 wire {local}。请用同一 develop 构建两端。")]
+    ApplicationWireMismatch { local: u16, peer: u16 },
+    #[error("对端未报告应用 wire，本机 wire {local}。请用同一 develop 构建两端。")]
+    ApplicationWireUnreported { local: u16 },
     #[error("执行端已重启，旧请求结果未知；不得自动重发")]
     ServerRestarted,
     #[error("远控请求标识无效")]
@@ -44,8 +47,22 @@ pub enum RemoteError {
     Capacity,
     #[error("远控帧超过大小上限")]
     FrameTooLarge,
-    #[error("远控入口已关闭")]
+    #[error("远控连接已断开")]
     Closed,
+    #[error("对端已关闭远程控制，请在该设备的设备设置中打开后重试")]
+    IngressDisabled,
+    #[error("请在对方设备的“端口转发”中允许可信设备发起转发")]
+    PortForwardDisabled,
+    #[error("请输入 1 到 65535 的端口号，或使用 localhost、127.0.0.1 或 [::1] 的本地网页链接")]
+    InvalidForwardTarget,
+    #[error("本机服务端口须为 1 到 65535 的数字")]
+    InvalidServicePort,
+    #[error("监听端口须为 1 到 65535 的数字，留空可自动选择")]
+    InvalidListenPort,
+    #[error("无法监听该端口，请更换端口或留空自动选择")]
+    ListenPortUnavailable,
+    #[error("此端口已用于转发，不能再作为本机的目标服务")]
+    PortForwardLoop,
     #[error("执行端未装配业务处理器")]
     NoHandler,
 }
@@ -53,15 +70,56 @@ pub enum RemoteError {
 pub type Result<T> = std::result::Result<T, RemoteError>;
 
 impl RemoteError {
-    /// Safe machine-readable cause, without request or infrastructure details.
+    pub fn class(self, may_have_executed: bool) -> velune_application_api::FailureClass {
+        use velune_application_api::FailureClass as Class;
+        match self {
+            Self::Closed | Self::Unavailable | Self::Timeout | Self::ServerRestarted
+                if may_have_executed =>
+            {
+                Class::OutcomeUnknown
+            }
+            Self::Unavailable
+            | Self::Timeout
+            | Self::ServerRestarted
+            | Self::Unauthorized
+            | Self::IngressDisabled => Class::Unavailable,
+            Self::ConfigurationConflict
+            | Self::McpGatewayConflict { .. }
+            | Self::PairingUnavailable
+            | Self::ExpiredInvitation => Class::Stale,
+            Self::Capacity => Class::Busy,
+            Self::PortForwardDisabled => Class::NeedsAuth,
+            Self::InvalidForwardTarget
+            | Self::InvalidServicePort
+            | Self::InvalidListenPort
+            | Self::PortForwardLoop => Class::RejectedInput,
+            Self::ListenPortUnavailable => Class::Busy,
+            Self::IncompatibleVersion
+            | Self::ApplicationWireMismatch { .. }
+            | Self::ApplicationWireUnreported { .. } => Class::Unsupported,
+            Self::IdentityStorage | Self::StateStorage => Class::Io,
+            Self::Closed => Class::Closed,
+            Self::Configuration
+            | Self::Randomness
+            | Self::InvalidInvitation
+            | Self::PeerMismatch
+            | Self::Protocol
+            | Self::InvalidRequestId
+            | Self::RequestIdConflict
+            | Self::FrameTooLarge
+            | Self::NoHandler => Class::Defect,
+        }
+    }
+
     pub const fn code(self) -> &'static str {
         match self {
             Self::Configuration => "configuration",
-            Self::ConfigurationConflict => "configuration_conflict",
+            Self::ConfigurationConflict | Self::McpGatewayConflict { .. } => {
+                "configuration_conflict"
+            }
             Self::IdentityStorage => "identity_storage",
             Self::StateStorage => "state_storage",
             Self::PairingUnavailable => "pairing_unavailable",
-            Self::PendingRequests => "pending_requests",
             Self::Randomness => "randomness",
             Self::InvalidInvitation => "invalid_invitation",
             Self::ExpiredInvitation => "expired_invitation",
@@ -71,12 +129,22 @@ impl RemoteError {
             Self::Timeout => "timeout",
             Self::Protocol => "protocol",
             Self::IncompatibleVersion => "incompatible_version",
+            Self::ApplicationWireMismatch { .. } | Self::ApplicationWireUnreported { .. } => {
+                "application_wire_mismatch"
+            }
             Self::ServerRestarted => "server_restarted",
             Self::InvalidRequestId => "invalid_request_id",
             Self::RequestIdConflict => "request_id_conflict",
             Self::Capacity => "capacity",
+            Self::PortForwardDisabled => "port_forward_disabled",
+            Self::InvalidForwardTarget => "invalid_forward_target",
+            Self::InvalidServicePort => "invalid_service_port",
+            Self::InvalidListenPort => "invalid_listen_port",
+            Self::ListenPortUnavailable => "listen_port_unavailable",
+            Self::PortForwardLoop => "port_forward_loop",
             Self::FrameTooLarge => "frame_too_large",
             Self::Closed => "closed",
+            Self::IngressDisabled => "ingress_disabled",
             Self::NoHandler => "no_handler",
         }
     }

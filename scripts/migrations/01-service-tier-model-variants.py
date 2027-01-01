@@ -1,17 +1,10 @@
 #!/usr/bin/env python3
-"""显式将旧按轮 serviceTier 转为模型变体；默认预览，退出 Velune 后 --apply。
-
-空档位只移除已撤销字段；非空档位仅在原生 Codex 模型身份明确时转换。
-无法无损转换时整批拒绝，不猜默认模型、不丢弃已保存的档位。
-文件名前缀保证先于 composer-state.py，避免旧窗口选择被重新编码时丢失档位。
-"""
 import argparse
 import json
 import os
-from pathlib import Path
 import tempfile
 import unicodedata
-
+from pathlib import Path
 
 PREFIX = "velune:codex-speed:"
 TIER_FIELDS = {"serviceTier", "ServiceTier"}
@@ -38,12 +31,10 @@ def read_json(path):
     try:
         return json.loads(path.read_bytes(), object_pairs_hook=unique_object, parse_constant=reject_constant)
     except (json.JSONDecodeError, UnicodeError):
-        # Parser excerpts can contain user content or credentials.
         raise ValueError(f"{path.name} 不是有效 UTF-8 JSON，原文件未修改") from None
 
 
 def native_model(selection):
-    """Return the existing native model container/key; preserve its encoding."""
     if not isinstance(selection, dict):
         return None
     if set(selection) == {"native"} and isinstance(selection["native"], dict):
@@ -58,7 +49,6 @@ def native_model(selection):
 
 
 def convert(value, runtimes, local_owner, runtime=None, owner=None):
-    """Visit only metadata files; a field in an unknown shape stops the batch."""
     removed, variants = 0, 0
     if isinstance(value, list):
         for item in value:
@@ -110,7 +100,6 @@ def convert(value, runtimes, local_owner, runtime=None, owner=None):
             variants += 1
         del value[field]
     for key, item in value.items():
-        # Legacy Mac ConversationChoices stores a dictionary keyed by runtime ID.
         if key == "choices" and isinstance(item, dict) and all(
             isinstance(choice, dict) and choice.keys() <= CHOICE_FIELDS for choice in item.values()
         ):
@@ -140,7 +129,11 @@ def validate_schema(path, value):
     if not isinstance(value, dict):
         raise ValueError(f"{path.name} 不是已知配置结构，原文件未修改")
     if path.name in {"composer-inputs.json", "composer-choices.json", "turn-requests.json"}:
-        allowed = {1, 2} if path.name in {"composer-inputs.json", "composer-choices.json"} else {1}
+        allowed = {
+            "composer-inputs.json": {1, 2, 3},
+            "composer-choices.json": {1, 2},
+            "turn-requests.json": {1},
+        }[path.name]
         version = value.get("schemaVersion")
         if type(version) is not int or version not in allowed:
             raise ValueError(f"{path.name} 不是已知 schema，原文件未修改")
@@ -148,7 +141,6 @@ def validate_schema(path, value):
         if type(value.get("Schema")) is not int or value["Schema"] not in {1, 2}:
             raise ValueError("Windows 本机输入不是已知 schema，原文件未修改")
     elif path.parent.name == "mac-window-workspaces":
-        # The pre-beta window writer omitted the outer version; beta journals use 1.
         version = value.get("schemaVersion", 0)
         if type(version) is not int or version not in {0, 1}:
             raise ValueError("Mac 窗口恢复点不是已知 schema，原文件未修改")
@@ -182,7 +174,7 @@ def atomic_json(path, value):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description='显式将旧按轮 serviceTier 转为模型变体；默认预览，退出 Velune 后 --apply。\n\n空档位只移除已撤销字段；非空档位仅在原生 Codex 模型身份明确时转换。\n无法无损转换时整批拒绝，不猜默认模型、不丢弃已保存的档位。\n文件名前缀保证先于 composer-state.py，避免旧窗口选择被重新编码时丢失档位。\n')
     parser.add_argument("--home", type=Path, required=True, help="VELUNE_HOME 状态目录")
     parser.add_argument("--apply", action="store_true", help="保留原文件备份并原子写入")
     args = parser.parse_args()
@@ -224,7 +216,6 @@ def main():
                 original = path.read_bytes()
                 value = read_json(path)
                 validate_schema(path, value)
-                # The retired setting belongs to input, not to other window data.
                 choices = [value.get("composer"), value.get("composerWorkspace")] if path.parent.name == "mac-window-workspaces" else value
                 empty, variants = convert(choices, runtimes, local_owner)
                 if empty or variants:
@@ -245,8 +236,6 @@ def main():
                     output.write(original)
                     output.flush()
                     os.fsync(output.fileno())
-            # Backup every source before the first write. Each replacement is
-            # atomic; rerunning safely finishes an interrupted multi-file batch.
             for path, _, value in changes:
                 atomic_json(path, value)
             print(f"已迁移；原文件保存在 {backup.name}。")

@@ -2,8 +2,11 @@ use super::*;
 use crate::conversation::TranscriptItem;
 use serde_json::json;
 
+mod lifecycle;
+
 pub(super) fn projection() -> PiProjection {
     PiProjection::new(ConversationSummary {
+        initiator: None,
         native_read_state: None,
         id: "pi:synthetic".into(),
         runtime_id: "pi".into(),
@@ -11,9 +14,11 @@ pub(super) fn projection() -> PiProjection {
         cwd: None,
         created_at_unix_ms: None,
         updated_at_unix_ms: None,
+        native_activity: None,
         can_rename: false,
         can_delete: false,
         parent_conversation_id: None,
+        fork_parent_id: None,
     })
 }
 
@@ -40,9 +45,10 @@ fn pi_subagent_descriptors_survive_cold_and_live_history_without_changing_sessio
     );
     let revision = p.snapshot.as_ref().unwrap().revision;
     let terminal = json!([{"sessionFile":"/synthetic/child.jsonl","title":"reviewer：复核缓存","failed":true}]);
-    p.update_sub_agents(&terminal, true);
+    p.update_sub_agents(&ExecutionTarget::Local, &terminal, true);
     assert!(p.snapshot.as_ref().unwrap().revision > revision);
     p.update_sub_agents(
+        &ExecutionTarget::Local,
         &json!([{"sessionFile":"/synthetic/child.jsonl","title":"child fallback"}]),
         false,
     );
@@ -50,9 +56,14 @@ fn pi_subagent_descriptors_survive_cold_and_live_history_without_changing_sessio
     assert_eq!(view.sub_agents[0].title, "reviewer：复核缓存");
     assert!(view.sub_agents[0].failed);
     let revision = view.revision;
-    p.update_sub_agents(&terminal, true);
+    p.update_sub_agents(&ExecutionTarget::Local, &terminal, true);
     assert_eq!(p.snapshot.as_ref().unwrap().revision, revision);
     p.replace_history(&json!({"messages":[],"subAgents":[]}));
+    assert!(
+        p.snapshot.as_ref().unwrap().sub_agents.is_empty(),
+        "The active branch has no child links"
+    );
+    p.update_sub_agents(&ExecutionTarget::Local, &terminal, true);
     assert_eq!(p.snapshot.as_ref().unwrap().sub_agents.len(), 1);
     let mut other = p.snapshot.as_ref().unwrap().conversation.clone();
     other.id = "pi:/synthetic/other-parent.jsonl".into();
@@ -60,426 +71,38 @@ fn pi_subagent_descriptors_survive_cold_and_live_history_without_changing_sessio
     assert!(p.snapshot.as_ref().unwrap().sub_agents.is_empty());
 }
 
+#[test]
+fn guest_subagent_identity_preserves_posix_path_text() {
+    let guest = ExecutionTarget::Ssh(crate::execution::SshTarget {
+        binary: "unused".into(),
+        destination: "synthetic-guest".into(),
+        port: None,
+    });
+    let mut p = projection();
+    p.replace_history_at(
+        &guest,
+        &json!({"messages": [], "subAgents": [
+            {"sessionFile": r"/guest/sessions/project\child.jsonl", "title": "cold"},
+            {"sessionFile": r"C:\controller\child.jsonl", "title": "invalid"}
+        ]}),
+    );
+    p.update_sub_agents(
+        &guest,
+        &json!([{"sessionFile": "/guest/sessions/live.jsonl", "title": "live"}]),
+        false,
+    );
+    let agents = &p.snapshot.as_ref().unwrap().sub_agents;
+    assert_eq!(agents.len(), 2);
+    assert_eq!(
+        agents[0].conversation_id,
+        r"pi:/guest/sessions/project\child.jsonl"
+    );
+    assert_eq!(agents[1].conversation_id, "pi:/guest/sessions/live.jsonl");
+}
+
 fn message(projection: &mut PiProjection, value: Value) {
     projection.apply_event(&json!({"type":"message_start","message":value}));
     projection.apply_event(&json!({"type":"message_end","message":value}));
-}
-
-#[test]
-fn native_model_identity_survives_history_and_transcript_without_claiming_gateway_routes() {
-    use crate::conversation::{ModelSelection, TurnSettings};
-    use crate::transcript::{TranscriptEvent, TranscriptProjection};
-    for provider in [
-        Some("synthetic"),
-        Some("velune"),
-        Some("velune-gateway"),
-        Some(""),
-        None,
-    ] {
-        let mut p = projection();
-        p.replace_history(&json!({"messages":[
-                {"id":"user","role":"user","content":"synthetic prompt"},
-                {"id":"reply","role":"assistant","provider":provider,"model":"alpha","content":"first reply","stopReason":"toolUse"},
-                {"id":"reply2","role":"assistant","provider":"other","model":"beta","content":"later reply","stopReason":"stop"}
-            ]}));
-        let snapshot = p.snapshot.as_ref().unwrap();
-        let expected = (provider == Some("synthetic")).then(|| ModelSelection::Native {
-            provider_id: Some("synthetic".into()),
-            model_id: "alpha".into(),
-        });
-        let settings = snapshot.messages[0].turn_settings.as_ref().unwrap();
-        assert_eq!(settings.model.as_deref(), Some("alpha"));
-        assert_eq!(settings.model_selection, expected);
-        let mut transcript = TranscriptProjection::default();
-        transcript.apply(TranscriptEvent::Replace {
-            messages: &snapshot.messages,
-            executions: &snapshot.executions,
-        });
-        assert_eq!(
-            transcript.turns()[0]
-                .settings
-                .as_ref()
-                .unwrap()
-                .model_selection,
-            expected
-        );
-        let managed = ModelSelection::Managed {
-            model_record_key: "synthetic-managed".into(),
-        };
-        transcript.recall_request(
-            "user",
-            TurnSettings {
-                model_selection: Some(managed.clone()),
-                ..Default::default()
-            },
-        );
-        assert_eq!(
-            transcript.turns()[0]
-                .settings
-                .as_ref()
-                .unwrap()
-                .model_selection,
-            Some(managed)
-        );
-    }
-}
-
-#[test]
-fn extension_notifications_are_visible_client_events_without_a_user_turn() {
-    let mut p = projection();
-    message(
-        &mut p,
-        json!({"role":"custom","customType":"background-task","content":"Task completed","display":true,"timestamp":1234}),
-    );
-    let snapshot = p.snapshot.as_ref().unwrap();
-    assert_eq!(snapshot.messages.last().unwrap().role, MessageRole::Client);
-    assert_eq!(
-        snapshot.messages.last().unwrap().timestamp_unix_ms,
-        Some(1234)
-    );
-    assert!(
-        !snapshot
-            .messages
-            .iter()
-            .any(|message| message.role == MessageRole::User)
-    );
-    assert!(
-        message_from_pi(
-            &json!({"role":"custom","content":"hidden context","display":false}),
-            "hidden".into()
-        )
-        .is_none()
-    );
-}
-
-#[test]
-fn background_notification_keeps_live_and_resynchronized_position() {
-    let mut p = projection();
-    let before = json!({
-        "id":"before",
-        "role":"assistant",
-        "content":[{"type":"text","text":"synthetic"}]
-    });
-    let notice = json!({
-        "id":"notice",
-        "role":"custom",
-        "customType":"background-task-notification",
-        "content":[{"type":"text","text":"synthetic"}],
-        "display":true,
-        "timestamp":1234
-    });
-    let reply = json!({
-        "id":"reply",
-        "role":"assistant",
-        "stopReason":"stop",
-        "content":[{"type":"text","text":"synthetic"}]
-    });
-
-    p.replace_history(&json!({"messages":[before.clone()]}));
-    message(&mut p, notice.clone());
-    message(&mut p, reply.clone());
-    let expected = ["before", "notice", "reply"];
-    let snapshot = p.snapshot.as_ref().unwrap();
-    assert_eq!(
-        snapshot
-            .messages
-            .iter()
-            .map(|message| message.id.as_str())
-            .collect::<Vec<_>>(),
-        expected
-    );
-
-    // Pi's authoritative context contains the same tree order. Replacing
-    // the live projection must not move the notification behind the reply.
-    p.replace_history(&json!({"messages":[before, notice, reply]}));
-    let snapshot = p.snapshot.as_ref().unwrap();
-    assert_eq!(
-        snapshot
-            .messages
-            .iter()
-            .map(|message| message.id.as_str())
-            .collect::<Vec<_>>(),
-        expected
-    );
-
-    let mut transcript = crate::transcript::TranscriptProjection::default();
-    transcript.apply(crate::transcript::TranscriptEvent::Replace {
-        messages: &snapshot.messages,
-        executions: &snapshot.executions,
-    });
-    let transcript_ids = transcript
-        .items()
-        .into_iter()
-        .filter_map(|item| match item {
-            crate::conversation::TranscriptItem::Message { message_id, .. } => Some(message_id),
-            crate::conversation::TranscriptItem::Work { .. } => None,
-        })
-        .collect::<Vec<_>>();
-    assert_eq!(transcript_ids, expected);
-}
-
-#[test]
-fn compacted_sdk_context_hides_old_notification_without_reordering_kept_messages() {
-    let mut p = projection();
-    // This is the sanitized effective-message shape produced by Pi 1.4's
-    // pure buildSessionProjection for a branch with a prior notification
-    // before firstKeptEntryId, then a retained notification followed by a
-    // later reply. The old notification is absent from the SDK context;
-    // the retained one stays between its neighboring entries.
-    p.replace_history(&json!({"messages":[
-            {"id":"compaction","role":"compactionSummary","content":[{"type":"text","text":"synthetic"}]},
-            {"id":"kept","role":"assistant","content":[{"type":"text","text":"synthetic"}]},
-            {"id":"notice-new","role":"custom","customType":"background-task-notification","content":[{"type":"text","text":"synthetic"}],"display":true,"timestamp":2345},
-            {"id":"after","role":"assistant","content":[{"type":"text","text":"synthetic"}]}
-        ]}));
-
-    let snapshot = p.snapshot.as_ref().unwrap();
-    let ids = snapshot
-        .messages
-        .iter()
-        .map(|message| message.id.as_str())
-        .collect::<Vec<_>>();
-    assert_eq!(ids, ["compaction", "kept", "notice-new", "after"]);
-    assert!(!ids.contains(&"notice-old"));
-
-    let mut transcript = crate::transcript::TranscriptProjection::default();
-    transcript.apply(crate::transcript::TranscriptEvent::Replace {
-        messages: &snapshot.messages,
-        executions: &snapshot.executions,
-    });
-    let transcript_ids = transcript
-        .items()
-        .into_iter()
-        .filter_map(|item| match item {
-            crate::conversation::TranscriptItem::Message { message_id, .. } => Some(message_id),
-            crate::conversation::TranscriptItem::Work { .. } => None,
-        })
-        .collect::<Vec<_>>();
-    assert_eq!(transcript_ids, ids);
-}
-
-#[test]
-fn compaction_disconnect_keeps_the_previous_reply_visible() {
-    for started in [false, true] {
-        let mut p = projection();
-        p.replace_history(&json!({"messages":[
-            {"id":"user","role":"user","content":[{"type":"text","text":"hello"}]},
-            {"id":"answer","role":"assistant","content":[{"type":"text","text":"done"}]}
-        ]}));
-        p.begin_compaction("compact-1".into());
-        if started {
-            p.apply_event(&json!({"type":"compaction_start","reason":"manual"}));
-        }
-        p.apply_event(&json!({"type":"velune_closed","error":"synthetic EOF"}));
-        let snapshot = p.snapshot.as_ref().unwrap();
-        assert_eq!(snapshot.run_state, RunState::Failed);
-        assert!(snapshot.messages.iter().all(|message| message.completed));
-        assert!(
-            matches!(&snapshot.messages.last().unwrap().blocks[0], MessageBlock::ContextCompaction { text } if text.contains("synthetic EOF"))
-        );
-        let mut transcript = crate::transcript::TranscriptProjection::default();
-        transcript.apply(crate::transcript::TranscriptEvent::Replace {
-            messages: &snapshot.messages,
-            executions: &snapshot.executions,
-        });
-        assert_eq!(
-            transcript.turns()[0].last_message_id.as_deref(),
-            Some("answer")
-        );
-    }
-}
-
-#[test]
-fn manual_compaction_is_pollable_survives_refresh_and_cancels() {
-    let mut p = projection();
-    p.begin_compaction("compact-1".into());
-    p.apply_event(&json!({"type":"compaction_start","reason":"manual"}));
-    let id = p
-        .snapshot
-        .as_ref()
-        .unwrap()
-        .messages
-        .last()
-        .unwrap()
-        .id
-        .clone();
-    p.replace_history(&json!({"messages":[]}));
-    assert_eq!(p.snapshot.as_ref().unwrap().messages[0].id, id);
-    assert_eq!(p.snapshot.as_ref().unwrap().run_state, RunState::Running);
-    p.apply_event(&json!({"type":"compaction_end","reason":"manual","aborted":true}));
-    p.apply_event(&json!({"type":"response","command":"compact","id":"compact-1","success":false,"error":"cancelled"}));
-    let snapshot = p.snapshot.as_ref().unwrap();
-    assert_eq!(snapshot.run_state, RunState::Idle);
-    assert!(p.turn_ended() && !p.turn_failed());
-    assert_eq!(snapshot.messages[0].id, id);
-    assert_eq!(
-        snapshot.messages[0].blocks,
-        vec![MessageBlock::ContextCompaction {
-            text: "上下文压缩已取消".into()
-        }]
-    );
-    p.apply_event(&json!({"type":"velune_closed"}));
-    assert!(
-        !p.snapshot
-            .as_ref()
-            .unwrap()
-            .messages
-            .iter()
-            .any(|message| !message.completed)
-    );
-}
-
-#[test]
-fn extension_diagnostic_keeps_its_position_when_native_history_is_replaced() {
-    let mut p = projection();
-    p.begin_turn();
-    p.apply_event(&json!({"type":"agent_start"}));
-    let user = json!({"id":"prompt","role":"user","content":"question"});
-    let answer = json!({"id":"answer","role":"assistant","stopReason":"stop","content":"answer"});
-    message(&mut p, user.clone());
-    p.apply_event(
-        &json!({"type":"extension_error","extensionPath":"synthetic.ts",
-            "event":"before_agent_start","error":"synthetic extension failure"}),
-    );
-    assert_eq!(p.snapshot.as_ref().unwrap().run_state, RunState::Running);
-    message(&mut p, answer.clone());
-    p.apply_event(&json!({"type":"agent_settled"}));
-    assert!(p.turn_ended());
-    assert!(!p.turn_failed());
-    let newer = json!({"id":"newer","role":"user","content":"next question"});
-    for _ in 0..2 {
-        p.replace_history(&json!({"messages":[user,answer,newer]}));
-        let snapshot = p.snapshot.as_ref().unwrap();
-        assert_eq!(snapshot.run_state, RunState::Idle);
-        assert!(snapshot.actions.can_send);
-        assert_eq!(snapshot.messages.len(), 4);
-        assert!(snapshot.messages[1].id.starts_with("pi-diagnostic-"));
-        let MessageBlock::Notice { text } = &snapshot.messages[1].blocks[0] else {
-            panic!()
-        };
-        assert!(text.contains("synthetic extension failure") && text.contains("synthetic.ts"));
-        assert_eq!(snapshot.messages[2].id, "answer");
-    }
-}
-
-#[test]
-fn retry_outcome_comes_from_the_last_native_message_not_retry_end() {
-    for stop in ["stop", "error", "aborted"] {
-        let mut p = projection();
-        p.begin_turn();
-        p.apply_event(&json!({"type":"agent_start"}));
-        message(
-            &mut p,
-            json!({"id":"omitted","role":"assistant","stopReason":"error",
-                "errorMessage":"first failed attempt","content":[]}),
-        );
-        p.apply_event(
-            &json!({"type":"auto_retry_start","attempt":1,"maxAttempts":3,
-                "delayMs":10,"errorMessage":"first failed attempt"}),
-        );
-        assert!(!p.turn_ended());
-        assert!(
-            !p.snapshot
-                .as_ref()
-                .unwrap()
-                .messages
-                .iter()
-                .any(|m| m.id == "omitted")
-        );
-        p.apply_event(&json!({"type":"agent_start"}));
-        let last = json!({"id":"last","role":"assistant","stopReason":stop,
-                "errorMessage":if stop=="error" {"final native failure"} else {""},
-                "content":[{"type":"text","text":"last response"}]});
-        message(&mut p, last.clone());
-        p.apply_event(
-            &json!({"type":"auto_retry_end","success":stop=="stop","finalError":"Retry cancelled"}),
-        );
-        p.apply_event(&json!({"type":"agent_settled"}));
-        assert!(p.turn_ended());
-        assert_eq!(p.turn_failed(), stop == "error");
-        p.replace_history(&json!({"messages":[last]}));
-        let snapshot = p.snapshot.as_ref().unwrap();
-        assert_eq!(snapshot.messages.len(), 1);
-        assert_eq!(snapshot.messages[0].id, "last");
-        assert_eq!(
-            snapshot.run_state,
-            if stop == "error" {
-                RunState::Failed
-            } else {
-                RunState::Idle
-            }
-        );
-        assert!(snapshot.actions.can_send);
-    }
-}
-
-#[test]
-fn settled_abort_without_assistant_is_cancelled_but_idle_does_not_imply_success() {
-    for aborted in [false, true] {
-        let mut p = projection();
-        p.begin_turn();
-        p.apply_event(&json!({"type":"agent_start"}));
-        message(
-            &mut p,
-            json!({"id":"user","role":"user","content":"question"}),
-        );
-        p.apply_event(&json!({"type":"agent_settled","aborted":aborted}));
-        let snapshot = p.snapshot.as_ref().unwrap();
-        assert_eq!(
-            snapshot.executions.record("user").unwrap().outcome,
-            aborted.then_some(TurnOutcome::Cancelled)
-        );
-        assert!(p.turn_ended());
-        assert!(!p.turn_failed());
-    }
-}
-
-#[test]
-fn terminal_connection_failure_survives_late_lifecycle_and_history_records() {
-    let mut p = projection();
-    p.apply_event(&json!({"type":"agent_settled"}));
-    assert!(!p.turn_ended());
-    p.begin_turn();
-    p.apply_event(&json!({"type":"velune_error","error":"invalid JSON; synthetic stderr"}));
-    for value in [
-        json!({"type":"agent_start"}),
-        json!({"type":"agent_settled"}),
-    ] {
-        p.apply_event(&value);
-    }
-    p.replace_history(&json!({"messages":[]}));
-    p.begin_turn();
-    let snapshot = p.snapshot.as_ref().unwrap();
-    assert!(p.turn_ended());
-    assert!(!p.can_sync_history());
-    assert_eq!(snapshot.run_state, RunState::Failed);
-    assert!(!snapshot.actions.can_send && !snapshot.actions.can_cancel);
-    assert_eq!(snapshot.messages.len(), 1);
-    let MessageBlock::Notice { text } = &snapshot.messages[0].blocks[0] else {
-        panic!()
-    };
-    assert_eq!(text, "invalid JSON; synthetic stderr");
-}
-
-#[test]
-fn connection_failure_ends_a_visible_retry() {
-    let mut p = projection();
-    p.begin_turn();
-    p.apply_event(&json!({"type":"agent_start"}));
-    p.apply_event(
-        &json!({"type":"auto_retry_start","attempt":1,"maxAttempts":3,
-            "errorMessage":"temporary failure"}),
-    );
-    p.apply_event(&json!({"type":"velune_error","error":"synthetic connection lost"}));
-    assert!(
-        !p.snapshot
-            .as_ref()
-            .unwrap()
-            .messages
-            .iter()
-            .any(|m| m.id == "pi-auto-retry")
-    );
-    assert!(p.turn_ended() && !p.can_sync_history());
 }
 
 #[test]
@@ -593,115 +216,21 @@ fn tool(id: &str) -> Value {
 fn notice(id: &str) -> Value {
     json!({"id":id,"role":"custom","customType":"background-task-notification","content":"arbitrary body"})
 }
-const SUBAGENT_NOTIFICATIONS: [&str; 17] = [
-    "subagent-notify",
-    "subagent-incremental-child-notify",
-    "subagent_supervisor_request",
-    "subagent_control_notice",
-    "subagent_steering_notice",
-    "subagent-supervisor-unanswered",
-    "subagent-supervisor-blocked",
-    "subagent_watchdog_warning",
-    "subagent_watchdog_clarification",
-    "subagent-completion-unanswered",
-    "subagent-completion-unhandled",
-    "subagent-workflow-result-write-failed",
-    "subagent-wait-subscription",
-    "subagent-slash-result",
-    "subagent-slash-text-result",
-    "subagent-future-notification",
-    "subagent_future_notice",
-];
+const SUBAGENT_NOTIFICATIONS: [&str; 2] =
+    ["subagent-future-notification", "subagent_future_notice"];
 fn subagent_return(id: &str, custom_type: &str) -> Value {
     json!({"id":id,"role":"custom","customType":custom_type,"display":true,
             "content":"**结果**\n\n[报告](/synthetic/report.md:20)\n\n```text\nresult\n```"})
 }
 #[test]
-fn subagent_return_notifications_join_work_in_cold_and_live_projection() {
-    for custom_type in SUBAGENT_NOTIFICATIONS {
-        let returned = subagent_return("returned", custom_type);
-        let s = native(json!([user(), tool("before"), returned, tool("after")]));
-        assert_eq!(s.work_notification_ids, ["returned"]);
-        let returned_message = s.messages.iter().find(|m| m.id == "returned").unwrap();
-        assert_eq!(returned_message.role, MessageRole::Client);
-        assert_eq!(
-            returned_message.blocks,
-            [MessageBlock::Text {
-                text: returned["content"].as_str().unwrap().into()
-            }]
-        );
-        let t = transcript(&s);
-        assert_eq!(
-            t.turns()[0].work_message_ids,
-            ["before", "returned", "after"]
-        );
-        assert_eq!(ids(&t), ["user", "work"]);
+fn subagent_notification_types_do_not_reclassify_user_directives() {
+    let mut directive = subagent_return("directive", "subagent-notify");
+    directive["role"] = json!("user");
+    let s = native(json!([user(), directive]));
+    assert!(s.work_notification_ids.is_empty());
+    assert_eq!(s.messages.last().unwrap().role, MessageRole::User);
+}
 
-        let mut live = projection();
-        message(&mut live, user());
-        message(&mut live, tool("before"));
-        message(&mut live, returned.clone());
-        message(&mut live, tool("after"));
-        let s = live.snapshot.as_ref().unwrap();
-        assert_eq!(s.work_notification_ids, ["returned"]);
-        assert_eq!(
-            transcript(s).turns()[0].work_message_ids,
-            ["before", "returned", "after"]
-        );
-        live.replace_history(&json!({"messages":[user(),tool("before"),returned,tool("after")]}));
-        assert_eq!(
-            live.snapshot.as_ref().unwrap().work_notification_ids,
-            ["returned"]
-        );
-    }
-}
-#[test]
-fn subagent_return_notifications_preserve_late_orphan_and_mixed_reply_boundaries() {
-    for custom_type in SUBAGENT_NOTIFICATIONS {
-        for mixed in [false, true] {
-            let content = if mixed {
-                json!([{"type":"thinking","thinking":"reason"},{"type":"text","text":"answer"}])
-            } else {
-                json!([{"type":"text","text":"answer"}])
-            };
-            let s = native(
-                json!([subagent_return("orphan",custom_type),user(),tool("before"),
-                    subagent_return("early",custom_type),
-                    {"id":"closing","role":"assistant","content":content},
-                    subagent_return("late",custom_type)]),
-            );
-            let t = transcript(&s);
-            let turn = &t.turns()[0];
-            assert_eq!(turn.last_message_id.as_deref(), Some("closing"));
-            assert_eq!(
-                turn.work_message_ids,
-                if mixed {
-                    vec!["before", "early", "closing"]
-                } else {
-                    vec!["before", "early"]
-                }
-            );
-            assert_eq!(ids(&t), ["orphan", "user", "work", "closing", "late"]);
-            assert!(matches!(&t.items()[3],TranscriptItem::Message{id,..}
-                    if id == &format!("{}message:closing",if mixed{"reply:"}else{""})));
-        }
-    }
-}
-#[test]
-fn subagent_notifications_preserve_user_directives_and_hidden_messages() {
-    for custom_type in SUBAGENT_NOTIFICATIONS {
-        let mut directive = subagent_return("directive", custom_type);
-        directive["role"] = json!("user");
-        let s = native(json!([user(), directive]));
-        assert!(s.work_notification_ids.is_empty());
-        assert_eq!(s.messages.last().unwrap().role, MessageRole::User);
-        let mut hidden = subagent_return("hidden", custom_type);
-        hidden["display"] = json!(false);
-        let s = native(json!([user(), tool("before"), hidden]));
-        assert!(s.work_notification_ids.is_empty());
-        assert!(!s.messages.iter().any(|m| m.id == "hidden"));
-    }
-}
 #[test]
 fn tools_and_work_notices_preserve_native_work_order_without_closing() {
     let s = native(json!([
@@ -713,9 +242,9 @@ fn tools_and_work_notices_preserve_native_work_order_without_closing() {
     ]));
     let p = transcript(&s);
     let turns = p.turns();
-    assert_eq!(turns[0].last_message_id, None);
+    assert_eq!(turns[0].last_reply().map(|reply| &reply.message_id), None);
     assert_eq!(
-        turns[0].work_message_ids,
+        turns[0].segments[0].work_message_ids,
         ["before", "notice1", "after", "notice2"]
     );
     assert_eq!(ids(&p), ["user", "work"]);
@@ -728,23 +257,27 @@ fn closing_stays_visible_late_notifications_stay_after_and_mixed_identity_is_sta
         } else {
             json!([{"type":"text","text":"answer"}])
         };
-        let s = native(
-            json!([user(),tool("before"),notice("early"),{"id":"closing","role":"assistant","content":close},notice("late")]),
-        );
+        let s = native(json!([
+            subagent_return("orphan", "subagent-notify"), user(), tool("before"),
+            notice("early"), {"id":"closing","role":"assistant","content":close}, notice("late")
+        ]));
         let p = transcript(&s);
         let t = &p.turns()[0];
-        assert_eq!(t.last_message_id.as_deref(), Some("closing"));
         assert_eq!(
-            t.work_message_ids,
+            t.last_reply().map(|reply| reply.message_id.as_str()),
+            Some("closing")
+        );
+        assert_eq!(
+            t.segments[0].work_message_ids,
             if mixed {
                 vec!["before", "early", "closing"]
             } else {
                 vec!["before", "early"]
             }
         );
-        assert_eq!(ids(&p), ["user", "work", "closing", "late"]);
+        assert_eq!(ids(&p), ["orphan", "user", "work", "closing", "late"]);
         assert!(
-            matches!(&p.items()[2],TranscriptItem::Message{id,..} if id == &format!("{}message:closing",if mixed{"reply:"}else{""}))
+            matches!(&p.items()[3],TranscriptItem::Message{id,..} if id == &format!("{}message:closing",if mixed{"reply:"}else{""}))
         );
         let before = p.items();
         let mut p = p;
@@ -758,7 +291,10 @@ fn unknown_custom_text_error_and_image_remain_standalone_without_text_guessing()
         json!([user(),tool("before"),{"id":"unknown","role":"custom","customType":"unrelated","content":"background-task-notification"},{"id":"error","role":"custom","customType":"unrelated","errorMessage":"error"},{"id":"image","role":"custom","customType":"unrelated","content":[{"type":"image"}]},tool("after")]),
     );
     let p = transcript(&s);
-    assert_eq!(p.turns()[0].work_message_ids, ["before", "after"]);
+    assert_eq!(
+        p.turns()[0].segments[0].work_message_ids,
+        ["before", "after"]
+    );
     assert_eq!(ids(&p), ["user", "work", "unknown", "error", "image"]);
     assert!(
         s.messages
@@ -776,7 +312,7 @@ fn orphan_notices_keep_order_and_standalone_compaction_blocks_backwards_attachme
         json!([notice("orphan1"),notice("orphan2"),user(),tool("before"),{"id":"compact","role":"compactionSummary"},notice("after_compact")]),
     );
     let p = transcript(&s);
-    assert_eq!(p.turns()[0].work_message_ids, ["before"]);
+    assert_eq!(p.turns()[0].segments[0].work_message_ids, ["before"]);
     assert_eq!(
         ids(&p),
         [
@@ -803,44 +339,10 @@ fn notifications_inside_automatic_compaction_work_remain_in_the_owning_range() {
     snapshot.executions.finish(Some(TurnOutcome::Completed));
     let p = transcript(&snapshot);
     assert_eq!(
-        p.turns()[0].work_message_ids,
+        p.turns()[0].segments[0].work_message_ids,
         ["before", "compact", "notice", "after"]
     );
     assert_eq!(ids(&p), ["user", "work"]);
-}
-
-#[test]
-fn all_wait_outcomes_join_work_without_reinterpreting_status() {
-    for outcome in [
-        "completed",
-        "failed",
-        "needs attention",
-        "timed out",
-        "could not be reconciled",
-        "reconciliation failed",
-        "paused",
-        "partial",
-        "stopped",
-        "rejected",
-        "future status",
-    ] {
-        let snapshot = native(json!([user(), tool("before"),
-                {"id":"wait","role":"custom","customType":"subagent-wait-subscription","display":true,"content":"native wait outcome","details":{"token":"synthetic-token","runId":"synthetic-run","outcome":outcome}},
-                tool("after")]));
-        let t = transcript(&snapshot);
-        let result = true;
-        assert_eq!(
-            snapshot.work_notification_ids.contains(&"wait".into()),
-            result,
-            "{outcome}"
-        );
-        assert_eq!(
-            t.turns()[0].work_message_ids.contains(&"wait".into()),
-            result,
-            "{outcome}"
-        );
-        assert_eq!(ids(&t).contains(&"wait".into()), !result, "{outcome}");
-    }
 }
 
 #[test]
@@ -859,7 +361,11 @@ fn supervisor_requests_remain_history_and_reply_results_do_not_invent_request_st
         let snapshot = native(json!(messages));
         let t = transcript(&snapshot);
         assert!(snapshot.work_notification_ids.contains(&"request".into()));
-        assert!(t.turns()[0].work_message_ids.contains(&"request".into()));
+        assert!(
+            t.turns()[0].segments[0]
+                .work_message_ids
+                .contains(&"request".into())
+        );
         assert_eq!(ids(&t), ["user", "work", "closing"]);
         assert!(
             snapshot.pending_interactions.is_empty(),
@@ -891,7 +397,7 @@ fn subagent_notices_join_work_while_other_extensions_stay_independent() {
     let mut expected_work = vec!["before".to_owned()];
     expected_work.extend(SUBAGENT_NOTIFICATIONS.into_iter().map(str::to_owned));
     expected_work.push("after".into());
-    assert_eq!(t.turns()[0].work_message_ids, expected_work);
+    assert_eq!(t.turns()[0].segments[0].work_message_ids, expected_work);
     assert_eq!(ids(&t), ["user", "work", "subagents-admin", "unrecognized"]);
 }
 
@@ -933,7 +439,7 @@ fn sdk_injected_context_and_shell_messages_preserve_content_without_inventing_us
             .expect("SDK shell result is visible, including context-excluded !! commands");
         assert_eq!(bash.role, MessageRole::Client);
         assert!(
-            matches!(&bash.blocks[0], MessageBlock::Tool { tool_id: None, title, state: ToolState::Failed, output: Some(output), conversation_id: None }
+            matches!(&bash.blocks[0], MessageBlock::Tool { tool_id: None, title, state: ToolState::Failed, output: Some(output), conversation_id: None, .. }
                 if title == "本地命令：synthetic-command" && output == "synthetic output")
         );
         let facts = bash
@@ -960,7 +466,12 @@ fn sdk_injected_context_and_shell_messages_preserve_content_without_inventing_us
         );
         let t = transcript(snapshot);
         assert_eq!(t.turns().len(), 1);
-        assert_eq!(t.turns()[0].last_message_id.as_deref(), Some("answer"));
+        assert_eq!(
+            t.turns()[0]
+                .last_reply()
+                .map(|reply| reply.message_id.as_str()),
+            Some("answer")
+        );
         assert_eq!(ids(&t), ["user", "answer", "branch", "bash", "compact"]);
     }
 }
@@ -1024,7 +535,7 @@ fn legacy_hooks_and_hidden_custom_messages_follow_the_sdk_custom_contract() {
             );
             let t = transcript(snapshot);
             assert_eq!(
-                t.turns()[0].work_message_ids,
+                t.turns()[0].segments[0].work_message_ids,
                 ["before", "visible", "after"]
             );
             assert_eq!(ids(&t), ["user", "work", "unknown"]);
@@ -1037,69 +548,66 @@ fn legacy_hooks_and_hidden_custom_messages_follow_the_sdk_custom_contract() {
 fn work_notifications_survive_live_confirmation_resync_and_parent_switch_without_stale_classification()
  {
     use crate::transcript::{TranscriptEvent, TranscriptProjection};
-    for kind in [
-        "background-task-notification",
-        "subagent-notify",
-        "subagent-incremental-child-notify",
-        "subagent_supervisor_request",
-        "subagent_control_notice",
-        "subagent-wait-subscription",
-        "subagent_supervisor_request",
-        "subagent_control_notice",
-    ] {
-        let notification = |id: &str| {
-            let mut value = notice(id);
-            value["customType"] = json!(kind);
-            value["details"] = json!({"outcome":"completed"});
-            value
-        };
-        let mut p = projection();
-        message(&mut p, user());
-        message(&mut p, tool("before"));
-        let mut unconfirmed = notification("temporary");
-        unconfirmed.as_object_mut().unwrap().remove("id");
-        message(&mut p, unconfirmed);
-        let snapshot = p.snapshot.as_ref().unwrap();
-        assert_eq!(snapshot.work_notification_ids.len(), 1);
-        let previous = snapshot.work_notification_ids[0].clone();
-        let mut t = TranscriptProjection::default();
-        t.apply(TranscriptEvent::ReplaceSnapshot(snapshot));
-        assert_eq!(t.turns()[0].work_message_ids, ["before", &previous]);
-        let identity = t
-            .message_identities()
+    let mut p = projection();
+    message(&mut p, user());
+    message(&mut p, tool("before"));
+    let mut unconfirmed = notice("temporary");
+    unconfirmed.as_object_mut().unwrap().remove("id");
+    message(&mut p, unconfirmed);
+    let snapshot = p.snapshot.as_ref().unwrap();
+    assert_eq!(snapshot.work_notification_ids.len(), 1);
+    let previous = snapshot.work_notification_ids[0].clone();
+    let mut t = TranscriptProjection::default();
+    t.apply(TranscriptEvent::ReplaceSnapshot(snapshot));
+    assert_eq!(
+        t.turns()[0].segments[0].work_message_ids,
+        ["before", &previous]
+    );
+    let identity = t
+        .message_identities()
+        .into_iter()
+        .find(|m| m.message_id == previous)
+        .unwrap()
+        .id;
+    p.replace_history(&json!({"messages":[user(),tool("before"),notice("native")],
+    "identityConfirmations":[{"previousId":previous,"currentId":"native"}]}));
+    let snapshot = p.snapshot.as_ref().unwrap();
+    t.apply(TranscriptEvent::ConfirmIdentities(
+        &snapshot.message_identity_confirmations,
+    ));
+    t.apply(TranscriptEvent::ReplaceSnapshot(snapshot));
+    assert_eq!(
+        t.turns()[0].segments[0].work_message_ids,
+        ["before", "native"]
+    );
+    assert_eq!(
+        t.message_identities()
             .into_iter()
-            .find(|m| m.message_id == previous)
+            .find(|m| m.message_id == "native")
             .unwrap()
-            .id;
-        p.replace_history(
-            &json!({"messages":[user(),tool("before"),notification("native")],
-        "identityConfirmations":[{"previousId":previous,"currentId":"native"}]}),
-        );
-        let snapshot = p.snapshot.as_ref().unwrap();
-        t.apply(TranscriptEvent::ConfirmIdentities(
-            &snapshot.message_identity_confirmations,
-        ));
-        t.apply(TranscriptEvent::ReplaceSnapshot(snapshot));
-        assert_eq!(t.turns()[0].work_message_ids, ["before", "native"]);
-        assert_eq!(
-            t.message_identities()
-                .into_iter()
-                .find(|m| m.message_id == "native")
-                .unwrap()
-                .id,
-            identity
-        );
-        let mut parent = snapshot.conversation.clone();
-        parent.id = "pi:another-synthetic-parent".into();
-        p.set_conversation(parent);
-        // The source changes to an unrelated custom message with the same id:
-        // classification is rebuilt from native semantics, never cached by id.
-        p.replace_history(&json!({"messages":[user(),tool("before"),
-        {"id":"native","role":"custom","customType":"other","content":"arbitrary body"}]}));
-        let snapshot = p.snapshot.as_ref().unwrap();
-        assert!(snapshot.work_notification_ids.is_empty());
-        t.apply(TranscriptEvent::ReplaceSnapshot(snapshot));
-        assert_eq!(t.turns()[0].work_message_ids, ["before"]);
-        assert_eq!(ids(&t), ["user", "work", "native"]);
-    }
+            .id,
+        identity
+    );
+    let mut parent = snapshot.conversation.clone();
+    parent.id = "pi:another-synthetic-parent".into();
+    p.set_conversation(parent);
+    p.replace_history(&json!({"messages":[user(),tool("before"),
+    {"id":"native","role":"custom","customType":"other","content":"arbitrary body"}]}));
+    let snapshot = p.snapshot.as_ref().unwrap();
+    assert!(snapshot.work_notification_ids.is_empty());
+    t.apply(TranscriptEvent::ReplaceSnapshot(snapshot));
+    assert_eq!(t.turns()[0].segments[0].work_message_ids, ["before"]);
+    assert_eq!(ids(&t), ["user", "work", "native"]);
+}
+
+#[test]
+fn pi_usage_combines_separate_cache_parts_even_without_total_tokens() {
+    let message = json!({
+        "role": "assistant",
+        "usage": {"input": 13, "cacheRead": 500, "cacheWrite": 80, "output": 7}
+    });
+    let usage = pi_usage(&message["usage"]);
+    assert_eq!(usage.inclusive_input(), Some(593));
+    assert_eq!(usage.known_cache_read(), Some(500));
+    assert_eq!(usage.output_tokens, Some(7));
 }

@@ -1,6 +1,3 @@
-//! AI service contracts: native LLM protocol operations, their envelopes and
-//! outcomes. No storage, global configuration, provider SDK, transport, or
-//! tool execution lives here.
 #![forbid(unsafe_code)]
 
 pub mod http;
@@ -17,7 +14,6 @@ pub enum DeliveryError {
     Cancelled,
 }
 
-/// Contains a static field/reason only; never includes rejected input or provider response bodies.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InvalidContract(pub &'static str);
 impl fmt::Display for InvalidContract {
@@ -27,8 +23,6 @@ impl fmt::Display for InvalidContract {
 }
 impl std::error::Error for InvalidContract {}
 
-/// Explicit access to request/response content; Debug cannot accidentally dump bodies.
-/// This is not encryption or a secret store. Callers can still explicitly access the content.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Payload<T>(T);
 impl<T> Payload<T> {
@@ -47,3 +41,6 @@ impl<T> fmt::Debug for Payload<T> {
         f.write_str("Payload([redacted])")
     }
 }
+
+mod routing;
+pub use routing::*;

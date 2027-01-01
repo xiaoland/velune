@@ -1,0 +1,79 @@
+#!/bin/sh
+# Install as ~/.local/bin/cargo, before the normal Cargo entry on PATH.
+rest=${PATH-}:
+while [ -n "$rest" ]; do
+    candidate=${rest%%:*}
+    rest=${rest#*:}
+    candidate=${candidate:-.}/cargo
+    # -ef skips the same file through symlinks and alternate spellings.
+    if [ -f "$candidate" ] && [ -x "$candidate" ] && ! [ "$candidate" -ef "$0" ]; then
+        break
+    fi
+    candidate=
+done
+[ -n "$candidate" ] || { echo 'cargo shim: PATH 中找不到下一个 cargo' >&2; exit 127; }
+build_command() {
+    while [ "$#" -gt 0 ]; do
+        case "$1" in
+            build|check|test|nextest|rustc|clippy|run|bench|doc|install|xtask|zigbuild|ndk|b|c|t|r) return 0 ;;
+            +*|-v|-vv|--verbose|-q|--quiet|--locked|--offline|--frozen|--config=*|-Z?*) shift ;;
+            --config|-Z) shift; [ "$#" -gt 0 ] || return 1; shift ;;
+            *) return 1 ;;
+        esac
+    done
+    return 1
+}
+
+# The user can ban agent builds on this Mac. Velune's gate sends what it can to a remote host and
+# refuses the rest; a gate without the ban, another repository or an admitted build stops here.
+ban="$HOME/.local/libexec/velune/local-build-ban"
+if [ "$(/usr/bin/uname -s)" = Darwin ] && [ -x "$ban" ] && build_command "$@" && ! reason=$("$ban" "cargo $1" 2>&1); then
+    root=$(git rev-parse --show-toplevel 2>/dev/null) || root=
+    if [ -z "${VELUNE_ADMISSION_LEASE:-}" ] && [ -n "$root" ] && [ -x "$root/scripts/local-build-ban" ]; then
+        exec python3 -B "$root/scripts/build_gate.py" "$candidate" "$@"
+    fi
+    printf '%s\n' "$reason" >&2
+    exit 75
+fi
+# An admitted command already covers its recursive Cargo work.
+if [ -n "${VELUNE_ADMISSION_LEASE:-}" ]; then
+    exec "$candidate" "$@"
+fi
+
+agent_parents() {
+    if (: < /dev/tty) 2>/dev/null; then tty=1; else tty=0; fi
+    /bin/ps -axww -o pid=,ppid=,comm=xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx,command= |
+        /usr/bin/awk -v pid="$$" -v tty="$tty" '
+            $1 ~ /^[0-9]+$/ {
+                id=$1; parent[id]=$2; cage[id]=($3 == "/Applications/Cage.app/Contents/Resources/cage")
+                ide[id]=($3 ~ /(^|\/)rust-analyzer$/)
+                $1=$2=""; info[id]=$0
+            }
+            END {
+                while (pid in parent && !seen[pid]++) {
+                    print info[pid]; found += cage[pid]; editor += ide[pid]; pid=parent[pid]
+                }
+                # Agents descend from Cage or have no controlling terminal; rust-analyzer never queues.
+                exit editor || !(found || !tty)
+            }'
+}
+
+if build_command "$@" && [ "$(/usr/bin/uname -s)" = Darwin ] && parents=$(agent_parents); then
+    root=$(git rev-parse --show-toplevel 2>/dev/null) || root=
+    if [ -n "$root" ] && [ -f "$root/scripts/build_gate.py" ]; then
+        exec python3 -B "$root/scripts/build_gate.py" "$candidate" "$@"
+    fi
+    lock_dir=$(/usr/bin/getconf DARWIN_USER_TEMP_DIR) || exit 1
+    lock_dir=$(cd -P "$lock_dir" && pwd -P) || exit 1
+    if ! printf '%s\n' "$parents" | /usr/bin/awk -v path="$lock_dir/agent-build.lock" '
+        $1 == "/usr/bin/lockf" {
+            for (i = 3; i <= NF && ($i ~ /^-/ || $i ~ /^[0-9]+$/); i++) {}
+            actual = $i
+            sub(/^\/var\//, "/private/var/", actual)
+            if (actual == path) found = 1
+        }
+        END { exit !found }'; then
+        exec agent-build "$candidate" "$@"
+    fi
+fi
+exec "$candidate" "$@"

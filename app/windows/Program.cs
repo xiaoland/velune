@@ -9,8 +9,13 @@ static class Program
     [STAThread]
     static void Main(string[] args)
     {
-        // Install/update hooks must exit before WinUI, instance registration or
-        // the core opens. Only an explicit user action may apply an update.
+#if DEBUG
+        if (args is ["--check-mark-read-evidence"])
+        {
+            ConversationRead.Check();
+            return;
+        }
+#endif
         VelopackApp.Build().SetAutoApplyOnStartup(false).Run();
         WinRT.ComWrappersSupport.InitializeComWrappers();
         Application.Start(_ =>

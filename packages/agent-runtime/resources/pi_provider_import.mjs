@@ -1,13 +1,9 @@
-// Fixed Pi SDK adapter: metadata never contains secrets; resolve uses the
-// original store and validates the imported execution binding before access.
 import { createHash } from "node:crypto";
 import { readFile, stat } from "node:fs/promises";
 import { isAbsolute, join } from "node:path";
 import { resolvePiSdk } from "./pi_sdk.mjs";
 import { resolveSource } from "./pi_auth.mjs";
 
-// The protocol keeps stable classification and the original local cause so the
-// application can diagnose a user-owned installation without reading it here.
 class SourceDiagnostic extends Error {
   constructor(code, stage, detail = code) { super(detail); this.code = code; this.stage = stage; }
 }
@@ -70,9 +66,6 @@ async function main() {
     supportsAdditionalTools: false, supportsToolSearch: false, supportsExplicitPromptCacheMode: false,
     supportsMaxOutputTokens: true };
   const compatibility = (raw, model) => model.compat ?? raw?.compat ?? {};
-  // Pi 1.0.2's private detectCompat also derives wire requirements from the
-  // original provider/URL. The managed catalog changes both, so retain the
-  // defaults relevant to this gateway boundary before checking explicit overrides.
   const effectiveCompletionsCompatibility = (raw, model) => {
     const provider = model.provider;
     const url = model.baseUrl ?? raw?.baseUrl ?? "";
@@ -88,8 +81,6 @@ async function main() {
     const workers = provider === "cloudflare-workers-ai" || url.includes("api.cloudflare.com");
     const cerebras = provider === "cerebras" || url.includes("cerebras.ai");
     const nonstandard = nvidia || cerebras || grok || together || url.includes("chutes.ai") || deepseek || zai || moonshot || provider === "opencode" || url.includes("opencode.ai") || workers || cloudflare || antLing;
-    // Materialize detectCompat/getCompat from fixed Pi 1.0.2. The injected
-    // provider/URL must not change defaults used to construct native requests.
     const detected = {
       supportsStore: !nonstandard,
       supportsDeveloperRole: openrouter && (model.id.startsWith("anthropic/") || model.id.startsWith("openai/")) || (!nonstandard && !openrouter),
@@ -109,7 +100,6 @@ async function main() {
       ...(provider === "openrouter" && model.id.startsWith("anthropic/") ? {cacheControlFormat:"anthropic"} : {}),
     };
     for (const [key, value] of Object.entries(compatibility(raw, model))) {
-      // SDK uses ?? for known options; null must not erase a detected requirement.
       if (value != null || !Object.hasOwn(detected, key)) detected[key] = value;
     }
     return detected;
@@ -128,7 +118,6 @@ async function main() {
     if (protocol(model.api) === "messagesV1") {
       const compat = compatibility(raw, model);
       const isOpenRouter = model.provider === "openrouter" || (model.baseUrl ?? raw?.baseUrl ?? "").includes("openrouter.ai");
-      // Preserve SDK 1.0.2 source URL/provider defaults before replacing both with a local gateway.
       result.messagesCompat = { ...compat,
         sendSessionAffinityHeaders: compat.sendSessionAffinityHeaders ?? isOpenRouter,
         ...(compat.sessionAffinityFormat != null ? {sessionAffinityFormat:compat.sessionAffinityFormat} : isOpenRouter ? {sessionAffinityFormat:"openrouter"} : {}) };
@@ -159,8 +148,6 @@ async function main() {
         !["none", ...levels].includes(mapped)))) result.push("尚不支持来源中的推理级别转换");
     return result;
   };
-  // Parse-only SDK functions guard resolution. Every referenced variable must
-  // exist in this same auth record, so the SDK cannot fall back to process.env.
   const keyShape = (value, env = {}) => {
     if (typeof value !== "string" || !value) return { kind: "none", ready: false, reason: "尚未配置可用 API key" };
     if (isCommandConfigValue(value)) return { kind: "command", ready: false, reason: "命令凭据不会被执行" };
@@ -216,7 +203,6 @@ async function main() {
     }
     let bearer;
     if (auth.location === "models") {
-      // This immutable ModelConfig snapshot was already validated above.
       bearer = resolveConfigValue(raw.apiKey, {});
     } else {
       await AuthStorage.create(authPath).modify(providerId, async (credential) => {
@@ -234,8 +220,6 @@ async function main() {
   const warnings = [];
   for (const provider of runtime.getProviders()) {
     if (!configuredIds.has(provider.id)) continue;
-    // These provider IDs are owned by Velune's injected execution adapter,
-    // including catalogs left by older releases in PI_HOME.
     if (["velune-gateway", "velune"].includes(provider.id)) {
       warnings.push("已跳过 Velune 生成的网关目录；它不是上游 AI 提供商。");
       continue;

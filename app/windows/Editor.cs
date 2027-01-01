@@ -5,25 +5,17 @@ using Microsoft.UI.Xaml.Input;
 
 namespace Velune;
 
-// How to open a conversation in a window's editor.
 enum Opening { CurrentTab, NewTab, SplitRight, SplitDown }
 
-// A tab: one conversation in a pane. It keeps its view once shown, so its
-// draft, reading place and what is expanded go wherever the tab goes.
 sealed class Tab
 {
     public Target Target { get; set; }
     public ConversationView? View { get; set; }
     public TabViewItem Item { get; }
-    // The tab's content. The tab bar shows a selected tab's content as it was
-    // when selected, so the view changes inside this host, not the item.
     public Border Host { get; } = new();
-    // The conversations this tab showed before and after, for 后退 and 前进.
     public Stack<Target> Back { get; } = [];
     public Stack<Target> Forward { get; } = [];
-    // Stops the window showing the tab from following its view's changes.
     public Action? Unfollow { get; set; }
-    // What the tab's icon shows: waiting, running or nothing.
     public string State { get; set; } = "";
 
     public Tab(Target target)
@@ -32,9 +24,9 @@ sealed class Tab
         Item = new TabViewItem { Tag = this, Content = Host };
     }
 
-    public string Title => View?.Model.Title ?? (Target.Unsent ? "新会话" : Target.Title);
+    public string Title => View?.Model.Title ?? (Target.Unsent ? L10n.Text("新会话") : Target.Title);
 
-    public TabState Save() => new(Target.RuntimeID, Target.ConversationID, Title);
+    public TabState Save() => Target.Save(Title);
 }
 
 abstract class EditorNode
@@ -42,8 +34,6 @@ abstract class EditorNode
     public Split? Parent { get; set; }
 }
 
-// A split lays its children side by side, or top to bottom when vertical,
-// in proportion to their ratios.
 sealed class Split(bool vertical) : EditorNode
 {
     public bool Vertical { get; } = vertical;
@@ -51,12 +41,10 @@ sealed class Split(bool vertical) : EditorNode
     public List<double> Ratios { get; } = [];
 }
 
-// A pane is one tab group: Windows' own tab bar, with ＋ for a new tab.
 sealed class Pane : EditorNode
 {
     public TabView View { get; }
     public ToggleButton OutlineButton { get; }
-    // 关联 Agent's button, while it is one and the tab has linked conversations.
     public Button LinkedButton { get; }
 
     public Pane(Editor editor)
@@ -67,15 +55,11 @@ sealed class Pane : EditorNode
             CloseButtonOverlayMode = TabViewCloseButtonOverlayMode.OnPointerOver,
             IsAddTabButtonVisible = true,
             CanReorderTabs = true,
-            // Tabs drag to other panes and windows, and out of all of them
-            // to a window of their own.
             CanDragTabs = true,
             AllowDropTabs = true,
             AllowDrop = true,
             VerticalAlignment = VerticalAlignment.Stretch,
         };
-        // The outline's button, while the outline is one: on the tab bar, the
-        // pane's toolbar, since the tabs already show the title.
         OutlineButton = new ToggleButton
         {
             Content = new FontIcon { Glyph = "\uE8FD", FontSize = 14 },
@@ -85,8 +69,8 @@ sealed class Pane : EditorNode
             Background = new Microsoft.UI.Xaml.Media.SolidColorBrush(Microsoft.UI.Colors.Transparent),
             BorderThickness = new Thickness(0),
         };
-        ToolTipService.SetToolTip(OutlineButton, "大纲");
-        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(OutlineButton, "大纲");
+        ToolTipService.SetToolTip(OutlineButton, L10n.Text("大纲"));
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(OutlineButton, L10n.Text("大纲"));
         OutlineButton.Click += (_, _) => editor.OutlineClicked(this);
         LinkedButton = new Button
         {
@@ -96,8 +80,8 @@ sealed class Pane : EditorNode
             Background = new Microsoft.UI.Xaml.Media.SolidColorBrush(Microsoft.UI.Colors.Transparent),
             BorderThickness = new Thickness(0),
         };
-        ToolTipService.SetToolTip(LinkedButton, "关联 Agent");
-        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(LinkedButton, "关联 Agent");
+        ToolTipService.SetToolTip(LinkedButton, L10n.Text("关联代理"));
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(LinkedButton, L10n.Text("关联代理"));
         LinkedButton.Click += (_, _) =>
         {
             editor.Focus(this);
@@ -120,7 +104,6 @@ sealed class Pane : EditorNode
             }
         };
         View.SelectionChanged += (_, _) => editor.Selected(this);
-        // Dragging a tab along the bar reorders it.
         View.TabItemsChanged += (_, _) => editor.Reordered();
         View.TabDragStarting += (_, e) => editor.Window.TabDragStarting(e);
         View.TabDroppedOutside += (_, e) => editor.Window.TabDroppedOutside(e);
@@ -129,24 +112,18 @@ sealed class Pane : EditorNode
         View.TabStripDrop += (_, e) => editor.Window.DropOnPane(this, e, true);
         View.DragOver += (_, e) => editor.Window.DragOverPane(this, e, false);
         View.Drop += (_, e) => editor.Window.DropOnPane(this, e, false);
-        // Any press in the pane focuses it, even one a control handles.
         View.AddHandler(UIElement.PointerPressedEvent, new PointerEventHandler((_, _) => editor.Focus(this)), true);
         View.GotFocus += (_, _) => editor.Focus(this);
     }
 
     public IEnumerable<Tab> Tabs => View.TabItems.OfType<TabViewItem>().Select(item => (Tab)item.Tag);
 
-    // SelectedItem follows SelectedIndex only once the tab bar is loaded, so
-    // a pane that is still being built reads its selection from the index.
     public Tab? Selected =>
         (View.SelectedItem ?? (View.SelectedIndex >= 0 && View.SelectedIndex < Count ? View.TabItems[View.SelectedIndex] : null)) is TabViewItem { Tag: Tab tab } ? tab : null;
 
     public int Count => View.TabItems.Count;
 }
 
-// Editor is a window's editing area: a tree of splits whose leaves are panes.
-// The window shows its root; one pane has the focus, which commands and the
-// docked tools follow.
 sealed class Editor
 {
     const double MinPane = 160;
@@ -156,15 +133,10 @@ sealed class Editor
     EditorNode root;
 
     public WorkspaceWindow Window => window;
-    // The grids built for the splits, emptied before each rebuild so their
-    // panes can move: an element has one parent at a time.
     readonly List<Grid> grids = [];
 
     public Pane Focused { get; private set; }
-    // Restoring selects tabs before the window has this editor; it shows
-    // them once it does.
     readonly bool ready;
-    // Closed tabs' targets, latest last, for 重新打开关闭的标签页.
     readonly List<Target> recentlyClosed = [];
     public bool CanReopenClosed => recentlyClosed.Count > 0;
 
@@ -180,7 +152,6 @@ sealed class Editor
         ready = true;
     }
 
-    // An editor of one tab moved from another window, which keeps its view.
     public Editor(WorkspaceWindow window, Border host, Tab adopted)
     {
         this.window = window;
@@ -213,10 +184,11 @@ sealed class Editor
             return Restore(single.Children[0]);
         }
         var pane = new Pane(this);
-        var tabs = state is PaneState { Tabs.Count: > 0 } kept ? kept.Tabs : [new TabState("", "", "")];
-        foreach (var tab in tabs)
+        IEnumerable<Target> targets = state is PaneState { Tabs.Count: > 0 } kept
+            ? kept.Tabs.Select(tab => tab.Restore()) : [Target.Draft()];
+        foreach (var target in targets)
         {
-            Add(pane, new Tab(new Target(tab.RuntimeId, tab.ConversationId, tab.Title)), pane.Count);
+            Add(pane, new Tab(target), pane.Count);
         }
         pane.View.SelectedIndex = state is PaneState { } at ? Math.Clamp(at.Selected, 0, pane.Count - 1) : 0;
         return pane;
@@ -233,24 +205,21 @@ sealed class Editor
 
     public int FocusIndex => Panes().ToList().IndexOf(Focused);
 
-    // Panes are the panes in reading order.
     public IEnumerable<Pane> Panes() => Panes(root);
 
     static IEnumerable<Pane> Panes(EditorNode node) => node switch
     {
-        Pane pane => [pane],
+        Pane pane => new[] { pane },
         Split split => split.Children.SelectMany(Panes),
-        _ => [],
+        _ => Array.Empty<Pane>(),
     };
 
     public IEnumerable<Tab> Tabs() => Panes().SelectMany(pane => pane.Tabs);
 
     public Pane? PaneOf(Tab tab) => Panes().FirstOrDefault(pane => pane.View.TabItems.Contains(tab.Item));
 
-    // Find is the tab showing a conversation, if one does.
     public Tab? Find(string conversationID) => Tabs().FirstOrDefault(tab => !tab.Target.Unsent && tab.Target.ConversationID == conversationID);
 
-    // Build shows the tree in the window.
     public void Build()
     {
         foreach (var grid in grids)
@@ -307,7 +276,6 @@ sealed class Editor
         }
     }
 
-    // SplitSash resizes the two children either side of it.
     Sash SplitSash(Grid grid, Split split, int index)
     {
         double[]? start = null;
@@ -328,7 +296,6 @@ sealed class Editor
         {
             if (start == null)
             {
-                // Sizes in pixels from here on, so stars and pixels agree.
                 start = [.. Enumerable.Range(0, split.Children.Count).Select(Size)];
                 for (var i = 0; i < start.Length; i++)
                 {
@@ -412,28 +379,24 @@ sealed class Editor
 
     void Add(Pane pane, Tab tab, int at)
     {
-        // The menu acts in the window the tab is in now.
         var menu = new MenuFlyout();
         menu.Opening += (_, _) => window.FillTabMenu(menu, tab);
         tab.Item.ContextFlyout = menu;
-        // A restored tab shows its saved title until its view reads the conversation.
         tab.Item.Header ??= tab.Title;
         pane.View.TabItems.Insert(Math.Clamp(at, 0, pane.Count), tab.Item);
     }
 
-    // NewTab opens a tab after the pane's selected one, unsent when no target.
     public Tab NewTab(Pane pane, Target? target)
     {
-        var tab = new Tab(target ?? new Target("", "", ""));
+        var tab = new Tab(target ?? Target.Draft());
         var at = pane.Selected is { } selected ? pane.View.TabItems.IndexOf(selected.Item) + 1 : pane.Count;
         Add(pane, tab, at);
         pane.View.SelectedItem = tab.Item;
         Focus(pane);
-        window.LayoutChanged();
+        window.Shell.CheckpointLayout();
         return tab;
     }
 
-    // Select shows a tab and focuses its pane.
     public void Select(Tab tab)
     {
         if (PaneOf(tab) is { } pane)
@@ -443,9 +406,6 @@ sealed class Editor
         }
     }
 
-    // ReopenClosed reopens the most recently closed tab after the focused
-    // pane's selected one: a deleted conversation's entry is skipped, an
-    // unsent one reopens as a fresh new tab.
     public void ReopenClosed()
     {
         while (recentlyClosed.Count > 0)
@@ -456,13 +416,11 @@ sealed class Editor
             {
                 continue;
             }
-            NewTab(Focused, target.Unsent ? null : target);
+            NewTab(Focused, target);
             return;
         }
     }
 
-    // Close closes a tab. A pane closes with its last tab; the window keeps
-    // a new tab instead of an empty editor, unless asked to close with it.
     public void Close(Tab tab, bool closeWindow)
     {
         if (PaneOf(tab) is not { } pane)
@@ -470,7 +428,6 @@ sealed class Editor
             return;
         }
         var last = pane.Count == 1 && root == pane;
-        // A conversation window closes with its last tab.
         if (last && (closeWindow || window.IsConversationWindow))
         {
             window.Shell.RequestClose(window);
@@ -506,7 +463,6 @@ sealed class Editor
         }
     }
 
-    // Detach takes a tab out of its pane, keeping its view, to put it elsewhere.
     Pane? Detach(Tab tab)
     {
         if (PaneOf(tab) is not { } pane)
@@ -517,9 +473,6 @@ sealed class Editor
         return pane;
     }
 
-    // Release takes a tab out to put it in another pane or window. A pane
-    // left empty closes; an empty editor keeps a new tab, or a conversation
-    // window closes.
     public void Release(Tab tab)
     {
         if (Detach(tab) is not { } pane)
@@ -546,7 +499,6 @@ sealed class Editor
         window.LayoutChanged();
     }
 
-    // Insert puts a tab in a pane at an index and shows it there.
     public void Insert(Pane pane, Tab tab, int at)
     {
         Add(pane, tab, at);
@@ -557,8 +509,6 @@ sealed class Editor
         window.LayoutChanged();
     }
 
-    // SplitWith puts a tab in a new pane beside a pane: after it, to the
-    // right or below, or before it.
     public void SplitWith(Pane pane, bool vertical, Tab tab, bool before = false)
     {
         var added = new Pane(this);
@@ -577,18 +527,18 @@ sealed class Editor
         {
             var split = new Split(vertical) { Parent = pane.Parent };
             Replace(pane, split);
-            split.Children.AddRange(before ? [added, pane] : [pane, added]);
-            split.Ratios.AddRange([1, 1]);
+            split.Children.AddRange(before ? new[] { added, pane } : new[] { pane, added });
+            split.Ratios.AddRange(new[] { 1d, 1d });
             pane.Parent = split;
             added.Parent = split;
         }
         Build();
         Focus(added);
         window.Show(tab);
-        window.LayoutChanged();
+        if (tab.Target.Unsent) window.Shell.CheckpointLayout();
+        else window.LayoutChanged();
     }
 
-    // MoveToSplit moves a tab of a pane with others into a new pane beside it.
     public void MoveToSplit(Tab tab, bool vertical)
     {
         if (PaneOf(tab) is not { Count: > 1 } pane)
@@ -613,8 +563,6 @@ sealed class Editor
         }
     }
 
-    // Remove takes an empty pane out of the tree; a split left with one
-    // child gives way to it.
     void Remove(Pane pane)
     {
         if (pane.Parent is not { } parent)
@@ -635,7 +583,6 @@ sealed class Editor
         }
     }
 
-    // Step moves the focus to the next or previous pane.
     public void StepPane(int by)
     {
         var panes = Panes().ToList();
@@ -645,7 +592,6 @@ sealed class Editor
         next.Selected?.View?.FocusInput();
     }
 
-    // StepTab selects the next or previous tab of the focused pane.
     public void StepTab(int by)
     {
         var count = Focused.Count;

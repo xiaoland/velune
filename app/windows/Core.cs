@@ -3,24 +3,19 @@ using Microsoft.UI.Xaml.Media.Imaging;
 
 namespace Velune;
 
-// A device a view works on: Local for this PC, else a paired device's peer
-// ID. The interface is the same for each; only the application it calls changes.
 public readonly record struct Device(string PeerId)
 {
     public static readonly Device Local = new("");
     public bool IsLocal => PeerId.Length == 0;
 }
 
-// This PC's execution core and the remote service opened with it. Every call
-// into the bindings blocks, so views make them on the thread pool and await
-// the result back on the UI thread.
 sealed class Core
 {
     public string Home { get; }
     public string Resources { get; }
     public VeluneApplication Local { get; }
     public ClientTelemetry Telemetry { get; }
-    // View tells this app's windows apart on a controlled device; one per process.
+    public DeviceChangeFeeds Changes { get; }
     readonly string view;
     readonly object gate = new();
     VeluneRemoteEndpoint? endpoint;
@@ -32,17 +27,17 @@ sealed class Core
         Resources = resources;
         Local = local;
         Telemetry = telemetry;
+        Changes = new DeviceChangeFeeds(this);
         view = "windows-" + Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(16));
     }
 
     public static Core Open()
     {
         var home = ApplicationHome();
-        // Runtime helpers ship in resources beside the executable.
         var resources = Path.Combine(AppContext.BaseDirectory, "resources");
         if (!Directory.Exists(resources))
         {
-            throw new InvalidOperationException("缺少运行时资源目录：" + resources);
+            throw new InvalidOperationException(L10n.Text("缺少运行时资源目录：{value}", resources));
         }
         var telemetry = new ClientTelemetry(home);
         telemetry.Start();
@@ -54,7 +49,6 @@ sealed class Core
         catch { telemetry.Shutdown(); throw; }
     }
 
-    // VELUNE_HOME, else %USERPROFILE%\.velune.
     internal static string ApplicationHome()
     {
         var configured = Environment.GetEnvironmentVariable("VELUNE_HOME");
@@ -62,14 +56,14 @@ sealed class Core
         {
             if (!Path.IsPathFullyQualified(configured))
             {
-                throw new InvalidOperationException("VELUNE_HOME 必须使用绝对目录路径；留空可使用默认目录。");
+                throw new InvalidOperationException(L10n.Text("VELUNE_HOME 必须使用绝对目录路径；留空可使用默认目录。"));
             }
             return configured;
         }
         var profile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
         if (string.IsNullOrEmpty(profile))
         {
-            throw new InvalidOperationException("找不到用户目录");
+            throw new InvalidOperationException(L10n.Text("找不到用户目录"));
         }
         return Path.Combine(profile, ".velune");
     }
@@ -80,8 +74,6 @@ sealed class Core
         return string.IsNullOrEmpty(name) ? Environment.MachineName : name;
     }
 
-    // OpenEndpoint opens the remote service once; incoming control must be
-    // reachable whenever the app runs.
     public VeluneRemoteEndpoint OpenEndpoint()
     {
         lock (gate)
@@ -96,7 +88,7 @@ sealed class Core
                 IdentityFile: Path.Combine(directory, "device-identity"),
                 StateFile: Path.Combine(directory, "remote-state.json"),
                 DeviceName: DeviceName(),
-                Relay: new RelayConfig.DevelopmentPublic(),
+                Relay: new RelayConfig(BuiltIn: true, Urls: []),
                 Discovery: new DiscoveryConfig.DevelopmentPublic(),
                 PathPolicy: PathPolicy.Automatic,
                 BindAddresses: [],
@@ -109,12 +101,10 @@ sealed class Core
     {
         lock (gate)
         {
-            return endpoint ?? throw new BindingException.Unavailable();
+            return endpoint ?? throw new InvalidOperationException(L10n.Text("远程控制服务不可用"));
         }
     }
 
-    // Application is a device's application: this PC's own core, or a paired
-    // device's through the same named methods.
     public VeluneApplication Application(Device device)
     {
         if (device.IsLocal)
@@ -148,8 +138,6 @@ sealed class Core
 
     public Task Call(Device device, NativeOperation operation, Action<VeluneApplication> body) => Call(device, operation, application => { body(application); return true; });
 
-    // ForgetConnection drops a removed device's connection; the remote service
-    // closes it with the device.
     public void ForgetConnection(string peer)
     {
         lock (gate)
@@ -158,8 +146,6 @@ sealed class Core
         }
     }
 
-    // Shutdown closes connections and the remote service; running
-    // conversations stay with their owner.
     public void Shutdown()
     {
         VeluneApplication[] open;
@@ -187,20 +173,15 @@ sealed class Core
         }
     }
 
-    // Describe is a message the user can act on; details stay in the core's
-    // own diagnostics.
     public static string Describe(Exception failure) => failure switch
     {
-        BindingException.Closed => "连接已关闭",
-        BindingException.Unavailable => "远程控制服务不可用",
+        BindingException.Diagnostic { failureClass: FailureClass.Closed } => L10n.Text("连接已关闭"),
         BindingException.Diagnostic diagnostic when diagnostic.operationId.Length > 0 =>
-            $"{diagnostic.detail}（诊断编号：{diagnostic.operationId}）",
-        BindingException.Diagnostic diagnostic => diagnostic.detail,
+            L10n.Text("{0}（诊断编号：{1}）", L10n.Diagnostic(diagnostic.detail), diagnostic.operationId),
+        BindingException.Diagnostic diagnostic => L10n.Diagnostic(diagnostic.detail),
         _ => failure.Message,
     };
 
-    // Brand is Velune's mark from the optical master for its size, for a
-    // light or dark background; without the file the app shows no mark.
     public static SvgImageSource Brand(string master, bool dark)
     {
         var source = new SvgImageSource();

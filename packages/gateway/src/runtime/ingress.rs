@@ -1,4 +1,3 @@
-//! Admission: authenticate the caller, read its request and pick its route.
 use super::{
     ExecutionBackends, TelemetryContext,
     attempts::{Exchange, dispatch},
@@ -11,10 +10,10 @@ use super::{
 };
 use crate::{
     analytics::{
-        AnalyticsOutcome, AnalyticsRecord, RequestAnalytics, SharedAnalyticsSink, TokenUsage,
-        now_ms,
+        AnalyticsContext, AnalyticsOutcome, AnalyticsRecord, RequestAnalytics, SharedAnalyticsSink,
+        TokenUsage, now_ms,
     },
-    config::Protocol,
+    config::{GEMINI_STATE_FIELDS, Protocol, RESPONSES_STATE_FIELDS},
     observation::Observation,
     scheduling::{
         AdmissionReason, Candidate, QuotaSource, ScheduleUnavailable, SchedulingState,
@@ -40,13 +39,16 @@ use std::{
 };
 use tokio::sync::mpsc;
 use tracing::{Instrument, instrument::WithSubscriber};
-use velune_ai_provider::{HttpClient, claude_code::Continuation};
+use velune_ai_provider::HttpClient;
+
+mod continuation;
 
 const REQUEST_READ_TIMEOUT: Duration = Duration::from_secs(15);
 
-/// The state every request on one Runner shares.
 pub(super) struct Ingress {
+    pub(super) availability: Arc<std::sync::Mutex<super::AvailabilityState>>,
     pub(super) telemetry: Arc<RwLock<TelemetryContext>>,
+    pub(super) analytics_context: Arc<RwLock<AnalyticsContext>>,
     pub(super) routes: Arc<RwLock<BTreeMap<String, Route>>>,
     pub(super) token: String,
     pub(super) resolver: Arc<dyn CredentialResolver>,
@@ -102,8 +104,6 @@ async fn gemini(
     Path(operation): Path<String>,
     request: Request<Body>,
 ) -> Response<Body> {
-    // The catch-all preserves gateway model aliases containing `/`. Path
-    // decodes percent escapes once, just as for any other path parameter.
     let Some((model, method)) = operation.rsplit_once(':') else {
         return error_response(StatusCode::NOT_FOUND, "unknown Gemini operation");
     };
@@ -157,6 +157,19 @@ async fn ingress(
         .read()
         .unwrap_or_else(|e| e.into_inner())
         .clone();
+    // Capture at ingress, before awaiting the body. A slow request cannot
+    // acquire the next turn's exception or lose its own during failover.
+    let ignore_daily_for = state
+        .availability
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .ignore_daily_for
+        .clone();
+    let analytics_context = state
+        .analytics_context
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
     let telemetry_operation =
         telemetry.operation("gateway.request", velune_telemetry::SpanKind::Server);
     let dispatcher = telemetry_operation
@@ -184,22 +197,20 @@ async fn ingress(
         operation,
         observation,
         telemetry,
+        analytics_context,
+        ignore_daily_for,
     )
     .instrument(span)
     .with_subscriber(dispatcher)
     .await
 }
 
-/// Rejection path shared by every authenticated admission failure. Records
-/// the exchange in request analytics with whatever route identity is known at
-/// that point, so gateway-side rejections appear next to dispatched requests
-/// instead of only in diagnostic logs. Unauthenticated requests are not usage
-/// and stay out of analytics.
 struct Admission<'a> {
     state: &'a Ingress,
     request_id: &'a str,
     started_at_ms: i64,
     protocol: Protocol,
+    analytics_context: &'a AnalyticsContext,
 }
 impl Admission<'_> {
     fn reject(
@@ -229,6 +240,21 @@ impl Admission<'_> {
         let terminal_at_ms = now_ms();
         sink.record(AnalyticsRecord {
             request_id: self.request_id.to_owned(),
+            root_request_id: self.request_id.to_owned(),
+            attempt_index: 1,
+            runtime_id: self.analytics_context.runtime_id.clone(),
+            runtime_name: self.analytics_context.runtime_name.clone(),
+            runtime_kind: self.analytics_context.runtime_kind.clone(),
+            conversation_id: self.analytics_context.conversation_id.clone(),
+            turn_id: self.analytics_context.turn_id.clone(),
+            execution_location: self.analytics_context.execution_location.clone(),
+            correlation_gap: self.analytics_context.correlation_gap.clone(),
+            project_id: Some(
+                self.analytics_context
+                    .project_id
+                    .clone()
+                    .unwrap_or_default(),
+            ),
             provider_id: target.map_or_else(String::new, |target| target.provider_id.clone()),
             provider_name: target.map_or_else(String::new, |target| target.provider_name.clone()),
             model_record_key: target
@@ -247,10 +273,17 @@ impl Admission<'_> {
             usage: TokenUsage::default(),
             usage_reported: false,
             usage_complete: false,
+            prompt: None,
+            payload_bytes: None,
+            timed_out: Some(false),
         });
     }
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "One ingress observation carries request identity, timing, and transport into dispatch"
+)]
 async fn ingress_observed(
     state: Arc<Ingress>,
     request_id: String,
@@ -259,6 +292,8 @@ async fn ingress_observed(
     operation: Operation,
     observation: Observation,
     telemetry: TelemetryContext,
+    analytics_context: AnalyticsContext,
+    ignore_daily_for: Option<String>,
 ) -> Response<Body> {
     tracing::info!(event = "gateway_request_received");
     let protocol = operation.protocol();
@@ -283,13 +318,12 @@ async fn ingress_observed(
             "gateway authentication failed",
         );
     }
-    // Authenticated admission failures carry usage-relevant diagnostics; the
-    // admission context records them in request analytics at each rejection.
     let admission = Admission {
         state: &state,
         request_id: &request_id,
         started_at_ms,
         protocol,
+        analytics_context: &analytics_context,
     };
     let (parts, body) = request.into_parts();
     let headers = forward_headers(&parts.headers);
@@ -338,8 +372,6 @@ async fn ingress_observed(
             );
         }
         Err(error) => {
-            // Length, first-byte shape and the parser position distinguish an
-            // empty, truncated or misaligned body without logging any payload.
             tracing::warn!(
                 event = "gateway_request_body_rejected",
                 reason = "invalid_json",
@@ -396,14 +428,7 @@ async fn ingress_observed(
     }
     if protocol == Protocol::Gemini
         && (route[0].aggregate || route[0].protocol != Protocol::Gemini)
-        && [
-            "cachedContent",
-            "cached_content",
-            "continuationToken",
-            "continuation_token",
-        ]
-        .iter()
-        .any(|field| body.get(*field).is_some_and(|value| !value.is_null()))
+        && has_upstream_fields(&body, &GEMINI_STATE_FIELDS)
     {
         return admission.reject(
             observation,
@@ -412,31 +437,19 @@ async fn ingress_observed(
             Some(&route[0]),
         );
     }
-    let continuation = match state.backends.resolve_continuation(
-        state.backend_session().as_deref(),
-        &tail_tool_result_ids(protocol, &body),
-    ) {
-        Ok(continuation) => continuation,
-        Err(_) => {
-            return admission.reject(
-                observation,
-                StatusCode::CONFLICT,
-                "tool results have no matching CLI interaction for this session",
-                Some(&route[0]),
-            );
+    let mut route = match state.continuation_route(&route, protocol, &body) {
+        Ok(restricted) => restricted.unwrap_or(route),
+        Err(message) => {
+            return admission.reject(observation, StatusCode::CONFLICT, message, Some(&route[0]));
         }
     };
-    let route = match state.continuation_route(&route, continuation) {
-        Ok(route) => route,
-        Err(()) => {
-            return admission.reject(
-                observation,
-                StatusCode::CONFLICT,
-                "CLI tool continuation is unavailable for this session and provider binding",
-                Some(&route[0]),
-            );
+    if ignore_daily_for.as_deref() == Some(route[0].route_key.as_str()) {
+        for target in Arc::make_mut(&mut route) {
+            for limit in &mut target.quota_limits {
+                limit.daily_percent = None;
+            }
         }
-    };
+    }
     let stream = match operation {
         Operation::Gemini { stream, .. } => stream,
         Operation::Body(_) => match body.get("stream") {
@@ -453,8 +466,6 @@ async fn ingress_observed(
         },
     };
     tracing::Span::current().record("stream", stream);
-    // Only wait before dispatch: no upstream request or tool side effect has
-    // happened yet. Cold quota reads share one bounded admission interval.
     let quota_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     let candidates = loop {
         match state.candidates(&route) {
@@ -475,10 +486,10 @@ async fn ingress_observed(
     let request_span = tracing::Span::current();
     let dispatcher = tracing::dispatcher::get_default(Clone::clone);
     let task = tokio::spawn(async move {
-        // Future polls retain the application's scoped diagnostic dispatcher.
         let exchange = Exchange {
             request_id,
             started_at_ms,
+            analytics_context,
             protocol,
             body,
             headers,
@@ -518,90 +529,16 @@ async fn ingress_observed(
 }
 
 fn has_upstream_state(body: &Value) -> bool {
-    ["previous_response_id", "conversation"]
+    has_upstream_fields(body, &RESPONSES_STATE_FIELDS)
+}
+
+fn has_upstream_fields(body: &Value, fields: &[&str]) -> bool {
+    fields
         .iter()
         .any(|field| body.get(*field).is_some_and(|value| !value.is_null()))
 }
 
-// Only the request tail introduces results for this exchange. Older results in
-// full conversation history must not resurrect cancelled execution ownership.
-fn tail_tool_result_ids(protocol: Protocol, body: &Value) -> Vec<String> {
-    match protocol {
-        Protocol::Messages => body["messages"]
-            .as_array()
-            .and_then(|messages| messages.last())
-            .filter(|message| message["role"] == "user")
-            .and_then(|message| message["content"].as_array())
-            .into_iter()
-            .flatten()
-            .filter(|block| block["type"] == "tool_result")
-            .filter_map(|block| block["tool_use_id"].as_str().map(str::to_owned))
-            .collect(),
-        Protocol::ChatCompletions => body["messages"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .rev()
-            .take_while(|message| message["role"] == "tool")
-            .filter_map(|message| message["tool_call_id"].as_str().map(str::to_owned))
-            .collect(),
-        Protocol::Responses => body["input"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .rev()
-            .take_while(|item| {
-                matches!(
-                    item["type"].as_str(),
-                    Some("function_call_output" | "custom_tool_call_output")
-                )
-            })
-            .filter_map(|item| item["call_id"].as_str().map(str::to_owned))
-            .collect(),
-        Protocol::Gemini => body["contents"]
-            .as_array()
-            .and_then(|contents| contents.last())
-            .filter(|content| matches!(content["role"].as_str(), None | Some("user")))
-            .and_then(|content| content["parts"].as_array())
-            .into_iter()
-            .flatten()
-            .filter_map(|part| {
-                part.get("functionResponse")
-                    .or_else(|| part.get("function_response"))?["id"]
-                    .as_str()
-                    .map(str::to_owned)
-            })
-            .collect(),
-    }
-}
-
 impl Ingress {
-    pub(super) fn backend_session(&self) -> Option<String> {
-        self.session
-            .as_ref()
-            .map(|session| ExecutionBackends::session_key(&self.gateway_id, session))
-    }
-    fn continuation_route(&self, route: &Route, continuation: Continuation) -> Result<Route, ()> {
-        match continuation {
-            Continuation::None => Ok(route.clone()),
-            Continuation::Invalidated => Err(()),
-            Continuation::Pinned { binding, model } => {
-                let mut target = route
-                    .iter()
-                    .find(|target| {
-                        target.execution_backend.is_cli()
-                            && model
-                                .as_deref()
-                                .is_none_or(|model| target.model.as_str() == model)
-                            && self.backend_bindings.get(&target.provider_id) == Some(&binding)
-                    })
-                    .cloned()
-                    .ok_or(())?;
-                target.continuation_required = true;
-                Ok(Route::from([target]))
-            }
-        }
-    }
     pub(super) fn candidate<'a>(&self, target: &'a RouteTarget) -> Candidate<'a> {
         Candidate {
             provider: &target.provider_id,
@@ -609,7 +546,8 @@ impl Ingress {
             model_id: target.model.as_str(),
             epoch: self.provider_epochs[&target.provider_id],
             limits: &target.quota_limits,
-            weight: target.weight,
+            path: &target.path,
+            budget: target.budget.as_deref(),
         }
     }
     pub(super) fn candidates(
@@ -621,42 +559,51 @@ impl Ingress {
             return Ok(route.to_vec());
         }
         let candidates: Vec<_> = route.iter().map(|target| self.candidate(target)).collect();
-        self.health
-            .rank(
-                &self.gateway_id,
-                &first.route_key,
-                first.strategy,
-                first.sticky,
-                self.session.as_ref(),
-                &candidates,
-                self.quotas.as_ref(),
-            )
-            .map(|indices| {
-                let mut selected: Vec<_> =
-                    indices.iter().map(|index| route[*index].clone()).collect();
-                // Keep paused members for a later eligibility recheck. Admission
-                // still rejects them until their quota/health facts permit use.
-                selected.extend(
-                    route
-                        .iter()
-                        .enumerate()
-                        .filter(|(index, _)| !indices.contains(index))
-                        .map(|(_, target)| target.clone()),
-                );
-                selected
+        let plan = self.health.plan(
+            &self.gateway_id,
+            self.session.as_ref(),
+            &candidates,
+            self.quotas.as_ref(),
+            true,
+        );
+        if plan.order.is_empty() {
+            return Err(plan.error);
+        }
+        let selected = plan
+            .order
+            .into_iter()
+            .map(|i| {
+                let mut target = route[i].clone();
+                target.reason = plan.decisions[i].reason.clone();
+                target
             })
+            .collect();
+        Ok(selected)
     }
     pub(super) fn analytics(
         &self,
         request_id: String,
+        root_request_id: String,
+        attempt_index: u32,
         started_at_ms: i64,
         target: &RouteTarget,
+        context: &AnalyticsContext,
     ) -> Option<RequestAnalytics> {
         self.analytics.clone().map(|sink| {
             RequestAnalytics::new(
                 sink,
                 AnalyticsRecord {
                     request_id,
+                    root_request_id,
+                    attempt_index,
+                    runtime_id: context.runtime_id.clone(),
+                    runtime_name: context.runtime_name.clone(),
+                    runtime_kind: context.runtime_kind.clone(),
+                    conversation_id: context.conversation_id.clone(),
+                    turn_id: context.turn_id.clone(),
+                    execution_location: context.execution_location.clone(),
+                    correlation_gap: context.correlation_gap.clone(),
+                    project_id: Some(context.project_id.clone().unwrap_or_default()),
                     provider_id: target.provider_id.clone(),
                     provider_name: target.provider_name.clone(),
                     model_record_key: target.model_record_key.clone(),
@@ -672,6 +619,9 @@ impl Ingress {
                     usage: TokenUsage::default(),
                     usage_reported: false,
                     usage_complete: false,
+                    prompt: None,
+                    payload_bytes: None,
+                    timed_out: Some(false),
                 },
                 self.stopping.clone(),
             )

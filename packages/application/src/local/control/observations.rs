@@ -1,5 +1,3 @@
-//! Shared native-control facts. Cache reads never perform IO; a bounded scheduler
-//! owns refresh, single-flight admission and cancellation independently of views.
 use super::{InputAccess, Target};
 use std::{
     collections::HashMap,
@@ -17,7 +15,6 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 const REFRESH: Duration = Duration::from_secs(2);
 const RETRY: Duration = Duration::from_secs(5);
 const DEMAND_LEASE: Duration = Duration::from_secs(15);
-const TICK: Duration = Duration::from_millis(100);
 
 type Probe = dyn Fn(&Target, &ProbeBudget) -> Observation + Send + Sync;
 
@@ -88,10 +85,11 @@ impl ControlObservations {
             thread::Builder::new()
                 .name(format!("velune-control-{index}"))
                 .spawn(move || loop {
-                    // Release the receiver mutex before doing IO: holding the
-                    // while-let scrutinee guard would serialize every worker.
                     let request = receiver.lock().expect("control queue").recv();
                     let Ok(request) = request else { break };
+                    let state = shared.state.lock().expect("control observations");
+                    shared.wake.notify_one();
+                    drop(state);
                     tracing::dispatcher::with_default(&request.dispatcher, || {
                         let _span = request.span.enter();
                         let started = Instant::now();
@@ -105,7 +103,7 @@ impl ControlObservations {
                         let mut state = shared.state.lock().expect("control observations");
                         state.complete(&request, result, Instant::now());
                         tracing::debug!(target: "velune_application", event = "control_observation_finished",
-                            runtime = ?request.target.kind, elapsed_ms = started.elapsed().as_millis() as u64,
+                            runtime = ?request.target.kind(), elapsed_ms = started.elapsed().as_millis() as u64,
                             cancelled = request.budget.cancelled(), expired = request.budget.expired(), observation = ?result);
                         drop(state);
                         shared.wake.notify_one();
@@ -120,12 +118,27 @@ impl ControlObservations {
                 tracing::dispatcher::with_default(&dispatcher, || {
                     let mut state = scheduler_shared.state.lock().expect("control observations");
                     while !state.stopped {
-                        state.schedule(&sender, Instant::now());
-                        state = scheduler_shared
-                            .wake
-                            .wait_timeout(state, TICK)
-                            .expect("control scheduler")
-                            .0;
+                        let now = Instant::now();
+                        let saturated = state.schedule(&sender, now);
+                        if state.stopped {
+                            break;
+                        }
+                        state = match state.next_deadline(now, saturated) {
+                            Some(at) => {
+                                scheduler_shared
+                                    .wake
+                                    .wait_timeout(
+                                        state,
+                                        at.saturating_duration_since(Instant::now()),
+                                    )
+                                    .expect("control scheduler")
+                                    .0
+                            }
+                            None => scheduler_shared
+                                .wake
+                                .wait(state)
+                                .expect("control scheduler"),
+                        };
                     }
                 })
             })?;
@@ -135,12 +148,7 @@ impl ControlObservations {
         })
     }
 
-    /// Request a short demand lease and read the cached fact. Scheduling and IO
-    /// continue in the background even if the caller stops polling.
     pub(in crate::local) fn access(&self, target: Target) -> InputAccess {
-        if !target.reports_control() {
-            return InputAccess::Editable;
-        }
         let now = Instant::now();
         let mut state = self.shared.state.lock().expect("control observations");
         if state.stopped || !state.admit(&target, now) {
@@ -162,8 +170,6 @@ impl ControlObservations {
         access
     }
 
-    /// A local native handle is stronger evidence than a probe. Stop demand
-    /// without cancelling/restarting the same generation on every snapshot.
     pub(in crate::local) fn suspend(&self, target: &Target) {
         let mut state = self.shared.state.lock().expect("control observations");
         state.suspend(target, Instant::now());
@@ -178,7 +184,6 @@ impl ControlObservations {
         self.shared.wake.notify_one();
     }
 
-    /// A native write rejection outranks any older observation in flight.
     pub(in crate::local) fn held_elsewhere(&self, target: Target) {
         let now = Instant::now();
         let mut state = self.shared.state.lock().expect("control observations");
@@ -206,8 +211,6 @@ impl Drop for ControlObservations {
         }
         drop(state);
         self.shared.wake.notify_one();
-        // Only join the metadata scheduler. A stalled filesystem syscall cannot
-        // be cancelled; its fixed worker remains accounted for until it returns.
         if let Some(scheduler) = self.scheduler.take() {
             let _ = scheduler.join();
         }
@@ -302,7 +305,24 @@ impl State {
         }
     }
 
-    fn schedule(&mut self, sender: &mpsc::SyncSender<Request>, now: Instant) {
+    fn next_deadline(&self, now: Instant, saturated: bool) -> Option<Instant> {
+        self.entries
+            .values()
+            .filter_map(|entry| {
+                if let Some(flight) = &entry.flight {
+                    return (!flight.timeout_reported).then(|| flight.budget.deadline());
+                }
+                let lease = entry.last_requested + DEMAND_LEASE;
+                (!entry.suspended
+                    && now < lease
+                    && entry.refresh_at < lease
+                    && (!saturated || entry.refresh_at > now))
+                    .then_some(entry.refresh_at)
+            })
+            .min()
+    }
+
+    fn schedule(&mut self, sender: &mpsc::SyncSender<Request>, now: Instant) -> bool {
         for entry in self.entries.values_mut() {
             if let Some(flight) = &mut entry.flight
                 && flight.budget.finished()
@@ -316,8 +336,6 @@ impl State {
                 }
             }
         }
-        // Oldest demand first; HashMap iteration alone can starve targets while
-        // a slow execution location fills the queue.
         let mut due: Vec<_> = self
             .entries
             .iter()
@@ -340,7 +358,7 @@ impl State {
                 generation,
                 budget: budget.clone(),
                 dispatcher: tracing::dispatcher::get_default(Clone::clone),
-                span: tracing::debug_span!(target: "velune_application", "control_observation", runtime = ?target.kind),
+                span: tracing::debug_span!(target: "velune_application", "control_observation", runtime = ?target.kind()),
             };
             match sender.try_send(request) {
                 Ok(()) => {
@@ -354,13 +372,14 @@ impl State {
                         timeout_reported: false,
                     });
                 }
-                Err(mpsc::TrySendError::Full(_)) => break,
+                Err(mpsc::TrySendError::Full(_)) => return true,
                 Err(mpsc::TrySendError::Disconnected(_)) => {
                     self.stopped = true;
                     break;
                 }
             }
         }
+        false
     }
 
     fn complete(&mut self, request: &Request, result: Observation, now: Instant) {

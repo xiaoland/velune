@@ -1,9 +1,7 @@
 #if VELUNE_DEV_CHECKS
 import AppKit
-import SwiftUI
 import VeluneBindings
 
-/// Mounts the production forms without presenting sheets or starting a Harness.
 @MainActor func modelAutoCompactionChecks(home: URL) -> Never {
     func note(_ text: String) { FileHandle.standardError.write(Data((text + "\n").utf8)) }
     func wait(_ operation: String, _ ready: () -> Bool) {
@@ -52,79 +50,123 @@ import VeluneBindings
     let device = DeviceStore(transport: transport)
     device.applyList(try! transport.list())
     var hiddenWindows: [NSWindow] = []
-    @discardableResult func mount<V: View>(_ content: V, width: CGFloat, height: CGFloat) -> NSHostingView<some View> {
-        let host = NSHostingView(rootView: content.applicationAppearance().background(Color(nsColor: .windowBackgroundColor)))
+    @discardableResult func mount(_ controller: NSViewController, width: CGFloat, height: CGFloat) -> NSView {
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: width, height: height),
                               styleMask: [.borderless], backing: .buffered, defer: false)
-        window.contentView = host
+        window.contentViewController = controller
+        window.setContentSize(NSSize(width: width, height: height))
+        let host = controller.view
+        host.wantsLayer = true
+        host.layer?.backgroundColor = NSColor.windowBackgroundColor.cgColor
         host.layoutSubtreeIfNeeded()
         hiddenWindows.append(window)
         return host
     }
+
+    func control<T: NSView>(_ id: String, in view: NSView, as type: T.Type) -> T? {
+        if let match = view as? T, match.accessibilityIdentifier() == id { return match }
+        for view in view.subviews {
+            if let match = control(id, in: view, as: type) { return match }
+        }
+        return nil
+    }
+
+    func disclosureButton(_ title: String, in view: NSView) -> NSButton? {
+        if let button = view as? NSButton, button.title == title { return button }
+        for child in view.subviews {
+            if let button = disclosureButton(title, in: child) { return button }
+        }
+        return nil
+    }
+
+    func expand(_ title: String, in view: NSView) {
+        guard let button = disclosureButton(title, in: view) else { fatalError("找不到折叠区：\(title)") }
+        button.performClick(nil)
+        view.layoutSubtreeIfNeeded()
+    }
+
+    func editValue(_ value: String, in view: NSView) {
+        let field = control("model-auto-compaction-value", in: view, as: NSTextField.self)!
+        field.stringValue = value
+        field.delegate?.controlTextDidChange?(Notification(name: NSControl.textDidChangeNotification, object: field))
+    }
+
+    func clickSave(in view: NSView) {
+        let button = control("model-auto-compaction-save", in: view, as: NSButton.self)!
+        precondition(button.isEnabled, button.toolTip ?? button.title)
+        button.performClick(nil)
+    }
+
     func read(_ model: ModelSelection, runtimeID: String = "compaction-claude") -> AutoCompactionSetting? {
         let instance = try! transport.list().runtimeInstances.first { $0.id == runtimeID }!
         let entries = try! runtimeModelAutoCompactions(runtime: instance)
         return entries.first { $0.model == model }?.setting
     }
 
-    var providerTargets: [ModelAutoCompactionTarget?] = []
-    var selectProviderModel: ((String?) -> Void)?
-    mount(ProviderEditor(store: device, provider: provider, observeModelCompactionForCheck: { providerTargets.append($0) },
-                         observeModelSelectionForCheck: { selectProviderModel = $0 }), width: 650, height: 510)
-    wait("读取提供商模型编辑器") { selectProviderModel != nil }
-    selectProviderModel?(key)
-    wait("定位托管模型入口") { !providerTargets.isEmpty }
-    let modelTarget = providerTargets.last!
-    precondition(modelTarget?.model == managed && modelTarget?.title == "合成托管模型")
-    selectProviderModel?(nil)
-    wait("未保存的模型草稿入口") { providerTargets.count > 1 }
-    precondition(providerTargets.last! == nil, "草稿不能写入模型设置")
+    let providerEditor = ProviderEditorController(store: device, provider: provider, dismiss: {})
+    let providerView = mount(providerEditor, width: 685, height: 550)
+    let modelList = control("provider-editor-list", in: providerView, as: NSTableView.self)!
+    wait("读取提供商模型编辑器") { !device.isLoading }
+    modelList.selectRowIndexes(IndexSet(integer: modelList.numberOfRows - 1), byExtendingSelection: false)
+    let modelTarget = providerEditor.selectedCompactionTarget!
+    precondition(modelTarget.model == managed && modelTarget.title == "合成托管模型")
+    expand("自动压缩", in: providerView)
+    precondition(control("model-config-auto-compaction", in: providerView, as: NSButton.self)?.isEnabled == true)
+    control("provider-add-model", in: providerView, as: NSButton.self)?.performClick(nil)
+    precondition(providerEditor.selectedCompactionTarget == nil)
+    expand("自动压缩", in: providerView)
+    precondition(control("model-config-auto-compaction", in: providerView, as: NSButton.self)?.isEnabled == false)
 
-    var routeTargets: [ModelAutoCompactionTarget?] = []
-    mount(ModelRouteEditor(store: device, route: route, observeModelCompactionForCheck: { routeTargets.append($0) }), width: 540, height: 540)
-    wait("定位模型路由入口") { routeTargets.count == 1 }
-    let routeTarget = routeTargets[0]!
+    let routes = ModelRoutesController(store: device)
+    let routeView = mount(routes, width: 790, height: 600)
+    let routeTarget = routes.compactionTarget!
     precondition(routeTarget.model == managedRoute && routeTarget.title == route.name)
+    precondition(control("model-config-auto-compaction", in: routeView, as: NSButton.self)?.isEnabled == true)
     let draftRoute = ModelRoute(recordKey: "", name: "", members: [key], strategy: .order, weights: [:], sticky: false)
-    mount(ModelRouteEditor(store: device, route: draftRoute, observeModelCompactionForCheck: { routeTargets.append($0) }), width: 540, height: 540)
-    wait("未保存的路由入口") { routeTargets.count == 2 }
-    precondition(routeTargets[1] == nil)
-    precondition(Set(modelTarget!.runtimes(in: device).map(\.id)).isSuperset(of: [first.id, second.id]))
+    let draftEditor = ModelRouteEditorController(store: device, route: draftRoute, dismiss: {})
+    let draftView = mount(draftEditor, width: 610, height: 550)
+    precondition(control("model-config-auto-compaction", in: draftView, as: NSButton.self) == nil,
+                 "新建草稿不能改变已保存路由的压缩策略")
+    precondition(Set(modelTarget.runtimes(in: device).map(\.id)).isSuperset(of: [first.id, second.id]))
     precondition(!routeTarget.runtimes(in: device).contains { $0.id == acp.id })
-    note("PASS saved provider model and route editors expose their own model identity; drafts cannot set policies; generic ACP is not a managed runtime choice")
+    note("PASS saved provider model and route controls expose their own model identity; drafts cannot set policies; generic ACP is not a managed runtime choice")
 
-    func edit(_ target: ModelAutoCompactionTarget, capture: Bool = false) -> ModelAutoCompactionCheckAccess {
+    func edit(_ target: ModelAutoCompactionTarget, capture: Bool = false) -> NSView {
         wait("等待配置刷新") { !device.isLoading }
-        var actions: ModelAutoCompactionCheckAccess?
-        let host = mount(ModelAutoCompactionEditor(store: device, target: target, observeForCheck: { actions = $0 }),
-                         width: 450, height: 232)
-        wait("加载自动压缩编辑器") { actions != nil }
+        let host = mount(RuntimeAutoCompactionController(store: device, target: target, dismiss: {}), width: 450, height: 300)
         if capture {
-            RunLoop.main.run(until: Date().addingTimeInterval(0.1))
             host.layoutSubtreeIfNeeded()
             guard let bitmap = host.bitmapImageRepForCachingDisplay(in: host.bounds) else { fatalError("无法绘制自动压缩编辑器") }
             host.cacheDisplay(in: host.bounds, to: bitmap)
             try! bitmap.representation(using: .png, properties: [:])!.write(to: home.appendingPathComponent("model-auto-compaction.png"))
         }
-        return actions!
+        return host
     }
-    let form = edit(modelTarget!, capture: true)
-    precondition(form.runtime.wrappedValue == first.id && form.value.wrappedValue == "700K")
-    form.value.wrappedValue = "720K"
-    form.runtime.wrappedValue = second.id
-    precondition(form.runtime.wrappedValue == first.id, "编辑时不能把值写到另一个实例")
-    form.save()
+
+    func value(in view: NSView) -> String {
+        control("model-auto-compaction-value", in: view, as: NSTextField.self)!.stringValue
+    }
+
+    let form = edit(modelTarget, capture: true)
+    let runtime = control("model-auto-compaction-runtime", in: form, as: NSPopUpButton.self)!
+    precondition(runtime.titleOfSelectedItem == first.name && value(in: form) == "700K")
+    editValue("720K", in: form)
+    precondition(!runtime.isEnabled && runtime.titleOfSelectedItem == first.name, "编辑时不能切换实例")
+    clickSave(in: form)
     wait("覆盖原有托管模型设置") { read(managed) == .claude(windowTokens: 720_000) }
-    let another = edit(modelTarget!)
-    another.runtime.wrappedValue = second.id
-    precondition(another.value.wrappedValue.isEmpty)
-    another.value.wrappedValue = "600K"
-    another.save()
+    let another = edit(modelTarget)
+    let select = control("model-auto-compaction-runtime", in: another, as: NSPopUpButton.self)!
+    precondition(select.isEnabled)
+    select.selectItem(withTitle: "\(second.name)（已停用）")
+    select.sendAction(select.action, to: select.target)
+    precondition(value(in: another).isEmpty)
+    editValue("600K", in: another)
+    clickSave(in: another)
     wait("独立保存第二个实例") { read(managed, runtimeID: second.id) == .claude(windowTokens: 600_000) }
     let routeForm = edit(routeTarget)
-    precondition(routeForm.value.wrappedValue == "850K")
-    routeForm.value.wrappedValue = ""
-    routeForm.save()
+    precondition(value(in: routeForm) == "850K")
+    editValue("", in: routeForm)
+    clickSave(in: routeForm)
     wait("路由恢复默认") { read(managedRoute) == nil }
     precondition(read(managed) == .claude(windowTokens: 720_000))
     note("PASS existing policies are loaded, provider-model override is scoped to the selected instance, and resetting the route preserves other settings")
@@ -142,13 +184,13 @@ import VeluneBindings
     precondition(targets.selected?.model == current && targets.selected?.runtimes(in: device).map(\.id) == [first.id])
     precondition(targets.retained.map(\.model) == [retired])
     let retainedForm = edit(targets.retained[0])
-    precondition(retainedForm.value.wrappedValue == "500K")
-    retainedForm.value.wrappedValue = ""
-    retainedForm.save()
+    precondition(value(in: retainedForm) == "500K")
+    editValue("", in: retainedForm)
+    clickSave(in: retainedForm)
     wait("目录外原生模型恢复默认") { read(retired) == nil }
     let defaultTab = ConversationStore.modelAutoCompactionCheckTab(device: device, next: next(first, model: nil, catalog: nativeCatalog))
     precondition(ComposerContext(tab: defaultTab, model: ComposerModel()).nativeModelAutoCompactionTargets.selected == nil)
-    let readOnlyDevice = DeviceStore(preview: true)
+    let readOnlyDevice = DeviceStore.preview()
     readOnlyDevice.applyList(try! transport.list())
     let readOnly = ConversationStore.modelAutoCompactionCheckTab(device: readOnlyDevice, next: nativeNext)
     precondition(ComposerContext(tab: readOnly, model: ComposerModel()).modelAutoCompactionRuntime == nil)
@@ -168,8 +210,8 @@ import VeluneBindings
     let inactiveAcpTargets = ComposerContext(tab: agent, model: ComposerModel()).nativeModelAutoCompactionTargets.retained
     precondition(inactiveAcpTargets.map(\.model) == [inactiveAcp])
     let inactiveAcpForm = edit(inactiveAcpTargets[0])
-    precondition(inactiveAcpForm.value.wrappedValue == "auto_compaction · 关闭")
-    inactiveAcpForm.resetAcp()
+    precondition(control("model-auto-compaction-saved-value", in: inactiveAcpForm, as: NSTextField.self)?.stringValue == "auto_compaction：关闭")
+    clickSave(in: inactiveAcpForm)
     wait("未加载 ACP 模型恢复默认") { read(inactiveAcp, runtimeID: acp.id) == nil }
     note("PASS composer model menu resolves the exact next-turn model and runtime, retains unlisted native overrides for clearing, and rejects a mismatched ACP session or unwritable device")
 

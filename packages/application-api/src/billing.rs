@@ -1,4 +1,3 @@
-//! Provider-owned account reporting. These facts never grant model admission.
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash, uniffi::Enum)]
@@ -25,7 +24,6 @@ pub enum BillingScope {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct BillingConfiguration {
     pub service: BillingService,
-    /// Explicitly asserted organization identity; not inferred from a model or brand.
     pub organization_id: String,
     pub scope: BillingScope,
 }
@@ -53,7 +51,6 @@ impl BillingConfiguration {
         }
     }
 }
-/// Only exact official HTTPS authorities qualify. Query targets are fixed separately.
 pub fn billing_service(endpoint: &str) -> Option<BillingService> {
     let authority = endpoint
         .strip_prefix("https://")?
@@ -86,7 +83,6 @@ impl std::fmt::Debug for BillingAuthenticationEdit {
 #[derive(Debug, Clone, Serialize, Deserialize, uniffi::Record)]
 #[serde(rename_all = "camelCase")]
 pub struct BillingUsage {
-    /// Includes cached and cache-creation input, as reported by each API.
     pub input_tokens: u64,
     pub output_tokens: u64,
     pub cached_input_tokens: Option<u64>,
@@ -105,7 +101,6 @@ pub struct BillingSpendLimit {
     pub amount: f64,
     pub currency: String,
     pub enforced: bool,
-    /// The source's configured cycle, not a derived balance or spent percentage.
     pub interval: String,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, uniffi::Record)]
@@ -124,10 +119,8 @@ pub struct BillingReport {
     pub starting_at_ms: i64,
     pub ending_at_ms: i64,
     pub observed_at_ms: i64,
-    /// Upstream data refresh time; absent stays unknown, distinct from our fetch time.
     pub data_refreshed_at_ms: Option<i64>,
     pub usage: Option<BillingUsage>,
-    /// Upstream usage by model and time bucket, within the same scope as the usage total.
     #[serde(default)]
     pub model_usage: Option<Vec<crate::ProviderAnalyticsModelUsage>>,
     pub costs: Option<Vec<BilledCost>>,

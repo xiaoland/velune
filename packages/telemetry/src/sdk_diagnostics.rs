@@ -1,4 +1,3 @@
-//! Only fixed SDK drop summaries are retained locally, including summaries from retired generations.
 use serde::Serialize;
 use std::{
     path::PathBuf,

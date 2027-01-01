@@ -1,4 +1,3 @@
-//! Private query credentials. Neither Debug nor public configuration exposes secrets.
 use serde::{Deserialize, Serialize};
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]

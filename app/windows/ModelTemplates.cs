@@ -3,20 +3,18 @@ using Microsoft.UI.Xaml.Controls;
 
 namespace Velune;
 
-// The model templates a provider's models fill from: a suggested model ID and
-// parameters, copied when used and never linked to the models made from them.
 sealed class ModelTemplatesList : UserControl
 {
     readonly ProvidersPage page;
     readonly ListView list = new() { SelectionMode = ListViewSelectionMode.Single, IsDoubleTapEnabled = true };
-    readonly Button remove = Ui.IconButton("\uE738", "删除模型模板");
-    readonly Button edit = new() { Content = "编辑…" };
+    readonly Button remove = Ui.IconButton("\uE738", L10n.Text("删除模型模板"));
+    readonly Button edit = new() { Content = L10n.Text("编辑…") };
     ModelTemplate[] templates = [];
 
     internal ModelTemplatesList(ProvidersPage page)
     {
         this.page = page;
-        var add = Ui.IconButton("\uE710", "添加模型模板");
+        var add = Ui.IconButton("\uE710", L10n.Text("添加模型模板"));
         add.Click += async (_, _) => await Edit(page, new ModelTemplate("", "", "", "", null, null, null, null), true);
         remove.Click += (_, _) => Delete();
         edit.Click += (_, _) => EditChosen();
@@ -30,7 +28,7 @@ sealed class ModelTemplatesList : UserControl
                 EditChosen();
             }
         };
-        Content = Ui.ListPage("模型模板", null, list, [add, remove], [edit]);
+        Content = Ui.ListPage(L10n.Text("模型模板"), null, list, new[] { add, remove }, new[] { edit });
         ShowActions();
     }
 
@@ -60,18 +58,18 @@ sealed class ModelTemplatesList : UserControl
             var detail = new List<string> { template.SuggestedProviderModelId };
             if (template.ContextWindow is { } window)
             {
-                detail.Add("上下文 " + ProviderEditor.Tokens(window));
+                detail.Add(L10n.Text("上下文 {value}", ProviderEditor.Tokens(window)));
             }
             if (template.ReasoningLevels is { Length: > 0 } levels)
             {
-                detail.Add("推理 " + string.Join("/", levels));
+                detail.Add(L10n.Text("推理 {value}", string.Join("/", levels)));
             }
             var row = Ui.TwoLines(template.Name, string.Join(" · ", detail));
             row.Padding = new Thickness(4, 6, 4, 6);
             var item = new ListViewItem { Content = row };
             item.ContextFlyout = Ui.Menu(
-                Ui.MenuItem("编辑…", async () => await Edit(page, template, false)),
-                Ui.MenuItem("删除…", () =>
+                Ui.MenuItem(L10n.Text("编辑…"), async () => await Edit(page, template, false)),
+                Ui.MenuItem(L10n.Text("删除…"), () =>
                 {
                     list.SelectedItem = item;
                     Delete();
@@ -79,14 +77,14 @@ sealed class ModelTemplatesList : UserControl
             list.Items.Add(item);
         }
         list.SelectedIndex = Array.FindIndex(templates, template => template.Id == selected);
-        Ui.Placeholder(list, "还没有模型模板。用＋添加，或在提供商的模型中“存为模板…”。");
+        Ui.Placeholder(list, L10n.Text("还没有模型模板。用＋添加，或在提供商的模型中“存为模板…”。"));
         ShowActions();
     }
 
     async void Delete()
     {
         if (Chosen() is not { } template
-            || !await Ui.Confirm(page.Window, "删除模型模板？", "删除模板「" + template.Name + "」。已从它填入的模型不受影响。", "删除"))
+            || !await Ui.Confirm(page.Window, L10n.Text("删除模型模板？"), L10n.Text("删除模板「{value}」。已从它填入的模型不受影响。", template.Name), L10n.Text("删除")))
         {
             return;
         }
@@ -96,20 +94,18 @@ sealed class ModelTemplatesList : UserControl
         }
         catch (Exception problem)
         {
-            Problems.Report("删除模型模板「" + template.Name + "」", problem);
+            Problems.Report(L10n.Text("删除模型模板「{value}」", template.Name), problem);
         }
     }
 
-    // Edit edits a template in a dialog, adding it when isNew; the dialog
-    // stays open until it saves or the user cancels.
     internal static async Task Edit(ProvidersPage page, ModelTemplate template, bool isNew)
     {
-        var name = new TextBox { Header = "模板名称", Text = template.Name };
-        var id = new TextBox { Header = "建议的模型 ID", Text = template.SuggestedProviderModelId, PlaceholderText = "填入提供商模型时可再修改" };
-        var nickname = new TextBox { Header = "昵称", Text = template.Nickname == template.SuggestedProviderModelId ? "" : template.Nickname };
-        var context = Count("上下文窗口（token）", template.ContextWindow);
-        var output = Count("最大输出（token）", template.MaxOutputTokens);
-        var levels = new TextBox { Header = "支持的推理强度", Text = template.ReasoningLevels is { } declared ? string.Join(", ", declared) : "", PlaceholderText = "例如 low, medium, high；留空表示不声明" };
+        var name = new TextBox { Header = L10n.Text("模板名称"), Text = template.Name };
+        var id = new TextBox { Header = L10n.Text("建议的模型 ID"), Text = template.SuggestedProviderModelId, PlaceholderText = L10n.Text("填入提供商模型时可再修改") };
+        var nickname = new TextBox { Header = L10n.Text("昵称"), Text = template.Nickname == template.SuggestedProviderModelId ? "" : template.Nickname };
+        var context = Count(L10n.Text("上下文窗口（token）"), template.ContextWindow);
+        var output = Count(L10n.Text("最大输出（token）"), template.MaxOutputTokens);
+        var levels = new TextBox { Header = L10n.Text("支持的推理强度"), Text = template.ReasoningLevels is { } declared ? string.Join(", ", declared) : "", PlaceholderText = L10n.Text("例如 low, medium, high；留空表示不声明") };
         var nameError = Ui.Error();
         var formError = Ui.Error();
         var panel = new StackPanel { Spacing = 12, MinWidth = 420 };
@@ -119,21 +115,21 @@ sealed class ModelTemplatesList : UserControl
         panel.Children.Add(context);
         panel.Children.Add(output);
         panel.Children.Add(levels);
-        panel.Children.Add(Ui.Muted("模板只用于快速填写；从它填入的模型是独立副本，修改模板不改变已有模型。"));
+        panel.Children.Add(Ui.Muted(L10n.Text("模板只用于快速填写；从它填入的模型是独立副本，修改模板不改变已有模型。")));
         panel.Children.Add(formError);
         var dialog = new ContentDialog
         {
-            Title = isNew ? "新建模型模板" : "编辑模型模板",
+            Title = isNew ? L10n.Text("新建模型模板") : L10n.Text("编辑模型模板"),
             Content = new ScrollViewer { Content = panel, Padding = new Thickness(0, 0, 16, 0), MaxHeight = 480 },
-            PrimaryButtonText = "保存",
-            CloseButtonText = "取消",
+            PrimaryButtonText = L10n.Text("保存"),
+            CloseButtonText = L10n.Text("取消"),
             DefaultButton = ContentDialogButton.Primary,
         };
         dialog.PrimaryButtonClick += async (_, e) =>
         {
             var deferral = e.GetDeferral();
             var shownName = name.Text.Trim();
-            Ui.Show(nameError, shownName.Length == 0 ? "请填写模板名称" : "");
+            Ui.Show(nameError, shownName.Length == 0 ? L10n.Text("请填写模板名称") : "");
             if (shownName.Length == 0)
             {
                 e.Cancel = true;
@@ -166,7 +162,7 @@ sealed class ModelTemplatesList : UserControl
             catch (Exception problem)
             {
                 Ui.Show(formError, Core.Describe(problem));
-                Problems.Report("保存模型模板", problem);
+                Problems.Report(L10n.Text("保存模型模板"), problem);
                 e.Cancel = true;
             }
             deferral.Complete();
@@ -177,7 +173,7 @@ sealed class ModelTemplatesList : UserControl
     static TextBox Count(string header, uint? value) => new()
     {
         Header = header,
-        PlaceholderText = "未知，如 272K、1M",
+        PlaceholderText = L10n.Text("未知，如 272K、1M"),
         Text = value is { } count ? TokenCount.Format(count) : "",
     };
 

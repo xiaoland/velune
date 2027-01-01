@@ -1,4 +1,3 @@
-//! Metadata-only gateway lifecycle observations; never inspect protocol payloads.
 use std::{
     sync::{
         Arc,
@@ -45,7 +44,6 @@ impl Observation {
         }
     }
     pub(crate) fn http_response(&mut self, status: u16) {
-        // CLI adapters also return protocol-shaped metadata, not an actual HTTP response.
         if self.transport == Some("cli") {
             return;
         }
@@ -108,7 +106,16 @@ impl Drop for Observation {
             if matches!(result, velune_telemetry::Outcome::Failure)
                 && let Some(status) = self.http_status.filter(|status| *status >= 400)
             {
-                operation.failure(&status.to_string());
+                use velune_telemetry::FailureClass as Class;
+                operation.failure_class(match status {
+                    401 | 403 => Class::NeedsAuth,
+                    404 => Class::NotFound,
+                    409 => Class::Stale,
+                    429 => Class::Busy,
+                    501 => Class::Unsupported,
+                    408 | 502..=504 => Class::Unavailable,
+                    _ => Class::Defect,
+                });
             }
             if let Some(owner) = &self.telemetry_owner
                 && owner.active_revision() != operation.revision()
@@ -118,15 +125,13 @@ impl Drop for Observation {
                 } else {
                     "gateway.attempt.result"
                 };
-                let mut current = owner.operation(name, operation.carrier().as_ref(), false);
+                let mut current = owner.operation(name, operation.carrier().as_ref());
                 current.retain_identity_from(operation);
                 current.correlation_gap(velune_telemetry::CorrelationGap::RetiredGeneration);
                 current.complete(result);
             }
             operation.complete(result);
         }
-        // Response bodies and aborted futures may drop outside the application
-        // dispatcher. Keep both the sink and request correlation through teardown.
         tracing::dispatcher::with_default(&self.dispatcher, || {
             self.span.in_scope(|| {
                 tracing::info!(

@@ -7,26 +7,20 @@ using Windows.System;
 
 namespace Velune;
 
-// The conversation list as a tool window: search and the 显示 menu over the
-// device's list in its groups. Group titles are rows of the list, so it
-// keeps one selection across groups; choosing one conversation opens it,
-// and the menus act on every chosen one.
 sealed partial class ConversationList : UserControl
 {
     readonly WorkspaceWindow window;
-    readonly AutoSuggestBox searchBox = new() { PlaceholderText = "搜索会话", QueryIcon = new SymbolIcon(Symbol.Find) };
+    readonly AutoSuggestBox searchBox = new() { PlaceholderText = L10n.Text("搜索会话"), QueryIcon = new SymbolIcon(Symbol.Find) };
     readonly DropDownButton displayButton = new();
     readonly MenuFlyout displayMenu = new() { Placement = Microsoft.UI.Xaml.Controls.Primitives.FlyoutPlacementMode.BottomEdgeAlignedRight };
     readonly ProgressRing spinner = new() { Width = 20, Height = 20, HorizontalAlignment = HorizontalAlignment.Left, Margin = new Thickness(12, 4, 12, 4) };
     readonly TextBlock empty = new() { Style = Ui.Style("SecondaryTextStyle"), TextWrapping = TextWrapping.Wrap, Visibility = Visibility.Collapsed, Margin = new Thickness(12, 4, 12, 4) };
+    readonly TextBlock historyStatus = Ui.Muted("");
+    readonly Button historyRemedy = new() { Content = L10n.Text("打开设置") };
+    readonly StackPanel history = new() { Padding = new Thickness(12, 4, 12, 4), Spacing = 4 };
     readonly ListView list = new() { SelectionMode = ListViewSelectionMode.Extended, Padding = new Thickness(0, 0, 0, 8), CanDragItems = true, AllowDrop = true };
-    // The rows by tag: "group:…" for a group's title, "more:…" to load more
-    // of a group, else a conversation's ID. Conversation IDs hold ':' too, so
-    // a row is a conversation's when its tag names a listed one.
     readonly Dictionary<string, ListViewItem> rows = [];
-    // RenamingID is the conversation whose title is edited in the list.
     string? renamingID;
-    // Set while the list selects what the window shows, so it opens nothing.
     bool syncing;
 
     Device Device => window.Device;
@@ -36,11 +30,11 @@ sealed partial class ConversationList : UserControl
     public ConversationList(WorkspaceWindow window)
     {
         this.window = window;
-        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(searchBox, "搜索会话");
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(searchBox, L10n.Text("搜索会话"));
         displayButton.Content = new FontIcon { Glyph = "\uE71C", FontSize = 14 };
         displayButton.Flyout = displayMenu;
-        ToolTipService.SetToolTip(displayButton, "分组、筛选、排序与位置");
-        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(displayButton, "显示");
+        ToolTipService.SetToolTip(displayButton, L10n.Text("分组、筛选、排序与位置"));
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(displayButton, L10n.Text("显示"));
         var header = new Grid { Margin = new Thickness(8, 8, 8, 6), ColumnSpacing = 4 };
         header.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         header.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
@@ -50,6 +44,11 @@ sealed partial class ConversationList : UserControl
         var status = new StackPanel();
         status.Children.Add(spinner);
         status.Children.Add(empty);
+        historyStatus.TextWrapping = TextWrapping.Wrap;
+        history.Children.Add(historyStatus);
+        history.Children.Add(historyRemedy);
+        historyRemedy.Click += (_, _) => window.OpenSettings(SettingsPage.Runtimes);
+        status.Children.Add(history);
         var root = new Grid();
         root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
         root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
@@ -74,25 +73,37 @@ sealed partial class ConversationList : UserControl
 
     public void FocusSearch() => searchBox.Focus(FocusState.Keyboard);
 
-    // Render shows the device's latest list, keeping rows, so the list keeps
-    // its place and focus.
     public void Render()
     {
         var listing = Listing;
+        var runtimeFilter = listing.Preferences?.RuntimeId;
+        var historyIssues = listing.HistoryFailures
+            .Where(item => runtimeFilter == null || item.RuntimeId == runtimeFilter)
+            .Select(item => L10n.Text("{0}：{1}", listing.Configuration.Runtime(item.RuntimeId)?.Name ?? item.RuntimeId,
+                L10n.Diagnostic(item.Failure.Message)));
+        var executableIssues = listing.Configuration.Runtimes
+            .Where(runtime => runtimeFilter == null || runtime.Id == runtimeFilter)
+            .Select(runtime => (runtime.Name, Health: listing.Configuration.ExecutableHealth?.GetValueOrDefault(runtime.Id)))
+            .Where(entry => entry.Health is HarnessExecutableHealth.Unavailable)
+            .Select(entry => L10n.Text("{0}：{1}", entry.Name, L10n.Text(((HarnessExecutableHealth.Unavailable)entry.Health!).Message)));
+        bool partialSearch = Searching && search?.Coverage is SearchCoverage.Partial;
+        var notices = historyIssues.Concat(executableIssues);
+        if (partialSearch) notices = notices.Prepend(L10n.Text("搜索结果不完整"));
+        historyStatus.Text = string.Join("\n", notices.Distinct());
+        history.Visibility = Visible(historyStatus.Text.Length > 0);
         spinner.IsActive = !listing.Loaded;
         spinner.Visibility = Visible(!listing.Loaded);
         var (groups, conversations) = Shown();
-        empty.Visibility = Visible(listing.Loaded && conversations.Count == 0);
-        empty.Text = Searching ? "没有匹配的会话。"
-            : listing.ReadFailed && listing.Conversations.Count == 0 ? "无法读取会话列表，详见“问题”。"
-            : listing.Configuration.Runtimes.Count == 0 ? "这台设备还没有可用的 Agent 运行时。"
-            : listing.ShowsArchived ? "没有已归档的会话。"
-            : listing.Preferences is { RuntimeId: not null } or { Project: not ConversationBrowserProject.All } ? "没有符合筛选的会话。"
-            : "这台设备上还没有会话。";
+        empty.Visibility = Visible(listing.Loaded && conversations.Count == 0 && !partialSearch);
+        empty.Text = Searching ? L10n.Text("没有匹配的会话。")
+            : listing.ReadFailed && listing.Conversations.Count == 0 ? L10n.Text("无法读取会话列表，详见“问题”。")
+            : listing.Configuration.Runtimes.Count == 0 ? L10n.Text("这台设备还没有可用的代理。")
+            : listing.ShowsArchived ? L10n.Text("没有已归档的会话。")
+            : listing.Preferences is { RuntimeId: not null } or { Project: not ConversationBrowserProject.All } ? L10n.Text("没有符合筛选的会话。")
+            : L10n.Text("这台设备上还没有会话。");
 
         var wanted = new List<object>();
         var shown = new HashSet<string>();
-        // Without grouping the list is one group, whose title it does not show.
         var titled = groups.Count > 1 || groups.Any(group => group.Key is not ConversationGroupKey.All);
         foreach (var group in groups)
         {
@@ -126,7 +137,7 @@ sealed partial class ConversationList : UserControl
                     }), true);
                     rows[moreID] = more;
                 }
-                more.Content = new TextBlock { Text = $"加载更多（{group.Loaded} / {group.Total}）", Style = Ui.Style("SecondaryTextStyle") };
+                more.Content = new TextBlock { Text = L10n.Text("加载更多（{value}）", $"{group.Loaded} / {group.Total}"), Style = Ui.Style("SecondaryTextStyle") };
                 more.Padding = new Thickness(titled ? 28 : 12, 0, 12, 0);
                 shown.Add(moreID);
                 wanted.Add(more);
@@ -167,8 +178,6 @@ sealed partial class ConversationList : UserControl
         return row;
     }
 
-    // ConversationRow is one conversation: a dot while unread, its title,
-    // and whether it failed, waits for the user or runs.
     ListViewItem ConversationRow(ListedConversation listed, bool indented)
     {
         var id = listed.Conversation.Id;
@@ -183,7 +192,6 @@ sealed partial class ConversationList : UserControl
                     Rename(current);
                 }
             };
-            // The middle button opens it in a new tab, as in a browser.
             row.AddHandler(PointerPressedEvent, new PointerEventHandler((_, e) =>
             {
                 if (e.GetCurrentPoint(row).Properties.IsMiddleButtonPressed && Listed(id) is { } current)
@@ -198,39 +206,37 @@ sealed partial class ConversationList : UserControl
             rows[id] = row;
         }
         row.Padding = new Thickness(indented ? 28 : 12, 0, 12, 0);
-        ToolTipService.SetToolTip(row, listed.Conversation.Title.DisplayText());
-        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(row, listed.Conversation.Title.DisplayText());
+        ToolTipService.SetToolTip(row, listed.Conversation.Title.DisplayTitle());
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(row, listed.Conversation.Title.DisplayTitle());
         if (renamingID == id)
         {
             return row;
         }
         Listing.Active.TryGetValue(id, out var active);
-        // A parent shows its native sub-agents still running or waiting.
-        var children = Listing.Active.Values.Where(child => child.ParentConversationId == id).ToList();
-        var running = active?.RunState == RunState.Running || children.Any(child => child.RunState == RunState.Running);
+        var running = active?.Running == true;
         var unread = listed.Unread && !running;
         var line = new Grid { ColumnSpacing = 8 };
         line.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         line.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-        line.Children.Add(new TextBlock { Text = listed.Conversation.Title.DisplayText(), TextTrimming = TextTrimming.CharacterEllipsis, VerticalAlignment = VerticalAlignment.Center });
+        line.Children.Add(new TextBlock { Text = listed.Conversation.Title.DisplayTitle(), TextTrimming = TextTrimming.CharacterEllipsis, VerticalAlignment = VerticalAlignment.Center });
         FrameworkElement? state = null;
-        if (active is { PendingInteractions: > 0 } || children.Any(child => child.PendingInteractions > 0))
+        if (active?.NeedsAttention == true)
         {
-            state = StateIcon("\uE7BA", "CautionIconStyle", "等待你处理");
+            state = StateIcon("\uE7BA", "CautionIconStyle", L10n.Text("等待你处理"));
         }
         else if (running)
         {
             state = new ProgressRing { IsActive = true, Width = 14, Height = 14 };
-            ToolTipService.SetToolTip(state, "正在运行");
+            ToolTipService.SetToolTip(state, L10n.Text("正在运行"));
         }
         else if (unread && listed.Failed)
         {
-            state = StateIcon("\uEA39", "CriticalIconStyle", "上一轮失败");
+            state = StateIcon("\uEA39", "CriticalIconStyle", L10n.Text("上一轮失败"));
         }
         else if (unread)
         {
             state = new InfoBadge { VerticalAlignment = VerticalAlignment.Center };
-            ToolTipService.SetToolTip(state, "未读");
+            ToolTipService.SetToolTip(state, L10n.Text("未读"));
         }
         if (state != null)
         {
@@ -250,20 +256,18 @@ sealed partial class ConversationList : UserControl
     }
 
     static Target Target(ListedConversation listed) =>
-        new(listed.Conversation.RuntimeId, listed.Conversation.Id, listed.Conversation.Title.DisplayText());
+        new(listed.Conversation.RuntimeId, listed.Conversation.Id, listed.Conversation.Title.DisplayTitle());
 
     ListedConversation? Listed(string id) =>
         Listing.Conversations.FirstOrDefault(listed => listed.Conversation.Id == id)
         ?? (Searching ? search!.Conversations.FirstOrDefault(listed => listed.Conversation.Id == id) : null);
 
-    // Chosen are the selected conversations, in the list's order.
     List<ListedConversation> Chosen() =>
         [.. list.SelectedItems.OfType<ListViewItem>().Select(row => row.Tag as string).OfType<string>()
             .Select(Listed).OfType<ListedConversation>()];
 
     void SelectionChanged(object sender, SelectionChangedEventArgs e)
     {
-        // Titles and 加载更多 are rows to act on, not to choose.
         foreach (var row in e.AddedItems.OfType<ListViewItem>().Where(row => row.Tag is not string id || Listed(id) == null).ToList())
         {
             list.SelectedItems.Remove(row);
@@ -281,8 +285,6 @@ sealed partial class ConversationList : UserControl
         window.Open(Target(one), Opening.CurrentTab);
     }
 
-    // ListKeyDown folds a group with Enter or Space and deletes the chosen
-    // conversations with Delete, after asking; F2 renames (a window command).
     void ListKeyDown(object sender, KeyRoutedEventArgs e)
     {
         if (e.OriginalSource is ListViewItem { Tag: string id } && id.StartsWith("group:", StringComparison.Ordinal) && e.Key is VirtualKey.Enter or VirtualKey.Space)
@@ -297,7 +299,6 @@ sealed partial class ConversationList : UserControl
         }
     }
 
-    // ListCharacter takes typing in the list to its search box.
     void ListCharacter(UIElement sender, CharacterReceivedRoutedEventArgs e)
     {
         if (char.IsControl(e.Character) || char.IsWhiteSpace(e.Character) || renamingID != null)
@@ -313,7 +314,6 @@ sealed partial class ConversationList : UserControl
         }
     }
 
-    // ShowSelection selects what the focused tab shows, unless more is chosen.
     public void ShowSelection()
     {
         if (list.SelectedItems.Count > 1)
@@ -335,7 +335,6 @@ sealed partial class ConversationList : UserControl
         syncing = false;
     }
 
-    // Fold folds or opens a group and keeps it in the device's list preferences.
     void Fold(string id)
     {
         var listing = Listing;
@@ -349,7 +348,7 @@ sealed partial class ConversationList : UserControl
         listing.Preferences = preferences;
         listing.Groups = [.. listing.Groups.Select(shown => shown == group ? shown with { Collapsed = collapsed } : shown)];
         Listings.Notify(Device);
-        Listings.Write(Device, "折叠分组", NativeOperation.ConfigurationWrite, application => application.SetConversationBrowserPreferences(preferences));
+        Listings.Write(Device, L10n.Text("折叠分组"), NativeOperation.ConfigurationWrite, application => application.SetConversationBrowserPreferences(preferences));
     }
 
     async void LoadMore(ConversationGroupKey key)
@@ -362,11 +361,10 @@ sealed partial class ConversationList : UserControl
         }
         catch (Exception failure)
         {
-            Problems.Report("加载更多会话", failure, target);
+            Problems.Report(L10n.Text("加载更多会话"), failure, target);
         }
     }
 
-    // Rename edits the conversation's real title in place.
     public void Rename(ListedConversation listed)
     {
         if (!listed.Conversation.CanRename || !rows.TryGetValue(listed.Conversation.Id, out var row))
@@ -374,7 +372,7 @@ sealed partial class ConversationList : UserControl
             return;
         }
         renamingID = listed.Conversation.Id;
-        var input = new TextBox { Text = listed.Conversation.Title.DisplayText(), MinWidth = 0 };
+        var input = new TextBox { Text = listed.Conversation.Title.DisplayTitle(), MinWidth = 0 };
         var done = false;
         void Finish(bool keep)
         {
@@ -385,13 +383,12 @@ sealed partial class ConversationList : UserControl
             done = true;
             renamingID = null;
             var title = input.Text.Trim();
-            if (keep && title.Length > 0 && title != listed.Conversation.Title.DisplayText())
+            if (keep && title.Length > 0 && title != listed.Conversation.Title.DisplayTitle())
             {
                 window.SaveTitle(listed, title);
             }
             Render();
         }
-        // Enter saves; Esc or a click elsewhere cancels.
         input.KeyDown += (_, e) =>
         {
             if (e.Key is VirtualKey.Enter or VirtualKey.Escape)
@@ -409,15 +406,13 @@ sealed partial class ConversationList : UserControl
         };
     }
 
-    // DragStarting carries a conversation to a tab bar, a pane or out of
-    // every window, or a group to another place among the groups.
     void DragStarting(object sender, DragItemsStartingEventArgs e)
     {
         DragSource.Clear();
         var ids = e.Items.OfType<ListViewItem>().Select(row => row.Tag as string).OfType<string>().ToList();
         if (ids is [var only] && Listed(only) == null && only.StartsWith("group:", StringComparison.Ordinal))
         {
-            if (Searching || only == "group:pinned" || Listing.Preferences is not { Grouping: not ConversationBrowserGrouping.None })
+            if (Searching || only == "group:pinned" || Listing.Preferences is not { Grouping: ConversationBrowserGrouping.Runtime or ConversationBrowserGrouping.Project })
             {
                 e.Cancel = true;
                 return;
@@ -436,8 +431,6 @@ sealed partial class ConversationList : UserControl
         DragSource.Carry(e.Data);
     }
 
-    // DragCompleted opens a conversation dropped outside every window in a
-    // window of its own there.
     void DragCompleted(ListViewBase sender, DragItemsCompletedEventArgs e)
     {
         if (DragSource.Conversation is var (device, target) && e.DropResult == Windows.ApplicationModel.DataTransfer.DataPackageOperation.None
@@ -450,8 +443,6 @@ sealed partial class ConversationList : UserControl
         DragSource.Clear();
     }
 
-    // GroupAt is the group of the row under a drag: a title's, or the group
-    // a conversation is in.
     ConversationGroupKey? GroupAt(DragEventArgs e)
     {
         var point = e.GetPosition(list);
@@ -477,21 +468,19 @@ sealed partial class ConversationList : UserControl
 
     void GroupDragOver(object sender, DragEventArgs e)
     {
-        if (DragSource.Group is not var (source, _) || source != this || GroupAt(e) is null or ConversationGroupKey.Pinned)
+        if (DragSource.Group is not var (source, _) || source != this || GroupAt(e) is not (ConversationGroupKey.Runtime or ConversationGroupKey.Project))
         {
             return;
         }
         e.AcceptedOperation = Windows.ApplicationModel.DataTransfer.DataPackageOperation.Move;
-        e.DragUIOverride.Caption = "移到此处";
+        e.DragUIOverride.Caption = L10n.Text("移到此处");
         e.DragUIOverride.IsGlyphVisible = false;
         e.Handled = true;
     }
 
-    // GroupDrop puts the dragged group where the target group is, which
-    // orders the groups by hand from now on.
     void GroupDrop(object sender, DragEventArgs e)
     {
-        if (DragSource.Group is not var (source, groupID) || source != this || GroupAt(e) is not { } target || target is ConversationGroupKey.Pinned)
+        if (DragSource.Group is not var (source, groupID) || source != this || GroupAt(e) is not { } target || target is not (ConversationGroupKey.Runtime or ConversationGroupKey.Project))
         {
             return;
         }
@@ -508,7 +497,6 @@ sealed partial class ConversationList : UserControl
         }
     }
 
-    // RenameShown renames the one chosen conversation, else the focused tab's.
     public void RenameShown()
     {
         if (Chosen() is [var one])
@@ -521,7 +509,6 @@ sealed partial class ConversationList : UserControl
         }
     }
 
-    // DeviceChanged empties the list for another device's.
     public void DeviceChanged()
     {
         renamingID = null;

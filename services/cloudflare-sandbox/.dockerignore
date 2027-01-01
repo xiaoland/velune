@@ -1,0 +1,10 @@
+**
+!container/
+container/*
+!container/daemon.mjs
+!container/http.mjs
+!container/protocol.mjs
+!container/replay.mjs
+!container/stream.mjs
+!package.json
+!package-lock.json

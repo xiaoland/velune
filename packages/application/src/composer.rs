@@ -1,31 +1,83 @@
-//! The application owner persists shared input independently of client views.
 use crate::{Error, repository::commit};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeSet,
     fs,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 use velune_application_api::*;
 
+mod promotion;
+use promotion::apply_promotion;
+
+mod attachments;
+mod cleanup;
+mod drafts;
+use drafts::DraftRecords;
+pub(crate) use drafts::NativeDraftObservation;
 mod migration;
+mod validation;
 pub(crate) use migration::prepare_migration;
+use validation::{validate_choices, validate_context, validate_id, validate_name, validate_state};
 
-const CURRENT_SCHEMA: u32 = 2;
-
+const CURRENT_SCHEMA: u32 = 3;
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct Stored {
     schema_version: u32,
     state: ComposerInputState,
     attachments: Vec<ComposerAttachment>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    unseeded_targets: BTreeSet<ComposerContextKey>,
+    #[serde(default, skip_serializing_if = "DraftRecords::is_empty")]
+    drafts: DraftRecords,
+}
+
+impl Stored {
+    fn insert_target(
+        &mut self,
+        context: ComposerContextKey,
+        choices: ComposerTargetChoices,
+        revision: u64,
+    ) {
+        if choices == ComposerTargetChoices::default() {
+            self.unseeded_targets.insert(context.clone());
+        }
+        self.state.targets.push(ComposerTarget {
+            context,
+            choices,
+            revision,
+        });
+    }
+
+    fn ensure_target(
+        &mut self,
+        context: ComposerContextKey,
+        seed: ComposerTargetChoices,
+        revision: u64,
+    ) {
+        if let Some(target) = self
+            .state
+            .targets
+            .iter_mut()
+            .find(|target| target.context == context)
+        {
+            if seed != ComposerTargetChoices::default() && self.unseeded_targets.remove(&context) {
+                target.choices = seed;
+                target.revision = revision;
+            }
+        } else {
+            self.insert_target(context, seed, revision);
+        }
+    }
 }
 
 fn decode_stored(value: serde_json::Value) -> Result<Stored, Error> {
     if value
         .get("schemaVersion")
         .and_then(serde_json::Value::as_u64)
-        != Some(2)
+        != Some(u64::from(CURRENT_SCHEMA))
     {
         return Err(Error::invalid(
             "composer-inputs.json schema 不受支持；原文件保留",
@@ -44,7 +96,7 @@ fn decode_stored(value: serde_json::Value) -> Result<Stored, Error> {
 pub(crate) struct ComposerInputs {
     path: PathBuf,
     attachments: PathBuf,
-    stored: Stored,
+    stored: Arc<Stored>,
 }
 
 fn identity() -> String {
@@ -64,17 +116,6 @@ fn identity() -> String {
 }
 
 impl ComposerInputs {
-    pub(crate) fn target(&self, context: &ComposerContextKey) -> Option<ComposerTarget> {
-        self.stored
-            .state
-            .targets
-            .iter()
-            .find(|target| &target.context == context)
-            .cloned()
-    }
-
-    // Older platform views use field-specific commands. They share the same
-    // records; editing text must preserve attachments and execution choices.
     pub(crate) fn legacy_drafts(&self) -> Vec<ComposerDraft> {
         self.stored
             .state
@@ -82,12 +123,12 @@ impl ComposerInputs {
             .iter()
             .filter_map(|binding| {
                 let conversation_id = match &binding.context {
-                    ComposerContextKey::NewConversation => "draft:new-conversation".to_owned(),
-                    ComposerContextKey::Conversation {
-                        owner_id,
-                        conversation_id,
-                    } if owner_id == &self.stored.state.owner_id => conversation_id.clone(),
-                    _ => return None,
+                    ComposerContextKey::Conversation { owner_id, .. }
+                        if owner_id != &self.stored.state.owner_id =>
+                    {
+                        return None;
+                    }
+                    context => context.conversation_id().to_owned(),
                 };
                 self.stored
                     .state
@@ -108,12 +149,12 @@ impl ComposerInputs {
             .iter()
             .filter_map(|target| {
                 let conversation_id = match &target.context {
-                    ComposerContextKey::NewConversation => "draft:new-conversation".into(),
-                    ComposerContextKey::Conversation {
-                        owner_id,
-                        conversation_id,
-                    } if owner_id == &self.owner_id() => conversation_id.clone(),
-                    _ => return None,
+                    ComposerContextKey::Conversation { owner_id, .. }
+                        if owner_id != &self.owner_id() =>
+                    {
+                        return None;
+                    }
+                    context => context.conversation_id().to_owned(),
                 };
                 Some(NextTurnIntent {
                     conversation_id,
@@ -133,7 +174,7 @@ impl ComposerInputs {
             .collect()
     }
     fn legacy_context(&self, id: &str) -> ComposerContextKey {
-        if id.is_empty() || id == "draft:new-conversation" {
+        if id.is_empty() || id == LocalConversation::LEGACY_NEW_CONVERSATION_ID {
             ComposerContextKey::NewConversation
         } else {
             ComposerContextKey::Conversation {
@@ -214,27 +255,39 @@ impl ComposerInputs {
         })?;
         Ok(())
     }
+
     pub(crate) fn update(
         &mut self,
         operation: ComposerInputOperation,
+        view: &str,
     ) -> Result<ComposerInputUpdate, Error> {
         if matches!(operation, ComposerInputOperation::Read { since_revision: Some(revision) } if revision == self.stored.state.revision)
         {
             return Ok(ComposerInputUpdate {
                 revision: self.stored.state.revision,
                 state: None,
+                atomic_creation: true,
             });
         }
-        let state = self.operate(operation)?;
+        let state = self.operate_as(operation, view)?;
         Ok(ComposerInputUpdate {
             revision: state.revision,
             state: Some(state),
+            atomic_creation: true,
         })
     }
     pub(crate) fn open(home: &Path) -> Result<Self, Error> {
         let path = home.join("composer-inputs.json");
         let stored = match fs::read(&path) {
-            Ok(bytes) => decode_stored(serde_json::from_slice(&bytes)?)?,
+            Ok(bytes) => {
+                let mut stored = decode_stored(serde_json::from_slice(&bytes)?)?;
+                let previous = stored.drafts.clone();
+                stored.prune_draft_records();
+                if previous != stored.drafts {
+                    commit(&path, &serde_json::to_vec_pretty(&stored)?)?;
+                }
+                stored
+            }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 migration::guard_missing_catalog(home)?;
                 let input = ComposerInput {
@@ -248,6 +301,7 @@ impl ComposerInputs {
                         owner_id: identity(),
                         revision: 1,
                         creations: Vec::new(),
+                        drafts: Vec::new(),
                         targets: vec![ComposerTarget {
                             context: ComposerContextKey::NewConversation,
                             revision: 1,
@@ -261,6 +315,8 @@ impl ComposerInputs {
                         inputs: vec![input],
                     },
                     attachments: Vec::new(),
+                    drafts: Default::default(),
+                    unseeded_targets: BTreeSet::from([ComposerContextKey::NewConversation]),
                 };
                 commit(&path, &serde_json::to_vec_pretty(&stored)?)?;
                 stored
@@ -270,7 +326,7 @@ impl ComposerInputs {
         Ok(Self {
             path,
             attachments: home.join("composer-attachments"),
-            stored,
+            stored: Arc::new(stored),
         })
     }
 
@@ -278,18 +334,30 @@ impl ComposerInputs {
         &mut self,
         operation: ComposerInputOperation,
     ) -> Result<ComposerInputState, Error> {
+        self.operate_as(operation, "")
+    }
+
+    pub(crate) fn operate_as(
+        &mut self,
+        operation: ComposerInputOperation,
+        view: &str,
+    ) -> Result<ComposerInputState, Error> {
         use ComposerInputOperation as Op;
         if matches!(operation, Op::Read { .. }) {
-            return Ok(self.stored.state.clone());
+            return Ok(self.stored.snapshot());
         }
-        let mut next = self.stored.clone();
-        let revision = next.state.revision + 1;
+        let mut next = self.stored.as_ref().clone();
+        let revision = next
+            .state
+            .revision
+            .checked_add(1)
+            .ok_or_else(|| Error::invalid("共享输入修订已达上限"))?;
         match operation {
             Op::Read { .. } => unreachable!(),
             Op::Ensure {
                 context,
                 input_id,
-                seed,
+                mut seed,
             } => {
                 validate_context(&context)?;
                 validate_id(&input_id)?;
@@ -299,7 +367,7 @@ impl ComposerInputs {
                     .iter()
                     .any(|binding| binding.context == context)
                 {
-                    self.validate_content(&seed)?;
+                    self.resolve_content_attachments(&mut seed)?;
                     if !next.state.inputs.iter().any(|input| input.id == input_id) {
                         next.state.inputs.push(ComposerInput {
                             id: input_id.clone(),
@@ -313,7 +381,6 @@ impl ComposerInputs {
                         revision,
                     });
                 } else if context == ComposerContextKey::NewConversation {
-                    // The first caller may seed a brand-new empty global slot.
                     let id = &next
                         .state
                         .bindings
@@ -331,7 +398,7 @@ impl ComposerInputs {
                         && input.content == ComposerInputContent::default()
                         && seed != ComposerInputContent::default()
                     {
-                        self.validate_content(&seed)?;
+                        self.resolve_content_attachments(&mut seed)?;
                         input.content = seed;
                         input.revision += 1;
                     }
@@ -340,60 +407,16 @@ impl ComposerInputs {
             Op::Save {
                 input_id,
                 expected_revision,
-                content,
+                mut content,
             } => {
                 validate_id(&input_id)?;
-                self.validate_content(&content)?;
-                match next
-                    .state
-                    .inputs
-                    .iter_mut()
-                    .find(|input| input.id == input_id)
-                {
-                    Some(input) if expected_revision == Some(input.revision) => {
-                        if input.content != content {
-                            input.content = content;
-                            input.revision += 1;
-                        }
-                    }
-                    None if expected_revision.is_none() => next.state.inputs.push(ComposerInput {
-                        id: input_id,
-                        revision: 1,
-                        content,
-                    }),
-                    _ => {
-                        return Err(Failure::new(
-                            FailureKind::Conflict,
-                            "输入已在另一端更新，请接续最新内容",
-                        )
-                        .into());
-                    }
-                }
+                self.resolve_content_attachments(&mut content)?;
+                next.save_input(input_id, expected_revision, content, view)?;
             }
             Op::EnsureTarget { context, seed } => {
                 validate_context(&context)?;
                 validate_choices(&seed)?;
-                let seed = normalize_composer_target_choices(seed);
-                if let Some(target) = next
-                    .state
-                    .targets
-                    .iter_mut()
-                    .find(|target| target.context == context)
-                {
-                    if target.revision == 1
-                        && target.choices == ComposerTargetChoices::default()
-                        && seed != ComposerTargetChoices::default()
-                    {
-                        target.choices = seed;
-                        target.revision += 1;
-                    }
-                } else {
-                    next.state.targets.push(ComposerTarget {
-                        context,
-                        revision: 1,
-                        choices: seed,
-                    });
-                }
+                next.ensure_target(context, normalize_composer_target_choices(seed), revision);
             }
             Op::SaveTarget {
                 context,
@@ -411,20 +434,17 @@ impl ComposerInputs {
                 {
                     Some(target) if expected_revision == Some(target.revision) => {
                         if target.choices != choices {
+                            next.unseeded_targets.remove(&context);
                             target.choices = choices;
-                            target.revision += 1;
+                            target.revision = revision;
                         }
                     }
                     None if expected_revision.is_none() => {
-                        next.state.targets.push(ComposerTarget {
-                            context,
-                            revision: 1,
-                            choices,
-                        })
+                        next.insert_target(context, choices, revision);
                     }
                     _ => {
                         return Err(Failure::new(
-                            FailureKind::Conflict,
+                            FailureClass::Stale,
                             "目标执行配置已在另一端更新，当前选择已保留",
                         )
                         .into());
@@ -461,12 +481,17 @@ impl ComposerInputs {
                     }
                     _ => {
                         return Err(Failure::new(
-                            FailureKind::Conflict,
+                            FailureClass::Stale,
                             "输入关联已在另一端更新，当前输入已保留",
                         )
                         .into());
                     }
                 }
+            }
+            Op::SelectDraft { context, input_id } => {
+                validate_context(&context)?;
+                validate_id(&input_id)?;
+                next.select_draft(context, input_id, revision)?;
             }
             Op::Promote {
                 input_id,
@@ -474,120 +499,119 @@ impl ComposerInputs {
                 conversation_id,
                 runtime_id,
             } => {
-                let context = ComposerContextKey::Conversation {
-                    owner_id: owner_id.clone(),
-                    conversation_id: conversation_id.clone(),
-                };
+                apply_promotion(
+                    &mut next,
+                    revision,
+                    ComposerPromotion {
+                        input_id,
+                        owner_id,
+                        conversation_id,
+                        runtime_id,
+                        choices: None,
+                        source_draft_id: None,
+                        submission_id: None,
+                    },
+                )?;
+            }
+            Op::PromoteWithTarget { promotion } => {
+                apply_promotion(&mut next, revision, promotion)?;
+            }
+            Op::DiscardDraft {
+                context,
+                input_id,
+                expected_binding_revision,
+                expected_input_revision,
+            } => {
                 validate_context(&context)?;
-                if runtime_id.is_empty() {
-                    return Err(Error::invalid("composer creation runtime"));
-                }
-                if let Some(creation) = next.state.creations.iter().find(|creation| {
-                    creation.owner_id == owner_id && creation.conversation_id == conversation_id
-                }) {
-                    if creation.input_id != input_id || creation.runtime_id != runtime_id {
-                        return Err(Error::invalid("composer creation identity changed"));
-                    }
-                    return Ok(self.stored.state.clone());
-                }
-                next.state.creations.push(ComposerCreation {
-                    input_id: input_id.clone(),
-                    owner_id: owner_id.clone(),
-                    runtime_id: runtime_id.clone(),
-                    conversation_id,
-                    revision: next.state.revision + 1,
-                });
-                if !next.state.inputs.iter().any(|input| input.id == input_id) {
-                    return Err(Error::invalid("composer input does not exist"));
-                }
-                // The native target starts from the creation's execution snapshot;
-                // the global new target remains independent for the next creation.
-                if !next
-                    .state
-                    .targets
-                    .iter()
-                    .any(|target| target.context == context)
+                validate_id(&input_id)?;
+                if !matches!(&context, ComposerContextKey::NewConversation)
+                    && !matches!(&context, ComposerContextKey::Conversation { conversation_id, .. }
+                        if LocalConversation::of(conversation_id) == Some(LocalConversation::Draft))
                 {
-                    let choices = ComposerTargetChoices {
-                        runtime_id: Some(runtime_id),
-                        runtime_owner_id: Some(owner_id),
-                        ..Default::default()
-                    };
-                    next.state.targets.push(ComposerTarget {
-                        context: context.clone(),
-                        revision: 1,
-                        choices,
-                    });
+                    return Err(Error::invalid("只能丢弃未发送的会话草稿"));
                 }
-                if let Some(binding) = next
+                let binding = next
                     .state
                     .bindings
                     .iter_mut()
-                    .find(|binding| binding.context == context)
-                {
-                    if binding.input_id != input_id {
-                        binding.input_id = input_id.clone();
-                        binding.revision = revision;
+                    .find(|binding| binding.context == context);
+                let input_revision = next
+                    .state
+                    .inputs
+                    .iter()
+                    .find(|input| input.id == input_id)
+                    .map(|input| input.revision);
+                let binding_matches = match &binding {
+                    Some(binding) => {
+                        binding.input_id == input_id
+                            && expected_binding_revision == Some(binding.revision)
+                            && input_revision.is_some()
                     }
+                    None => expected_binding_revision.is_none() && input_revision.is_none(),
+                };
+                if !binding_matches || input_revision != expected_input_revision {
+                    return Err(Failure::new(
+                        FailureClass::Stale,
+                        "草稿已在另一端更新，未丢弃内容",
+                    )
+                    .into());
+                }
+                let fresh = ComposerInput {
+                    id: identity(),
+                    revision: 1,
+                    content: Default::default(),
+                };
+                if let Some(binding) = binding {
+                    binding.input_id = fresh.id.clone();
+                    binding.revision = revision;
                 } else {
                     next.state.bindings.push(ComposerInputBinding {
                         context,
-                        input_id: input_id.clone(),
+                        input_id: fresh.id.clone(),
                         revision,
                     });
                 }
-                let new = next
-                    .state
-                    .bindings
-                    .iter_mut()
-                    .find(|binding| binding.context == ComposerContextKey::NewConversation)
-                    .unwrap();
-                if new.input_id == input_id {
-                    let fresh = ComposerInput {
-                        id: identity(),
-                        revision: 1,
-                        content: Default::default(),
-                    };
-                    new.input_id = fresh.id.clone();
-                    new.revision = revision;
-                    next.state.inputs.push(fresh);
-                }
+                next.state.inputs.push(fresh);
             }
             Op::Forget { context } => {
-                if context == ComposerContextKey::NewConversation {
-                    return Err(Error::invalid(
-                        "cannot remove the global new-conversation input",
-                    ));
-                }
-                validate_context(&context)?;
-                next.state
-                    .bindings
-                    .retain(|binding| binding.context != context);
-                next.state
-                    .targets
-                    .retain(|target| target.context != context);
+                next.forget(&context)?;
             }
         }
-        if next.state != self.stored.state {
-            next.state.revision += 1;
+        if next.state != self.stored.state || next.drafts != self.stored.drafts {
+            next.state.revision = revision;
             self.publish(next)?;
         }
-        Ok(self.stored.state.clone())
+        Ok(self.stored.snapshot())
     }
 
-    fn validate_content(&self, content: &ComposerInputContent) -> Result<(), Error> {
+    fn resolve_content_attachments(&self, content: &mut ComposerInputContent) -> Result<(), Error> {
         let mut attachments = BTreeSet::new();
-        if content.attachments.iter().any(|attachment| {
-            !attachments.insert(&attachment.id) || !self.stored.attachments.contains(attachment)
-        }) {
-            return Err(Error::invalid("composer attachment reference"));
+        for file in &mut content.attachments {
+            let canonical = self
+                .stored
+                .attachments
+                .iter()
+                .find(|attachment| {
+                    attachment.id == file.id
+                        && attachment.name == file.name
+                        && attachment.bytes == file.bytes
+                })
+                .ok_or_else(|| Error::invalid("输入引用的附件不存在或不匹配"))?;
+            if !attachments.insert(&canonical.id)
+                || (file.delivery_issue.is_some()
+                    && file.delivery_issue != canonical.delivery_issue)
+            {
+                return Err(Error::invalid("输入引用的附件不存在或不匹配"));
+            }
+            file.delivery_issue.clone_from(&canonical.delivery_issue);
         }
         Ok(())
     }
 
-    fn publish(&mut self, next: Stored) -> Result<(), Error> {
+    fn publish(&mut self, mut next: Stored) -> Result<(), Error> {
+        next.reconcile_drafts(&self.stored);
         commit(&self.path, &serde_json::to_vec_pretty(&next)?)?;
-        self.stored = next;
+        self.stored = Arc::new(next);
         Ok(())
     }
 
@@ -601,7 +625,7 @@ impl ComposerInputs {
             owner_id: owner_id.clone(),
             conversation_id: conversation_id.into(),
         };
-        let mut next = self.stored.clone();
+        let mut next = self.stored.as_ref().clone();
         let state = &mut next.state;
         let revision = state
             .revision
@@ -638,10 +662,8 @@ impl ComposerInputs {
             });
         }
         validate_choices(&target.choices)?;
-        target.revision = target
-            .revision
-            .checked_add(1)
-            .ok_or_else(|| Error::invalid("目标执行配置修订已达上限"))?;
+        target.revision = revision;
+        next.unseeded_targets.remove(&target.context);
         state
             .targets
             .retain(|record| record.context != target.context);
@@ -659,8 +681,6 @@ impl ComposerInputs {
                 if !path.is_absolute() || !fs::metadata(path)?.is_file() {
                     return Err(Error::invalid("排队附件已不可用"));
                 }
-                // Queue paths were resolved on acceptance. Only reuse blobs
-                // whose exact stored path is present in the attachment catalog.
                 let stored = path.parent().and_then(Path::file_name).and_then(|id| {
                     self.stored.attachments.iter().find(|record| {
                         id == record.id.as_str()
@@ -698,204 +718,12 @@ impl ComposerInputs {
         result
     }
 
-    pub(crate) fn upload(
-        &mut self,
-        name: String,
-        bytes: Vec<u8>,
-    ) -> Result<ComposerAttachment, Error> {
-        let attachment = self.write_attachment(name, bytes)?;
-        let mut next = self.stored.clone();
-        next.attachments.push(attachment.clone());
-        if let Err(error) = self.publish(next) {
-            let _ = fs::remove_dir_all(self.attachments.join(&attachment.id));
-            return Err(error);
-        }
-        Ok(attachment)
+    pub(crate) fn revision(&self) -> u64 {
+        self.stored.state.revision
     }
-
-    fn write_attachment(&self, name: String, bytes: Vec<u8>) -> Result<ComposerAttachment, Error> {
-        validate_name(&name)?;
-        if bytes.len() > 20 * 1024 * 1024 {
-            return Err(Error::invalid("附件名称或大小无效；单个附件最多 20 MiB"));
-        }
-        let attachment = ComposerAttachment {
-            id: identity(),
-            name,
-            bytes: bytes.len() as u64,
-        };
-        let directory = self.attachments.join(&attachment.id);
-        fs::create_dir_all(&self.attachments)?;
-        fs::create_dir(&directory)?;
-        if let Err(error) = commit(&directory.join(&attachment.name), &bytes) {
-            let _ = fs::remove_dir_all(directory);
-            return Err(error);
-        }
-        Ok(attachment)
-    }
-
-    pub(crate) fn read_attachment(&self, id: &str) -> Result<ComposerAttachmentContent, Error> {
-        let path = self.attachment_path(id)?;
-        let attachment = self
-            .stored
-            .attachments
-            .iter()
-            .find(|attachment| attachment.id == id)
-            .unwrap()
-            .clone();
-        Ok(ComposerAttachmentContent {
-            attachment,
-            bytes: fs::read(path)?,
-        })
-    }
-    pub(crate) fn attachment_path(&self, id: &str) -> Result<PathBuf, Error> {
-        let attachment = self
-            .stored
-            .attachments
-            .iter()
-            .find(|attachment| attachment.id == id)
-            .ok_or_else(|| Error::invalid("composer attachment does not exist"))?;
-        Ok(self.attachments.join(id).join(&attachment.name))
-    }
-
     pub(crate) fn owner_id(&self) -> String {
         self.stored.state.owner_id.clone()
     }
-}
-
-fn validate_id(id: &str) -> Result<(), Error> {
-    if id.len() != 36
-        || !id.bytes().enumerate().all(|(index, byte)| {
-            if [8, 13, 18, 23].contains(&index) {
-                byte == b'-'
-            } else {
-                byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)
-            }
-        })
-    {
-        return Err(Error::invalid("composer input identity"));
-    }
-    Ok(())
-}
-
-fn validate_choices(content: &ComposerTargetChoices) -> Result<(), Error> {
-    let mut choices = BTreeSet::new();
-    if content.runtime_id.as_ref().is_some_and(String::is_empty)
-        || content.runtime_id.is_some() != content.runtime_owner_id.is_some()
-    {
-        return Err(Error::invalid("composer runtime source"));
-    }
-    if let Some(owner) = &content.runtime_owner_id {
-        validate_id(owner)?;
-    }
-    for choice in &content.choices {
-        validate_id(&choice.owner_id)?;
-    }
-    if content.choices.iter().any(|choice| {
-        choice.runtime_id.is_empty() || !choices.insert((&choice.owner_id, &choice.runtime_id))
-    }) {
-        return Err(Error::invalid("composer runtime choices"));
-    }
-    Ok(())
-}
-
-fn validate_context(context: &ComposerContextKey) -> Result<(), Error> {
-    if let ComposerContextKey::Conversation {
-        owner_id,
-        conversation_id,
-    } = context
-    {
-        validate_id(owner_id)?;
-        if conversation_id.is_empty() {
-            return Err(Error::invalid("composer conversation identity"));
-        }
-    }
-    Ok(())
-}
-
-fn validate_name(name: &str) -> Result<(), Error> {
-    if name.is_empty()
-        || name == "."
-        || name == ".."
-        || name.len() > 240
-        || name.contains(['/', '\\'])
-        || name.chars().any(char::is_control)
-    {
-        return Err(Error::invalid("composer attachment name"));
-    }
-    Ok(())
-}
-
-fn validate_state(stored: &Stored) -> Result<(), Error> {
-    validate_id(&stored.state.owner_id)?;
-    let mut creations = BTreeSet::new();
-    for creation in &stored.state.creations {
-        validate_id(&creation.input_id)?;
-        validate_id(&creation.owner_id)?;
-        if creation.runtime_id.is_empty()
-            || creation.conversation_id.is_empty()
-            || creation.revision == 0
-            || creation.revision > stored.state.revision
-            || !creations.insert((&creation.owner_id, &creation.conversation_id))
-            || !stored
-                .state
-                .inputs
-                .iter()
-                .any(|input| input.id == creation.input_id)
-        {
-            return Err(Error::invalid("composer creation record"));
-        }
-    }
-    let mut ids = BTreeSet::new();
-    for input in &stored.state.inputs {
-        validate_id(&input.id)?;
-        if input.revision == 0 || !ids.insert(&input.id) {
-            return Err(Error::invalid("composer input record"));
-        }
-    }
-    let mut targets = BTreeSet::new();
-    for target in &stored.state.targets {
-        validate_context(&target.context)?;
-        validate_choices(&target.choices)?;
-        if target.revision == 0 || !targets.insert(&target.context) {
-            return Err(Error::invalid("composer target record"));
-        }
-    }
-    if !targets.contains(&ComposerContextKey::NewConversation) {
-        return Err(Error::invalid("global new-conversation target missing"));
-    }
-    let mut contexts = BTreeSet::new();
-    for binding in &stored.state.bindings {
-        validate_context(&binding.context)?;
-        if binding.revision == 0
-            || binding.revision > stored.state.revision
-            || !ids.contains(&binding.input_id)
-            || !contexts.insert(&binding.context)
-        {
-            return Err(Error::invalid("composer context binding"));
-        }
-    }
-    if !contexts.contains(&ComposerContextKey::NewConversation) {
-        return Err(Error::invalid("global new-conversation input missing"));
-    }
-    let mut attachments = BTreeSet::new();
-    for attachment in &stored.attachments {
-        validate_id(&attachment.id)?;
-        validate_name(&attachment.name)?;
-        if !attachments.insert(&attachment.id) || attachment.bytes > 20 * 1024 * 1024 {
-            return Err(Error::invalid("composer attachment record"));
-        }
-    }
-    for input in &stored.state.inputs {
-        if input
-            .content
-            .attachments
-            .iter()
-            .any(|attachment| !stored.attachments.contains(attachment))
-        {
-            return Err(Error::invalid("composer attachment record"));
-        }
-    }
-    Ok(())
 }
 
 #[cfg(test)]

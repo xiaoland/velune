@@ -1,8 +1,5 @@
-//! Daily, model-attributed usage from the ChatGPT account analytics reports.
-use super::{
-    Capture, Collected, Observation, ProviderAccountSource, TTL, failure, fetch_json,
-    observation_now,
-};
+use super::collection::{failure, fetch_json};
+use super::{Capture, Collected, Observation, ProviderAccountSource, TTL, observation_now};
 use crate::subscription_auth::{AccountAnalyticsKind as Kind, AccountDataEndpoint as Endpoint};
 use chrono::{Days, NaiveDate, Utc};
 use serde::Deserialize;
@@ -147,8 +144,6 @@ struct Amounts {
 
 impl Amounts {
     fn add_parts(&mut self, part: Self) {
-        // Groups of a model can be partitioned by speed or product surface. A missing
-        // component in any part leaves that metric unknown for the model and day.
         let counts = |a: Option<u64>, b: Option<u64>| a.zip(b).and_then(|(a, b)| a.checked_add(b));
         let amounts = |a: Option<f64>, b: Option<f64>| {
             a.zip(b).map(|(a, b)| a + b).filter(|sum| sum.is_finite())
@@ -252,8 +247,6 @@ fn usage_rows(
     let report: Report = serde_json::from_value(payload).map_err(|_| "invalid model usage")?;
     let mut available = report.data.is_empty();
     let daily = days(report.data, start, end)?;
-    // Codex selects the richer attribution source when every reported day has it.
-    // Otherwise it uses the legacy model breakdown for the whole period.
     let attributed =
         kind == Kind::Personal && daily.iter().all(|(_, day)| day.attribution.is_some());
     let legacy_credits = report.units.as_deref() == Some("credits");

@@ -1,85 +1,184 @@
-# 验证方式与实现约束
+# 验证与数据保护
 
-[返回开发导航](../development.md)
+在仓库根目录按改动选择检查。先确认[数据与凭据](#数据与凭据)可用于本次验证。
 
-类型和静态检查最先拦住错误，自动化测试保护类型证明不了的行为契约，可重放的验收套件在真实装配上复现用户路径。三者都提交到仓库，并随源码一起维护；任务包只记录这次运行了什么、结果如何，不承载验证手段本身。本方针取代 alpha 0.1 前“不建立成套测试、端到端脚本随任务丢弃”的约定（[S97](../sources/development.md#s97)）。
+| 改动 | 检查 |
+| --- | --- |
+| 文档、链接或章节标题 | `python3 -B scripts/check-doc-links.py` |
+| 自有源码、测试或夹具 | 安装 `ast-grep` 后运行 `python3 -B scripts/check-source-size.py` |
+| [客户端文案与译文](../../CONTRIBUTING.md#客户端翻译) | `python3 -B scripts/check-client-i18n.py`。检查翻译后能否区分资源类别，用户输入、导入内容和已有规则名保留原文 |
+| 客户端显示核心状态或失败 | `python3 -B scripts/check-client-judgments.py`。拦下客户端新增的错误码解读和运行状态判断。已有的登记在 [client-judgments.json](../../scripts/client-judgments.json)，移入核心后同步改小，不增加登记 |
+| Rust、执行流程或依赖 | [Rust 验证](#rust-验证) · [执行边界](#执行边界) · [依赖治理](#依赖治理) |
+| 原生客户端 | [三端验收场景](native-clients.md) · [界面状态](#界面状态) · [图标对齐](#图标对齐) · [iPad 与 iPhone 真机](#ipad-与-iphone-真机验收) |
+| 正文 Markdown | [共享语法、复制与查找](#正文-markdown) |
 
-## 类型优先
+## 数据与凭据
 
-内部不变量优先由类型表达：解析后的对象携带所需关联，枚举区分有效状态，穷尽匹配让新增变体触发编译错误。已在配置入口验证的不可变数据不在每次派发时全量重验。lint 用于有明确代码模式和实际维护收益的规则，不以扫描字符串或禁止所有条件分支代替类型设计。文件内容、用户配置、HTTP 与子进程响应仍在接入边界解析；运行时版本、目标存在性和实际执行失败不能预先由编译器证明，这些由测试和验收覆盖。
+合成验证使用隔离状态和虚构凭据。真实账户、支付信息、会话历史、设备和公网联调须有对应授权。只使用必要的数据与请求，证据、提交和公开报告须脱敏。历史编辑在私有副本上验证，关闭后重新打开核对。恢复原件前确认[数据归属与降级条件](../deployment/data-recovery.md)。
 
-首个 beta 发布前，破坏性的 API、FFI 与数据变更优先于兼容；没有平台调用的导出删除，不为尚未接入的能力保留契约。持久化结构的切换遵守[数据迁移约定](migrations.md)。
+## 正文 Markdown
 
-## 测试分层
+- 三端共用 [Rust 的分隔符规则](../../packages/markdown/src/lib.rs)。Comrak 确定中日韩文字旁配对的星号和删除线；纯 ASCII 原样交给客户端原有的 CommonMark 解析器。客户端仍负责本地解析其他语法、呈现和交互，不应另写分隔符判断。
+- 准备结果只交给渲染解析器。解析后、渲染或提取查找文本前，移除 Rust 返回的临时标记，且只处理普通文本节点。整条复制、存储与同步始终用原文；不得删除原文自带的零宽字符，也不得替换代码和链接地址。iPad 的独立块随其列表与引用层级一起测量和布局。
+- 客户端不自动请求正文 Markdown 里的图片地址，避免把代理输出中的会话信息带到外部。iPad 将替代文字显示为链接；有外层链接时用外层目标，否则才使用图片地址。真实消息附件不受这条正文规则影响。
+- 在[共享样例](../../packages/test-support/fixtures/transcript-markdown.json)增加有唯一 `id` 的 `source`、期望 `text` 和实际出现的 `strong`、`emphasis`、`strike`、`code`、`links` 数组。不要填渲染器内部标记。覆盖一条应生效和一条不应生效的相邻语法；易受影响的代码字面量、链接目标与嵌套块应同时检查。
+- Mac 用 `scripts/admit python3 -B scripts/check-macos-composer.py file-links --offline` 检查隔离开发包的 AppKit 输出。iPad 用 `scripts/admit python3 -B scripts/check-ios-markdown-model.py` 检查真实 Swift 解析和模型，用 `agent-build bash scripts/check-ios-transcript-text.sh` 检查 UIKit 测量与复制。Android 用 `scripts/admit app/android/gradlew -p app/android :app:testDebugUnitTest` 检查 CommonMark JVM 输出和查找文本。iPad 模型和 Android JVM 检查用宿主 Rust 进程取准备结果，不加载面向设备编译的库。
 
-| 层 | 范围 | 依赖 | 默认运行 |
-| --- | --- | --- | --- |
-| 单元 | 一个模块的纯逻辑：解析、投影、状态机、规则表 | 无 I/O 或只用临时目录 | 是 |
-| 组件 | 一个 crate 的公开入口，经命令／事件驱动 owner，覆盖提交点、失败恢复、迟到结果与重开 | 临时 HOME、合成配置、假 Harness 进程、本机回环上游 | 是 |
-| 契约 | 跨 unit 的承诺：命令特性表、持久化格式与迁移、FFI 记录、网关配置快照 | 已提交的 fixture 与期望表 | 是 |
-| 真实运行时 | 与已安装 Claude Code／Codex／Pi 等实际 CLI 或 SDK 的协议对齐 | 本机 CLI、SDK 或授权的真实数据 | 否，显式启用 |
+## Rust 验证
 
-默认层必须确定、离线，不读取真实 HOME、凭据或已安装的 Harness，在 Linux CI 与开发机上结果一致。依赖外部程序的测试归真实运行时层，用 `#[ignore = "<原因与启用条件>"]` 标出，由验收入口或开发者显式运行；它们不能是某个行为唯一的保护。
-
-测试守护的是 owner 边界上的契约，而不是复刻一次缺陷的调用路径。修复缺陷时，先判断它违反了哪条契约：契约由类型能表达就改类型；不能表达的，在该 owner 的组件测试中补上能捕获这一类违反的用例。不为单个现象新增专用入口、深度计数或只服务本次修复的检查，也不用局部测试代替结构收敛（[S81](../sources/development.md#s81)）。
-
-### 布局与共享基建
-
-- 单元测试放在被测模块旁的 `<module>/tests.rs` 或 `<module>_tests.rs`，由 `#[cfg(test)] mod tests;` 引入。仅有几行的检查可以内联，生产文件中不保留大段测试代码。
-- 组件与契约测试放在 crate 的 `tests/`，只经公开入口驱动。需要私有状态才能观察的契约，说明 owner 缺少可观察的投影，应先补投影，而不是放宽可见性。
-- 临时目录、合成运行时实例、假 Harness 进程、事件序列等夹具归共享的测试支持 crate，作为 dev-dependency 引入；不在每个测试文件中重新编写，也不内联假进程脚本。
-- 期望值较多的规则用已提交的表或快照表达，例如命令特性的 TSV 表与网关配置快照；变更期望时在同一提交中更新表并说明原因。
-
-## 验收套件
-
-验收套件在实际装配上复现用户路径：构建动态库，按 [bindings unit](../../packages/bindings/README.md#生成绑定) 生成匹配的 Python 绑定，在临时 `VELUNE_HOME` 与临时 Harness HOME 中以合成凭据和本机回环上游驱动实际 application。用例、夹具和入口提交到仓库，可以重复运行；默认使用合成数据，需要实际 Harness 时显式传入已安装 CLI 的绝对路径。真实场景数据的使用遵守[隔离验证与敏感数据](../development.md#隔离验证与敏感数据)。
-
-每次运行把结果清单写在被忽略的 `target/verification/` 下，记录源码身份、启用的用例、所用外部程序版本和逐项结果。任务包引用这份清单与结论，不复制日志，也不在任务目录另写一次性脚本。新增用户路径或修复跨 unit 的行为时，扩充已有用例或新增用例，使下一次变化可以直接复用。
-
-### 难以定位的缺陷
-
-1. 沿用户操作查到产生症状的代码，核对版本、运行时、操作顺序和触发条件。查看同一次操作的错误码、失败阶段和可关联的日志或 trace，区分记录缺失与操作成功。 [诊断查询](telemetry.md#诊断查询)
-2. 代码和现有诊断不足以解释现象时，在私有 Velune 状态目录和 Harness HOME 中复现。优先扩展现有用例，用合成历史和本机回环服务控制时序。只在需要核对原生行为时使用匹配版本的实际 Harness。涉及真实历史时使用经授权的私有副本，只记录脱敏结果。 [隔离验证与敏感数据](../development.md#隔离验证与敏感数据)
-3. 固定可区分原因的对照条件，记录原版何时失败，修正版何时通过，以及真正的冲突是否仍被拦住。把能拦住同类缺陷的检查放在负责该契约的层，复用原有验收入口。
-
-## 结构变化的验收
-
-状态归属、持久化或跨端业务规则发生变化时，验收同时回答行为和维护成本两个问题。先沿一个真实调用说明权威写入者、提交点、失败恢复和消费者，再用一个近期可能发生的变化检查哪些地方需要共同修改。例如 composer 导航规则变化应落在关联规则，增加一个客户端应消费既有核心准入投影。
-
-迁入新责任的同时列出并删除失去用途的旧状态、写入通道和调用者协调。确有仍在使用的消费者时，明确过渡入口及退出条件。只有新机制上线、旧机制继续独立写入，不能据功能回归通过认定收敛完成。
-
-结构调整前，先确认被移动的边界有组件或契约测试覆盖；缺少时先补测试，再改结构，用同一组测试证明行为未变。跨 unit 的新承诺回填对应技术契约，单端内部规则回填该端 README，当前遗留及验证边界留在任务包。
-
-## 静态检查与 CI
-
-Rust 工作区的静态检查与默认测试：
+先确认 [Cargo 会在哪台主机执行](../deployment/development.md#cargo-路由)，再为该主机[准备测试依赖](cohub-sdk.md#准备测试依赖)。工作区全量验证分两步，nextest 运行常规测试，Cargo 单独运行文档测试。
 
 ```sh
-cargo fmt --all --check
-cargo check --locked --workspace --all-targets --all-features
-cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
-cargo clippy --locked -p velune-bindings --no-default-features --all-targets -- -D warnings
-cargo clippy --locked -p velune-bindings --no-default-features --features remote --all-targets -- -D warnings
-cargo tree --locked -p velune-bindings --no-default-features --features remote
-cargo test --locked --workspace
+scripts/admit cargo nextest run --locked --workspace --no-fail-fast
+scripts/admit cargo test --locked --workspace --doc
 ```
 
-改动 Rust 的 PR 由 [`PR checks`](../../.github/workflows/pr-checks.yml) 在 Linux 上执行上述格式、Clippy 与依赖树检查，并运行默认层测试；`cargo check` 由 Clippy 覆盖。真实运行时层不进入 CI。
+- 单独复现时把 `--workspace` 换成 `-p <包名>`，用 `-E 'test(名称)'` 过滤。只跑忽略的用例时加 `--run-ignored only`，先核对用例需要的环境与授权。超时、并发组和 CI 输出见 [nextest 配置](../../.config/nextest.toml)。
+- Linux 不覆盖 macOS 专属用例。在 Mac 上用 `VELUNE_REMOTE_BUILD_HOST=local scripts/admit cargo test --locked -p <包名> <过滤词>` 补测。
+- 缺少 nextest 时用 `scripts/admit cargo test --locked --workspace --no-fail-fast --lib --tests` 跑库和集成测试，再运行上面的文档测试。
 
-`scripts/check-*` 中只用合成数据、不需要外部 CLI 的检查覆盖迁移脚本、构建支持、开发实例和 Pi bridge 等随仓库发布的工具，每个 PR 都在同一 workflow 中运行，清单以 workflow 为准。需要已安装 Codex 或 Pi CLI 的检查属于真实运行时层，清单与用法见[运行时升级](runtime-upgrades.md#2-用真实运行时复验)，升级运行时或改动对应 helper 时手动运行。新增的端到端检查写成[验收用例](../../tests/acceptance/README.md)，不再新增独立的端到端脚本。
+## 执行边界
 
-`velune-bindings --no-default-features --features remote` 是纯控制端，依赖树不含 application、agent-runtime、gateway 或 ai-provider；完全禁用 feature 时没有本地或远程构造入口。application 自身禁用 `local-runtime` 仅裁掉 Harness，配置校验仍链接 gateway，不是纯远端客户端的装配路径。
+改动发送、排队、停止、编辑、压缩、断线或重启恢复的执行语义时，交付前运行跨运行时[执行契约](../../packages/application/tests/runtime_contract.rs)。把客户端应看到的共同结果补到对应场景，原生事件的解码、落盘和重放由适配器测试覆盖。
 
-根目录 [`clippy.toml`](../../clippy.toml) 禁止直接调用 `Command::new`。子进程经 `velune_agent_runtime::process::command` 创建（ai-provider 不依赖 agent-runtime，使用自己的 `hidden_command`），长期运行的进程树经 agent-runtime 的 `process_tree` 创建：Unix 使用独立进程组，Windows 使用 kill-on-close 的 Job Object 并加 `CREATE_NO_WINDOW`，避免 GUI 宿主为每个子进程弹出控制台。
+执行 `scripts/admit cargo test --locked -p velune-application --test runtime_contract`。只复现[追加输入](../../packages/application/tests/runtime_contract/input.rs)时在命令末尾加 `c08_`。接入其他代理时，先用它的原生事件走通支持的场景，再核对[分叉和交接](rust-interfaces.md#执行归属和分叉)。
 
-## 平台与界面
+Claude 后台任务回归运行 `scripts/admit cargo test --locked -p velune-agent-runtime -p velune-application --lib background_tasks` 和 `python3 -B scripts/check-claude-history.py`。实时库存与 JSONL 按 Claude 原生任务 ID 合并；控制仍核对实时运行身份。Monitor 在实时库存里是 `local_bash`，从 `Monitor` 工具回执区分；MCP 的 `mcp_task` 可能靠关联的工具回执与 `<task-notification>` 恢复，不能把普通 MCP 调用当后台任务。停止通知可能缺席：用同一 `TaskStop` 调用指向同一 Shell 的成功回执结算，失败回执不结算。检查重复通知、长历史分批续读（保留旧运行中的任务，修好坏行后清除提示）、进程消失后状态未知，以及输出取末尾完整行且路径不能指向其他会话或越过链接。验收时打开同一会话的后台任务面板和代理面板，核对列表没有重复的任务或子代理。
 
-平台代码的第一道检查是各平台构建本身（Swift、Kotlin、C# 均把警告视为错误）。`bash scripts/check-token-units.sh` 用同一组样例检查 Mac 与 Windows 的 token 数量格式化与解析。Mac 的额度呈现检查需要优化开发包，先运行 `svc run build-macos-release`，再运行 `bash scripts/check-account-quota.sh`。
+| 操作 | 核对结果 |
+| --- | --- |
+| 连发两条相同的指令 A、B，先只返回接纳回执 | 两个输入的身份不能因同文而混淆。收到回执时仍在运行，不能提前显示成功。 |
+| 分别让 A、B 一起得到回答，或让 A 答完后 B 才开始并失败 | 前者只有 B 承接结果。后者 A 的回答和成功状态保留，B 独立失败。比较执行中、结算后和重开后的状态。 |
+| 在工具调用后追加，在重试等待期间追加或取消 | 对照下一次模型请求。核对重试前的失败尝试、撤回的输入和控制记录是否误入上下文。 |
+| 从 A 所在轮次分叉，在副本里发送 C。修改原会话里较早的文字或图片，用旧视图重试分叉 | 先核对副本收到的第一条请求和原文件字节，再确认过期的复制请求被拒绝。 |
+| 让两个来源提出同文问题，撤回其中一个或逆序答复 | 检查实际收到答复的请求 ID、来源和剩余待答项。模型结束时仍有效的问题应能继续回答。 |
 
-Mac 的程序化检查只编入定义 `VELUNE_DEV_CHECKS` 的开发构建，由 `app/mac/Checks/` 中的分派表按生命周期阶段启动，日常构建不含这些入口。界面证据分为四种覆盖范围，记录时写明属于哪一种：离屏渲染只证明布局与绘制；本地控件调用证明模型与控件连接，不经过事件分发；系统键盘输入经过真实的事件与焦点链；AX 查询证明辅助功能树的结构与顺序。前一种不能代替后一种的结论。Apple 原生控件的系统明暗适配不另设完整验收矩阵，自绘 logo、固定色位图、阴影与边框则按所在背景核对可见性。
+### Pi 回环测试
 
-资源同步验证使用隔离 HOME 和实际安装的 Harness，确认 Claude Code、Codex、Pi 能识别写入的内容，不调用模型或读取真实配置。定时任务接管使用合成任务，不启用或运行真实任务；真实联调另按数据授权边界执行。界面检查使用隔离的应用实例或 [Mac 预览模式](platforms.md#mac-构建)；Mac 自动化的进程、焦点和前台操作约束见[平台 Agent 指引](../../app/mac/AGENTS.md)。
+[PR 检查](../../.github/workflows/pr-checks.yml)使用隔离安装的 Pi SDK、合成会话和本机回环模型。用其他受支持版本复核时，把 `pi` 设为对应 CLI 的绝对路径。以下命令在仓库根目录运行。
 
-### Mac 读取恢复复验
+```sh
+pi="$(command -v pi)"
+node scripts/check-pi-executions.mjs "$pi"
+node scripts/check-pi-projection-snapshot.mjs "$pi"
+node scripts/check-pi-dialogs.mjs "$pi"
+python3 -B scripts/check-pi-child-history.py --pi "$pi"
+```
 
-用开发包运行仓库内的检查脚本，`--help` 列出入口，`--app` 可指定优化开发包。`background --dark` 检查后台任务的深色状态，`aggregated-list`、`pagination`、`archived` 分别核对搜索、分页和归档。冷打开用 `experience --workspace-only`，侧栏及工具栏布局用 `sidebar-toolbar`，提供商用量呈现用 `provider-analytics`。脚本用隔离副本与合成数据复验，结果可通过 `--output` 留存。视觉检查根据生成的截图判断。 [检查脚本](../../scripts/check-macos-composer.py) [Mac 进程与焦点约束](../../app/mac/AGENTS.md)
+触发 Rust 验证的 PR 还会运行 `real_pi_sdk_` 用例，覆盖图文分叉、重开、删除和二次交接。这些用例需要本机的 Pi 和 Node，常规 Rust 测试会跳过。在本机单独运行时使用同一份 SDK。
+
+```sh
+VELUNE_REMOTE_BUILD_HOST=local VELUNE_TEST_PI_BINARY="$pi" VELUNE_TEST_NODE_BINARY="$(command -v node)" \
+  scripts/admit cargo nextest run --locked -p velune-agent-runtime -p velune-application \
+  --run-ignored only --test-threads 2 real_pi_sdk_
+```
+
+核对会话资源隔离时，运行 `node packages/agent-runtime/tests/scripts/pi_session_resources.mjs "$pi"`。脚本使用临时目录和本地模型，验证两个并发会话中只有指定会话会加载指令、技能和 MCP。
+
+## 远控应用协议契约
+
+`cargo xtask wire-contract` 从 [远控应用请求和回复](../../packages/remote/src/protocol.rs) 及中继请求出发，递归读取 Rust 类型声明、实际 serde 属性和命令宏中的枚举定义，与 [已记录的应用协议契约](../../packages/remote/application-wire.json) 对比。PR Rust 检查和 xtask 测试都会执行。它覆盖会话历史（包括轮次、segments、增量结构）等静态类型；通用 JSON 值、第三方类型及手工序列化实现内部的格式需要按各自协议核对。
+
+契约比较发出的 JSON。只生成 JSON Schema 的条件属性和单独的 `serde(alias)` 不改变发送格式，不计入协议版本。额外输入拼写的兼容性由对应入口的反序列化测试覆盖。条件字段、混合属性、字段改名和省略规则仍纳入比较。
+
+修改可见字段或枚举后，提高 `packages/remote/src/protocol.rs` 中的 `APPLICATION_WIRE_VERSION`，再执行 `cargo xtask wire-contract --update`，将版本与生成的契约一起提交。命令会拒绝同版修改契约。只改函数实现、未被协议引用的类型或注释不需要升级。
+
+## 依赖治理
+
+安装与 [PR 检查](../../.github/workflows/pr-checks.yml)匹配的 Ruff、cargo-deny 和 cargo-nextest。`python3 -B scripts/check-dev-tooling.py` 运行下面两项，也可在命令末尾只指定其中一项。
+
+- `ruff` 检查 `scripts/`。规则和按文件保留的例外见 [ruff.toml](../../ruff.toml)。
+- `deny` 检查 Rust 依赖的许可证、来源、重复版本和安全公告。升级消除已知问题后，删除 [deny.toml](../../deny.toml) 中相应的豁免。
+
+## 界面状态
+
+界面验收沿用当前外观。涉及自绘、主题资源、固定色或已知明暗缺陷时再核对相关外观。离屏结果只能说明当次渲染，控件调用不能证明键盘、指针或系统焦点行为。
+
+按[单一事实来源](../../DESIGN.md#界面状态的单一事实来源)核对写入路径。找出原生控件的决定、应用保存的意图，以及两者会暂时不同的时刻。若自定义处理与原生行为重叠，先去掉它做对照，保留能说明具体产品需求的差异。
+
+Mac 在[隔离开发包](../deployment/development.md#apple-开发构建)上用 `scripts/admit python3 -B scripts/check-macos-composer.py <检查名> --offline` 运行对应场景。[退出确认检查](native-clients.md#检查-mac-退出确认)中的 `quit-refusal` 自行隔离退出助手，省略 `--offline`。检查用户最终看到的内容和操作对象。
+
+| 要复现的故障 | 检查名 | 关键操作和结果 |
+| --- | --- | --- |
+| 文字裁切或阅读位置跳变 | `transcript`、`shell-motion` | 移除再挂载、等高更新、缩小再放大。在同一坐标系比较正文和视口 |
+| 面板挡住输入或焦点错位 | `palette-ime`、`list-reveal`、`workspace` | 在最小窗口下打开再撤去面板，交替用键盘和鼠标，核对实际编辑器和两侧草稿 |
+| Esc、补全或发送作用于错误窗口 | `composer-controls`、`composer-group-presentation`、`composer-slash` | 切换共享输入区，核对正文、附件、执行目标和[斜杠补全](../prd/composing.md#斜杠补全)的替换范围 |
+| 工具栏和布局不一致 | `appkit-bootstrap`、`sidebar-toolbar`、`shell-motion` | 移动工具、切换编辑区，核对菜单、视图和保存的布局 |
+| 旧扫描覆盖新设备的选择 | `cohub-ui`、`wave4-settings` | [切换设备、重扫、重试失败项](../../app/mac/Checks/HarnessImportChecks.swift)，检查最终选中的代理 |
+| 切换会话后沿用旧模型或用量 | `execution-pickers`、`usage-info` | 按 ID 区分同名模型，用独立剪贴板核对目录、Token 数和原生路径 |
+| 定时任务丢失部分结果 | `wave3a-tools` | 同时在两个目录执行，让一处失败。收起记录后仍能区分结果和失败原因 |
+| 保存失败却显示已生效 | `requests`、`runtime-editor` | 在合成目录中对写入目标注入故障，核对已提交选择、远端待生效状态和重试结果 |
+
+### Mac 设置与资源库
+
+用 `wave4-settings` 核对以下操作。
+
+- [关联路由](../../app/mac/Checks/RelatedRouteChecks.swift)和[关联规则](../../app/mac/Checks/RelatedRuleChecks.swift)删除前增加一条引用。重读配置及代理原生文件，核对实际删除范围。
+- 在两个节点上创建同名、同 ID 的代理。[更换环境目录](../../app/mac/Checks/NetworkEnvironmentChecks.swift)后重读完整路径。[跨设备启用资源](../../app/mac/Checks/NetworkResourceChecks.swift)前后核对两边文件。取消条件编辑或收到外部更新时，检查长文草稿、选区和滚动位置。
+- [Git 来源](../../app/mac/Checks/GitLibraryChecks.swift)用两次本地提交验收。打开最近仓库，切换技能文件，再插入一项并刷新。检查正文实际可见区域、资源和文件选择、已收录与可更新操作，以及最窄详情栏切换文件后的草稿。
+- [订阅目录](../../app/mac/Checks/SubscriptionModelChecks.swift)重试登录后跨搜索追加模型。[选择路由模型](../../app/mac/Checks/RouteModelSelectionChecks.swift)时按列表逆序勾选同 ID 的提供商，收起分组并搜索，核对计数和保存顺序。
+- [编辑路由](../../app/mac/Checks/RouteEditorChecks.swift)时直接点未选中行的权重，核对编辑位置和实时占比。[重排模型](../../app/mac/Checks/RouteReorderChecks.swift)时分别用拖动、菜单、键盘和辅助功能，核对操作对象、选中行和权重。保存后用 `model-auto-compaction` 检查压缩设置。
+- 从状态栏进入会话设置，检查固定项目是否可见，折叠条件后路径是否保留。
+
+其他检查按入口选择。
+
+- 用 `device-settings` 对照[设备设置](../../app/mac/Checks/DeviceSettingsChecks.swift)。配对不承载会话的设备，建立转发，在接收端关闭权限后核对两端列表。另检查内置中继可用的操作。
+- 用 `file-links` 点按[转录里的文件链接](../../app/mac/Checks/MessageExperienceChecks.swift)，确认通过核心打开文件。输入 `@document`，检查含空格的文件名和失焦后的补全面板。
+- 用 `wave3a-tools` 检查资源导入、子代理与 MCP 编辑。
+- 用 `runtime-editor` 检查[新会话设置](../../app/mac/Checks/RuntimeEditorChecks.swift)，切换权限再恢复「沿用上次」，核对模型与强度没有随之重置。
+
+### 原生验收失败
+
+原生验收进程用 [NativeCheck](../../app/mac/Checks/NativeCheck.swift) 报告未满足的条件、等待超时或缺失的控件。用后台隔离副本运行 `--check-fork-tree`，在启动子进程时分别撤掉 `VELUNE_COMPOSER_CHECK_HOME` 和传入相对路径。缺少目录参数时，检查应以 1 退出，`native.log` 留下文件、行号和原因。相对路径会被[启动隔离校验](../../app/mac/Checks/CheckDirectories.swift)提前拒绝，进程以 2 退出。两种情况都应保留失败回执，且不产生崩溃报告。
+
+遇到系统崩溃报告，先对照时间、进程、构建和异常栈，定位触发条件后再启动同一场景。保留应用断言和系统报告设置。
+
+## 图标对齐
+
+复用已校准的图标和控件时，沿用组件的回归检查。新图形和布局规则按[图标对齐基准](../../DESIGN.md#图标对齐)在对应组件验收，选能暴露偏差的两种状态，例如单行与换行、普通与未读粗体、悬停前后。共享图标在使用不同排版机制的端按实际尺寸核对。
+
+1. **先找参照。** 在同一坐标系比较首行基线，或从基线向上取大写字母高度的一半，得到字身中心。[Mac 侧聊行](../../app/mac/SessionList/SessionListRowCell.swift)使用图片对齐区域排版，检查时则从[实际绘制的气泡主体](../../app/mac/SideChatIcon.swift)取中心。
+2. **再看实际笔画。** 控件外框和图片尺寸都正确时，笔画仍可能偏高或变形。排除透明留白，单独看尾巴等突出部分是否完整。肉眼难辨时，量出主体相对参照物的偏差，按截图倍率换算。只调整图标时，确认文字、相邻标记和点击区域没有跟着移动。
+3. **确认检查能识别旧问题。** 旧版 Mac 侧聊行在浅色外观、普通字重下，含尾巴的图标外框恰好与文字居中，气泡主体却高了 1 pt。只检查尺寸和遮挡情况会漏掉这个问题。恢复旧布局时，回归检查应能报出对齐偏差。
+
+iPad [会话工具栏和标签栏](native-clients.md#检查-ipad-会话列表和标签栏)检查侧栏宽度变化、设备筛选和悬停边界。[消息操作](native-clients.md#检查-ipad-消息操作)用原生控件离屏检查笔画、中心距和点击结果。
+
+Android 消息操作用[同一轮的控件树与原始截图](native-clients.md#检查-android-消息操作)检查两排图标。控件树负责定位，截图用于比较编辑、复制图形的实际大小和相邻按钮的中心距。
+
+在有 [Mac 开发构建](../deployment/development.md#apple-开发构建)的工作树里，运行 `scripts/admit python3 -B scripts/check-macos-composer.py side-chat --offline`。按改动选择下表中的场景，优先在对应检查里补充断言。
+
+| 场景 | 可复用的检查 |
+| --- | --- |
+| `side-chat` | [普通与粗体标题的首行基线、气泡主体中心](../../app/mac/Checks/SideChatPresentationChecks.swift) |
+| `fork-tree` | [单行与双行的未读点、悬停按钮的笔画下沿和分支按钮位置](../../app/mac/Checks/SessionListRowChecks.swift) |
+| `wave3a-tools` | [单行和换行标题旁的符号基线、窄栏状态、计数和可选图标列位](../../app/mac/Checks/Wave3AToolChecks.swift)。用资源库的原生类别列和最小栏宽，检查 1、8、11、88、123 的排版宽度、末位位置、待处理计数和长标题截断。切换外观后从整窗截图中检查来源图标和文字，防止浅色背景仍配上深色模式的前景色。 |
+| `wave4-settings` | [列表右侧值](../../app/mac/Checks/SettingsRowGeometryChecks.swift)和导航箭头分别对照完整的按钮或表格单元格。在 1×、2× 下比较[单行与同名模型的上下文长度](../../app/mac/Checks/ProviderEditorChecks.swift)、[双行成员的中文状态](../../app/mac/Checks/RouteOverviewChecks.swift)和[权重占比](../../app/mac/Checks/RouteEditorChecks.swift)与箭头的可见笔画，中点差不超过 1 pt，重心差不超过 1.5 pt。仅检查箭头会漏掉值贴在标题旁的情况。 |
+| `execution-pickers`、`cohub-ui`、`workspace` | 增加第二行模型 ID、安装路径或设备名后，检查[选中标记](../../app/mac/Checks/ExecutionPickerChecks.swift)、[版本号](../../app/mac/Checks/HarnessImportChecks.swift)和[操作状态](../../app/mac/Checks/WorkspaceNavigationChecks.swift)是否仍在整行中央。 |
+| `wave4-settings` | [侧栏来源操作](../../app/mac/Checks/SidebarSymbolChecks.swift)在 1×、2× 下分别绘制整行，对照类别文字起点和图标列。可见笔画上下边界的中点差不超过 1 pt，按对比度加权的重心差不超过 1.5 pt。后者针对这里的单行中性图标，不能替代带尾巴、阴影等图形的主体检查。 |
+| `wave4-settings` | [用同尺寸空白模板分离工具栏背景，检查地球图标是否画成正圆](../../app/mac/Checks/ProviderEditorChecks.swift) |
+
+## iPad 与 iPhone 真机验收
+
+iPad 全程保持横向。用户的 iPad 和手机（含 Android）只[原位重装日常版](../deployment/development.md#移动端日常版重装)。在「设备」中用开关选择开发版或日常版 Mac，核对目标设备和窗格后再操作隔离会话。日常版没有 Debug 验收入口。缺少测试环境时，注明哪些检查尚未完成，不为此换包或卸载其他应用。
+
+### 点按、长按与系统界面
+
+快速查看、系统菜单和指针悬停要在设备上检查。保持亮屏、解锁且应用在前台。用 [agent-device 签名入口](../../scripts/agent-device-ios.sh) 执行 `snapshot -i`、`press`、`longpress` 和 `screenshot`。界面变化后重新获取元素引用。关闭弹层时点关闭按钮，`back` 的边缘轻扫可能移动窗口。应用内截图不包含系统弹窗或键盘。
+
+签名入口使用设备上 Runner 对应的 `AGENT_DEVICE_IOS_TEAM_ID`、`AGENT_DEVICE_IOS_BUNDLE_ID`，用 `AGENT_DEVICE_IOS_UDID` 选择设备。守护进程在启动时读取签名，已有会话时不要重启他人的进程。完成后关闭本任务会话，保留应用运行时对本任务的守护进程执行 `daemon stop --clean --state-dir <目录>`，在设备上确认 Runner 已退出。性能比较用同一交互的设备采样，`xctrace` 选择设备 UDID，崩溃符号化使用当次构建的符号。
+
+## 独立测试环境中的 Debug 驱动
+
+仅在专用测试环境中用 [iOS 验收驱动](../../scripts/ios-acceptance.py) 启动带 `--acceptance` 的 Debug 构建。部署、启动和执行步骤使用相同的 `--app-id`。先用 `peer` 按 ID 前缀选定已授权的开发设备，用 `pane` 选窗格，再从 `dump` 核对 `controllers`、`model.title` 与 `model.runtime`。同名设备和分屏焦点都可能让操作落到另一会话。
+
+### 窗口与键盘
+
+- [应用内驱动](../../app/ios/Sources/Debug/Acceptance/AcceptanceReport.swift) 的 `dump.ui` 记录当前场景、窗格、标签、转录、侧栏和弹层。用 `{"op":"tool","name":"composer","placement":"bottom"}` 停靠输入区。切换窗格后核对 `ui.docks.sharedComposer` 的目标、正文和焦点，收起和恢复时核对 `areas`、`tools` 和 `drawer`。界面更新异步完成，必要时在取证前加 `wait`。只有本次运行记录了对应的 `dump` 回执，才能采用取回的 JSON。
+- [SwiftUI Commands](../../app/ios/Sources/Workspace/Commands/WorkspaceCommands.swift) 提供主菜单和全局快捷键。[UIKit 响应链](../../app/ios/Sources/Workspace/Commands/WorkspaceMenu.swift) 处理局部按键与别名。`keycommand` 接受按键组合或命令 ID，例如 `{"op":"keycommand","input":"k","modifiers":["cmd"]}` 或 `{"op":"keycommand","name":"devices"}`。`source=responder` 表示匹配到响应链上的命令，`source=menu` 表示驱动按命令定义请聚焦窗口分派。`sent=true` 只证明已分派，还要核对结果。驱动没有读取系统菜单，需用真机 Magic Keyboard 核对菜单注册、组合键仲裁和多窗口焦点。
+- 输入前先执行 `{"op":"command","name":"focusComposer"}`。`key` 出现 `reason=no focused composer` 表示未送达。Shift-Return 正常换行也会记录 `taken=false`，应核对实际正文。
+
+### 验收驱动与性能对比
+
+- 用 `enable` 选择启用的配对设备，`group` 切换分组。对照 `ui.sidebarSections`、`listGroups` 和逐设备的 `listActivity` 检查分组、分叉和运行中数量。
+- `attach` 生成测试图片或文件，`attachments` 读取已加载消息中的附件。`find` 定位匹配项。`edit` 和 `fork` 可以直接提交修改或创建会话，只在隔离副本中执行。用 `selftest` 检查合成数据下的转录合并、草稿和布局恢复。
+- 用 `reads` 对比历史页和完整会话的读取耗时，`lists` 对比索引预览和完整列表，`publishes` 统计观察对象的更新次数。比较 Markdown 渲染时，用同一 Debug 构建分别带 `--markdown-lab=swiftui` 和 `--markdown-lab=uikit` 启动，在相同窗口宽度和文字大小下比较首次滚动与后续往返。

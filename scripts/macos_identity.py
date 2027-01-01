@@ -1,35 +1,54 @@
 #!/usr/bin/env python3
-"""Sealed macOS execution identity. Build, launch and install consume one contract."""
 import argparse
 import hashlib
 import json
 import os
-from pathlib import Path
 import plistlib
 import pwd
 import re
 import sys
+from pathlib import Path
+
+from macos_slots import BUNDLE_IDS, BUNDLE_PREFIX, slot_for
 
 DAILY_BUNDLE_ID = 'local.velune.prototype'
 DAILY_EXECUTABLE = 'Velune'
 SCHEMA = 1
 MARKER = '.velune-development.json'
+DEVELOPMENT_TEMP = Path('/private/tmp')
 ROOT = Path(__file__).resolve().parent.parent
+
+
+def require_gui_location(executable, cwd):
+    device = DEVELOPMENT_TEMP.stat().st_dev
+    executable = Path(executable).resolve(strict=True)
+    cwd = Path(cwd).resolve(strict=True)
+    if executable.stat().st_dev != device or cwd.stat().st_dev != device:
+        raise ValueError("Mac GUI 可执行文件和工作目录必须位于系统数据卷")
 
 
 def user_home():
     return Path(pwd.getpwuid(os.getuid()).pw_dir).resolve()
 
 
-def identity(workspace, purpose):
+def worktree_scope(workspace):
+    return hashlib.sha256(os.fsencode(str(Path(workspace).resolve()))).hexdigest()[:12]
+
+
+def slot_directory():
+    return user_home() / 'Library/Application Support/Velune/DevelopmentSigning'
+
+
+def identity(workspace, purpose, *, allocate=True, touch=False):
     if purpose not in ('development', 'daily'):
         raise ValueError('未知的Mac运行用途')
-    scope = hashlib.sha256(os.fsencode(str(Path(workspace).resolve()))).hexdigest()[:12]
-    bundle_id = DAILY_BUNDLE_ID if purpose == 'daily' else 'local.velune.development.' + scope
+    bundle_id = DAILY_BUNDLE_ID
+    if purpose == 'development':
+        bundle_id = BUNDLE_PREFIX + slot_for(slot_directory(), workspace, allocate=allocate, touch=touch)
     executable = DAILY_EXECUTABLE if purpose == 'daily' else 'VeluneDev'
     context = dict(schemaVersion=SCHEMA, purpose=purpose, bundleIdentifier=bundle_id, executable=executable)
     if purpose == 'development':
-        context['scope'] = scope
+        context['scope'] = worktree_scope(workspace)
     return dict(bundleIdentifier=bundle_id, executableName=executable,
                 displayName='Velune' if purpose == 'daily' else 'Velune 开发版', context=context)
 
@@ -40,9 +59,9 @@ def app_bundle_path(workspace, profile, purpose='development'):
     if purpose == 'daily':
         if profile != 'release':
             raise ValueError('日常分发必须使用release优化')
-        return Path(workspace) / 'target/macos/Velune.app'
+        return Path(workspace) / 'build-output/macos/Velune.app'
     folder = 'macos-dev' if profile == 'dev' else 'macos-dev-release'
-    return Path(workspace) / 'target' / folder / 'Velune Dev.app'
+    return Path(workspace) / 'build-output' / folder / 'Velune Dev.app'
 
 
 def validate_context(info, purpose=None):
@@ -56,7 +75,9 @@ def validate_context(info, purpose=None):
     if value == 'development':
         if not isinstance(scope, str) or re.fullmatch('[0-9a-f]{12}', scope) is None:
             raise ValueError('开发产物scope无效')
-        bundle_id, executable = 'local.velune.development.' + scope, 'VeluneDev'
+        bundle_id, executable = context.get('bundleIdentifier'), 'VeluneDev'
+        if bundle_id not in BUNDLE_IDS:
+            raise ValueError('开发产物未使用固定的 Mac 签名槽位，请重新构建')
     else:
         if scope is not None:
             raise ValueError('日常产物不能携带开发scope')
@@ -146,7 +167,7 @@ def daily_home():
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description='Sealed macOS execution identity. Build, launch and install consume one contract.')
     commands = parser.add_subparsers(dest='command', required=True)
     for name in ('describe', 'stamp'):
         cmd = commands.add_parser(name)

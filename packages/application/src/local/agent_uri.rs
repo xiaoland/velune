@@ -1,7 +1,7 @@
-//! xURL addresses identify native conversations, never an execution instance.
 use super::organization::ListedSource;
 use super::*;
-use crate::{AgentUriResolution, HistoryFailure};
+use crate::AgentUriResolution;
+use velune_application_api::{AgentUriUnavailableReason, HistoryReadStage, LocalConversation};
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct AgentUri {
@@ -12,7 +12,7 @@ pub(super) struct AgentUri {
     pub limit: usize,
 }
 
-fn uuid(value: &str) -> bool {
+pub(crate) fn uuid(value: &str) -> bool {
     value.len() == 36
         && value.bytes().enumerate().all(|(i, b)| {
             if [8, 13, 18, 23].contains(&i) {
@@ -23,8 +23,23 @@ fn uuid(value: &str) -> bool {
         })
 }
 
-/// The Harness families an `agents://` address can name. Parsing the address
-/// selects one, and every later decision matches on it exhaustively.
+/// Whether `id` is this conversation's whole ID, with or without its agent. Part of an ID
+/// never counts, because short hex runs occur in most of them.
+pub(super) fn names_conversation(summary: &ConversationSummary, id: &str) -> bool {
+    if summary.id.eq_ignore_ascii_case(id) {
+        return true;
+    }
+    let native = summary
+        .id
+        .strip_prefix(&summary.runtime_id)
+        .and_then(|rest| rest.strip_prefix(':'));
+    native.is_some_and(|native| {
+        native.eq_ignore_ascii_case(id)
+            || history::pi_session_id(native)
+                .is_some_and(|session| session.eq_ignore_ascii_case(id))
+    })
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum UriFamily {
     Codex,
@@ -55,13 +70,12 @@ impl UriFamily {
             RuntimeKind::Codex166 => Some(Self::Codex),
             RuntimeKind::ClaudeCode => Some(Self::Claude),
             RuntimeKind::Pi => Some(Self::Pi),
-            RuntimeKind::DeepSeek | RuntimeKind::Acp => None,
+            RuntimeKind::DeepSeek | RuntimeKind::Acp | RuntimeKind::Devin | RuntimeKind::Cohub => {
+                None
+            }
         }
     }
 
-    /// The normalized child segment, or `None` when this family has no
-    /// child address of that shape. Claude children may carry the `agent-`
-    /// file prefix; Pi entries are addressed only through the xurl CLI.
     fn child(self, raw: &str) -> Option<String> {
         match self {
             Self::Codex => uuid(raw).then(|| raw.to_ascii_lowercase()),
@@ -86,11 +100,11 @@ impl AgentUri {
         let (path, query) = target.split_once('?').unwrap_or((target, ""));
         let parts: Vec<_> = path.split('/').collect();
         let Some(family) = parts.first().copied().and_then(UriFamily::parse) else {
-            return Err(RuntimeError::Unsupported("Velune 地址入口目前支持 codex、claude、pi；其他 Harness、路径与角色查询请使用官方 xurl CLI".into()));
+            return Err(RuntimeError::unsupported("Velune 地址入口目前支持 codex、claude、pi；其他代理、路径与角色查询请使用官方 xurl CLI".into()));
         };
         if parts.len() > 3 || parts.iter().any(|part| part.is_empty()) {
             return Err(RuntimeError::invalid(
-                "会话地址应为 agents://Harness/会话ID[/子会话ID]",
+                "会话地址应为 agents://代理类型/会话ID[/子会话ID]",
             ));
         }
         let mut result = Self {
@@ -122,7 +136,6 @@ impl AgentUri {
         if !query.is_empty() && result.session.is_some() {
             return Err(RuntimeError::invalid("打开会话不接受查询或 CLI 执行参数"));
         }
-        // form_urlencoded is permissive about malformed escapes; reject them at ingress.
         let bytes = query.as_bytes();
         for (i, b) in bytes.iter().enumerate() {
             if *b == b'%'
@@ -159,21 +172,37 @@ impl AgentUri {
 }
 
 impl CoreRuntime {
-    pub(super) fn agents_uri(&self, summary: &ConversationSummary) -> Option<String> {
-        // A linked history contains several native segments; one URI cannot represent it.
+    pub(super) fn agents_uri(
+        &self,
+        summary: &ConversationSummary,
+    ) -> Result<String, AgentUriUnavailableReason> {
+        use AgentUriUnavailableReason::{
+            LinkedConversation, MissingNativeId, SideChat, UnsupportedRuntime,
+        };
+        match LocalConversation::of(&summary.id) {
+            Some(LocalConversation::SideChat) => return Err(SideChat),
+            Some(LocalConversation::Draft) => return Err(MissingNativeId),
+            None => {}
+        }
         if self
             .conversation_links
             .iter()
             .any(|link| link.id == summary.id)
         {
-            return None;
+            return Err(LinkedConversation);
         }
-        let runtime = self.runtime_instance(&summary.runtime_id).ok()?;
-        let family = UriFamily::of(runtime.type_id)?;
+        let runtime = self
+            .resolve_runtime_address(&summary.runtime_id)
+            .configured_instance()
+            .map_err(|_| UnsupportedRuntime)?;
+        let family = UriFamily::of(runtime.type_id).ok_or(UnsupportedRuntime)?;
         let prefix = format!("{}:", runtime.id);
-        let native = summary.id.strip_prefix(&prefix)?;
+        let native = summary.id.strip_prefix(&prefix).ok_or(MissingNativeId)?;
         let id = match family {
-            UriFamily::Pi => self.indexed_session_id(runtime, &summary.id)?,
+            // Pi records with an absent or ambiguous SDK ID are addressed by file path.
+            UriFamily::Pi => history::pi_session_id(native)
+                .ok_or(MissingNativeId)?
+                .into(),
             UriFamily::Codex => match summary
                 .parent_conversation_id
                 .as_deref()
@@ -185,7 +214,8 @@ impl CoreRuntime {
             UriFamily::Claude => native.replace("/agent-", "/"),
         };
         let uri = format!("agents://{}/{id}", family.name());
-        AgentUri::parse(&uri).ok().map(|_| uri)
+        AgentUri::parse(&uri).map_err(|_| MissingNativeId)?;
+        Ok(uri)
     }
 
     pub(crate) fn resolve_agent_uri(
@@ -193,35 +223,48 @@ impl CoreRuntime {
         input: &str,
         runtime_id: Option<&str>,
     ) -> Result<AgentUriResolution, RuntimeError> {
-        let uri = AgentUri::parse(input)?;
-        let runtimes: Vec<_> = self
-            .runtime_instances
+        let started = std::time::Instant::now();
+        let uri = AgentUri::parse(input);
+        tracing::info!(target: "velune_application", event = "agent_uri_resolution", phase = "parse",
+            ok = uri.is_ok(), elapsed_us = started.elapsed().as_micros() as u64);
+        let uri = uri?;
+        let started = std::time::Instant::now();
+        let candidates = match runtime_id {
+            Some(id) => {
+                std::slice::from_ref(self.resolve_runtime_address(id).configured_instance()?)
+            }
+            None => &self.runtime_instances,
+        };
+        let runtimes: Vec<_> = candidates
             .iter()
             .filter(|r| r.enabled && UriFamily::of(r.type_id) == Some(uri.family))
-            .filter(|r| runtime_id.is_none_or(|id| r.id == id))
             .collect();
+        tracing::info!(target: "velune_application", event = "agent_uri_resolution", phase = "select_runtimes",
+            runtimes = runtimes.len(), elapsed_us = started.elapsed().as_micros() as u64);
         if runtimes.is_empty() {
-            return Err(RuntimeError::invalid(
-                "当前设备没有匹配且已启用的运行时实例",
-            ));
+            return Err(RuntimeError::invalid("当前设备没有匹配且已启用的代理"));
         }
         let mut result = AgentUriResolution {
             conversations: Vec::new(),
             failures: Vec::new(),
         };
-        let places = self.projectless_places();
         for runtime in runtimes {
             let source_key = match self.runtime_source_key(runtime) {
                 Ok(source) => source,
                 Err(error) => {
-                    result.failures.push(HistoryFailure {
-                        runtime_id: runtime.id.clone(),
-                        detail: error.to_string(),
-                    });
+                    result.failures.push(error.history_failure(
+                        runtime.id.clone(),
+                        HistoryReadStage::Lookup,
+                        None,
+                    ));
                     continue;
                 }
             };
-            match self.resolve_agent_uri_in(&uri, runtime) {
+            let started = std::time::Instant::now();
+            let resolved = self.resolve_agent_uri_in(&uri, runtime, &source_key);
+            tracing::info!(target: "velune_application", event = "agent_uri_resolution", phase = "find_conversation",
+                runtime_type = %runtime.type_id, ok = resolved.is_ok(), elapsed_ms = started.elapsed().as_millis() as u64);
+            match resolved {
                 Ok(sources) if source_key.is_current(self) => {
                     for source in sources {
                         self.reached.borrow_mut().insert(
@@ -231,17 +274,42 @@ impl CoreRuntime {
                                 value: source.clone(),
                             },
                         );
-                        result.conversations.push(self.listed(&source, &places));
+                        let listed = if self.conversation_link(&source.summary.id).is_some() {
+                            match self.resolve_listed_conversation(&source.summary.id) {
+                                Ok(Some(logical)) => self.listed(&logical),
+                                Ok(None) => continue,
+                                Err(error) => {
+                                    result.failures.push(error.history_failure(
+                                        runtime.id.clone(),
+                                        HistoryReadStage::Lookup,
+                                        Some(source.summary.id.clone()),
+                                    ));
+                                    continue;
+                                }
+                            }
+                        } else {
+                            self.listed(&source)
+                        };
+                        if !result
+                            .conversations
+                            .iter()
+                            .any(|existing| existing.conversation.id == listed.conversation.id)
+                        {
+                            result.conversations.push(listed);
+                        }
                     }
                 }
-                Ok(_) => result.failures.push(HistoryFailure {
-                    runtime_id: runtime.id.clone(),
-                    detail: "运行时历史来源已改变，请刷新后重试".into(),
-                }),
-                Err(error) => result.failures.push(HistoryFailure {
-                    runtime_id: runtime.id.clone(),
-                    detail: error.to_string(),
-                }),
+                Ok(_) => {
+                    result.failures.push(
+                        RuntimeError::invalid("运行时历史来源已改变，请刷新后重试")
+                            .history_failure(runtime.id.clone(), HistoryReadStage::Lookup, None),
+                    )
+                }
+                Err(error) => result.failures.push(error.history_failure(
+                    runtime.id.clone(),
+                    HistoryReadStage::Lookup,
+                    None,
+                )),
             }
         }
         result
@@ -257,16 +325,77 @@ impl CoreRuntime {
         &self,
         uri: &AgentUri,
         runtime: &RuntimeInstance,
+        source: &runtime_source::RuntimeSourceKey,
     ) -> Result<Vec<ListedSource>, RuntimeError> {
-        self.index_history(runtime)?;
-        if uri.family == UriFamily::Codex
-            && let Some(session) = &uri.session
+        let exact_codex = uri
+            .session
+            .as_deref()
+            .filter(|_| uri.family == UriFamily::Codex)
+            .map(|session| {
+                let native = uri.child.as_deref().unwrap_or(session);
+                let id = format!("{}:{native}", runtime.id);
+                let parent = uri
+                    .child
+                    .as_ref()
+                    .map(|_| format!("{}:{session}", runtime.id));
+                (id, parent)
+            });
+        let live = |id: &str| {
+            std::iter::once(&self.session)
+                .chain(&self.parked)
+                .filter(|session| session.side.is_none() && session.active_state.live().is_some())
+                .filter_map(|session| Some((session, session.projected()?)))
+                .find(|(_, view)| {
+                    view.conversation.id == id && view.conversation.runtime_id == runtime.id
+                })
+        };
+        let matches_parent = |summary: &ConversationSummary, parent: Option<&str>| {
+            parent.is_none_or(|parent| summary.parent_conversation_id.as_deref() == Some(parent))
+        };
+        if let Some((id, parent)) = &exact_codex
+            && let Some((session, view)) = live(id)
+            && matches_parent(&view.conversation, parent.as_deref())
+            && session.execution().is_some_and(|execution| {
+                self.session_execution_source(execution)
+                    .as_ref()
+                    .is_ok_and(|key| key == source)
+            })
         {
-            let native = uri.child.as_ref().unwrap_or(session);
-            let id = format!("{}:{native}", runtime.id);
-            // thread/read does not distinguish a missing thread from other provider errors.
-            // Establish membership through the native lists, including archived children.
-            let found = match self.listed_summary(runtime, &id) {
+            tracing::info!(target: "velune_application", event = "agent_uri_resolution",
+                phase = "live_conversation");
+            return Ok(vec![ListedSource {
+                summary: view.conversation.clone().into(),
+                archived_natively: false,
+                provisional: false,
+            }]);
+        }
+        if let Some((id, parent)) = &exact_codex
+            && self
+                .cached_index(runtime)
+                .is_some_and(|entries| entries.iter().any(|entry| entry.id == *id))
+            && let Some(summary) = self
+                .listed_summary(runtime, id)
+                .filter(|summary| matches_parent(summary, parent.as_deref()))
+        {
+            tracing::info!(target: "velune_application", event = "agent_uri_resolution",
+                    phase = "indexed_conversation");
+            return Ok(vec![ListedSource {
+                summary,
+                archived_natively: false,
+                provisional: false,
+            }]);
+        }
+        let started = std::time::Instant::now();
+        let indexed = self.index_history(runtime);
+        tracing::info!(target: "velune_application", event = "agent_uri_resolution", phase = "index_history",
+            runtime_type = %runtime.type_id, ok = indexed.is_ok(), elapsed_ms = started.elapsed().as_millis() as u64);
+        indexed?;
+        let listed = |id: &str| {
+            self.listed_summary(runtime, id)
+                .or_else(|| live(id).map(|(_, view)| view.conversation.clone().into()))
+        };
+        if let Some((id, parent)) = exact_codex {
+            let found = match listed(&id) {
                 Some(summary) => Some((summary, false)),
                 None => browsing::shared_summaries(history::list_archived(
                     &self.history_config(runtime)?,
@@ -278,11 +407,7 @@ impl CoreRuntime {
             };
             return Ok(found
                 .into_iter()
-                .filter(|(summary, _)| {
-                    uri.child.is_none()
-                        || summary.parent_conversation_id.as_deref()
-                            == Some(format!("{}:{session}", runtime.id).as_str())
-                })
+                .filter(|(summary, _)| matches_parent(summary, parent.as_deref()))
                 .map(|(summary, archived_natively)| ListedSource {
                     summary,
                     archived_natively,
@@ -320,7 +445,7 @@ impl CoreRuntime {
         self.read_indexed(runtime, &ids)?;
         Ok(ids
             .into_iter()
-            .filter_map(|id| self.listed_summary(runtime, &id))
+            .filter_map(|id| listed(&id))
             .filter(|summary| {
                 uri.query
                     .as_ref()
@@ -332,33 +457,6 @@ impl CoreRuntime {
                 provisional: false,
             })
             .collect())
-    }
-
-    /// Ambiguity and unreadable sources must be resolved before an Agent sends anything.
-    pub(super) fn unique_agent_uri(
-        &self,
-        uri: &str,
-        runtime: Option<&str>,
-    ) -> Result<ConversationSummary, RuntimeError> {
-        if AgentUri::parse(uri)?.session.is_none() {
-            return Err(RuntimeError::invalid(
-                "需要具体会话地址；先查询并选择一个会话",
-            ));
-        }
-        let found = self.resolve_agent_uri(uri, runtime)?;
-        if !found.failures.is_empty() {
-            return Err(RuntimeError::context(
-                "部分运行时读取失败，无法确认唯一目标；指定 runtime_id 后重试",
-                serde_json::to_string(&found.failures)?,
-            ));
-        }
-        match found.conversations.as_slice() {
-            [one] => Ok(one.conversation.clone()),
-            [] => Err(RuntimeError::invalid("当前设备的配置实例中找不到该会话")),
-            _ => Err(RuntimeError::invalid(
-                "地址匹配多个会话；指定 runtime_id，或使用查询返回的 conversation_id",
-            )),
-        }
     }
 }
 

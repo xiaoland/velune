@@ -1,20 +1,15 @@
 #!/usr/bin/env python3
-"""显式将 Mac 输入区绝对最大宽度转换为可用宽度比例。需先退出 Velune。
-
-以 1280 pt 可用宽度为固定参考，旧值 / 1280，再钳制到 50%—100%；
-旧默认 960 pt 对应新默认 75%。预览为默认，--apply 原子写入。
-"""
 import argparse
 import json
 import math
 import os
-from pathlib import Path
 import shutil
 import tempfile
+from pathlib import Path
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description='显式将 Mac 输入区绝对最大宽度转换为可用宽度比例。需先退出 Velune。\n\n以 1280 pt 可用宽度为固定参考，旧值 / 1280，再钳制到 50%—100%；\n旧默认 960 pt 对应新默认 75%。预览为默认，--apply 原子写入。\n')
     parser.add_argument("--home", required=True, type=Path)
     parser.add_argument("--apply", action="store_true")
     args = parser.parse_args()

@@ -3,8 +3,6 @@ using Microsoft.UI.Xaml.Controls;
 
 namespace Velune;
 
-// The provider page's dialogs: choosing what to add, signing in, importing
-// from an Agent runtime, and picking models from templates.
 static class ProviderFlows
 {
     internal abstract record Choice
@@ -13,9 +11,6 @@ static class ProviderFlows
         internal sealed record Import : Choice;
     }
 
-    // ChooseTemplate asks what a new provider starts from: a subscription,
-    // whose connection is fixed, an API provider, or an Agent runtime's own
-    // providers. Null when the user cancels.
     public static async Task<Choice?> ChooseTemplate(ProvidersPage page)
     {
         var choices = new List<Choice>();
@@ -39,11 +34,11 @@ static class ProviderFlows
                 choices.Add(choice);
             }
         }
-        Group("订阅", page.Templates.Where(template => template.Kind == ProviderTemplateKind.Subscription)
-            .Select(template => ((Choice)new Choice.Template(template), template.Name, template.Summary)));
+        Group(L10n.Text("订阅"), page.Templates.Where(template => template.Kind == ProviderTemplateKind.Subscription)
+            .Select(template => ((Choice)new Choice.Template(template), L10n.Text(template.Name), L10n.Text(template.Summary))));
         Group("API", page.Templates.Where(template => template.Kind == ProviderTemplateKind.Api)
-            .Select(template => ((Choice)new Choice.Template(template), template.Name, template.Summary)));
-        Group("导入", [(new Choice.Import(), "从 Agent 运行时导入…", "读取 Codex 或 Claude Code 运行时已配置的提供商、模型与认证来源，逐项选择导入。")]);
+            .Select(template => ((Choice)new Choice.Template(template), L10n.Text(template.Name), L10n.Text(template.Summary))));
+        Group(L10n.Text("导入"), new[] { ((Choice)new Choice.Import(), L10n.Text("从代理导入…"), L10n.Text("读取 Codex 或 Claude Code 已配置的提供商、模型与认证来源，逐项选择导入。")) });
 
         var disclosure = new InfoBar { Severity = InfoBarSeverity.Warning, IsClosable = false };
         var panel = new StackPanel { Spacing = 12, MinWidth = 440 };
@@ -51,10 +46,10 @@ static class ProviderFlows
         panel.Children.Add(disclosure);
         var dialog = new ContentDialog
         {
-            Title = "添加 AI 提供商",
+            Title = L10n.Text("添加 AI 提供商"),
             Content = panel,
-            PrimaryButtonText = "继续",
-            CloseButtonText = "取消",
+            PrimaryButtonText = L10n.Text("继续"),
+            CloseButtonText = L10n.Text("取消"),
             DefaultButton = ContentDialogButton.Primary,
             IsPrimaryButtonEnabled = false,
         };
@@ -63,11 +58,10 @@ static class ProviderFlows
         list.SelectionChanged += (_, _) =>
         {
             dialog.IsPrimaryButtonEnabled = Chosen() != null;
-            // A subscription says what using it means before it is added.
             if (Chosen() is Choice.Template { Chosen.Disclosure: { } shown })
             {
-                disclosure.Title = shown.Title;
-                disclosure.Message = shown.Detail;
+                disclosure.Title = L10n.Text(shown.Title);
+                disclosure.Message = L10n.Text(shown.Detail);
                 disclosure.IsOpen = true;
             }
             else
@@ -88,14 +82,10 @@ static class ProviderFlows
         return result == ContentDialogResult.Primary || chosen ? Chosen() : null;
     }
 
-    // Login signs a saved provider in through the core's flow: it opens the
-    // sign-in page, shows a device code, or asks what the flow asks. It
-    // returns the gateways as the core keeps them afterwards; a failure to
-    // cancel or read them is thrown to the caller.
     public static async Task<GatewaySummary[]> Login(Core core, SettingsWindow window, string providerID, string name)
     {
         var application = core.Local;
-        var status = Ui.Text("正在开始登录…");
+        var status = Ui.Text(L10n.Text("正在开始登录…"));
         var progress = new ProgressRing { IsActive = true, Width = 20, Height = 20 };
         var statusRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 12 };
         statusRow.Children.Add(progress);
@@ -110,9 +100,9 @@ static class ProviderFlows
         panel.Children.Add(outcome);
         var dialog = new ContentDialog
         {
-            Title = "登录「" + name + "」",
+            Title = L10n.Text("登录「{value}」", name),
             Content = new ScrollViewer { Content = panel, MaxHeight = 420 },
-            CloseButtonText = "取消",
+            CloseButtonText = L10n.Text("取消"),
         };
         dialog.Resources["ContentDialogMaxWidth"] = 520.0;
 
@@ -130,13 +120,13 @@ static class ProviderFlows
             prompts.Children.Clear();
             if (error == null)
             {
-                status.Text = "已登录。";
+                status.Text = L10n.Text("已登录。");
                 dialog.Hide();
                 return;
             }
-            status.Text = cancelled ? "已取消登录。" : "登录没有完成。";
+            status.Text = cancelled ? L10n.Text("已取消登录。") : L10n.Text("登录没有完成。");
             Ui.Show(outcome, cancelled ? "" : error);
-            dialog.CloseButtonText = "关闭";
+            dialog.CloseButtonText = L10n.Text("关闭");
         }
 
         void Show(AuthenticationProgress shown)
@@ -156,13 +146,13 @@ static class ProviderFlows
                         Prompt(asked.Id, asked.Prompt);
                         break;
                     case AuthenticationEvent.Finished finished:
-                        Finish(finished.Ok ? null : finished.Error ?? "登录失败", finished.Cancelled);
+                        Finish(finished.Ok ? null : L10n.Diagnostic(finished.Error ?? L10n.Text("登录失败")), finished.Cancelled);
                         break;
                 }
             }
             if (!shown.Running && running)
             {
-                Finish(saved != null ? null : "登录进程已结束", false);
+                Finish(saved != null ? null : L10n.Text("登录进程已结束"), false);
             }
         }
 
@@ -170,16 +160,16 @@ static class ProviderFlows
         {
             if (notice.Url is { Length: > 0 } url)
             {
-                status.Text = "已在浏览器中打开登录页面，请在那里完成登录。";
+                status.Text = L10n.Text("已在浏览器中打开登录页面，请在那里完成登录。");
                 Open(url);
-                var again = new HyperlinkButton { Content = "再次打开登录页面", Padding = new Thickness(0) };
+                var again = new HyperlinkButton { Content = L10n.Text("再次打开登录页面"), Padding = new Thickness(0) };
                 again.Click += (_, _) => Open(url);
                 notices.Children.Add(again);
             }
             if (notice.UserCode is { Length: > 0 } code)
             {
                 var codeText = new TextBlock { Text = code, FontSize = 24, FontFamily = (Microsoft.UI.Xaml.Media.FontFamily)Application.Current.Resources["MonoFont"], IsTextSelectionEnabled = true };
-                var copy = new Button { Content = "复制" };
+                var copy = new Button { Content = L10n.Text("复制") };
                 copy.Click += (_, _) =>
                 {
                     var data = new Windows.ApplicationModel.DataTransfer.DataPackage();
@@ -189,7 +179,7 @@ static class ProviderFlows
                 var row = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 12 };
                 row.Children.Add(codeText);
                 row.Children.Add(copy);
-                notices.Children.Add(Ui.Labeled("验证码", row));
+                notices.Children.Add(Ui.Labeled(L10n.Text("验证码"), row));
             }
             if (notice.VerificationUri is { Length: > 0 } verification && notice.Url != verification)
             {
@@ -228,7 +218,7 @@ static class ProviderFlows
                 value = () => text.Text;
                 input = text;
             }
-            var reply = new Button { Content = "继续", Style = Ui.Style("AccentButtonStyle") };
+            var reply = new Button { Content = L10n.Text("继续"), Style = Ui.Style("AccentButtonStyle") };
             reply.Click += async (_, _) =>
             {
                 reply.IsEnabled = false;
@@ -240,7 +230,7 @@ static class ProviderFlows
                 }
                 catch (Exception problem)
                 {
-                    Problems.Report("登录提供商「" + name + "」", problem);
+                    Problems.Report(L10n.Text("登录提供商「{value}」", name), problem);
                     Finish(Core.Describe(problem), false);
                 }
             };
@@ -261,7 +251,7 @@ static class ProviderFlows
             }
             catch (Exception problem)
             {
-                Problems.Report("登录提供商「" + name + "」", problem);
+                Problems.Report(L10n.Text("登录提供商「{value}」", name), problem);
                 Finish(Core.Describe(problem), false);
             }
             polling = false;
@@ -273,13 +263,13 @@ static class ProviderFlows
                 Show(await Task.Run(() => application.AuthenticationStart(ProvidersPage.DefaultGateway, providerID)));
                 if (running)
                 {
-                    status.Text = notices.Children.Count == 0 ? "正在等待登录完成…" : status.Text;
+                    status.Text = notices.Children.Count == 0 ? L10n.Text("正在等待登录完成…") : status.Text;
                     timer.Start();
                 }
             }
             catch (Exception problem)
             {
-                Problems.Report("登录提供商「" + name + "」", problem);
+                Problems.Report(L10n.Text("登录提供商「{value}」", name), problem);
                 Finish(Core.Describe(problem), false);
             }
         };
@@ -287,7 +277,6 @@ static class ProviderFlows
         timer.Stop();
         if (running)
         {
-            // Closing the dialog while it runs cancels the sign-in.
             running = false;
             saved = (await Task.Run(application.AuthenticationCancel)).Gateways ?? saved;
         }
@@ -302,8 +291,6 @@ static class ProviderFlows
         }
     }
 
-    // Import reads an Agent runtime's own providers, shows what can be
-    // imported and why not, and imports only what the user ticks.
     public static async Task Import(ProvidersPage page)
     {
         var application = page.Core.Local;
@@ -314,30 +301,30 @@ static class ProviderFlows
         var panel = new StackPanel { Spacing = 12, MinWidth = 480 };
         var dialog = new ContentDialog
         {
-            Title = "从 Agent 运行时导入",
+            Title = L10n.Text("从代理导入"),
             Content = new ScrollViewer { Content = panel, MaxHeight = 480, Padding = new Thickness(0, 0, 16, 0) },
-            PrimaryButtonText = "导入",
-            CloseButtonText = "取消",
+            PrimaryButtonText = L10n.Text("导入"),
+            CloseButtonText = L10n.Text("取消"),
             DefaultButton = ContentDialogButton.Primary,
             IsPrimaryButtonEnabled = false,
         };
         dialog.Resources["ContentDialogMaxWidth"] = 620.0;
         if (sources.Count == 0)
         {
-            panel.Children.Add(Ui.Text("没有可读取提供商配置的 Agent 运行时。先在“Agent 运行时”中添加 Codex 或 Claude Code。"));
+            panel.Children.Add(Ui.Text(L10n.Text("没有可读取提供商配置的代理。先在“代理”中添加 Codex 或 Claude Code。")));
             dialog.PrimaryButtonText = "";
-            dialog.CloseButtonText = "关闭";
+            dialog.CloseButtonText = L10n.Text("关闭");
             await page.Window.ShowDialog(dialog);
             return;
         }
-        var source = new ComboBox { Header = "来源", HorizontalAlignment = HorizontalAlignment.Stretch };
+        var source = new ComboBox { Header = L10n.Text("来源"), HorizontalAlignment = HorizontalAlignment.Stretch };
         foreach (var (runtime, type) in sources)
         {
-            source.Items.Add(runtime.Name + "（" + type!.Name + "）");
+            source.Items.Add(L10n.Text("{0}（{1}）", runtime.Name, type!.Name));
         }
         var status = Ui.Muted("");
         var candidates = new StackPanel { Spacing = 8 };
-        var replace = new CheckBox { Content = "替换已导入的同一提供商", Visibility = Visibility.Collapsed };
+        var replace = new CheckBox { Content = L10n.Text("替换已导入的同一提供商"), Visibility = Visibility.Collapsed };
         var outcome = Ui.Error();
         panel.Children.Add(source);
         panel.Children.Add(status);
@@ -346,7 +333,6 @@ static class ProviderFlows
         panel.Children.Add(outcome);
 
         ProviderImportPreview? preview = null;
-        // Counts reads; a read answered after a newer one began is dropped.
         var reads = 0;
         var chosen = new Dictionary<string, List<(string Key, CheckBox Box)>>();
         var imported = new HashSet<string>();
@@ -369,7 +355,7 @@ static class ProviderFlows
             imported.Clear();
             candidates.Children.Clear();
             dialog.IsPrimaryButtonEnabled = false;
-            status.Text = "正在读取…";
+            status.Text = L10n.Text("正在读取…");
             try
             {
                 var shown = await Task.Run(() => application.PreviewProviderImport(ProvidersPage.DefaultGateway, runtime.Id));
@@ -381,7 +367,7 @@ static class ProviderFlows
                 status.Text = shown.SourceLabel;
                 foreach (var warning in shown.Warnings)
                 {
-                    candidates.Children.Add(new InfoBar { Severity = InfoBarSeverity.Warning, IsOpen = true, IsClosable = false, Message = warning });
+                    candidates.Children.Add(new InfoBar { Severity = InfoBarSeverity.Warning, IsOpen = true, IsClosable = false, Message = L10n.Diagnostic(warning) });
                 }
                 foreach (var provider in shown.Providers)
                 {
@@ -389,7 +375,7 @@ static class ProviderFlows
                 }
                 if (shown.Providers.Length == 0)
                 {
-                    candidates.Children.Add(Ui.Text("这个运行时没有可导入的提供商。"));
+                    candidates.Children.Add(Ui.Text(L10n.Text("这个代理没有可导入的提供商。")));
                 }
                 ShowChosen();
             }
@@ -399,13 +385,11 @@ static class ProviderFlows
                 {
                     status.Text = "";
                     Ui.Show(outcome, Core.Describe(problem));
-                    Problems.Report("预览导入", problem);
+                    Problems.Report(L10n.Text("预览导入"), problem);
                 }
             }
         }
 
-        // Candidate is one provider and its models, none ticked: reading does
-        // not choose. Why an item cannot be imported is shown with it.
         Border Candidate(ImportProviderCandidate provider)
         {
             var models = new List<(string Key, CheckBox Box)>();
@@ -416,8 +400,8 @@ static class ProviderFlows
             }
             var all = new CheckBox { IsThreeState = false, IsEnabled = provider.CanImport && provider.Models.Any(model => model.CanImport) };
             var heading = new StackPanel { Spacing = 2 };
-            heading.Children.Add(Ui.Text(provider.Name + (provider.AlreadyImported ? "（已导入）" : ""), "BodyStrongTextBlockStyle"));
-            var detail = new List<string> { page.Protocols.FirstOrDefault(descriptor => descriptor.Id == provider.Protocol)?.Name ?? "不支持的协议" };
+            heading.Children.Add(Ui.Text(provider.Name + (provider.AlreadyImported ? L10n.Text("（已导入）") : ""), "BodyStrongTextBlockStyle"));
+            var detail = new List<string> { page.Protocols.FirstOrDefault(descriptor => descriptor.Id == provider.Protocol)?.Name ?? L10n.Text("不支持的协议") };
             if (provider.Endpoint is { Length: > 0 } address)
             {
                 detail.Add(address);
@@ -437,19 +421,19 @@ static class ProviderFlows
             foreach (var model in provider.Models)
             {
                 var lines = new StackPanel { Spacing = 0 };
-                lines.Children.Add(new TextBlock { Text = model.Name.Length > 0 && model.Name != model.ProviderModelId ? $"{model.Name}（{model.ProviderModelId}）" : model.ProviderModelId });
+                lines.Children.Add(new TextBlock { Text = model.Name.Length > 0 && model.Name != model.ProviderModelId ? L10n.Text("{0}（{1}）", model.Name, model.ProviderModelId) : model.ProviderModelId });
                 var parameters = new List<string>();
                 if (model.ContextWindow is { } window)
                 {
-                    parameters.Add("上下文 " + ProviderEditor.Tokens(window));
+                    parameters.Add(L10n.Text("上下文 {value}", ProviderEditor.Tokens(window)));
                 }
                 if (model.MaxOutputTokens is { } output)
                 {
-                    parameters.Add("输出 " + ProviderEditor.Tokens(output));
+                    parameters.Add(L10n.Text("输出 {value}", ProviderEditor.Tokens(output)));
                 }
                 if (model.ReasoningLevels.Length > 0)
                 {
-                    parameters.Add("推理 " + string.Join("/", model.ReasoningLevels));
+                    parameters.Add(L10n.Text("推理 {value}", string.Join("/", model.ReasoningLevels)));
                 }
                 parameters.AddRange(model.Issues);
                 if (parameters.Count > 0)
@@ -483,7 +467,7 @@ static class ProviderFlows
             };
             var expander = new Expander
             {
-                Header = $"{provider.Models.Length} 个模型",
+                Header = L10n.Text("{value} 个模型", provider.Models.Length),
                 Content = list,
                 HorizontalAlignment = HorizontalAlignment.Stretch,
                 HorizontalContentAlignment = HorizontalAlignment.Stretch,
@@ -518,13 +502,13 @@ static class ProviderFlows
                 var result = await Task.Run(() => application.ApplyProviderImport(ProvidersPage.DefaultGateway, shown.RuntimeId, shown.Token, selections, replacing));
                 page.SetGateway(result.Gateways);
                 page.ShowNotice(result.SkippedProviderIds.Length > 0
-                    ? $"已导入 {result.ImportedProviderIds.Length} 个提供商；{result.SkippedProviderIds.Length} 个已存在而未替换。"
+                    ? L10n.Text("已导入 {0} 个提供商；{1} 个已存在而未替换。", result.ImportedProviderIds.Length, result.SkippedProviderIds.Length)
                     : "");
             }
             catch (Exception problem)
             {
                 Ui.Show(outcome, Core.Describe(problem));
-                Problems.Report("导入提供商", problem);
+                Problems.Report(L10n.Text("导入提供商"), problem);
                 e.Cancel = true;
             }
             deferral.Complete();
@@ -532,21 +516,18 @@ static class ProviderFlows
         await page.Window.ShowDialog(dialog);
     }
 
-    // PickModels lets the user tick model templates, and entries of the
-    // public catalog once read, as editable copies for a provider's models.
     public static async Task<List<ProviderModel>> PickModels(ProvidersPage page)
     {
         var entries = page.ModelTemplates
             .Select(template => (Name: template.Name, Detail: Parameters(template.SuggestedProviderModelId, template.ContextWindow, template.MaxOutputTokens, template.ReasoningLevels),
                 Model: new ProviderModel("", template.SuggestedProviderModelId, template.Nickname, template.Icon, template.ContextWindow, template.MaxOutputTokens, template.ReasoningLevels, null)))
             .ToList();
-        var search = new AutoSuggestBox { PlaceholderText = "搜索", QueryIcon = new SymbolIcon(Symbol.Find) };
+        var search = new AutoSuggestBox { PlaceholderText = L10n.Text("搜索"), QueryIcon = new SymbolIcon(Symbol.Find) };
         var list = new ListView { SelectionMode = ListViewSelectionMode.Multiple, Height = 320 };
-        var catalog = new Button { Content = "读取公共模型目录" };
-        var status = Ui.Muted("公共目录的条目只作参数起点，不说明此提供商支持该模型；填入后可逐项修改。");
+        var catalog = new Button { Content = L10n.Text("读取公共模型目录") };
+        var status = Ui.Muted(L10n.Text("公共目录的条目只作参数起点，不说明此提供商支持该模型；填入后可逐项修改。"));
         var shown = new List<int>();
         var picked = new HashSet<int>();
-        // Set while the list is refilled, which leaves the picks as they are.
         var filling = false;
         void Show()
         {
@@ -572,27 +553,27 @@ static class ProviderFlows
                 }
             }
             filling = false;
-            Ui.Placeholder(list, entries.Count == 0 ? "还没有模型模板。可在模型的“存为模板…”保存，或读取公共模型目录。" : "没有符合的条目。");
+            Ui.Placeholder(list, entries.Count == 0 ? L10n.Text("还没有模型模板。可在模型的“存为模板…”保存，或读取公共模型目录。") : L10n.Text("没有符合的条目。"));
         }
         search.TextChanged += (_, _) => Show();
         catalog.Click += async (_, _) =>
         {
             catalog.IsEnabled = false;
-            status.Text = "正在读取公共模型目录…";
+            status.Text = L10n.Text("正在读取公共模型目录…");
             try
             {
                 var fetched = await Task.Run(page.Core.Local.FetchPublicModelCatalog);
                 entries.AddRange(fetched.Select(entry => (Name: entry.Name.Length > 0 ? entry.Name : entry.ModelId,
-                    Detail: "目录 · " + entry.SourceProviderName + " · " + Parameters(entry.ModelId, entry.ContextWindow, entry.MaxOutputTokens, entry.ReasoningLevels),
+                    Detail: L10n.Text("目录 · {value}", entry.SourceProviderName) + " · " + Parameters(entry.ModelId, entry.ContextWindow, entry.MaxOutputTokens, entry.ReasoningLevels),
                     Model: new ProviderModel("", entry.ModelId, entry.Name.Length > 0 ? entry.Name : entry.ModelId, null, entry.ContextWindow, entry.MaxOutputTokens, entry.ReasoningLevels, null))));
-                status.Text = $"已读取 {fetched.Length} 个目录条目。条目只作参数起点，不说明此提供商支持该模型。";
+                status.Text = L10n.Text("已读取 {value} 个目录条目。条目只作参数起点，不说明此提供商支持该模型。", fetched.Length);
                 catalog.Visibility = Visibility.Collapsed;
                 Show();
             }
             catch (Exception problem)
             {
                 status.Text = Core.Describe(problem);
-                Problems.Report("读取公开模型目录", problem);
+                Problems.Report(L10n.Text("读取公开模型目录"), problem);
                 catalog.IsEnabled = true;
             }
         };
@@ -609,17 +590,16 @@ static class ProviderFlows
         panel.Children.Add(status);
         var dialog = new ContentDialog
         {
-            Title = "从模板中选取模型",
+            Title = L10n.Text("从模板中选取模型"),
             Content = panel,
-            PrimaryButtonText = "添加",
-            CloseButtonText = "取消",
+            PrimaryButtonText = L10n.Text("添加"),
+            CloseButtonText = L10n.Text("取消"),
             DefaultButton = ContentDialogButton.Primary,
             IsPrimaryButtonEnabled = false,
         };
         dialog.Resources["ContentDialogMaxWidth"] = 620.0;
         list.SelectionChanged += (_, e) =>
         {
-            // Ticks survive a search that hides them.
             if (filling)
             {
                 return;
@@ -649,15 +629,15 @@ static class ProviderFlows
         var parts = new List<string> { id };
         if (context is { } window)
         {
-            parts.Add("上下文 " + ProviderEditor.Tokens(window));
+            parts.Add(L10n.Text("上下文 {value}", ProviderEditor.Tokens(window)));
         }
         if (output is { } most)
         {
-            parts.Add("输出 " + ProviderEditor.Tokens(most));
+            parts.Add(L10n.Text("输出 {value}", ProviderEditor.Tokens(most)));
         }
         if (levels is { Length: > 0 })
         {
-            parts.Add("推理 " + string.Join("/", levels));
+            parts.Add(L10n.Text("推理 {value}", string.Join("/", levels)));
         }
         return string.Join(" · ", parts);
     }

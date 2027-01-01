@@ -1,11 +1,14 @@
-//! The problem panel is a projection of the installation's existing local log,
-//! across runs. Recovery and explicit dismissal are journal events in that log.
 use crate::{ClientTelemetry, Error, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
-    io::BufRead,
+    collections::{BTreeMap, HashMap},
+    io::{BufRead, Read},
+    path::{Path, PathBuf},
+    rc::Rc,
+};
+use velune_application_api::{
+    FailureClass, LocalizedText, RecoveryAction, RecoveryContext, UserFacing,
 };
 
 #[derive(Clone, Debug, Serialize, Deserialize, uniffi::Record)]
@@ -14,13 +17,43 @@ pub struct DiagnosticProblem {
     pub occurred_at_unix_ms: i64,
     pub source: String,
     pub detail: String,
-    pub kind: String,
     pub code: Option<String>,
     pub phase: Option<String>,
     pub operation_id: Option<String>,
     pub peer_id: Option<String>,
     pub activity_key: Option<String>,
     pub resolved_at_unix_ms: Option<i64>,
+    #[serde(default, rename = "class")]
+    pub failure_class: FailureClass,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[uniffi(default = None)]
+    pub title: Option<LocalizedText>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[uniffi(default = None)]
+    pub explanation: Option<LocalizedText>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[uniffi(default = None)]
+    pub recovery: Option<Vec<RecoveryAction>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[uniffi(default = [])]
+    pub shutdown_work_ids: Vec<String>,
+}
+
+impl DiagnosticProblem {
+    fn inherit_context(&mut self, prior: &Self) {
+        if self.title.is_none() {
+            self.title.clone_from(&prior.title);
+        }
+        if self.explanation.is_none() {
+            self.explanation.clone_from(&prior.explanation);
+        }
+        if self.recovery.is_none() {
+            self.recovery.clone_from(&prior.recovery);
+        }
+        if self.shutdown_work_ids.is_empty() {
+            self.shutdown_work_ids.clone_from(&prior.shutdown_work_ids);
+        }
+    }
 }
 
 impl ClientTelemetry {
@@ -42,8 +75,6 @@ impl ClientTelemetry {
         let entry = json!({"timestamp_unix_ms":now(),"level":"INFO","target":"velune_problems","fields":fields});
         let mut line = serde_json::to_vec(&entry)?;
         line.push(b'\n');
-        // Journal callers require a write-and-flush receipt; ordinary tracing
-        // only enqueues. A timeout is indeterminate and is not replayed here.
         writer.persist(line)?;
         Ok(())
     }
@@ -57,32 +88,30 @@ impl ClientTelemetry {
         if !directory.exists() {
             return Ok(Vec::new());
         }
-        // Read one committed boundary. Keep the same directory lock as append
-        // and prefix retention until replay ends: reading an old source while
-        // missing its concurrently pruned cleanup would resurrect the problem.
-        let _committed = crate::local_log::lock_directory(&directory)?;
-        let files = crate::local_log::ordered_logs(&directory)?;
-        let mut problems = BTreeMap::<String, DiagnosticProblem>::new();
-        // Operations already represented, so a failure's twin lines and its UI
-        // record never become separate problems.
-        let mut operations = HashSet::<String>::new();
-        // A background poll can fail the same way thousands of times; repeated
-        // backfilled failures stay one open problem at their latest occurrence.
-        let mut repeated =
-            HashMap::<(String, String, Option<String>, Option<String>, String), String>::new();
-        for file in files {
-            let input = std::fs::File::open(&file)?;
+        self.replay(scope, committed_logs(&directory)?)
+    }
+
+    fn replay(
+        &self,
+        scope: &str,
+        files: Vec<(PathBuf, std::io::Take<std::fs::File>)>,
+    ) -> Result<Vec<DiagnosticProblem>> {
+        let mut problems = BTreeMap::<Rc<str>, DiagnosticProblem>::new();
+        let mut operations = HashMap::<String, Rc<str>>::new();
+        let mut repeated = HashMap::new();
+        let mut backfill_aliases = HashMap::<u128, Rc<str>>::new();
+        for (file, input) in files {
+            let name = file.file_name().unwrap_or_default().to_string_lossy();
             let mut input = std::io::BufReader::new(input);
             let mut index = 0;
             let mut line = Vec::new();
             loop {
                 line.clear();
                 if input.read_until(b'\n', &mut line)? == 0 || !line.ends_with(b"\n") {
-                    break; // An unterminated tail is not a committed journal line.
+                    break;
                 }
                 let line_index = index;
                 index += 1;
-                // Interrupted or otherwise invalid lines do not hide earlier diagnostics.
                 let Ok(entry) = serde_json::from_slice::<LogEntry>(&line) else {
                     continue;
                 };
@@ -102,11 +131,22 @@ impl ClientTelemetry {
                             };
                             problem.id = problem.id.to_ascii_uppercase();
                             problem.operation_id = problem.operation_id.filter(|id| !id.is_empty());
-                            if let Some(operation) = &problem.operation_id {
-                                problems.retain(|_, p| p.operation_id.as_ref() != Some(operation));
-                                operations.insert(operation.clone());
+                            let key = Rc::<str>::from(problem.id.as_str());
+                            if let Some(operation) = &problem.operation_id
+                                && let Some(previous) =
+                                    operations.insert(operation.clone(), Rc::clone(&key))
+                                && let Some(prior) = problems.get(&previous)
+                            {
+                                let same_operation = prior.operation_id.as_ref() == Some(operation);
+                                problem.inherit_context(prior);
+                                if same_operation {
+                                    problems.remove(&previous);
+                                }
                             }
-                            problems.insert(problem.id.clone(), problem);
+                            if let Some(prior) = problems.get(&key) {
+                                problem.inherit_context(prior);
+                            }
+                            problems.insert(key, problem);
                         }
                         Some(event @ ("problems_resolved" | "problems_dismissed")) => {
                             let Some(ids) = entry.fields.get("ids") else {
@@ -117,9 +157,18 @@ impl ClientTelemetry {
                             };
                             for id in ids {
                                 let id = id.to_ascii_uppercase();
+                                let key = if problems.contains_key(id.as_str()) {
+                                    id.as_str()
+                                } else if let Some(origin) =
+                                    parse_backfill_id(&id).and_then(|id| backfill_aliases.get(&id))
+                                {
+                                    origin.as_ref()
+                                } else {
+                                    continue;
+                                };
                                 if event == "problems_dismissed" {
-                                    problems.remove(&id);
-                                } else if let Some(problem) = problems.get_mut(&id) {
+                                    problems.remove(key);
+                                } else if let Some(problem) = problems.get_mut(key) {
                                     problem.resolved_at_unix_ms = Some(entry.timestamp_unix_ms);
                                 }
                             }
@@ -128,8 +177,6 @@ impl ClientTelemetry {
                     }
                     continue;
                 }
-                // Recover pre-existing binding failures and detailed native errors
-                // from the same logs, even when no UI record was written.
                 if entry.level != "ERROR"
                     && !(entry.level == "WARN" && entry.fields.get("detail").is_some())
                 {
@@ -139,29 +186,29 @@ impl ClientTelemetry {
                     continue;
                 }
                 let span = entry.span.as_ref().or_else(|| entry.spans.last());
-                let operation_id = span
-                    .and_then(|s| s.get("velune.operation.id"))
-                    .and_then(Value::as_str)
+                let string = |name: &str| entry.fields.get(name).and_then(Value::as_str);
+                let field = |name: &str| string(name).map(str::to_owned);
+                let span_string = |name: &str| {
+                    span.and_then(|fields| fields.get(name))
+                        .and_then(Value::as_str)
+                };
+                let operation_id = string("velune.operation.id")
+                    .or_else(|| span_string("velune.operation.id"))
                     .filter(|id| !id.is_empty())
                     .map(str::to_owned);
-                if let Some(id) = &operation_id
-                    && !operations.insert(id.clone())
-                {
-                    continue;
-                }
-                let field = |name: &str| {
-                    entry
-                        .fields
-                        .get(name)
-                        .and_then(Value::as_str)
-                        .map(str::to_owned)
-                };
-                let source = span
-                    .and_then(|s| s.get("velune.operation"))
-                    .and_then(Value::as_str)
-                    .map(str::to_owned)
-                    .or_else(|| field("event"))
-                    .unwrap_or(entry.target);
+                let class = entry
+                    .fields
+                    .get("error.type")
+                    .or_else(|| span.and_then(|fields| fields.get("error.type")))
+                    .and_then(|value| serde_json::from_value::<FailureClass>(value.clone()).ok())
+                    .unwrap_or_default();
+                let copy = string("velune.problem.user_facing")
+                    .and_then(|raw| serde_json::from_str::<UserFacing>(raw).ok());
+                let source = string("velune.operation")
+                    .or_else(|| span_string("velune.operation"))
+                    .or_else(|| string("event"))
+                    .unwrap_or(&entry.target)
+                    .to_owned();
                 let occurred = entry
                     .timestamp
                     .as_deref()
@@ -177,50 +224,24 @@ impl ClientTelemetry {
                 let detail = field("detail")
                     .or_else(|| field("message"))
                     .unwrap_or_else(|| "操作失败；当时的日志未记录原始详情".into());
-                let kind = field("failure_kind").unwrap_or_else(|| "local".into());
                 let repeat = (
                     source.clone(),
-                    kind.clone(),
                     field("code"),
                     field("phase"),
                     detail.clone(),
+                    class.as_str(),
                 );
-                if let Some(open) = repeated
-                    .get(&repeat)
-                    .and_then(|id| problems.get_mut(id))
-                    .filter(|p| p.resolved_at_unix_ms.is_none())
-                {
-                    open.occurred_at_unix_ms = open.occurred_at_unix_ms.max(occurred);
-                    continue;
-                }
-                let key = format!(
-                    "{}:{line_index}",
-                    file.file_name().unwrap_or_default().to_string_lossy()
-                );
-                let first = key.bytes().fold(0xcbf29ce484222325u64, |h, b| {
-                    (h ^ u64::from(b)).wrapping_mul(0x100000001b3)
-                });
-                let second = key.bytes().rev().fold(0xcbf29ce484222325u64, |h, b| {
-                    (h ^ u64::from(b)).wrapping_mul(0x100000001b3)
-                });
-                let hex = format!("{first:016X}{second:016X}");
-                let id = format!(
-                    "{}-{}-{}-{}-{}",
-                    &hex[..8],
-                    &hex[8..12],
-                    &hex[12..16],
-                    &hex[16..20],
-                    &hex[20..]
-                );
+                let occurrence_id = backfill_id(&name, line_index);
+                let id = format_backfill_id(occurrence_id);
+                let origin = Rc::<str>::from(id.as_str());
                 let problem = DiagnosticProblem {
-                    id: id.clone(),
+                    id,
                     occurred_at_unix_ms: occurred,
                     source,
                     detail,
-                    kind,
                     code: field("code"),
                     phase: field("phase"),
-                    operation_id,
+                    operation_id: operation_id.clone(),
                     peer_id: None,
                     activity_key: if field("event").as_deref()
                         == Some("runtime_history_read_failed")
@@ -230,15 +251,59 @@ impl ClientTelemetry {
                         None
                     },
                     resolved_at_unix_ms: None,
+                    failure_class: class,
+                    title: copy.as_ref().map(|copy| copy.title.clone()),
+                    explanation: copy.as_ref().map(|copy| copy.explanation.clone()),
+                    recovery: copy.map(|copy| copy.recovery),
+                    shutdown_work_ids: string("velune.problem.shutdown_work_ids")
+                        .and_then(|raw| serde_json::from_str(raw).ok())
+                        .unwrap_or_default(),
                 };
-                repeated.insert(repeat, id.clone());
-                problems.insert(id, problem);
+                if let Some(operation) = &operation_id
+                    && let Some(key) = operations.get(operation)
+                {
+                    if let Some(previous) = problems.get_mut(key)
+                        && previous.operation_id.as_ref() == Some(operation)
+                    {
+                        previous.inherit_context(&problem);
+                    }
+                    continue;
+                }
+                if let Some(key) = repeated.get(&repeat)
+                    && let Some(open) = problems
+                        .get_mut(key)
+                        .filter(|problem| problem.resolved_at_unix_ms.is_none())
+                {
+                    open.id = problem.id;
+                    open.occurred_at_unix_ms = open.occurred_at_unix_ms.max(occurred);
+                    open.operation_id = problem.operation_id.clone();
+                    open.title = problem.title;
+                    open.explanation = problem.explanation;
+                    open.recovery = problem.recovery;
+                    open.shutdown_work_ids = problem.shutdown_work_ids;
+                    if let Some(operation) = operation_id {
+                        operations.insert(operation, Rc::clone(key));
+                    }
+                    backfill_aliases.insert(occurrence_id, Rc::clone(key));
+                    continue;
+                }
+                if let Some(operation) = operation_id {
+                    operations.insert(operation, Rc::clone(&origin));
+                }
+                repeated.insert(repeat, Rc::clone(&origin));
+                problems.insert(origin, problem);
             }
         }
         if let Some(health) = self
             .local_log_health()
             .filter(|health| health.dropped_records > 0 || health.failed_writes > 0)
         {
+            let copy = UserFacing::for_class(
+                LocalizedText::plain("本地诊断存储"),
+                FailureClass::Io,
+                None,
+                RecoveryContext::default(),
+            );
             problems.insert(
                 "local-log-health".into(),
                 DiagnosticProblem {
@@ -249,13 +314,17 @@ impl ClientTelemetry {
                         "本次进程拒绝或未确认 {} 条诊断记录，磁盘写入失败 {} 次；日志可能不完整。",
                         health.dropped_records, health.failed_writes
                     ),
-                    kind: "io".into(),
                     code: Some("local_log_incomplete".into()),
                     phase: Some("local_log".into()),
                     operation_id: None,
                     peer_id: None,
                     activity_key: Some("local-log-health".into()),
                     resolved_at_unix_ms: None,
+                    failure_class: FailureClass::Io,
+                    title: Some(copy.title),
+                    explanation: Some(copy.explanation),
+                    recovery: Some(copy.recovery),
+                    shutdown_work_ids: Vec::new(),
                 },
             );
         }
@@ -263,6 +332,50 @@ impl ClientTelemetry {
         values.sort_by_key(|p| p.occurred_at_unix_ms);
         Ok(values)
     }
+}
+
+fn committed_logs(directory: &Path) -> Result<Vec<(PathBuf, std::io::Take<std::fs::File>)>> {
+    let _committed = crate::local_log::lock_directory(directory)?;
+    let mut shards = Vec::new();
+    for path in crate::local_log::ordered_logs(directory)? {
+        let file = crate::local_log::read_log(&path)?;
+        let length = file.metadata()?.len();
+        shards.push((path, file.take(length)));
+    }
+    Ok(shards)
+}
+
+fn backfill_id(name: &str, line_index: usize) -> u128 {
+    let key = format!("{name}:{line_index}");
+    let hash = |h: u64, b: u8| (h ^ u64::from(b)).wrapping_mul(0x100000001b3);
+    let first = key.bytes().fold(0xcbf29ce484222325u64, hash);
+    let second = key.bytes().rev().fold(0xcbf29ce484222325u64, hash);
+    (u128::from(first) << 64) | u128::from(second)
+}
+
+fn format_backfill_id(id: u128) -> String {
+    let hex = format!("{id:032X}");
+    format!(
+        "{}-{}-{}-{}-{}",
+        &hex[..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..]
+    )
+}
+
+fn parse_backfill_id(id: &str) -> Option<u128> {
+    let mut parts = id.split('-');
+    let mut value = 0;
+    for width in [8, 4, 4, 4, 12] {
+        let part = parts.next()?;
+        if part.len() != width || !part.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return None;
+        }
+        value = (value << (width * 4)) | u128::from_str_radix(part, 16).ok()?;
+    }
+    parts.next().is_none().then_some(value)
 }
 
 fn now() -> i64 {
@@ -289,231 +402,34 @@ struct LogEntry {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::TelemetryIdentity;
+mod tests;
 
-    #[test]
-    fn historical_problems_survive_recovery_and_explicit_dismissal() {
-        let home = tempfile::tempdir().unwrap();
-        let logs = home.path().join("logs");
-        std::fs::create_dir(&logs).unwrap();
-        let legacy = json!({"timestamp":"2026-01-01T00:00:00Z","level":"ERROR","target":"velune_bindings",
-            "span":{"velune.operation":"bindings.organize","velune.operation.id":"synthetic-operation"},
-            "fields":{"event":"operation_failed","code":"synthetic","phase":"application","failure_kind":"invalid"}});
-        let mut bytes = format!("{legacy}\n{{\"target\":\"velune_problems\",\"fields\":{{\"scope\":\"test\",\"event\":\"problem_recorded\",\"problem\":{{}}}}}}\ninterrupted write\n").into_bytes();
-        bytes.push(0xff); // A crash may truncate a UTF-8 code point too.
-        std::fs::write(logs.join("velune.2026-01-01.jsonl"), bytes).unwrap();
-        let open = || {
-            ClientTelemetry::open(
-                home.path(),
-                TelemetryIdentity::new("test", "0.1").unwrap(),
-                true,
-                None,
-            )
-            .unwrap()
-        };
-        let first = open();
-        let incident = first.problems("test").unwrap().pop().unwrap();
-        assert_eq!(
-            incident.operation_id.as_deref(),
-            Some("synthetic-operation")
+#[test]
+fn mcp_expected_errors_do_not_create_user_problems() {
+    use crate::*;
+    let root = tempfile::tempdir().unwrap();
+    let owner = ClientTelemetry::open_service(
+        root.path(),
+        TelemetryIdentity::new("test", "fixture").unwrap(),
+        None,
+    )
+    .unwrap();
+    let fail = |stage, code| {
+        let mut op = owner.mcp_call(
+            McpEntrypoint::Collaboration,
+            McpToolName::Read,
+            McpIntentStatus::Missing,
         );
-        assert!(incident.detail.contains("未记录原始详情"));
-        first
-            .resolve_problems("test", vec![incident.id.to_lowercase()])
-            .unwrap();
-        first.shutdown().unwrap();
-        drop(first);
-
-        let second = open();
-        let history = second.problems("test").unwrap();
-        assert_eq!(history.len(), 1);
-        assert!(history[0].resolved_at_unix_ms.is_some());
-        second
-            .dismiss_problems("test", vec![incident.id.to_lowercase()])
-            .unwrap();
-        second.shutdown().unwrap();
-        drop(second);
-
-        let third = open();
-        assert!(third.problems("test").unwrap().is_empty());
-        third.shutdown().unwrap();
-    }
-
-    #[test]
-    fn repeated_backfilled_failures_stay_one_problem() {
-        let home = tempfile::tempdir().unwrap();
-        let logs = home.path().join("logs");
-        std::fs::create_dir(&logs).unwrap();
-        let failure = |second: u32, operation: &str| {
-            let span = json!({"velune.operation":"bindings.synthetic_poll","velune.operation.id":operation});
-            format!(
-                "{}\n{}\n",
-                json!({"timestamp":format!("2026-01-01T00:00:{second:02}Z"),"level":"ERROR","target":"velune_bindings","span":span,
-                    "fields":{"event":"operation_failed","code":"closed","phase":"remote","failure_kind":"closed","detail":"synthetic closed"}}),
-                json!({"timestamp":format!("2026-01-01T00:00:{second:02}Z"),"level":"ERROR","target":"velune_telemetry","span":span,
-                    "fields":{"velune.outcome":"failure","error.type":"closed"}}),
-            )
-        };
-        let early = (0..30)
-            .map(|n| failure(n, &format!("early-{n}")))
-            .collect::<String>();
-        std::fs::write(logs.join("velune.2026-01-01.jsonl"), early).unwrap();
-        let open = || {
-            ClientTelemetry::open(
-                home.path(),
-                TelemetryIdentity::new("test", "0.1").unwrap(),
-                true,
-                None,
-            )
-            .unwrap()
-        };
-        let first = open();
-        let problems = first.problems("test").unwrap();
-        assert_eq!(problems.len(), 1);
-        assert_eq!(problems[0].detail, "synthetic closed");
-        assert_eq!(problems[0].occurred_at_unix_ms, 1_767_225_629_000);
-        first
-            .dismiss_problems("test", vec![problems[0].id.clone()])
-            .unwrap();
-        first.shutdown().unwrap();
-        drop(first);
-
-        // A recurrence appended after the dismissal is a new problem; the
-        // dismissed history does not come back.
-        let second = open();
-        second
-            .writer
-            .as_ref()
-            .unwrap()
-            .persist(failure(59, "late").into_bytes())
-            .unwrap();
-        let problems = second.problems("test").unwrap();
-        assert_eq!(problems.len(), 1);
-        assert_eq!(problems[0].operation_id.as_deref(), Some("late"));
-        second.shutdown().unwrap();
-    }
-
-    fn synthetic_problem(id: &str) -> DiagnosticProblem {
-        DiagnosticProblem {
-            id: id.into(),
-            occurred_at_unix_ms: 1,
-            source: "synthetic".into(),
-            detail: "synthetic shared journal failure".into(),
-            kind: "local".into(),
-            code: None,
-            phase: None,
-            operation_id: None,
-            peer_id: None,
-            activity_key: None,
-            resolved_at_unix_ms: None,
-        }
-    }
-
-    #[test]
-    fn later_writer_records_are_resolved_and_dismissed_by_the_earlier_writer() {
-        let home = tempfile::tempdir().unwrap();
-        let open = || {
-            ClientTelemetry::open(
-                home.path(),
-                TelemetryIdentity::new("test", "0.1").unwrap(),
-                true,
-                None,
-            )
-            .unwrap()
-        };
-        let a = open();
-        let b = open();
-        let p = synthetic_problem("00000000-0000-0000-0000-000000000001");
-        b.record_problem("test", p.clone()).unwrap();
-        // A complete JSON value without its commit newline is still a bad tail.
-        // The next successful resolution must neither promote it nor stick to it.
-        let logs = home.path().join("logs");
-        {
-            use std::io::Write;
-            let _lock = crate::local_log::lock_directory(&logs).unwrap();
-            let files = crate::local_log::ordered_logs(&logs).unwrap();
-            let partial = json!({"target":"velune_problems","fields":{
-                "scope":"test","event":"problem_recorded",
-                "problem":synthetic_problem("00000000-0000-0000-0000-000000000003")}});
-            std::fs::OpenOptions::new()
-                .append(true)
-                .open(files.last().unwrap())
-                .unwrap()
-                .write_all(&serde_json::to_vec(&partial).unwrap())
-                .unwrap();
-        }
-        assert_eq!(a.problems("test").unwrap().len(), 1);
-        a.resolve_problems("test", vec![p.id.clone()]).unwrap();
-        let q = synthetic_problem("00000000-0000-0000-0000-000000000002");
-        b.record_problem("test", q.clone()).unwrap();
-        a.dismiss_problems("test", vec![q.id]).unwrap();
-        for client in [&a, &b] {
-            let problems = client.problems("test").unwrap();
-            assert_eq!(problems.len(), 1);
-            assert_eq!(problems[0].id, p.id);
-            assert!(problems[0].resolved_at_unix_ms.is_some());
-        }
-        a.shutdown().unwrap();
-        b.shutdown().unwrap();
-    }
-
-    #[test]
-    fn prefix_retention_never_drops_a_cleanup_while_retaining_its_source() {
-        let home = tempfile::tempdir().unwrap();
-        let open = || {
-            ClientTelemetry::open(
-                home.path(),
-                TelemetryIdentity::new("test", "0.1").unwrap(),
-                true,
-                None,
-            )
-            .unwrap()
-        };
-        let a = open();
-        let p = synthetic_problem("00000000-0000-0000-0000-000000000001");
-        a.record_problem("test", p.clone()).unwrap();
-        let logs = home.path().join("logs");
-        let source = {
-            let _lock = crate::local_log::lock_directory(&logs).unwrap();
-            crate::local_log::ordered_logs(&logs)
-                .unwrap()
-                .pop()
-                .unwrap()
-        };
-        let b = open();
-        let mut filler = vec![b'x'; 256 * 1024];
-        *filler.last_mut().unwrap() = b'\n';
-        // Real 8 MiB of writes moves B's cleanup to a later shard while A lives.
-        for _ in 0..32 {
-            b.writer.as_ref().unwrap().persist(filler.clone()).unwrap();
-        }
-        b.dismiss_problems("test", vec![p.id]).unwrap();
-        b.shutdown().unwrap();
-        let cleanup = {
-            let _lock = crate::local_log::lock_directory(&logs).unwrap();
-            crate::local_log::ordered_logs(&logs)
-                .unwrap()
-                .pop()
-                .unwrap()
-        };
-        assert!(cleanup > source);
-        assert!(source.exists());
-        let c = crate::local_log::LocalWriter::new(logs.clone()).unwrap();
-        for _ in 0..8 {
-            for _ in 0..32 {
-                c.persist(filler.clone()).unwrap();
-            }
-            // This deterministically failed with per-writer active pins: A's
-            // source survived while B's closed cleanup was evicted around it.
-            if source.exists() {
-                assert!(cleanup.exists());
-            }
-            assert!(a.problems("test").unwrap().is_empty());
-        }
-        assert!(!source.exists());
-        c.shutdown().unwrap();
-        a.shutdown().unwrap();
-    }
+        op.complete_mcp(Outcome::Failure, Some((stage, code)), None);
+        assert!(owner.flush());
+    };
+    fail(
+        McpErrorStage::SchemaValidation,
+        McpErrorCode::InvalidArgument,
+    );
+    fail(McpErrorStage::Execution, McpErrorCode::Forbidden);
+    assert!(owner.problems("test").unwrap().is_empty());
+    fail(McpErrorStage::Persistence, McpErrorCode::Unavailable);
+    assert_eq!(owner.problems("test").unwrap().len(), 1);
+    owner.shutdown().unwrap();
 }

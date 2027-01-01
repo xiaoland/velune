@@ -3,9 +3,6 @@ using Microsoft.UI.Xaml.Controls;
 
 namespace Velune;
 
-// The editor's quota and usage limits: the windows and amounts the provider
-// reports, as the core last observed them, and a used share per window at
-// which every route and direct call stops sending new requests to it.
 sealed partial class ProviderEditor
 {
     enum LimitControl { None, Edit, Remove }
@@ -14,19 +11,18 @@ sealed partial class ProviderEditor
     readonly StackPanel quotaSection = new() { Spacing = 4 };
     readonly StackPanel quotaWindows = new() { Spacing = 4 };
     readonly TextBlock quotaState = Ui.Muted("");
-    readonly Button refreshQuota = new() { Content = "刷新" };
-    readonly Button quotaHistory = new() { Content = "历史…" };
+    readonly Button refreshQuota = new() { Content = L10n.Text("刷新") };
+    readonly Button quotaHistory = new() { Content = L10n.Text("历史…") };
     readonly Dictionary<string, QuotaRow> windows = [];
     readonly Dictionary<string, byte> draftLimits = [];
-    readonly ToggleSwitch accountQuota = new() { OnContent = "开", OffContent = "关" };
+    readonly ToggleSwitch accountQuota = new() { OnContent = L10n.Text("开"), OffContent = L10n.Text("关") };
     readonly TextBlock accountTitle = Ui.Text(""), accountDetail = Ui.Muted("");
     Border? accountCard;
     QuotaObservation? lastQuota;
-    DispatcherTimer? quotaTimer;
+    IDisposable? quotaObservation;
+    bool queuedQuotaRead;
     bool reading;
 
-    // BuildAccountQuota offers reading the account's quota with the API key
-    // of a provider that calls a service's official address directly.
     void BuildAccountQuota()
     {
         if (subscription || authenticationSource != ProviderAuthenticationSource.ApiKey || UsesCli)
@@ -53,7 +49,6 @@ sealed partial class ProviderEditor
         ShowAccountQuota();
     }
 
-    // AccountService is the official service at the address, if it is one.
     string? AccountService() => accountCard == null ? null : VeluneBindingsMethods.ApiAccountServiceName(endpoint.Text.Trim());
 
     void ShowAccountQuota()
@@ -64,10 +59,10 @@ sealed partial class ProviderEditor
         }
         var service = AccountService();
         accountCard.Visibility = service == null ? Visibility.Collapsed : Visibility.Visible;
-        accountTitle.Text = "读取 " + service + " 账户额度";
+        accountTitle.Text = L10n.Text("读取 {value} 账户额度", service);
         accountDetail.Text = service == "OpenRouter"
-            ? "用这个 API key 向 OpenRouter 读取它的花费上限与剩余额度；没有设置上限的 Key 不报告额度。"
-            : "用这个 API key 向 " + service + " 官方地址读取账户余额；提供商表示余额不足时暂停新请求。";
+            ? L10n.Text("用这个 API key 向 OpenRouter 读取它的花费上限与剩余额度；没有设置上限的 Key 不报告额度。")
+            : L10n.Text("用这个 API key 向 {value} 官方地址读取账户余额；提供商表示余额不足时暂停新请求。", service);
         quotaSection.Visibility = quotaSource != ProviderQuotaSource.None && (service != null || quotaSource != ProviderQuotaSource.ApiAccount)
             ? Visibility.Visible : Visibility.Collapsed;
     }
@@ -83,18 +78,18 @@ sealed partial class ProviderEditor
             return;
         }
         body.Children.Add(quotaSection);
-        quotaSection.Children.Add(Ui.Heading("额度与使用上限"));
+        quotaSection.Children.Add(Ui.Heading(L10n.Text("额度与使用上限")));
         ShowAccountQuota();
         var remaining = page.Usage == UsageDisplay.Remaining;
         var about = remaining
-            ? "为每个额度窗口设置至少保留的比例，剩余低于它时暂停新请求；对所有路由和直接调用共同生效。"
-            : "为每个额度窗口设置已用比例上限，达到时暂停新请求；对所有路由和直接调用共同生效。";
+            ? L10n.Text("为每个额度窗口设置至少保留的比例，剩余低于它时暂停新请求；对所有路由和直接调用共同生效。")
+            : L10n.Text("为每个额度窗口设置已用比例上限，达到时暂停新请求；对所有路由和直接调用共同生效。");
         var state = new StackPanel { Spacing = 2 };
         state.Children.Add(Ui.Text(UsesAntigravity
-            ? "额度按本机执行目标归属。上限适用于对应额度组的模型。已设上限的组失去模型映射时，暂停向此目标派发，直到恢复映射或保存移除上限。"
-            : about + "上限依据供应商观测，不是计费硬预算。"));
+            ? L10n.Text("额度按本机执行目标归属。上限适用于对应额度组的模型。已设上限的组失去模型映射时，暂停向此目标派发，直到恢复映射或保存移除上限。")
+            : about + " " + L10n.Text("上限依据供应商观测，不是计费硬预算。")));
         state.Children.Add(quotaState);
-        refreshQuota.Click += (_, _) => ReadQuota(true);
+        refreshQuota.Click += async (_, _) => await ReadQuota(true);
         quotaHistory.Click += async (_, _) =>
         {
             if (existing is { } provider)
@@ -129,25 +124,28 @@ sealed partial class ProviderEditor
             StopQuota();
             return;
         }
-        quotaTimer ??= new DispatcherTimer();
-        quotaTimer.Tick -= QuotaTick;
-        quotaTimer.Tick += QuotaTick;
-        ReadQuota(false);
+        if (quotaObservation != null)
+        {
+            _ = ReadQuota(false);
+            return;
+        }
+        quotaObservation = page.Core.Changes.Subscribe(Device.Local, _ => ReadQuota(false), topic: DataTopic.ProviderQuota);
     }
 
-    void StopQuota() => quotaTimer?.Stop();
-
-    void QuotaTick(object? sender, object e) => ReadQuota(false);
-
-    // Reads the provider's observation and lets the core refresh it when due.
-    async void ReadQuota(bool refresh)
+    void StopQuota()
     {
-        if (reading || !IsLoaded || existing is not { } provider || !CanReadQuota || (refresh && UsesAntigravity && page.Busy))
+        quotaObservation?.Dispose();
+        quotaObservation = null;
+    }
+
+    async Task ReadQuota(bool refresh)
+    {
+        if (reading) { queuedQuotaRead = true; return; }
+        if (!IsLoaded || existing is not { } provider || !CanReadQuota || (refresh && UsesAntigravity && page.Busy))
         {
             return;
         }
         reading = true;
-        quotaTimer?.Stop();
         refreshQuota.IsEnabled = false;
         QuotaObservation? status = null;
         try
@@ -166,21 +164,18 @@ sealed partial class ProviderEditor
             if (IsLoaded && existing is { } current && provider.Id == current.Id && provider.ExecutionBackend == current.ExecutionBackend)
             {
                 quotaState.Text = Core.Describe(problem);
-                Problems.Failing(Problems.Key("quota", Device.Local, provider.Id), "读取提供商「" + provider.Name + "」的额度", problem);
+                Problems.Failing(Problems.Key("quota", Device.Local, provider.Id), L10n.Text("读取提供商「{value}」的额度", provider.Name), problem);
             }
         }
         reading = false;
-        if (IsLoaded && quotaTimer != null)
+        if (IsLoaded && quotaObservation != null)
         {
             refreshQuota.IsEnabled = status?.Refreshing != true;
-            if (!CanReadQuota)
+            if (queuedQuotaRead)
             {
-                return;
+                queuedQuotaRead = false;
+                await ReadQuota(false);
             }
-            var soon = status?.Refreshing == true
-                || (!UsesAntigravity && (status == null || status.Windows.Length == 0 && status.Freshness == QuotaFreshness.Unknown));
-            quotaTimer.Interval = TimeSpan.FromSeconds(soon ? 2 : 30);
-            quotaTimer.Start();
         }
     }
 
@@ -188,18 +183,18 @@ sealed partial class ProviderEditor
     {
         refreshQuota.Visibility = CanReadQuota ? Visibility.Visible : Visibility.Collapsed;
         quotaHistory.Visibility = CanReadQuota ? Visibility.Visible : Visibility.Collapsed;
-        quotaState.Text = UsesAntigravity && !CanReadQuota ? "保存本机 agy 执行目标后读取额度。"
-            : existing == null || (!UsesAntigravity && existing.QuotaSource == ProviderQuotaSource.None) ? "保存并完成认证后，这里显示额度窗口。"
-            : !CanReadQuota ? (authenticationSource == ProviderAuthenticationSource.ApiKey ? "配置 API key 后显示额度。" : "登录后显示额度窗口。")
-            : status == null ? "正在读取额度…"
+        quotaState.Text = UsesAntigravity && !CanReadQuota ? L10n.Text("保存本机 agy 执行目标后读取额度。")
+            : existing == null || (!UsesAntigravity && existing.QuotaSource == ProviderQuotaSource.None) ? L10n.Text("保存并完成认证后，这里显示额度窗口。")
+            : !CanReadQuota ? (authenticationSource == ProviderAuthenticationSource.ApiKey ? L10n.Text("配置 API key 后显示额度。") : L10n.Text("登录后显示额度窗口。"))
+            : status == null ? L10n.Text("正在读取额度…")
             : status.Problem is { Length: > 0 } problem
-                ? problem + (status.Freshness == QuotaFreshness.Stale ? " 上次观测已过期。" : "")
+                ? L10n.Diagnostic(problem) + (status.Freshness == QuotaFreshness.Stale ? " " + L10n.Text("上次观测已过期。") : "")
             : status.Freshness switch
             {
-                QuotaFreshness.Unsupported => "此提供商不报告额度。",
-                QuotaFreshness.Unknown when status.Refreshing => "正在读取额度…",
-                QuotaFreshness.Unknown => "额度未知。",
-                QuotaFreshness.Stale => "额度观测已过期，将重新读取。",
+                QuotaFreshness.Unsupported => L10n.Text("此提供商不报告额度。"),
+                QuotaFreshness.Unknown when status.Refreshing => L10n.Text("正在读取额度…"),
+                QuotaFreshness.Unknown => L10n.Text("额度未知。"),
+                QuotaFreshness.Stale => L10n.Text("额度观测已过期，将重新读取。"),
                 _ when status.Available == false => Quota.LimitedObservation,
                 _ => Quota.Balances(status),
             };
@@ -247,7 +242,7 @@ sealed partial class ProviderEditor
         }
     }
 
-    string UnmappedLimit(string id) => Quota.Ceiling(draftLimits[id], page.Usage, false) + " · 当前未取得模型映射";
+    string UnmappedLimit(string id) => L10n.Text("{value} · 当前未取得模型映射", Quota.Ceiling(draftLimits[id], page.Usage, false));
 
     void ClearQuotaWindows()
     {
@@ -255,7 +250,6 @@ sealed partial class ProviderEditor
         quotaWindows.Children.Clear();
     }
 
-    // Keep the current input whenever the window updates without changing its kind.
     QuotaRow WindowRow(string id, LimitControl control)
     {
         if (windows.TryGetValue(id, out var previous) && previous.Control == control)
@@ -270,10 +264,10 @@ sealed partial class ProviderEditor
             {
                 Minimum = remaining ? 0 : 1,
                 Maximum = remaining ? 99 : 100,
-                PlaceholderText = "不设上限",
+                PlaceholderText = L10n.Text("不设上限"),
                 SpinButtonPlacementMode = NumberBoxSpinButtonPlacementMode.Compact,
                 MinWidth = 140,
-                Header = remaining ? "至少保留（%）" : "已用上限（%）",
+                Header = remaining ? L10n.Text("至少保留（%）") : L10n.Text("已用上限（%）"),
                 Value = draftLimits.TryGetValue(id, out var kept)
                     ? remaining ? 100 - kept : kept
                     : double.NaN,
@@ -299,7 +293,7 @@ sealed partial class ProviderEditor
         }
         else if (control == LimitControl.Remove)
         {
-            var remove = new Button { Content = "移除上限" };
+            var remove = new Button { Content = L10n.Text("移除上限") };
             remove.Click += (_, _) =>
             {
                 draftLimits.Remove(id);
@@ -327,6 +321,5 @@ sealed partial class ProviderEditor
         return row;
     }
 
-    // An absent or unscoped window keeps its saved limit until explicitly removed.
     QuotaLimit[] Limits() => [.. draftLimits.Select(pair => new QuotaLimit(pair.Key, pair.Value))];
 }

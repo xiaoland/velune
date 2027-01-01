@@ -8,6 +8,85 @@ impl Drop for Directory {
 }
 
 #[test]
+fn native_terminals_wake_before_and_after_owner_registration() {
+    use std::{
+        net::TcpListener,
+        task::{Wake, Waker},
+    };
+
+    struct OwnerWake(mpsc::Sender<()>);
+    impl Wake for OwnerWake {
+        fn wake(self: Arc<Self>) {
+            let _ = self.0.send(());
+        }
+    }
+
+    // The side socket feeds native stdout without writing a client RPC frame.
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let mut command = velune_process::command("python3");
+    command.args([
+        "-u",
+        "-c",
+        r#"
+import shutil, socket, sys
+with socket.create_connection(('127.0.0.1', int(sys.argv[1]))) as source:
+    shutil.copyfileobj(source.makefile('rb', buffering=0), sys.stdout.buffer)
+"#,
+        &listener.local_addr().unwrap().port().to_string(),
+    ]);
+    let mut rpc =
+        RpcClient::spawn_at(command, &crate::execution::ExecutionTarget::Local, None).unwrap();
+    let limit = Duration::from_secs(5);
+    let (connected, port) = mpsc::channel();
+    thread::spawn(move || {
+        let _ = connected.send(listener.accept());
+    });
+    let (mut native, _) = port
+        .recv_timeout(limit)
+        .expect("native stdout connected")
+        .unwrap();
+    let mut finish = |id| {
+        writeln!(
+            native,
+            "{}",
+            json!({
+                "method":"turn/completed", "params":{"turn":{"id":id,"status":"completed"}}
+            })
+        )
+        .unwrap()
+    };
+
+    finish("before-register");
+    rpc.wait_for_poll(Instant::now() + limit).unwrap();
+    assert_eq!(
+        rpc.deferred_permits.len(),
+        1,
+        "the original terminal already reached the reader"
+    );
+    let (signal, wake) = mpsc::channel();
+    rpc.readiness
+        .register(&Waker::from(Arc::new(OwnerWake(signal))));
+    wake.recv_timeout(limit)
+        .expect("registration must wake for the buffered terminal");
+    assert_eq!(
+        rpc.poll().unwrap()[0]["params"]["turn"]["id"],
+        "before-register"
+    );
+
+    finish("after-register");
+    let deadline = Instant::now() + limit;
+    loop {
+        wake.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .expect("reader must wake the owner for the new terminal");
+        if let Some(terminal) = rpc.poll().unwrap().first() {
+            assert_eq!(terminal["params"]["turn"]["id"], "after-register");
+            break;
+        }
+    }
+    rpc.shutdown();
+}
+
+#[test]
 fn physical_reply_and_explicit_cancel_reserve_cross_rpc_barrier_and_poll() {
     let root = Directory(std::env::temp_dir().join(format!(
                 "velune-rpc-admission-{}-{}",
@@ -18,7 +97,7 @@ fn physical_reply_and_explicit_cancel_reserve_cross_rpc_barrier_and_poll() {
                     .as_nanos()
             )));
     std::fs::create_dir(&root.0).unwrap();
-    let mut command = crate::process::command("python3");
+    let mut command = velune_process::command("python3");
     command.args(["-u", "-c", r#"
 import json, pathlib, sys, time
 root = pathlib.Path(sys.argv[1])
@@ -32,41 +111,44 @@ for line in sys.stdin:
         RpcClient::spawn_at(command, &crate::execution::ExecutionTarget::Local, None).unwrap();
     rpc.defer_cleanup();
     let deadline = Instant::now() + Duration::from_secs(5);
-    let (id, prompt) = rpc
-        .enqueue_request_receipt(
+    let id = rpc
+        .enqueue_request(
             "synthetic/prompt",
             &json!({"text":"x".repeat(9 * 1024 * 1024)}),
             deadline,
         )
         .unwrap();
+    let prompt = rpc.writes.pop().unwrap().1;
     let reply = rpc
         .enqueue_reply_receipt(&json!(900), &json!({}), deadline)
         .unwrap();
-    let reject = rpc
-        .enqueue_rejection_receipt(&json!(901), "unsupported", deadline)
-        .unwrap();
-    let cancel = rpc
-        .enqueue_notification_receipt_with_class(
-            "synthetic/cancel",
-            &json!({}),
-            WriteClass::ProtocolReplyCancel,
-            deadline,
-        )
-        .unwrap();
-    let (_, interrupt) = rpc
-        .enqueue_request_receipt_with_class(
-            "synthetic/interrupt",
-            &json!({}),
-            WriteClass::ProtocolReplyCancel,
-            deadline,
-        )
-        .unwrap();
+    rpc.enqueue_rejection(&json!(901), "unsupported").unwrap();
+    let reject = rpc.writes.pop().unwrap().1;
+    rpc.enqueue_notification_with_class(
+        "synthetic/cancel",
+        &json!({}),
+        WriteClass::ProtocolReplyCancel,
+        deadline,
+    )
+    .unwrap();
+    let cancel = rpc.writes.pop().unwrap().1;
+    rpc.enqueue_request_with_class(
+        "synthetic/interrupt",
+        &json!({}),
+        WriteClass::ProtocolReplyCancel,
+        deadline,
+    )
+    .unwrap();
+    let interrupt = rpc.writes.pop().unwrap().1;
     assert!(
-        rpc.enqueue_notification_receipt("synthetic/not-control", &json!({}), deadline)
-            .is_err()
+        rpc.enqueue_notification_with_class(
+            "synthetic/not-control",
+            &json!({}),
+            WriteClass::Ordinary,
+            deadline
+        )
+        .is_err()
     );
-    // Control reserve is bounded too. Local rejection preserves the frame,
-    // deadline and a healthy connection; it never clears a failure barrier.
     let frame = OwnedFrame::new(b"{}\n".to_vec(), 1024);
     let pointer = frame.bytes.as_ptr();
     let rejected = rpc
@@ -88,9 +170,8 @@ for line in sys.stdin:
     }
     assert!(noticed);
     for receipt in [&prompt, &reply, &reject, &cancel, &interrupt] {
-        assert!(receipt.try_complete().is_none());
+        assert!(receipt.try_outcome().is_none());
     }
-    // The same terminal barrier applies to ALL classes and synchronous helpers.
     rpc.failed = Some(Error::with_code("synthetic recorded terminal", "transport"));
     let rejected = rpc
         .try_enqueue_owned_frame(rejected.frame, rejected.class, rejected.deadline)
@@ -120,28 +201,6 @@ for line in sys.stdin:
 }
 
 #[test]
-fn local_allocation_refusal_is_not_a_transport_failure() {
-    let mut command = crate::process::command("python3");
-    command.args(["-u", "-c", "import sys, json\nfor line in sys.stdin: print(json.dumps({'method':'synthetic/received'}), flush=True)"]);
-    let mut rpc =
-        RpcClient::spawn_at(command, &crate::execution::ExecutionTarget::Local, None).unwrap();
-    let deadline = Instant::now() + Duration::from_secs(3);
-    let frame = OwnedFrame::new(Vec::with_capacity(1024), 512);
-    let pointer = frame.bytes.as_ptr();
-    let rejected = rpc
-        .try_enqueue_owned_frame(frame, WriteClass::Ordinary, deadline)
-        .err()
-        .unwrap();
-    assert_eq!(rejected.error.kind(), std::io::ErrorKind::InvalidInput);
-    assert_eq!(rejected.frame.bytes.as_ptr(), pointer);
-    assert!(rpc.failed.is_none());
-    rpc.write(&json!({"synthetic":"after-budget-refusal"}))
-        .unwrap();
-    assert!(rpc.input.is_some());
-    rpc.shutdown();
-}
-
-#[test]
 fn queued_request_keeps_protocol_notifications_live_while_stdin_is_blocked() {
     let root = std::env::temp_dir().join(format!(
         "velune-rpc-write-gate-{}-{}",
@@ -152,7 +211,7 @@ fn queued_request_keeps_protocol_notifications_live_while_stdin_is_blocked() {
             .as_nanos()
     ));
     std::fs::create_dir(&root).unwrap();
-    let mut command = crate::process::command("python3");
+    let mut command = velune_process::command("python3");
     command.args([
         "-c",
         r#"

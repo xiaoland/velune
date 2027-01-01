@@ -2,8 +2,8 @@
 <UserControl
     x:Class="Velune.ConversationView"
     xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:local="using:Velune"
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
-    <!-- The tab shows the title; the outline's button is on the tab bar. -->
     <Grid x:Name="Body">
         <Grid.RowDefinitions>
             <RowDefinition Height="*" />
@@ -18,16 +18,17 @@
             Padding="0,8,0,8"
             IsItemClickEnabled="False"
             SelectionMode="None">
+            <ListView.Header>
+                <Button x:Name="HistoryPageButton" HorizontalAlignment="Center" Visibility="Collapsed" />
+            </ListView.Header>
             <ListView.ItemsPanel>
                 <ItemsPanelTemplate>
                     <ItemsStackPanel ItemsUpdatingScrollMode="KeepLastItemInView" />
                 </ItemsPanelTemplate>
             </ListView.ItemsPanel>
             <ListView.ItemContainerStyle>
-                <!-- Messages are read, not chosen: no hover or selection. -->
                 <Style TargetType="ListViewItem">
                     <Setter Property="HorizontalContentAlignment" Value="Stretch" />
-                    <!-- Rows take the keyboard for 转到消息: arrows move, the row shows the focus ring. -->
                     <Setter Property="IsTabStop" Value="True" />
                     <Setter Property="UseSystemFocusVisuals" Value="True" />
                     <Setter Property="Template">
@@ -41,15 +42,14 @@
             </ListView.ItemContainerStyle>
         </ListView>
         <ProgressRing x:Name="Spinner" Grid.Row="0" IsActive="False" />
-        <!-- Clear of the scroll bar, which runs along the right edge. -->
         <Button
             x:Name="BottomButton"
             Grid.Row="0"
             Margin="0,0,28,12"
             HorizontalAlignment="Right"
             VerticalAlignment="Bottom"
-            AutomationProperties.Name="回到底部"
-            ToolTipService.ToolTip="回到底部"
+            AutomationProperties.Name="{local:Translate Source='回到底部'}"
+            ToolTipService.ToolTip="{local:Translate Source='回到底部'}"
             Visibility="Collapsed">
             <FontIcon FontSize="14" Glyph="&#xE74B;" />
         </Button>
@@ -64,11 +64,10 @@
                 Foreground="{ThemeResource TextFillColorSecondaryBrush}"
                 TextAlignment="Center"
                 TextWrapping="Wrap" />
-            <!-- A device without a runtime has nothing to start a conversation on. -->
             <Button
                 x:Name="RuntimeButton"
                 HorizontalAlignment="Center"
-                Content="添加 Agent 运行时…"
+                Content="{local:Translate Source='添加代理…'}"
                 Style="{ThemeResource AccentButtonStyle}"
                 Visibility="Collapsed" />
         </StackPanel>
@@ -84,9 +83,7 @@
             CornerRadius="8"
             Visibility="Collapsed" />
 
-        <!-- Under the transcript, or in the composer's tool window. -->
         <Grid x:Name="ComposerArea" x:FieldModifier="internal" Grid.Row="3">
-            <!-- A native sub-agent's conversation is read-only: the conversation that started it continues it. -->
             <Border
                 x:Name="SubAgentBar"
                 Padding="16,12,16,12"
@@ -101,9 +98,9 @@
                     <TextBlock
                         VerticalAlignment="Center"
                         Foreground="{ThemeResource TextFillColorSecondaryBrush}"
-                        Text="这是子 Agent 的会话，由启动它的会话继续。"
+                        Text="{local:Translate Source='这是子代理的会话，由启动它的会话继续。'}"
                         TextWrapping="Wrap" />
-                    <Button x:Name="ParentButton" Grid.Column="1" Content="打开父会话" />
+                    <Button x:Name="ParentButton" Grid.Column="1" Content="{local:Translate Source='打开父会话'}" />
                 </Grid>
             </Border>
 
@@ -114,7 +111,6 @@
                 BorderBrush="{ThemeResource DividerStrokeColorDefaultBrush}"
                 BorderThickness="0,1,0,0">
                 <StackPanel Spacing="8">
-                    <!-- The send queue: messages sent while a turn runs, sent one by one after it. -->
                     <InfoBar
                         x:Name="QueueBar"
                         IsClosable="False"
@@ -129,8 +125,6 @@
                         Visibility="Collapsed">
                         <StackPanel x:Name="AttachmentPanel" Orientation="Horizontal" Spacing="6" />
                     </ScrollViewer>
-                    <!-- The / commands and @ files: ↑↓ choose, Enter or Tab take one, while the text keeps the keyboard.
-                         A popup over what is above the text, so the composer's area keeps its height. -->
                     <Popup
                         x:Name="CompletionPopup"
                         DesiredPlacement="Top"
@@ -148,12 +142,14 @@
                     </Popup>
                     <TextBlock x:Name="InputLock" TextWrapping="Wrap" IsTextSelectionEnabled="True" Visibility="Collapsed" />
                     <Button x:Name="HandoffActionButton" Visibility="Collapsed" />
+                    <Button x:Name="ProjectButton" HorizontalAlignment="Left" Visibility="Collapsed"
+                        ToolTipService.ToolTip="{local:Translate Source='选择新会话的项目'}" />
                     <TextBox
                         x:Name="Input"
                         MinHeight="64"
                         MaxHeight="240"
                         AcceptsReturn="True"
-                        PlaceholderText="输入消息，Enter 发送"
+                        PlaceholderText="{local:Translate Source='输入消息，Enter 发送'}"
                         ScrollViewer.VerticalScrollBarVisibility="Auto"
                         TextWrapping="Wrap" />
                     <Grid ColumnSpacing="8">
@@ -164,33 +160,25 @@
                         <StackPanel Orientation="Horizontal" Spacing="4">
                             <Button
                                 x:Name="AttachButton"
-                                AutomationProperties.Name="附加文件"
+                                AutomationProperties.Name="{local:Translate Source='附加文件'}"
                                 Padding="8,6,8,6"
-                                ToolTipService.ToolTip="附加文件或图片；也可拖入或粘贴图片">
+                                ToolTipService.ToolTip="{local:Translate Source='附加文件或图片；也可拖入或粘贴图片'}">
                                 <FontIcon FontSize="14" Glyph="&#xE723;" />
                             </Button>
-                            <DropDownButton x:Name="AgentButton" ToolTipService.ToolTip="下一轮的运行时、模型与推理强度">
+                            <DropDownButton x:Name="AgentButton">
+                                <DropDownButton.Content>
+                                    <TextBlock x:Name="AgentButtonSummary" Text="{local:Translate Source='执行设置'}" MaxWidth="216" TextTrimming="CharacterEllipsis" />
+                                </DropDownButton.Content>
                                 <DropDownButton.Flyout>
                                     <MenuFlyout x:Name="AgentMenu" Placement="TopEdgeAlignedLeft" />
                                 </DropDownButton.Flyout>
                             </DropDownButton>
-                            <Button x:Name="CompactButton" Content="压缩上下文" />
-                            <DropDownButton x:Name="PermissionButton">
-                                <DropDownButton.Flyout>
-                                    <MenuFlyout x:Name="PermissionMenu" Placement="TopEdgeAlignedLeft" />
-                                </DropDownButton.Flyout>
-                            </DropDownButton>
-                            <DropDownButton x:Name="CwdButton">
-                                <DropDownButton.Flyout>
-                                    <MenuFlyout x:Name="CwdMenu" Placement="TopEdgeAlignedLeft" />
-                                </DropDownButton.Flyout>
-                            </DropDownButton>
+                            <Button x:Name="CompactButton" Content="{local:Translate Source='压缩上下文'}" />
                         </StackPanel>
                         <StackPanel
                             Grid.Column="1"
                             Orientation="Horizontal"
                             Spacing="4">
-                            <!-- The status line: what the settings keep in sight; the button shows all. -->
                             <Button
                                 x:Name="StatusButton"
                                 Padding="8,4,8,4"
@@ -203,11 +191,10 @@
                             </Button>
                             <Button
                                 x:Name="StopButton"
-                                Content="停止"
                                 ToolTipService.ToolTip="Esc" />
                             <Button
                                 x:Name="SendButton"
-                                Content="发送"
+                                Content="{local:Translate Source='发送'}"
                                 Style="{ThemeResource AccentButtonStyle}"
                                 ToolTipService.ToolTip="Enter" />
                         </StackPanel>

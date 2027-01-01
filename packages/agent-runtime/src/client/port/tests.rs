@@ -1,5 +1,8 @@
 use super::*;
+use base64::Engine as _;
 use velune_test_support::TempRoot;
+
+mod receipts;
 
 struct Fixture {
     client: Client,
@@ -57,6 +60,7 @@ fn pi_metadata_timeout_does_not_poison_an_active_compaction() {
     for operation in [
         PiOperation::SetName("new title".into()),
         PiOperation::Background(json!({"operation":"snapshot"})),
+        PiOperation::GetCommands,
     ] {
         assert_compaction_survives_metadata_timeout(operation);
     }
@@ -175,7 +179,7 @@ for line in sys.stdin:
         .client
         .enqueue_pi(prompt(), Some(Instant::now() + Duration::from_secs(60)))
         .unwrap();
-    fixture.client.poll_pi(); // dispatch before simulating a lost/late response
+    fixture.client.poll_pi();
     let commands = fixture.root.join("wire-commands");
     let ready = Instant::now() + Duration::from_secs(2);
     loop {
@@ -241,275 +245,19 @@ for line in sys.stdin:
     fixture.client.poll_pi();
     assert_eq!(std::fs::read_to_string(&commands).unwrap(), "prompt\n");
     assert!(
-        fixture.client.child.try_wait().unwrap().is_none(),
+        fixture
+            .client
+            .child
+            .as_mut()
+            .unwrap()
+            .try_wait()
+            .unwrap()
+            .is_none(),
         "poll and ticket consumption never kill/reap"
     );
     assert!(
         fixture.client.pi_cleanup_required(),
         "failed cancellation needs terminal cleanup, not a new protocol mutation"
-    );
-}
-
-#[test]
-fn pi_port_written_does_not_ack_prompt_or_renew_explicit_deadline() {
-    let mut fixture = Fixture::new();
-    let _sender = fixture.incoming();
-    let deadline = Instant::now() + Duration::from_secs(20);
-    let ticket = fixture.client.enqueue_pi(prompt(), Some(deadline)).unwrap();
-    let until = Instant::now() + Duration::from_secs(2);
-    loop {
-        let evidence = phases(fixture.client.poll_pi());
-        assert!(
-            !evidence
-                .iter()
-                .any(|phase| matches!(phase, PiReceiptPhase::Accepted(_)))
-        );
-        if evidence.contains(&PiReceiptPhase::Written) {
-            break;
-        }
-        assert!(Instant::now() < until);
-        thread::sleep(Duration::from_millis(5));
-    }
-    let operation = &fixture.client.port.as_ref().unwrap().operations[&ticket.sequence];
-    assert_eq!(operation.response_deadline, Some(deadline));
-    assert!(operation.bytes.is_none());
-    let default = fixture.client.enqueue_pi(prompt(), None).unwrap();
-    assert!(
-        fixture.client.port.as_ref().unwrap().operations[&default.sequence]
-            .response_deadline
-            .is_none()
-    );
-    let reply = fixture
-        .client
-        .enqueue_pi(
-            PiOperation::DialogReply(
-                json!({"type":"extension_ui_response","id":"dialog","value":"answer"}),
-            ),
-            Some(deadline),
-        )
-        .unwrap();
-    assert!(
-        fixture.client.port.as_ref().unwrap().operations[&reply.sequence].write_deadline
-            <= Instant::now() + RESPONSE_TIMEOUT
-    );
-}
-
-#[test]
-fn pi_port_pending_and_unconsumed_evidence_reserve_replies_and_count_encoded_bytes() {
-    let mut fixture = Fixture::new();
-    let _sender = fixture.incoming();
-    let assert_capacity_full = |result: Result<PiTicket>| {
-        assert!(
-            matches!(&result, Err(Error::Transport(detail))
-                if detail == "Pi operation/evidence capacity full"),
-            "expected capacity rejection: {result:?}"
-        );
-    };
-    for _ in 0..OPERATIONS - RESERVED {
-        fixture.client.enqueue_pi(prompt(), None).unwrap();
-    }
-    assert_capacity_full(fixture.client.enqueue_pi(prompt(), None));
-    for index in 0..RESERVED - 2 {
-        fixture.client.enqueue_pi(PiOperation::DialogReply(json!({"type":"extension_ui_response","id":format!("reply-{index}"),"value":"answer"})),None).unwrap();
-    }
-    assert_capacity_full(fixture.client.enqueue_pi(
-        PiOperation::DialogReply(
-            json!({"type":"extension_ui_response","id":"overflow","value":"answer"}),
-        ),
-        None,
-    ));
-    fixture
-        .client
-        .enqueue_pi(PiOperation::ClearQueue, None)
-        .unwrap();
-    fixture.client.enqueue_pi(PiOperation::Abort, None).unwrap();
-    assert_capacity_full(fixture.client.enqueue_pi(PiOperation::Abort, None));
-    let port = fixture.client.port.as_ref().unwrap();
-    assert_eq!(
-        port.bytes,
-        port.operations
-            .values()
-            .map(|operation| operation.bytes.as_ref().unwrap().capacity())
-            .sum::<usize>()
-    );
-    // Abandonment leaves evidence owning a slot until the owner consumes it.
-    let ticket = port.operations.values().next().unwrap().ticket;
-    assert!(fixture.client.abandon_queued_pi(ticket));
-    assert_capacity_full(fixture.client.enqueue_pi(PiOperation::Abort, None));
-    // Poll also dispatches writes. A later enqueue can harvest fresh Written
-    // evidence after that poll returned, so keep consuming until capacity is
-    // available rather than assuming one poll consumed every physical receipt.
-    let deadline = Instant::now() + Duration::from_secs(2);
-    let mut abandoned_receipts = 0;
-    loop {
-        abandoned_receipts += fixture
-            .client
-            .poll_pi()
-            .iter()
-            .filter(|item| {
-                matches!(item, PiPortItem::Receipt(receipt)
-                    if receipt.ticket == ticket && matches!(receipt.phase, PiReceiptPhase::NotSent))
-            })
-            .count();
-        let admitted = fixture.client.enqueue_pi(PiOperation::Abort, None);
-        if admitted.is_ok() {
-            break;
-        }
-        assert_capacity_full(admitted);
-        assert!(
-            Instant::now() < deadline,
-            "consumed evidence did not release capacity"
-        );
-        thread::yield_now();
-    }
-    assert_eq!(abandoned_receipts, 1);
-    fixture.client.port.as_mut().unwrap().next = u64::MAX;
-    // Exhaustion is checked, never wrapped into an existing wire id.
-    fixture.client.port.as_mut().unwrap().operations.clear();
-    let exhausted = fixture.client.enqueue_pi(PiOperation::Abort, None);
-    assert!(
-        matches!(&exhausted, Err(Error::Transport(detail)) if detail == "Pi sequence exhausted"),
-        "expected checked sequence exhaustion: {exhausted:?}"
-    );
-}
-
-#[test]
-fn pi_port_awaiting_user_is_intermediate_and_one_way_reply_can_only_be_written() {
-    let mut fixture = Fixture::new();
-    let sender = fixture.incoming();
-    let ticket = fixture.client.enqueue_pi(prompt(), None).unwrap();
-    fixture.client.poll_pi();
-    let mut awaiting = response(&fixture.client, ticket, true);
-    awaiting["data"]["disposition"] = json!("awaiting_user");
-    sender.send(Incoming::Record(awaiting)).unwrap();
-    let evidence = phases(fixture.client.poll_pi());
-    assert!(
-        evidence
-            .iter()
-            .any(|phase| matches!(phase, PiReceiptPhase::AwaitingUser(_)))
-    );
-    assert!(!evidence.iter().any(|phase| matches!(
-        phase,
-        PiReceiptPhase::Accepted(_) | PiReceiptPhase::Outcome(_)
-    )));
-    assert!(
-        fixture
-            .client
-            .port
-            .as_ref()
-            .unwrap()
-            .operations
-            .contains_key(&ticket.sequence)
-    );
-    let reply = fixture
-        .client
-        .enqueue_pi(
-            PiOperation::DialogReply(
-                json!({"type":"extension_ui_response","id":"native-dialog","value":"answer"}),
-            ),
-            None,
-        )
-        .unwrap();
-    // Even a forged response must not turn this one-way message into Accepted.
-    sender
-        .send(Incoming::Record(response(&fixture.client, reply, true)))
-        .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(2);
-    let mut written = false;
-    while !written {
-        for item in fixture.client.poll_pi() {
-            if let PiPortItem::Receipt(receipt) = item
-                && receipt.ticket == reply
-            {
-                assert_eq!(receipt.phase, PiReceiptPhase::Written);
-                written = true;
-            }
-        }
-        assert!(Instant::now() < deadline);
-        thread::sleep(Duration::from_millis(5));
-    }
-    sender
-        .send(Incoming::Record(response(&fixture.client, ticket, true)))
-        .unwrap();
-    assert!(
-        phases(fixture.client.poll_pi())
-            .iter()
-            .any(|phase| matches!(phase, PiReceiptPhase::Outcome(_)))
-    );
-}
-
-#[test]
-fn pi_port_retains_a_legal_maximum_image_and_reserves_its_actual_encoded_allocation() {
-    let mut fixture = Fixture::new();
-    let image_path = fixture.root.join("synthetic.jpg");
-    let mut bytes = vec![0; 20 * 1024 * 1024];
-    bytes[..3].copy_from_slice(&[0xff, 0xd8, 0xff]);
-    std::fs::write(&image_path, &bytes).unwrap();
-    drop(bytes);
-    let image = crate::TurnImage::read(&image_path, crate::ImageType::Jpeg).unwrap();
-    let ticket = fixture
-        .client
-        .enqueue_pi(
-            PiOperation::Prompt(crate::TurnInput {
-                text: String::new(),
-                effort: None,
-                permission_mode: None,
-                images: vec![image],
-            }),
-            None,
-        )
-        .unwrap();
-    let port = fixture.client.port.as_ref().unwrap();
-    let encoded = port.operations[&ticket.sequence].bytes.as_ref().unwrap();
-    assert!(
-        encoded.len() > 26 * 1024 * 1024,
-        "full image is encoded, never truncated to the transport's 8 MiB queue budget"
-    );
-    assert_eq!(port.bytes, encoded.capacity());
-    assert!(port.bytes <= PAYLOAD_BYTES);
-    assert!(fixture.client.abandon_queued_pi(ticket));
-}
-
-#[test]
-fn pi_port_rejected_thinking_never_dispatches_the_reserved_dependent_prompt() {
-    let mut fixture = Fixture::new();
-    let sender = fixture.incoming();
-    let thinking = fixture
-        .client
-        .enqueue_pi(PiOperation::ThinkingLevel("high".into()), None)
-        .unwrap();
-    let PiOperation::Prompt(input) = prompt() else {
-        unreachable!()
-    };
-    let dependent = fixture
-        .client
-        .enqueue_pi_after_thinking(input, thinking, None)
-        .unwrap();
-    assert!(
-        fixture.client.port.as_ref().unwrap().bytes
-            > fixture.client.port.as_ref().unwrap().operations[&thinking.sequence].size
-    );
-    sender
-        .send(Incoming::Record(response(&fixture.client, thinking, false)))
-        .unwrap();
-    let items = fixture.client.poll_pi();
-    let evidence = items
-        .iter()
-        .filter_map(|item| match item {
-            PiPortItem::Receipt(receipt) if receipt.ticket == dependent => Some(&receipt.phase),
-            _ => None,
-        })
-        .collect::<Vec<_>>();
-    assert_eq!(evidence, vec![&PiReceiptPhase::NotSent]);
-    assert!(!fixture.client.pi_cleanup_required());
-    assert!(
-        !fixture
-            .client
-            .port
-            .as_ref()
-            .unwrap()
-            .operations
-            .contains_key(&dependent.sequence)
     );
 }
 
@@ -642,7 +390,6 @@ fn pi_review_encoder_counts_escaping_base64_and_never_grows_output() {
         exact,
         "fixed-slice serialization cannot grow the Vec"
     );
-    // Background payload also streams JSON -> base64 -> escaped wire JSON.
     let value = json!({"operation":"task_output","text":text});
     let background = encoding::encode(
         &PiOperation::Background(value.clone()),
@@ -760,7 +507,7 @@ fn pi_review_terminal_latches_deadline_crossed_after_an_earlier_batch_record() {
         .response_deadline = Some(Instant::now() + Duration::from_millis(10));
     let mut output = Vec::new();
     port.observe_record(json!({"type":"agent_start"}), &mut output);
-    thread::sleep(Duration::from_millis(20)); // scheduler pause between records in one owner batch
+    thread::sleep(Duration::from_millis(20));
     port.observe_record(terminal, &mut output);
     let phases = phases(output);
     let failure = phases
@@ -833,46 +580,6 @@ fn pi_integration_late_physical_write_survives_observation_timeout() {
     let items = fixture.client.poll_pi();
     assert!(items.iter().any(|i| matches!(i, PiPortItem::Receipt(r) if r.ticket == ticket && matches!(r.physical_write, Some(crate::WriteFact::Written(c)) if !c.met_deadline()))));
     assert!(fixture.client.pi_cleanup_required());
-}
-
-#[test]
-fn pi_integration_reserved_reply_admits_while_ordinary_receipt_is_pending() {
-    let mut fixture = Fixture::new();
-    let ticket = fixture.client.enqueue_pi(prompt(), None).unwrap();
-    let d = Instant::now() + Duration::from_secs(30);
-    let (_sender, write) = WriteReceipt::test_pending(d);
-    let op = fixture
-        .client
-        .port
-        .as_mut()
-        .unwrap()
-        .operations
-        .get_mut(&ticket.sequence)
-        .unwrap();
-    op.bytes = None;
-    op.write = Some(write);
-    op.write_deadline = d;
-    let reply = fixture
-        .client
-        .enqueue_pi(
-            PiOperation::DialogReply(
-                json!({"type":"extension_ui_response","id":"permission","cancelled":true}),
-            ),
-            None,
-        )
-        .unwrap();
-    fixture.client.poll_pi();
-    assert!(
-        fixture
-            .client
-            .port
-            .as_ref()
-            .unwrap()
-            .operations
-            .get(&reply.sequence)
-            .is_none_or(|op| op.bytes.is_none()),
-        "protocol frame must reach the same physical FIFO without waiting for an ordinary receipt"
-    );
 }
 
 #[test]

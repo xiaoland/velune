@@ -1,10 +1,9 @@
-//! Durable definitions and run ledger. The application-home lock elects the
-//! only scheduler; a trigger is committed before any runtime can accept input.
 use crate::{
-    Error, ScheduledRun, ScheduledRunPhase, ScheduledTask, ScheduledTaskStatus, ScheduledTasksState,
+    Error, ScheduledRun, ScheduledRunPhase, ScheduledTask, ScheduledTaskStatus,
+    ScheduledTasksState, TurnOutcome,
 };
-use rusqlite::{Connection, params};
-use std::path::Path;
+use rusqlite::{Connection, OptionalExtension, params};
+use std::{collections::BTreeMap, path::Path};
 mod import;
 mod migration;
 mod schedule;
@@ -18,17 +17,16 @@ pub(crate) fn now() -> i64 {
         .as_millis()
         .min(i64::MAX as u128) as i64
 }
-fn db(error: impl std::fmt::Display) -> Error {
+#[track_caller]
+fn db(error: impl std::fmt::Display + 'static) -> Error {
     Error::context("定时任务存储", error)
 }
 pub(crate) fn id() -> Result<String, Error> {
     let mut bytes = [0; 16];
-    getrandom::fill(&mut bytes).map_err(db)?;
+    getrandom::fill(&mut bytes).map_err(|error| db(error))?;
     Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
 }
 
-/// The crate enforces an iteration budget, including unsatisfiable rules. No
-/// unchecked calendar iterator is used; a budget exhaustion is a visible issue.
 pub(crate) fn next_occurrence(task: &ScheduledTask, after: i64) -> Result<Option<i64>, Error> {
     Ok(occurrences(&task.rrule, &task.time_zone, after, 1)?
         .into_iter()
@@ -70,7 +68,6 @@ fn occurrences(raw: &str, time_zone: &str, after: i64, count: u16) -> Result<Vec
         ));
     }
     let result = set.after(at + chrono::Duration::milliseconds(1)).all(count);
-    // `limited` also reports reaching the requested result count, which is fine.
     if !result.dates.is_empty() {
         return Ok(result
             .dates
@@ -91,28 +88,53 @@ pub(crate) fn anchor(task: &mut ScheduledTask) -> Result<(), Error> {
     Ok(())
 }
 
+pub(crate) enum DispatchReceipt {
+    Admitted,
+    WaitingForControl,
+    Unconfirmed(String),
+}
+
+enum Trigger<'a> {
+    Scheduled { next: Option<i64> },
+    Manual { effect: Option<&'a str> },
+}
+
+enum RunUpdate {
+    Dispatch(DispatchReceipt),
+    Turn {
+        outcome: TurnOutcome,
+        work_pending: bool,
+    },
+}
+
 pub(crate) struct Store {
+    pub(crate) changes: crate::data_changes::DataChanges,
     connection: Connection,
+    pending_updates: BTreeMap<String, RunUpdate>,
 }
 impl Store {
     pub(crate) fn open(home: &Path) -> Result<Self, Error> {
         let path = home.join("scheduled-tasks.sqlite3");
-        let mut connection = Connection::open(&path).map_err(db)?;
+        let mut connection = Connection::open(&path).map_err(|error| db(error))?;
         connection
             .busy_timeout(std::time::Duration::from_secs(2))
-            .map_err(db)?;
+            .map_err(|error| db(error))?;
         migration::prepare(&mut connection, home)?;
         connection
             .execute_batch("PRAGMA journal_mode=WAL;")
-            .map_err(db)?;
-        let mut store = Self { connection };
-        // A prior owner may have crossed the native acceptance boundary. Never
-        // replay it, even when the process died before recording its reply.
-        for mut run in store.runs()? {
+            .map_err(|error| db(error))?;
+        let mut store = Self {
+            changes: Default::default(),
+            connection,
+            pending_updates: BTreeMap::new(),
+        };
+        for mut run in store.active_runs()? {
             match run.phase {
                 ScheduledRunPhase::Dispatching | ScheduledRunPhase::Running => {
-                    run.phase = ScheduledRunPhase::OutcomeUnknown;
-                    run.detail = Some("上次退出时运行尚未结算；请查看会话，未自动重发".into());
+                    Self::finalize_phase(
+                        &mut run,
+                        Some("上次退出时运行尚未结算；请查看会话，未自动重发"),
+                    );
                 }
                 ScheduledRunPhase::Waiting => {
                     run.phase = ScheduledRunPhase::Skipped;
@@ -142,25 +164,42 @@ impl Store {
         let mut statement = self
             .connection
             .prepare("SELECT definition FROM tasks ORDER BY id")
-            .map_err(db)?;
+            .map_err(|error| db(error))?;
         statement
             .query_map([], |row| row.get::<_, String>(0))
-            .map_err(db)?
-            .map(|row| Ok(serde_json::from_str(&row.map_err(db)?)?))
+            .map_err(|error| db(error))?
+            .map(|row| Ok(serde_json::from_str(&row.map_err(|error| db(error))?)?))
             .collect()
     }
+    #[cfg(test)]
     pub(crate) fn runs(&self) -> Result<Vec<ScheduledRun>, Error> {
-        let mut statement = self.connection.prepare("SELECT body FROM runs WHERE phase IN ('Waiting','Dispatching','Running') OR id IN (SELECT id FROM runs ORDER BY due DESC,id DESC LIMIT 200) ORDER BY due DESC,id DESC").map_err(db)?;
+        self.query_runs(
+            "SELECT body FROM runs WHERE phase IN ('Waiting','Dispatching','Running') \
+             OR id IN (SELECT id FROM runs ORDER BY due DESC,id DESC LIMIT 200) \
+             ORDER BY due DESC,id DESC",
+        )
+    }
+    pub(crate) fn active_runs(&self) -> Result<Vec<ScheduledRun>, Error> {
+        self.query_runs(
+            "SELECT body FROM runs WHERE phase IN ('Waiting','Dispatching','Running') \
+             ORDER BY due DESC,id DESC",
+        )
+    }
+    pub(crate) fn waiting_runs(&self) -> Result<Vec<ScheduledRun>, Error> {
+        self.query_runs("SELECT body FROM runs WHERE phase='Waiting' ORDER BY due,rowid")
+    }
+    fn query_runs(&self, sql: &str) -> Result<Vec<ScheduledRun>, Error> {
+        let mut statement = self.connection.prepare(sql).map_err(|error| db(error))?;
         statement
             .query_map([], |row| row.get::<_, String>(0))
-            .map_err(db)?
-            .map(|row| Ok(serde_json::from_str(&row.map_err(db)?)?))
+            .map_err(|error| db(error))?
+            .map(|row| Ok(serde_json::from_str(&row.map_err(|error| db(error))?)?))
             .collect()
     }
     pub(crate) fn state(&self) -> Result<ScheduledTasksState, Error> {
         Ok(ScheduledTasksState {
             tasks: self.tasks()?,
-            runs: self.runs()?.into_iter().take(200).collect(),
+            runs: self.query_runs("SELECT body FROM runs ORDER BY due DESC,id DESC LIMIT 200")?,
             ..Default::default()
         })
     }
@@ -170,7 +209,7 @@ impl Store {
             .find(|task| task.id == id && task.revision == revision)
             .ok_or_else(|| Error::invalid("任务已修改或删除，请刷新后重试"))
     }
-    pub(crate) fn save(&mut self, mut task: ScheduledTask) -> Result<(), Error> {
+    pub(crate) fn save(&mut self, mut task: ScheduledTask) -> Result<ScheduledTask, Error> {
         if task.name.trim().is_empty()
             || task.prompt.trim().is_empty()
             || task.name.len() > 512
@@ -209,10 +248,13 @@ impl Store {
         } else {
             None
         };
-        self.put_task(&task)
+        self.put_task(&task)?;
+        Ok(task)
     }
     pub(crate) fn put_task(&mut self, task: &ScheduledTask) -> Result<(), Error> {
-        self.connection.execute("INSERT INTO tasks VALUES(?1,?2) ON CONFLICT(id) DO UPDATE SET definition=excluded.definition", params![task.id, serde_json::to_string(task)?]).map_err(db)?;
+        self.connection.execute("INSERT INTO tasks VALUES(?1,?2) ON CONFLICT(id) DO UPDATE SET definition=excluded.definition", params![task.id, serde_json::to_string(task)?]).map_err(|error| db(error))?;
+        self.changes
+            .publish(velune_application_api::DataTopic::ScheduledTasks);
         Ok(())
     }
     pub(crate) fn pause(&mut self, mut task: ScheduledTask) -> Result<(), Error> {
@@ -224,9 +266,11 @@ impl Store {
     pub(crate) fn delete(&mut self, task: &ScheduledTask) -> Result<(), Error> {
         self.connection
             .execute("DELETE FROM tasks WHERE id=?1", [&task.id])
-            .map_err(db)?;
+            .map_err(|error| db(error))?;
+        self.changes
+            .publish(velune_application_api::DataTopic::ScheduledTasks);
         for mut run in self
-            .runs()?
+            .active_runs()?
             .into_iter()
             .filter(|r| r.task_id == task.id && r.phase == ScheduledRunPhase::Waiting)
         {
@@ -236,6 +280,138 @@ impl Store {
         }
         Ok(())
     }
+    pub(crate) fn run(&self, id: &str) -> Result<Option<ScheduledRun>, Error> {
+        self.connection
+            .query_row("SELECT body FROM runs WHERE id=?1", [id], |row| {
+                row.get::<_, String>(0)
+            })
+            .optional()
+            .map_err(|error| db(error))?
+            .map(|body| serde_json::from_str(&body).map_err(|error| error.into()))
+            .transpose()
+    }
+
+    pub(crate) fn note_turn_result(
+        &mut self,
+        id: String,
+        outcome: TurnOutcome,
+        work_pending: bool,
+    ) {
+        if let Err(error) = self.record_update(
+            id,
+            RunUpdate::Turn {
+                outcome,
+                work_pending,
+            },
+        ) {
+            tracing::warn!(target: "velune_application", event="scheduled_run_settlement_failed", detail=%error);
+        }
+    }
+
+    pub(crate) fn retry_run_updates(&mut self) {
+        for (id, update) in std::mem::take(&mut self.pending_updates) {
+            if let Err(error) = self.record_update(id, update) {
+                tracing::warn!(target: "velune_application", event="scheduled_run_update_failed", detail=%error);
+            }
+        }
+    }
+
+    pub(crate) fn has_pending_updates(&self) -> bool {
+        !self.pending_updates.is_empty()
+    }
+
+    pub(crate) fn has_pending_run_update(&self, id: &str) -> bool {
+        self.pending_updates.contains_key(id)
+    }
+
+    fn record_update(&mut self, id: String, update: RunUpdate) -> Result<(), Error> {
+        if matches!(update, RunUpdate::Dispatch(_))
+            && matches!(self.pending_updates.get(&id), Some(RunUpdate::Turn { .. }))
+        {
+            return Ok(());
+        }
+        let result = self.persist_update(&id, &update);
+        if result.is_ok() {
+            self.pending_updates.remove(&id);
+        } else {
+            self.pending_updates.insert(id, update);
+        }
+        result
+    }
+
+    fn persist_update(&mut self, id: &str, update: &RunUpdate) -> Result<(), Error> {
+        let Some(mut run) = self.run(id)? else {
+            return Ok(());
+        };
+        match update {
+            RunUpdate::Dispatch(receipt) => {
+                if run.turn_outcome.is_some() {
+                    return Ok(());
+                }
+                let (phase, detail) = match receipt {
+                    DispatchReceipt::Admitted => (ScheduledRunPhase::Running, None),
+                    DispatchReceipt::WaitingForControl => (
+                        ScheduledRunPhase::Waiting,
+                        Some("等待外部客户端释放控制权；尚未发送".into()),
+                    ),
+                    DispatchReceipt::Unconfirmed(detail) => {
+                        (ScheduledRunPhase::OutcomeUnknown, Some(detail.clone()))
+                    }
+                };
+                if run.phase == phase && run.detail == detail {
+                    return Ok(());
+                }
+                run.phase = phase;
+                run.detail = detail;
+            }
+            RunUpdate::Turn {
+                outcome,
+                work_pending,
+            } => {
+                run.turn_outcome = Some(*outcome);
+                if *outcome == TurnOutcome::Cancelled {
+                    run.detail = Some("运行已由用户停止".into());
+                }
+                if *work_pending {
+                    run.phase = ScheduledRunPhase::Running;
+                } else {
+                    Self::finalize_phase(&mut run, None);
+                }
+            }
+        }
+        self.put_run(&run)
+    }
+
+    fn finalize_phase(run: &mut ScheduledRun, unknown_detail: Option<&str>) {
+        run.phase = match run.turn_outcome {
+            Some(TurnOutcome::Completed) => ScheduledRunPhase::Completed,
+            Some(TurnOutcome::Failed | TurnOutcome::Cancelled) => ScheduledRunPhase::Failed,
+            None => {
+                if let Some(detail) = unknown_detail {
+                    run.detail = Some(detail.into());
+                }
+                ScheduledRunPhase::OutcomeUnknown
+            }
+        };
+    }
+
+    pub(crate) fn settle_inactive_run(
+        &mut self,
+        run: &mut ScheduledRun,
+        unknown_detail: Option<&str>,
+    ) -> Result<(), Error> {
+        Self::finalize_phase(run, unknown_detail);
+        self.put_run(run)
+    }
+
+    pub(crate) fn put_dispatch_result(
+        &mut self,
+        id: &str,
+        receipt: DispatchReceipt,
+    ) -> Result<(), Error> {
+        self.record_update(id.to_owned(), RunUpdate::Dispatch(receipt))
+    }
+
     pub(crate) fn put_run(&mut self, run: &ScheduledRun) -> Result<(), Error> {
         self.connection
             .execute(
@@ -246,18 +422,21 @@ impl Store {
                     serde_json::to_string(run)?
                 ],
             )
-            .map_err(db)?;
+            .map_err(|error| db(error))?;
+        self.changes
+            .publish(velune_application_api::DataTopic::ScheduledTasks);
         Ok(())
     }
-    /// Keep one future invocation behind the invocation already executing. A
-    /// multi-directory invocation can still have waiting slots of its own.
     pub(crate) fn claim_due(
         &mut self,
         task: &ScheduledTask,
         due: i64,
         next: Option<i64>,
     ) -> Result<(), Error> {
-        let runs = self.runs()?;
+        let runs = self.query_runs(
+            "SELECT body FROM runs WHERE phase IN ('Waiting','Dispatching','Running') \
+             AND slot NOT LIKE 'manual:%'",
+        )?;
         let executing = runs
             .iter()
             .filter(|run| {
@@ -279,16 +458,57 @@ impl Store {
             task.next_run_at_unix_ms = next;
             self.put_task(&task)
         } else {
-            self.claim(task, due, next)
+            self.claim(task, due, next).map(|_| ())
         }
     }
-    /// Transactionally claim every project's slot and advance the cursor.
+    pub(crate) fn manual_runs(
+        &self,
+        task_id: &str,
+        effect: &str,
+    ) -> Result<Vec<ScheduledRun>, Error> {
+        let mut runs = Vec::new();
+        for slot in 0..32 {
+            let Some(run) = self.run(&manual_run_id(effect, slot))? else {
+                break;
+            };
+            if run.task_id != task_id {
+                return Err(Error::invalid("定时任务运行身份不匹配"));
+            }
+            runs.push(run);
+        }
+        Ok(runs)
+    }
+
     pub(crate) fn claim(
         &mut self,
         task: &ScheduledTask,
         due: i64,
         next: Option<i64>,
-    ) -> Result<(), Error> {
+    ) -> Result<Vec<ScheduledRun>, Error> {
+        self.claim_runs(task, due, Trigger::Scheduled { next })
+    }
+
+    pub(crate) fn claim_manual(
+        &mut self,
+        task: &ScheduledTask,
+        due: i64,
+        effect: Option<&str>,
+    ) -> Result<Vec<ScheduledRun>, Error> {
+        if let Some(effect) = effect {
+            let runs = self.manual_runs(&task.id, effect)?;
+            if !runs.is_empty() {
+                return Ok(runs);
+            }
+        }
+        self.claim_runs(task, due, Trigger::Manual { effect })
+    }
+
+    fn claim_runs(
+        &mut self,
+        task: &ScheduledTask,
+        due: i64,
+        trigger: Trigger<'_>,
+    ) -> Result<Vec<ScheduledRun>, Error> {
         let cwds = match &task.target {
             crate::ScheduledTarget::NewConversation {
                 working_directories,
@@ -298,10 +518,16 @@ impl Store {
             }
             _ => vec![None],
         };
-        let transaction = self.connection.transaction().map_err(db)?;
-        for cwd in cwds {
+        let transaction = self.connection.transaction().map_err(|error| db(error))?;
+        let mut claimed = Vec::with_capacity(cwds.len());
+        for (slot, cwd) in cwds.into_iter().enumerate() {
             let run = ScheduledRun {
-                id: id()?,
+                id: match trigger {
+                    Trigger::Manual {
+                        effect: Some(effect),
+                    } => manual_run_id(effect, slot),
+                    _ => id()?,
+                },
                 task_id: task.id.clone(),
                 definition_revision: task.revision,
                 due_at_unix_ms: due,
@@ -312,236 +538,44 @@ impl Store {
                 conversation_id: None,
                 detail: None,
             };
+            let slot = match trigger {
+                Trigger::Scheduled { .. } => cwd.unwrap_or_default(),
+                Trigger::Manual { .. } => format!("manual:{}", run.id),
+            };
+            let inserted = transaction
+                .execute(
+                    "INSERT INTO runs VALUES(?1,?2,?3,?4,'Waiting',?5) \
+                     ON CONFLICT(task_id,due,slot) DO NOTHING",
+                    params![run.id, task.id, due, slot, serde_json::to_string(&run)?],
+                )
+                .map_err(|error| db(error))?;
+            if inserted == 1 {
+                claimed.push(run);
+            }
+        }
+        if let Trigger::Scheduled { next } = trigger {
+            let mut task = task.clone();
+            task.next_run_at_unix_ms = next;
             transaction
                 .execute(
-                    "INSERT OR IGNORE INTO runs VALUES(?1,?2,?3,?4,'Waiting',?5)",
-                    params![
-                        run.id,
-                        task.id,
-                        due,
-                        cwd.unwrap_or_default(),
-                        serde_json::to_string(&run)?
-                    ],
+                    "UPDATE tasks SET definition=?2 WHERE id=?1",
+                    params![task.id, serde_json::to_string(&task)?],
                 )
-                .map_err(db)?;
+                .map_err(|error| db(error))?;
         }
-        let mut task = task.clone();
-        task.next_run_at_unix_ms = next;
-        transaction
-            .execute(
-                "UPDATE tasks SET definition=?2 WHERE id=?1",
-                params![task.id, serde_json::to_string(&task)?],
-            )
-            .map_err(db)?;
-        transaction.commit().map_err(db)
+        transaction.commit().map_err(|error| db(error))?;
+        self.changes
+            .publish(velune_application_api::DataTopic::ScheduledTasks);
+        Ok(claimed)
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::ScheduledTarget;
-    fn task() -> ScheduledTask {
-        ScheduledTask { id:String::new(),revision:0,name:"合成任务".into(),prompt:"合成指令，不调用模型".into(),
-            rrule:"DTSTART;TZID=Asia/Shanghai:20260101T090000\nRRULE:FREQ=DAILY;BYHOUR=9;BYMINUTE=0;BYSECOND=0".into(),time_zone:"Asia/Shanghai".into(),
-            status:ScheduledTaskStatus::Active,target:ScheduledTarget::NewConversation {runtime_id:"synthetic".into(),working_directories:vec![],worktree:false},model:None,effort:None,permission_mode:None,notify_only_failures:false,next_run_at_unix_ms:None,source:None,issue:None }
-    }
-    fn timestamp(date: &str) -> i64 {
-        chrono::DateTime::parse_from_rfc3339(date)
-            .unwrap()
-            .timestamp_millis()
-    }
-    fn home() -> std::path::PathBuf {
-        let p = std::env::temp_dir().join(format!("velune-schedules-{}", id().unwrap()));
-        std::fs::create_dir_all(&p).unwrap();
-        p
-    }
-    #[test]
-    fn calendar_respects_zone_and_strict_next() {
-        let task = task();
-        assert_eq!(
-            next_occurrence(&task, timestamp("2026-11-02T09:00:00+08:00")).unwrap(),
-            Some(timestamp("2026-11-03T09:00:00+08:00"))
-        );
-        let mut task = task;
-        task.time_zone = "America/New_York".into();
-        task.rrule = "DTSTART;TZID=America/New_York:20260101T090000\nRRULE:FREQ=DAILY;BYHOUR=9;BYMINUTE=0;BYSECOND=0".into();
-        let spring = timestamp("2026-03-07T09:00:00-05:00");
-        assert_eq!(
-            next_occurrence(&task, spring).unwrap(),
-            Some(spring + 23 * 3600 * 1000)
-        );
-        let fall = timestamp("2026-10-31T09:00:00-04:00");
-        assert_eq!(
-            next_occurrence(&task, fall).unwrap(),
-            Some(fall + 25 * 3600 * 1000)
-        );
-    }
-    #[test]
-    fn impossible_rules_are_bounded_and_visible() {
-        let mut task = task();
-        task.rrule =
-            "DTSTART;TZID=Asia/Shanghai:20260101T090000\nRRULE:FREQ=YEARLY;BYMONTH=2;BYMONTHDAY=30"
-                .into();
-        let start = std::time::Instant::now();
-        assert!(matches!(next_occurrence(&task, now()), Err(_) | Ok(None)));
-        assert!(start.elapsed() < std::time::Duration::from_secs(3));
-        task.time_zone = "not/a-zone".into();
-        assert!(next_occurrence(&task, now()).is_err());
-    }
-    #[test]
-    fn claim_is_unique_and_restart_never_replays_uncertain_input() {
-        let home = home();
-        let mut store = Store::open(&home).unwrap();
-        store.save(task()).unwrap();
-        let task = store.tasks().unwrap().remove(0);
-        let due = now() - 10000;
-        store.claim(&task, due, Some(due + 1000)).unwrap();
-        store.claim(&task, due, Some(due + 1000)).unwrap();
-        assert_eq!(store.runs().unwrap().len(), 1);
-        let mut run = store.runs().unwrap().remove(0);
-        run.phase = ScheduledRunPhase::Dispatching;
-        store.put_run(&run).unwrap();
-        drop(store);
-        let store = Store::open(&home).unwrap();
-        assert_eq!(
-            store.runs().unwrap()[0].phase,
-            ScheduledRunPhase::OutcomeUnknown
-        );
-        let restored = &store.tasks().unwrap()[0];
-        assert_eq!(restored.status, ScheduledTaskStatus::Active);
-        assert!(restored.next_run_at_unix_ms.unwrap() > now());
-        drop(store);
-        std::fs::remove_dir_all(home).unwrap();
-    }
-    #[test]
-    fn running_invocation_keeps_one_pending_trigger_across_project_slots() {
-        let home = home();
-        let mut store = Store::open(&home).unwrap();
-        let mut definition = task();
-        definition.target = ScheduledTarget::NewConversation {
-            runtime_id: "synthetic".into(),
-            working_directories: vec!["/synthetic/a".into(), "/synthetic/b".into()],
-            worktree: false,
-        };
-        store.save(definition).unwrap();
-        let task = store.tasks().unwrap().remove(0);
-        store.claim_due(&task, 1000, Some(2000)).unwrap();
-        let mut running = store.runs().unwrap().remove(0);
-        running.phase = ScheduledRunPhase::Running;
-        store.put_run(&running).unwrap();
-        store.claim_due(&task, 2000, Some(3000)).unwrap();
-        assert_eq!(
-            store.runs().unwrap().len(),
-            4,
-            "one future trigger must survive while the previous trigger runs"
-        );
-        store.claim_due(&task, 3000, Some(4000)).unwrap();
-        assert_eq!(
-            store.runs().unwrap().len(),
-            4,
-            "later ticks must not accumulate prompts"
-        );
-        assert_eq!(store.tasks().unwrap()[0].next_run_at_unix_ms, Some(4000));
-        for mut run in store.runs().unwrap() {
-            if run.due_at_unix_ms == 1000 {
-                run.phase = ScheduledRunPhase::Completed;
-                store.put_run(&run).unwrap();
-            }
-        }
-        let mut next_running = store
-            .runs()
-            .unwrap()
-            .into_iter()
-            .find(|run| run.due_at_unix_ms == 2000)
-            .unwrap();
-        next_running.phase = ScheduledRunPhase::Running;
-        store.put_run(&next_running).unwrap();
-        store.claim_due(&task, 4000, Some(5000)).unwrap();
-        assert_eq!(
-            store.runs().unwrap().len(),
-            6,
-            "finishing the first invocation makes room for one new pending trigger"
-        );
-        drop(store);
-        std::fs::remove_dir_all(home).unwrap();
-    }
-    #[test]
-    fn busy_waiting_invocation_does_not_accumulate_future_triggers() {
-        let home = home();
-        let mut store = Store::open(&home).unwrap();
-        store.save(task()).unwrap();
-        let task = store.tasks().unwrap().remove(0);
-        store.claim_due(&task, 1000, Some(2000)).unwrap();
-        store.claim_due(&task, 2000, Some(3000)).unwrap();
-        assert_eq!(store.runs().unwrap().len(), 1);
-        assert_eq!(store.runs().unwrap()[0].due_at_unix_ms, 1000);
-        assert_eq!(store.tasks().unwrap()[0].next_run_at_unix_ms, Some(3000));
-        drop(store);
-        std::fs::remove_dir_all(home).unwrap();
-    }
-    #[test]
-    fn stale_definition_cannot_overwrite_and_waiting_skips_on_reopen() {
-        let home = home();
-        let mut store = Store::open(&home).unwrap();
-        store.save(task()).unwrap();
-        let task = store.tasks().unwrap().remove(0);
-        store.claim(&task, now(), None).unwrap();
-        store.save(task.clone()).unwrap();
-        assert!(store.save(task).is_err());
-        drop(store);
-        let store = Store::open(&home).unwrap();
-        assert_eq!(store.runs().unwrap()[0].phase, ScheduledRunPhase::Skipped);
-        drop(store);
-        std::fs::remove_dir_all(home).unwrap();
-    }
-    #[test]
-    fn pause_does_not_require_a_valid_execution_definition() {
-        let home = home();
-        let mut store = Store::open(&home).unwrap();
-        store.save(task()).unwrap();
-        let mut broken = store.tasks().unwrap().remove(0);
-        broken.rrule = "invalid".into();
-        broken.model = Some(crate::ModelSelection::Managed {
-            model_record_key: "deleted-model".into(),
-        });
-        store.put_task(&broken).unwrap();
-        store.pause(broken.clone()).unwrap();
-        let paused = store.tasks().unwrap().remove(0);
-        assert_eq!(paused.status, ScheduledTaskStatus::Paused);
-        assert_eq!(paused.revision, broken.revision + 1);
-        assert_eq!(paused.next_run_at_unix_ms, None);
-        assert!(store.checked(&broken.id, broken.revision).is_err());
-        drop(store);
-        std::fs::remove_dir_all(home).unwrap();
-    }
-    #[test]
-    fn source_activation_and_mutation_require_handover() {
-        let home = home();
-        let directory = home.join("automations/task");
-        std::fs::create_dir_all(&directory).unwrap();
-        let path = directory.join("automation.toml");
-        let text = "version=1\nid='synthetic'\nname='合成导入'\nprompt='不执行模型请求'\nstatus='ACTIVE'\nkind='heartbeat'\ntarget_thread_id='synthetic-thread'\nrrule='FREQ=HOURLY;INTERVAL=1'\ncreated_at=0\nupdated_at=0\n";
-        std::fs::write(&path, text).unwrap();
-        let (preview, issues) = preview_import(&home, "synthetic", "Asia/Shanghai").unwrap();
-        assert_eq!(preview.len(), 1);
-        assert!(issues.is_empty());
-        let task = &preview[0];
-        assert_eq!(task.status, ScheduledTaskStatus::Paused);
-        assert!(!task.source.as_ref().unwrap().handover_confirmed);
-        assert!(verify_source(task).is_err());
-        std::fs::write(&path, text.replace("ACTIVE", "PAUSED")).unwrap();
-        assert!(verify_source(task).is_ok());
-        std::fs::write(
-            &path,
-            text.replace("ACTIVE", "PAUSED")
-                .replace("不执行模型请求", "改变的指令"),
-        )
-        .unwrap();
-        assert!(verify_source(task).is_err());
-        std::fs::remove_dir_all(home).unwrap();
-    }
+fn manual_run_id(effect: &str, slot: usize) -> String {
+    format!("{effect}-{slot}")
 }
+
+#[cfg(test)]
+mod tests;
 
 #[cfg(test)]
 mod source_database_tests {

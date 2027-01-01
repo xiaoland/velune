@@ -1,8 +1,9 @@
 #if VELUNE_DEV_CHECKS
 import AppKit
-import SwiftUI
 import VeluneBindings
+import VeluneTranscriptModel
 import ObjectiveC
+import VeluneTranscriptRendering
 
 @MainActor private final class BackgroundNotificationCheckWindow: NSWindow {
     override var canBecomeKey: Bool { false }
@@ -33,8 +34,6 @@ private struct BackgroundNotificationFixture {
     let groupedNoticeIDs: Set<String>
 }
 
-/// Exercises the production projection model, virtualized native list and local
-/// AppKit disclosure actions. Fixtures are delivered-contract data, not a new classifier.
 @MainActor func backgroundNotificationChecks() -> Never {
     func fail(_ message: String) -> Never {
         FileHandle.standardError.write(Data("FAIL background notifications: \(message)\n".utf8)); exit(1)
@@ -49,7 +48,6 @@ private struct BackgroundNotificationFixture {
     if NSApp.activationPolicy() != .prohibited { _ = NSApp.setActivationPolicy(.prohibited) }
     require(NSApp.activationPolicy() == .prohibited, "activation policy must actually prohibit activation")
     var activations = 0, keys = 0, mains = 0, systemActivations = 0
-    let frontmost = NSWorkspace.shared.frontmostApplication?.processIdentifier
     let active = NotificationCenter.default.addObserver(forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main) { _ in activations += 1 }
     let key = NotificationCenter.default.addObserver(forName: NSWindow.didBecomeKeyNotification, object: nil, queue: .main) { _ in keys += 1 }
     let main = NotificationCenter.default.addObserver(forName: NSWindow.didBecomeMainNotification, object: nil, queue: .main) { _ in mains += 1 }
@@ -65,7 +63,8 @@ private struct BackgroundNotificationFixture {
         require(NSApp.activationPolicy() == .prohibited && !NSApp.isActive && !NSRunningApplication.current.isActive,
                 "activation is forbidden throughout the native check")
         require(activations == 0 && keys == 0 && mains == 0 && systemActivations == 0, "unexpected application/key/main activation")
-        require(NSWorkspace.shared.frontmostApplication?.processIdentifier == frontmost, "frontmost application changed")
+        require(NSWorkspace.shared.frontmostApplication?.processIdentifier != ProcessInfo.processInfo.processIdentifier,
+                "the background check must never become frontmost")
         for window in NSApp.windows {
             require(!window.isVisible && !window.isKeyWindow && !window.isMainWindow, "a window became visible, key or main")
             if !windows.contains(where: { $0 === window }) {
@@ -89,7 +88,7 @@ private struct BackgroundNotificationFixture {
         return result
     }
     if CommandLine.arguments.contains("--check-child-activity") {
-        let device = DeviceStore(preview: true)
+        let device = DeviceStore.preview()
         let id = "sample-0"
         guard var snapshot = device.previewSnapshots[id] else { fail("missing synthetic child fixture") }
         snapshot.conversation.parentConversationID = "sample-1"
@@ -100,25 +99,27 @@ private struct BackgroundNotificationFixture {
         let replyID = "synthetic-child-reply"
         let reply = DeliveredMessage(id: replyID, role: .assistant, blocks: [.text(text: "子 Agent 已开始检查合成项目。")])
         let stages: [(name: String, state: RunState, hasReply: Bool, status: String?)] = [
-            ("before-first-message", .elsewhere, false, "正在思考"),
-            ("replying", .elsewhere, true, "正在回复"),
+            ("before-first-message", .elsewhere, false, "正在处理"),
+            ("replying", .elsewhere, true, nil),
             ("stopping", .stopping, true, "正在停止"),
             ("finished", .idle, true, nil)
         ]
         let workspace = ConversationWindowModel(application: device, kind: .workspace)
         let tab = workspace.focused
-        let host = NSHostingView(rootView: TabContentView(window: workspace, tab: tab, store: tab.store, previewEmpty: false)
-            .applicationAppearance().background(Color(nsColor: .windowBackgroundColor)))
+        let detail = ConversationDetailViewController(window: workspace, tab: tab)
+        let host = detail.view
         let dark = CommandLine.arguments.contains("--child-activity-dark")
         let window = BackgroundNotificationCheckWindow(contentRect: NSRect(x: 0, y: 0, width: 660, height: 460), styleMask: [.borderless], backing: .buffered, defer: true)
         window.isReleasedWhenClosed = false
         window.isRestorable = false
         window.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
         windows.append(window)
-        window.contentView = host
+        host.frame = NSRect(x: 0, y: 0, width: 660, height: 460)
+        window.contentViewController = detail
+        window.setContentSize(NSSize(width: 660, height: 460))
         var phases: [[String: Any]] = []
-        for stage in stages {
-            snapshot.revision += 1
+        for (index, stage) in stages.enumerated() {
+            snapshot.cursor = .init(generation: 1, sequence: UInt64(index + 1))
             snapshot.runState = stage.state
             snapshot.messages = stage.hasReply ? [reply] : []
             snapshot.transcriptItems = stage.hasReply ? [.message(id: replyID, messageId: replyID)] : []
@@ -130,7 +131,7 @@ private struct BackgroundNotificationFixture {
             settle()
             let rows = descendants(host).compactMap { $0 as? TranscriptCellView }
                 .filter { $0.rowID != nil && shown($0) }
-            let activityRows = rows.filter { $0.rowID == "transcript-activity" }
+            let activityRows = rows.filter { $0.rowID == "transcript-work-status" }
             let replyRow = rows.first { $0.rowID == replyID }
             require((replyRow != nil) == stage.hasReply, "\(stage.name): reply row visibility")
             if let expected = stage.status {
@@ -153,7 +154,15 @@ private struct BackgroundNotificationFixture {
             do { try png.write(to: directory.appendingPathComponent(filename)) } catch { fail(error.localizedDescription) }
             phases.append(["name": stage.name, "rows": rows.compactMap(\.rowID), "image": filename])
         }
-        window.contentView = nil
+        let scroll = tab.reading.table.scrollForCheck
+        window.contentViewController = nil
+        require(tab.reading.table.input == nil, "detaching native detail releases transcript actions")
+        window.contentViewController = detail
+        window.setContentSize(NSSize(width: 660, height: 460))
+        settle()
+        require(scroll != nil && tab.reading.table.scrollForCheck === scroll && tab.reading.table.input != nil,
+                "reattaching native detail reuses its scroll view and rebinds transcript actions")
+        window.contentViewController = nil
         safe()
         let evidence: [String: Any] = ["phases": phases, "dark": dark, "visibleWindows": 0,
             "activationEvents": activations, "keyEvents": keys, "mainEvents": mains, "systemActivationEvents": systemActivations]
@@ -176,8 +185,7 @@ private struct BackgroundNotificationFixture {
     let after = tool("after", "工具后：继续处理结果")
     let reply = DeliveredMessage(id: "reply", role: .assistant, blocks: [.text(text: "FINAL_REPLY：任务已完成，这是最终回复。")])
     func turn(_ work: [String], closing: String?, split: UInt32 = 0, running: Bool = false) -> TranscriptTurn {
-        TranscriptTurn(id: "turn:message:user", userMessageId: "user", workMessageIds: work, lastMessageId: closing, replyStartBlock: split,
-                       durationMs: running ? nil : 1200, isRunning: running, canFork: !running, outcome: running ? nil : .completed, settings: nil, usage: nil)
+        TranscriptTurn(id: "turn:message:user", userMessageId: "user", segments: [TranscriptSegment(id: "turn:message:user", workMessageIds: work, workSteps: [], workStatus: [], live: nil, reply: (closing as String?).map { TranscriptBlockRange(id: split > 0 ? "reply:message:" + $0 : "message:" + $0, messageId: $0, start: split, end: UInt32.max) }, isRunning: running, showsTurnDetails: true)], durationMs: running ? nil : 1200, isRunning: running, canFork: !running, outcome: running ? nil : .completed, settings: nil, usage: nil)
     }
     func presentationID(_ nativeID: String) -> String {
         if nativeID == "work:turn" { return "work:turn:message:user" }
@@ -185,7 +193,7 @@ private struct BackgroundNotificationFixture {
         return "message:" + nativeID
     }
     func messageItem(_ id: String, source: String? = nil) -> TranscriptItem { .message(id: presentationID(id), messageId: source ?? id) }
-    let startItems: [TranscriptItem] = [messageItem("user"), .work(turnId: "turn:message:user")]
+    let startItems: [TranscriptItem] = [messageItem("user"), .work(turnId: "turn:message:user", segmentId: "turn:message:user")]
     let mixed = DeliveredMessage(id: "closing", role: .assistant, blocks: [
         .reasoning(summary: "收尾工作：核对后台结果", text: .inline(text: "合成收尾推理")),
         .text(text: "FINAL_MIXED：混合 closing 的最终回复保持独立。")
@@ -264,20 +272,22 @@ private struct BackgroundNotificationFixture {
         let appearance = NSAppearance(named: dark ? .darkAqua : .aqua)!
         NSApp.appearance = appearance
         for width: CGFloat in [420, 900] {
+            let inspectionSize = NSSize(width: width, height: 1100)
             for fixture in fixtures {
                 let model = TranscriptModel()
                 let controller = TranscriptTableController()
                 let scroll = controller.view()
-                let window = BackgroundNotificationCheckWindow(contentRect: NSRect(x: 0, y: 0, width: width, height: 1100), styleMask: [.borderless], backing: .buffered, defer: true)
+                let window = BackgroundNotificationCheckWindow(contentRect: NSRect(origin: .zero, size: inspectionSize), styleMask: [.borderless], backing: .buffered, defer: true)
                 window.isReleasedWhenClosed = false; window.isRestorable = false; window.appearance = appearance
                 windows.append(window); window.contentView = scroll
                 scroll.layoutSubtreeIfNeeded(); settle()
                 guard let document = scroll.documentView else { fail("production transcript document missing") }
                 func cells() -> [TranscriptCellView] { document.subviews.compactMap { $0 as? TranscriptCellView }.filter { !$0.isHidden && $0.rowID != nil } }
                 func apply(_ messages: [DeliveredMessage], turns: [TranscriptTurn]) {
-                    model.apply(messages, turns: turns, items: fixture.items, outline: [], identities: messages.map { .init(id: presentationID($0.id), messageId: $0.id) }, editable: [])
-                    controller.update(TranscriptTable(controller: controller, conversationID: fixture.id, items: model.items(for: model.rows, turnHeaders: true), revision: model.contentRevision,
-                        activity: nil, outlineCollapsed: false, outlineAnchorID: nil, cwd: nil, bottomRequest: 0, jump: nil,
+                    let source = TranscriptFixture(messages, turns: turns, items: fixture.items, rowID: presentationID)
+                    model.apply(source, editing: .asReported)
+                    controller.update(TranscriptTableInput(conversationID: fixture.id, items: model.items(for: .conversation), revision: model.contentRevision,
+                        workStatus: nil, outlineCollapsed: false, outlineAnchorID: nil, bottomRequest: 0, jump: nil,
                         followingChanged: { _ in }, outlineToggle: { _ in }, loadPayloads: { _ in fail("inline fixture must not request deferred data") }, openConversation: { _ in }, openAgentURI: { _ in }, openArtifact: { _ in },
                         editMessage: { _ in nil }, forkConversation: { _ in }, describeSettings: { _ in nil }))
                     scroll.layoutSubtreeIfNeeded(); settle(); controller.materializeVisibleRows(extra: document.bounds)
@@ -300,8 +310,13 @@ private struct BackgroundNotificationFixture {
                     let expected = (expanded ? fixture.expandedIDs : fixture.collapsedIDs).map(presentationID)
                     let actualCells = cells().filter {
                         let id = $0.rowID!
-                        return id != "transcript-end" && id != "transcript-activity" && !id.hasPrefix("work-actions:")
+                        return id != "transcript-end" && id != "transcript-work-status"
                     }
+                    let copyOwners = actualCells.filter { cell in
+                        cell.subviews.contains { $0 is MessageCopyButton && !$0.isHidden }
+                    }.map { $0.rowID! }
+                    let expectedOwners = expected.filter { [presentationID("user"), presentationID("reply"), presentationID("reply:closing")].contains($0) }
+                    require(copyOwners == expectedOwners, "\(fixture.id): unexpected message copy buttons \(copyOwners)")
                     require(actualCells.map { $0.rowID! } == expected, "\(fixture.id): actual native row order \(actualCells.map { $0.rowID! }) must equal \(expected)")
                     require(zip(actualCells, actualCells.dropFirst()).allSatisfy { $0.0.frame.maxY <= $0.1.frame.minY + 0.5 }, "\(fixture.id): rows overlap or geometry disagrees with order")
                     if let input = actualCells.first(where: { $0.rowID == presentationID("user") }),
@@ -361,7 +376,7 @@ private struct BackgroundNotificationFixture {
                               let font = storage.attribute(.font, at: 0, effectiveRange: nil) as? NSFont,
                               let color = storage.attribute(.foregroundColor, at: 0, effectiveRange: nil) as? NSColor else { fail("subagent result must have a native attributed body") }
                         require(resultText.string == subagentMarkdown, "subagent result must preserve Markdown heading, emphasis, report URL and fenced code verbatim")
-                        require(font.pointSize == TranscriptTypography.body.pointSize && color.isEqual(NSColor.labelColor), "subagent Text must keep body typography instead of Notice callout styling")
+                        require(font.pointSize == TranscriptTypography.current.body.pointSize && color.isEqual(NSColor.labelColor), "subagent Text must keep body typography instead of Notice callout styling")
                     }
                     if fixture.id == "mixed-closing" {
                         let final = actualCells.first { $0.rowID == presentationID("reply:closing") }!
@@ -373,6 +388,10 @@ private struct BackgroundNotificationFixture {
                     measurements.append(["case": fixture.id, "dark": dark, "width": width, "expanded": expanded, "rowIDs": actualCells.map { $0.rowID! },
                         "rows": actualCells.map { ["id": $0.rowID!, "frame": NSStringFromRect($0.frame), "texts": visibleTexts(in: $0).map { $0.string }] as [String: Any] }])
                     if capture {
+                        defer {
+                            window.setContentSize(inspectionSize)
+                            scroll.layoutSubtreeIfNeeded()
+                        }
                         let height = max(220, min(1400, ceil(document.frame.height + 12)))
                         window.setContentSize(NSSize(width: width, height: height)); scroll.layoutSubtreeIfNeeded(); settle()
                         controller.materializeVisibleRows(extra: document.bounds)

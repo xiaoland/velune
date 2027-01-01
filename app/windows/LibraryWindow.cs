@@ -4,22 +4,22 @@ using Microsoft.UI.Xaml.Controls;
 
 namespace Velune;
 
-// The 资源库 window: this PC's library of instructions, skills, MCP servers
-// and sub-agents. A category on the left; its resources and, under them,
-// what the runtimes hold outside the library; the chosen one's editor and
-// the runtimes it is enabled on to the right. There is one; opening it
-// again brings it back.
 sealed partial class LibraryWindow : Window
 {
     const string ReadKey = "library";
-    const string EffectNote = "写入后，运行时通常在新会话中加载这些内容；正在进行的会话何时使用新内容由运行时决定，Velune 不会重启会话。";
+    static readonly string EffectNote = L10n.Text("写入后，代理通常在新会话中加载这些内容；正在进行的会话何时使用新内容由代理决定，Velune 不会重启会话。");
 
     static readonly (RuntimeResourceKind Kind, string Name, string Glyph)[] Kinds =
     [
-        (RuntimeResourceKind.UserInstructions, "指令", "\uE8A5"),
-        (RuntimeResourceKind.Skills, "技能", "\uE945"),
-        (RuntimeResourceKind.McpServers, "MCP 服务器", "\uE968"),
-        (RuntimeResourceKind.NativeAgentDefinitions, "子 Agent", "\uE716"),
+        (RuntimeResourceKind.UserInstructions, L10n.Text("指令"), "\uE8A5"),
+        (RuntimeResourceKind.Skills, L10n.Text("技能"), "\uE945"),
+        (RuntimeResourceKind.McpServers, L10n.Text("MCP 服务器"), "\uE968"),
+        (RuntimeResourceKind.PathRules, L10n.Text("路径规则"), "\uE8B7"),
+        (RuntimeResourceKind.OutputStyles, L10n.Text("输出风格"), "\uE8D2"),
+        (RuntimeResourceKind.CommandPolicies, L10n.Text("命令审批"), "\uEA18"),
+        (RuntimeResourceKind.Commands, L10n.Text("命令"), "\uE756"),
+        (RuntimeResourceKind.Hooks, L10n.Text("Hook"), "\uE8D6"),
+        (RuntimeResourceKind.NativeAgentDefinitions, L10n.Text("子代理"), "\uE716"),
     ];
 
     readonly Core core;
@@ -31,12 +31,12 @@ sealed partial class LibraryWindow : Window
         IsPaneToggleButtonVisible = false,
         OpenPaneLength = 180,
     };
-    readonly TextBox search = new() { PlaceholderText = "搜索" };
+    readonly TextBox search = new() { PlaceholderText = L10n.Text("搜索") };
     readonly ListView list = new() { SelectionMode = ListViewSelectionMode.Single };
-    readonly Button add = Ui.IconButton("\uE710", "新建资源");
-    readonly Button remove = Ui.IconButton("\uE738", "删除资源");
-    readonly Button duplicate = new() { Content = "复制" };
-    readonly Button import = new() { Content = "从运行时导入…" };
+    readonly Button add = Ui.IconButton("\uE710", L10n.Text("新建资源"));
+    readonly Button remove = Ui.IconButton("\uE738", L10n.Text("删除资源"));
+    readonly Button duplicate = new() { Content = L10n.Text("复制") };
+    readonly Button import = new() { Content = L10n.Text("从代理导入…") };
     readonly ScrollViewer detail = new() { HorizontalScrollMode = ScrollMode.Disabled };
     readonly InfoBar notice = new() { IsClosable = true, Margin = new Thickness(12, 0, 12, 8) };
 
@@ -46,9 +46,7 @@ sealed partial class LibraryWindow : Window
     UnmanagedRuntimeResource[] unmanaged = [];
     RuntimeInstance[] runtimes = [];
     GatewaySummary[] gateways = [];
-    // The chosen row: a draft's key, or a runtime's entry outside the library.
     object? chosen;
-    // The row the notice is about.
     object? noticed;
     bool busy;
     bool closed;
@@ -57,7 +55,7 @@ sealed partial class LibraryWindow : Window
     public LibraryWindow(Core core)
     {
         this.core = core;
-        var root = Ui.Chrome(this, "资源库");
+        var root = Ui.Chrome(this, L10n.Text("资源库"));
         foreach (var (shown, name, glyph) in Kinds)
         {
             nav.MenuItems.Add(new NavigationViewItem { Content = name, Tag = shown, Icon = new FontIcon { Glyph = glyph } });
@@ -70,8 +68,6 @@ sealed partial class LibraryWindow : Window
                 kind = picked;
                 chosen = null;
                 search.Text = "";
-                // The library's resources show at once; what the runtimes
-                // hold of this kind follows the read.
                 unmanaged = [];
                 ShowList();
                 ShowDetail();
@@ -130,7 +126,6 @@ sealed partial class LibraryWindow : Window
         Closed += (_, _) => closed = true;
         Activated += (_, e) =>
         {
-            // Back in front, the runtimes may have changed what they hold.
             if (e.WindowActivationState != WindowActivationState.Deactivated && reads > 0)
             {
                 Reload(keepDetail: true);
@@ -141,25 +136,21 @@ sealed partial class LibraryWindow : Window
 
     VeluneApplication App => core.Local;
 
-    // Chosen is the chosen resource's draft, when a resource is chosen.
     Draft? Chosen => chosen is string key && Library.Drafts.TryGetValue(key, out var draft) ? draft : null;
 
-    string RuntimeName(string id) => runtimes.FirstOrDefault(runtime => runtime.Id == id)?.Name ?? "已移除的运行时";
+    string RuntimeName(string id) => runtimes.FirstOrDefault(runtime => runtime.Id == id)?.Name ?? L10n.Text("已移除的代理");
 
     ResourceSyncState State(string templateId, string runtimeId) =>
         statuses.FirstOrDefault(status => status.TemplateId == templateId && status.RuntimeId == runtimeId)?.State
         ?? new ResourceSyncState.NotEnabled();
 
-    // Reload reads the library, its states and the runtimes' other entries
-    // of the category; keepDetail leaves an editor being typed into alone.
     async void Reload(bool keepDetail = false)
     {
         var shown = kind;
         var read = ++reads;
         try
         {
-            var (snapshot, all, states, others) = await Task.Run(() =>
-                (App.List(), App.ListResourceTemplates(), App.ResourceSyncStatus(), App.UnmanagedRuntimeResources(shown)));
+            var (snapshot, catalog) = await Task.Run(() => (App.List(), App.ResourceCatalog()));
             if (read != reads || closed)
             {
                 return;
@@ -167,10 +158,9 @@ sealed partial class LibraryWindow : Window
             Problems.Recovered(ReadKey);
             runtimes = snapshot.RuntimeInstances;
             gateways = snapshot.Gateways;
-            templates = all;
-            statuses = states;
-            unmanaged = others;
-            // A saved draft without edits follows the library; a removed one goes.
+            templates = catalog.Templates;
+            statuses = catalog.Statuses;
+            unmanaged = [.. catalog.Unmanaged.Where(entry => entry.Kind == shown)];
             foreach (var (key, draft) in Library.Drafts.Where(entry => entry.Value.Id.Length > 0).ToList())
             {
                 if (!templates.Any(template => template.Id == draft.Id))
@@ -192,8 +182,8 @@ sealed partial class LibraryWindow : Window
         {
             if (read == reads && !closed)
             {
-                Problems.Failing(ReadKey, "读取资源库", failure);
-                Ui.Show(notice, "读取资源库失败，详见问题。");
+                Problems.Failing(ReadKey, L10n.Text("读取资源库"), failure);
+                Ui.Show(notice, L10n.Text("读取资源库失败，详见问题。"));
             }
         }
     }
@@ -210,16 +200,16 @@ sealed partial class LibraryWindow : Window
         }
         foreach (var (key, draft) in Library.Drafts.Where(entry => entry.Value.Id.Length == 0 && entry.Value.Kind == kind && Matches(entry.Value.Name)))
         {
-            list.Items.Add(Row(key, "● " + (draft.Name.Trim() is { Length: > 0 } name ? name : "未命名"), "尚未保存"));
+            list.Items.Add(Row(key, "● " + (draft.Name.Trim() is { Length: > 0 } name ? name : L10n.Text("未命名")), L10n.Text("尚未保存")));
         }
         if (list.Items.Count == 0)
         {
-            list.Items.Add(Heading(query.Length > 0 ? "没有匹配的资源。" : "资源库中的内容可以启用到多个运行时，并由 Velune 保持同步。"));
+            list.Items.Add(Heading(query.Length > 0 ? L10n.Text("没有匹配的资源。") : L10n.Text("资源库中的内容可以启用到多个代理，并由 Velune 保持同步。")));
         }
         var others = unmanaged.Where(entry => Matches(entry.Path) || Matches(RuntimeName(entry.RuntimeId))).ToList();
         if (others.Count > 0)
         {
-            list.Items.Add(Heading("运行时中的其他内容"));
+            list.Items.Add(Heading(L10n.Text("代理中的其他内容")));
             foreach (var entry in others)
             {
                 list.Items.Add(Row(entry, entry.Path, RuntimeName(entry.RuntimeId)));
@@ -244,20 +234,18 @@ sealed partial class LibraryWindow : Window
         };
     }
 
-    // Summary tells how far a resource is enabled and whether any runtime
-    // needs attention.
     string Summary(string templateId)
     {
         var mine = statuses.Where(status => status.TemplateId == templateId).Select(status => status.State).ToList();
         var enabled = mine.Count(state => state is not (ResourceSyncState.NotEnabled or ResourceSyncState.Unsupported));
-        var parts = new List<string> { enabled > 0 ? $"已启用于 {enabled} 个运行时" : "未启用" };
+        var parts = new List<string> { enabled > 0 ? L10n.Text("已启用于 {value} 个代理", enabled) : L10n.Text("未启用") };
         if (mine.Count(state => state is ResourceSyncState.Pending) is var pending and > 0)
         {
-            parts.Add($"{pending} 个待同步");
+            parts.Add(L10n.Text("{value} 个待同步", pending));
         }
         if (mine.Any(state => state is ResourceSyncState.Drifted or ResourceSyncState.Missing))
         {
-            parts.Add("原生内容有变化");
+            parts.Add(L10n.Text("原生内容有变化"));
         }
         return string.Join(" · ", parts);
     }
@@ -270,7 +258,6 @@ sealed partial class LibraryWindow : Window
         import.IsEnabled = !busy;
     }
 
-    // Choose shows a draft, reading the saved resource when there is no edit.
     void Choose(string key)
     {
         chosen = key;
@@ -279,8 +266,6 @@ sealed partial class LibraryWindow : Window
         ShowDetail();
     }
 
-    // Write runs one change against the library; false leaves what failed
-    // in 问题 and in the window.
     async Task<T?> Write<T>(string source, Func<VeluneApplication, T> work) where T : class
     {
         busy = true;
@@ -294,7 +279,7 @@ sealed partial class LibraryWindow : Window
         {
             Problems.Report(source, failure);
             noticed = chosen;
-            Ui.Show(notice, source + "失败：" + Core.Describe(failure));
+            Ui.Show(notice, L10n.Text("{0}失败：{1}", source, Core.Describe(failure)));
             notice.Severity = InfoBarSeverity.Error;
             return null;
         }
@@ -336,11 +321,11 @@ sealed partial class LibraryWindow : Window
             ShowDetail();
             return;
         }
-        if (await Ask($"删除“{draft.Name}”？", "已启用它的运行时保留各自的原生内容，但不再由 Velune 同步。", "删除") != ContentDialogResult.Primary)
+        if (await Ask(L10n.Text("删除“{value}”？", draft.Name), L10n.Text("已启用它的代理保留各自的原生内容，但不再由 Velune 同步。"), L10n.Text("删除")) != ContentDialogResult.Primary)
         {
             return;
         }
-        if (await Write("删除资源“" + draft.Name + "”", application => application.DeleteResourceTemplate(draft.Id)))
+        if (await Write(L10n.Text("删除资源“{value}”", draft.Name), application => application.DeleteResourceTemplate(draft.Id)))
         {
             Library.Drafts.Remove(key);
             chosen = null;
@@ -348,68 +333,66 @@ sealed partial class LibraryWindow : Window
         }
     }
 
-    // ImportFromRuntime adds, at once, what a runtime holds outside the
-    // library; each stays enabled on that runtime.
     async void ImportFromRuntime()
     {
         if (runtimes.Length == 0)
         {
-            Inform("还没有 Agent 运行时。");
+            Inform(L10n.Text("还没有代理。"));
             return;
         }
-        var source = new ComboBox { Header = "运行时", MinWidth = 280 };
+        var source = new ComboBox { Header = L10n.Text("代理"), MinWidth = 280 };
         foreach (var runtime in runtimes)
         {
             source.Items.Add(new ComboBoxItem { Content = runtime.Name, Tag = runtime.Id });
         }
         var candidates = new ListView { SelectionMode = ListViewSelectionMode.Multiple, MaxHeight = 320, MinWidth = 420 };
         var state = Ui.Muted("");
-        var found = new Dictionary<RuntimeResourceKind, UnmanagedRuntimeResource[]>();
+        Task<UnmanagedRuntimeResource[]>? discovery = null;
+        var selection = 0;
         var panel = new StackPanel { Spacing = 12 };
         panel.Children.Add(source);
-        panel.Children.Add(Ui.Muted("选中的内容将加入资源库，并继续启用于该运行时；原生文件改写为资源库的形式。"));
+        panel.Children.Add(Ui.Muted(L10n.Text("选中的内容将加入资源库，并继续启用于该代理；原生文件改写为资源库的形式。")));
         panel.Children.Add(candidates);
         panel.Children.Add(state);
         var dialog = new ContentDialog
         {
-            Title = "从运行时导入",
+            Title = L10n.Text("从代理导入"),
             Content = panel,
-            PrimaryButtonText = "导入",
-            CloseButtonText = "取消",
+            PrimaryButtonText = L10n.Text("导入"),
+            CloseButtonText = L10n.Text("取消"),
             DefaultButton = ContentDialogButton.Primary,
             IsPrimaryButtonEnabled = false,
         };
         async void ShowCandidates()
         {
+            var read = ++selection;
             candidates.Items.Clear();
             if (source.SelectedItem is not ComboBoxItem { Tag: string runtimeId })
             {
                 return;
             }
-            state.Text = "正在读取…";
+            state.Text = L10n.Text("正在读取…");
             try
             {
-                if (found.Count == 0)
-                {
-                    foreach (var (shown, _, _) in Kinds)
-                    {
-                        found[shown] = await Task.Run(() => App.UnmanagedRuntimeResources(shown));
-                    }
-                }
+                discovery ??= Task.Run(() => App.ResourceCatalog().Unmanaged);
+                var found = await discovery;
+                if (read != selection) return;
                 foreach (var (shown, name, _) in Kinds)
                 {
-                    foreach (var entry in found[shown].Where(entry => entry.RuntimeId == runtimeId))
+                    foreach (var entry in found.Where(entry => entry.Kind == shown && entry.RuntimeId == runtimeId))
                     {
                         var item = new ListViewItem { Tag = entry, Content = Ui.TwoLines(entry.Path, name) };
                         Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(item, entry.Path);
                         candidates.Items.Add(item);
                     }
                 }
-                state.Text = candidates.Items.Count == 0 ? "没有可导入的内容。" : "";
+                state.Text = candidates.Items.Count == 0 ? L10n.Text("没有可导入的内容。") : "";
             }
             catch (Exception failure)
             {
-                state.Text = "读取失败：" + Core.Describe(failure);
+                if (read != selection) return;
+                discovery = null;
+                state.Text = L10n.Text("读取失败：{value}", Core.Describe(failure));
             }
         }
         source.SelectionChanged += (_, _) => ShowCandidates();
@@ -417,7 +400,7 @@ sealed partial class LibraryWindow : Window
         {
             var count = candidates.SelectedItems.Count;
             dialog.IsPrimaryButtonEnabled = count > 0;
-            dialog.PrimaryButtonText = count > 0 ? $"导入 {count} 项" : "导入";
+            dialog.PrimaryButtonText = count > 0 ? L10n.Text("导入 {value} 项", count) : L10n.Text("导入");
         };
         source.SelectedIndex = 0;
         if (await Show(dialog) != ContentDialogResult.Primary)
@@ -425,35 +408,38 @@ sealed partial class LibraryWindow : Window
             return;
         }
         var chosenEntries = candidates.SelectedItems.OfType<ListViewItem>().Select(item => (UnmanagedRuntimeResource)item.Tag).ToList();
-        // What the library cannot hold is listed first; it is dropped.
         var notes = new List<string>();
         foreach (var entry in chosenEntries)
         {
-            if (await Write("读取“" + entry.Path + "”", application => application.ImportRuntimeResource(entry.RuntimeId, entry.Kind, entry.Path)) is { Notes.Length: > 0 } preview)
+            if (await Write(L10n.Text("读取“{value}”", entry.Path), application => application.ImportRuntimeResource(entry.RuntimeId, entry.Kind, entry.Path)) is { Notes.Length: > 0 } preview)
             {
-                notes.Add($"{entry.Path}：{string.Join("；", preview.Notes)}");
+                notes.Add(L10n.Text("{0}：{1}", entry.Path, string.Join(L10n.Text("；"), preview.Notes.Select(L10n.Diagnostic))));
             }
         }
-        if (notes.Count > 0 && await Ask("部分字段无法带入", "以下内容资源库无法表达，不会带入，原生文件将改写为资源库的形式：\n" + string.Join("\n", notes), "继续导入") != ContentDialogResult.Primary)
+        if (notes.Count > 0 && await Ask(L10n.Text("部分字段无法带入"), L10n.Text("以下内容资源库无法表达，不会带入，原生文件将改写为资源库的形式：\n{value}", string.Join("\n", notes)), L10n.Text("继续导入")) != ContentDialogResult.Primary)
         {
             return;
         }
         var added = 0;
+        var incomplete = new List<TemplateApplyReport>();
         var failed = new List<string>();
         foreach (var entry in chosenEntries)
         {
             try
             {
-                await Task.Run(() => App.AdoptRuntimeResource(entry.RuntimeId, entry.Kind, entry.Path));
+                var receipt = await Task.Run(() => App.AdoptRuntimeResource(entry.RuntimeId, entry.Kind, entry.Path));
+                incomplete.AddRange(receipt.Reports.Where(report => report.Outcome is TemplateApplyOutcome.Partial or TemplateApplyOutcome.Failed));
                 added++;
             }
             catch (Exception failure)
             {
-                Problems.Report("导入“" + entry.Path + "”", failure);
-                failed.Add($"{entry.Path}（{Core.Describe(failure)}）");
+                Problems.Report(L10n.Text("导入“{value}”", entry.Path), failure);
+                failed.Add(L10n.Text("{0}（{1}）", entry.Path, Core.Describe(failure)));
             }
         }
-        Inform(failed.Count == 0 ? $"已导入 {added} 项。" : $"已导入 {added} 项；未导入：{string.Join("、", failed)}");
+        var message = failed.Count == 0 ? L10n.Text("已导入 {value} 项。", added)
+            : L10n.Text("已导入 {0} 项，未导入 {1}。", added, string.Join(L10n.Text("、"), failed));
+        Report(message, message, incomplete);
         Reload();
     }
 
@@ -473,7 +459,6 @@ sealed partial class LibraryWindow : Window
         }
     }
 
-    // Ask is a question with one action, or two; the default is to cancel.
     Task<ContentDialogResult> Ask(string title, string message, string primary, string? secondary = null)
     {
         var dialog = new ContentDialog
@@ -481,7 +466,7 @@ sealed partial class LibraryWindow : Window
             Title = title,
             Content = new ScrollViewer { Content = Ui.Text(message), MaxHeight = 360 },
             PrimaryButtonText = primary,
-            CloseButtonText = "取消",
+            CloseButtonText = L10n.Text("取消"),
             DefaultButton = ContentDialogButton.Close,
         };
         if (secondary != null)

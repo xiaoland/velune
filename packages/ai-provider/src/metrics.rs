@@ -1,7 +1,5 @@
-//! Read-only facts from original protocol responses, before any translation.
-//! Missing numeric values remain unknown; this observer never changes delivery.
 use crate::gemini;
-use eventsource_stream::EventStream;
+use eventsource_stream2::EventStream;
 use futures_util::{FutureExt, Stream, StreamExt};
 use serde_json::Value;
 use std::{
@@ -47,8 +45,6 @@ impl Stream for Input {
         }
     }
 }
-/// Synchronously drains the standard SSE parser after each received chunk.
-/// The source is polled only here, so it does not need to schedule a waker.
 pub struct ResponseMetrics {
     protocol: Protocol,
     feed: Arc<Mutex<Feed>>,
@@ -61,6 +57,7 @@ pub struct ResponseMetrics {
     gemini_tool_prompt: Option<u64>,
     gemini_candidates: Option<u64>,
     choices: BTreeMap<u64, bool>,
+    output_truncated: bool,
     pub reported: bool,
     pub first_output: bool,
     pub terminal: Option<ModelTerminal>,
@@ -81,6 +78,7 @@ impl ResponseMetrics {
             gemini_tool_prompt: None,
             gemini_candidates: None,
             choices: BTreeMap::new(),
+            output_truncated: false,
             reported: false,
             first_output: false,
             terminal: None,
@@ -91,7 +89,6 @@ impl ResponseMetrics {
         self.usage.clone()
     }
     pub fn stream_chunk(&mut self, bytes: &[u8]) {
-        // Match the existing conversion body's bound without limiting native delivery.
         if self.degraded {
             return;
         }
@@ -111,8 +108,6 @@ impl ResponseMetrics {
         self.feed.lock().expect("owned metrics feed").ended = true;
         self.drain();
         if self.protocol == Protocol::Gemini && self.observed_bytes != 0 && !self.degraded {
-            // Gemini can send more candidates and a final usage-only frame
-            // after a finished candidate. Resolve the model outcome at EOF.
             self.terminal = self.gemini_response.terminal();
         }
     }
@@ -120,11 +115,8 @@ impl ResponseMetrics {
         loop {
             match self.events.next().now_or_never() {
                 Some(Some(Ok(event))) if event.data == "[DONE]" => {
-                    if self.protocol == Protocol::ChatCompletions
-                        && !self.choices.is_empty()
-                        && self.choices.values().all(|done| *done)
-                    {
-                        self.terminal.get_or_insert(ModelTerminal::Completed);
+                    if self.protocol == Protocol::ChatCompletions {
+                        self.finish_chat();
                     }
                 }
                 Some(Some(Ok(event))) => match serde_json::from_str::<Value>(&event.data) {
@@ -158,19 +150,15 @@ impl ResponseMetrics {
                 if let Some(choices) = value["choices"].as_array() {
                     for choice in choices {
                         let index = choice["index"].as_u64().unwrap_or(0);
-                        let done = choice.get("finish_reason").is_some_and(|v| !v.is_null());
-                        let prior = self.choices.entry(index).or_default();
-                        *prior |= done;
+                        let reason = &choice["finish_reason"];
+                        *self.choices.entry(index).or_default() |= !reason.is_null();
+                        self.output_truncated |= reason == "length";
                         if streaming {
                             self.first_output |= chat_output(&choice["delta"]);
                         }
                     }
-                    if !streaming
-                        && !self.choices.is_empty()
-                        && self.choices.values().all(|done| *done)
-                        && self.terminal != Some(ModelTerminal::Failed)
-                    {
-                        self.terminal = Some(ModelTerminal::Completed);
+                    if !streaming {
+                        self.finish_chat();
                     }
                 }
             }
@@ -219,21 +207,39 @@ impl ResponseMetrics {
             Protocol::Messages => {
                 self.merge_usage(&value["message"]["usage"]);
                 self.merge_usage(&value["usage"]);
-                if ((!streaming && nonempty(&value["stop_reason"]))
-                    || value["type"] == "message_stop")
-                    && self.terminal != Some(ModelTerminal::Failed)
-                {
-                    self.terminal = Some(ModelTerminal::Completed);
-                }
                 if streaming {
                     let delta = &value["delta"];
+                    if value["type"] == "message_delta" {
+                        self.output_truncated |= delta["stop_reason"] == "max_tokens";
+                    }
                     self.first_output |= nonempty(&delta["text"])
                         || nonempty(&delta["thinking"])
                         || nonempty(&delta["partial_json"])
                         || nonempty(&value["content_block"]["text"])
                         || nonempty(&value["content_block"]["thinking"]);
+                } else {
+                    self.output_truncated |= value["stop_reason"] == "max_tokens";
+                }
+                if (!streaming && nonempty(&value["stop_reason"]))
+                    || value["type"] == "message_stop"
+                {
+                    self.finish_observed_output();
                 }
             }
+        }
+    }
+    fn finish_chat(&mut self) {
+        if !self.choices.is_empty() && self.choices.values().all(|done| *done) {
+            self.finish_observed_output();
+        }
+    }
+    fn finish_observed_output(&mut self) {
+        if self.terminal != Some(ModelTerminal::Failed) {
+            self.terminal = Some(if self.output_truncated {
+                ModelTerminal::Incomplete
+            } else {
+                ModelTerminal::Completed
+            });
         }
     }
     fn merge_gemini_usage(&mut self, value: &Value) {
@@ -324,7 +330,6 @@ impl ResponseMetrics {
                     value["cache_creation_input_tokens"].as_u64(),
                 );
                 self.usage.cached_input = self.usage.cache_read_input;
-                // No fabricated cache zero: partial Messages input remains unknown.
                 self.usage.input = self
                     .messages_input
                     .zip(self.usage.cache_read_input)
@@ -352,4 +357,42 @@ fn chat_output(delta: &Value) -> bool {
                 .iter()
                 .any(|call| nonempty(&call["function"]["arguments"]))
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chat_truncation_waits_for_all_choices_and_the_stream_terminal() {
+        let mut metrics = ResponseMetrics::new(Protocol::ChatCompletions);
+        metrics.stream_chunk(b"data: {\"choices\":[{\"index\":0,\"finish_reason\":\"length\"},{\"index\":1,\"finish_reason\":null}]}\n\n");
+        metrics.stream_chunk(b"data: [DONE]\n\n");
+        assert_eq!(metrics.terminal, None);
+        metrics.stream_chunk(b"data: {\"choices\":[{\"index\":1,\"finish_reason\":\"stop\"}],\"usage\":{\"completion_tokens\":7}}\n\n");
+        assert_eq!(metrics.terminal, None);
+        metrics.stream_chunk(b"data: [DONE]\n\n");
+        assert_eq!(metrics.terminal, Some(ModelTerminal::Incomplete));
+        assert_eq!(metrics.usage().output, Some(7));
+    }
+
+    #[test]
+    fn messages_truncation_waits_for_message_stop_and_preserves_failure() {
+        for failed in [false, true] {
+            let mut metrics = ResponseMetrics::new(Protocol::Messages);
+            metrics.stream_chunk(b"data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"max_tokens\"},\"usage\":{\"output_tokens\":7}}\n\n");
+            assert_eq!(metrics.terminal, None);
+            if failed {
+                metrics.stream_chunk(b"data: {\"type\":\"error\",\"error\":{}}\n\n");
+            }
+            metrics.stream_chunk(b"data: {\"type\":\"message_stop\"}\n\n");
+            let expected = if failed {
+                ModelTerminal::Failed
+            } else {
+                ModelTerminal::Incomplete
+            };
+            assert_eq!(metrics.terminal, Some(expected));
+            assert_eq!(metrics.usage().output, Some(7));
+        }
+    }
 }

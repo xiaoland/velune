@@ -1,35 +1,25 @@
 #!/usr/bin/env python3
-"""Create and validate the immutable build identity for one release tag."""
 
 from __future__ import annotations
 
 import argparse
 import json
-from pathlib import Path
-import re
 import subprocess
 import sys
+from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
-from version import read_build_number, read_version  # noqa: E402
-
-
-def full_tag_commit(tag: str) -> str:
-    commit = subprocess.check_output(["git", "rev-parse", f"{tag}^{{commit}}"], cwd=ROOT, text=True).strip()
-    if not re.fullmatch(r"[0-9a-f]{40,64}", commit):
-        raise ValueError("tag did not resolve to a full Git object ID")
-    return commit
+from release_assets import full_tag_commit
+from version import read_build_number, read_version
 
 
 def write(args: argparse.Namespace) -> None:
     version, _ = read_version()
     if args.tag != f"v{version}":
         raise ValueError(f"release tag {args.tag} does not match version.txt {version}")
-    if not re.fullmatch(r"[1-9][0-9]*", args.build_number):
-        raise ValueError("build number must be a positive decimal integer")
     build_number = read_build_number(args.build_number)
-    commit = full_tag_commit(args.tag)
+    commit = full_tag_commit(args.tag, ROOT)
     if commit != args.commit:
         raise ValueError(f"release tag resolves to {commit}, expected {args.commit}")
     result = {
@@ -47,8 +37,11 @@ def write(args: argparse.Namespace) -> None:
 
 def verify(args: argparse.Namespace) -> None:
     metadata = json.loads(Path(args.metadata).read_text())
-    commit = full_tag_commit(args.tag)
-    tag_version = subprocess.check_output(["git", "show", f"{args.tag}:version.txt"], cwd=ROOT, text=True).strip()
+    if not isinstance(metadata, dict) or type(metadata.get("build_number")) is not int:
+        raise ValueError("release metadata must be an object with an integer build_number")
+    read_build_number(str(metadata["build_number"]))
+    commit = full_tag_commit(args.tag, ROOT)
+    tag_version = subprocess.check_output(["git", "show", f"{commit}:version.txt"], cwd=ROOT, text=True).strip()
     if metadata.get("tag") != args.tag:
         raise ValueError("release metadata tag does not match requested tag")
     if metadata.get("source_commit") != commit:
@@ -57,12 +50,11 @@ def verify(args: argparse.Namespace) -> None:
         raise ValueError("tagged version.txt does not match release metadata")
     if args.commit and commit != args.commit:
         raise ValueError("tag commit does not match the requested source commit")
-    read_build_number(str(metadata.get("build_number", "")))
     print(json.dumps(metadata, sort_keys=True))
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description='Create and validate the immutable build identity for one release tag.')
     commands = parser.add_subparsers(dest="command", required=True)
     create = commands.add_parser("write")
     create.add_argument("--tag", required=True)

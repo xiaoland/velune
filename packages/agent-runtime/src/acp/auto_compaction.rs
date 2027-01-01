@@ -1,4 +1,4 @@
-use super::{Client, ConfigOption, ConfigValue, Error, Result};
+use super::{Client, ConfigOption, ConfigValue, Dependencies, Error, Result, Setting};
 use velune_conversation::acp_config::current_model;
 
 pub(super) struct Applied {
@@ -9,68 +9,75 @@ pub(super) struct Applied {
 }
 
 impl Client {
-    pub fn current_model_id(&self) -> Option<&str> {
+    pub(super) fn current_model_id(&self) -> Option<&str> {
         current_model(&self.options)
     }
 
-    /// An ACP policy applies through the options advertised for the active
-    /// model. Old policies can stay saved when an Agent drops a capability.
-    pub fn reconcile_auto_compaction(
-        &mut self,
-        desired: Option<(&str, &ConfigValue)>,
-    ) -> Result<()> {
+    pub(super) fn restore_auto_compaction_on_close(&mut self) -> Result<()> {
         self.ensure_idle()?;
-        if let Some(applied) = &self.auto_compaction
-            && self.current_model_id() == Some(applied.model.as_str())
-            && desired == Some((applied.option_id.as_str(), &applied.value))
-            && self
-                .compaction_option(&applied.option_id)
-                .is_some_and(|option| {
-                    option.value == applied.value && option.accepts(&applied.value)
-                })
-        {
-            return Ok(());
-        }
-        self.restore_auto_compaction()?;
-        let Some((option_id, value)) = desired else {
-            return Ok(());
-        };
-        let Some(model) = self.current_model_id().map(str::to_owned) else {
-            return Ok(());
-        };
-        let Some(option) = self
-            .compaction_option(option_id)
-            .filter(|option| option.accepts(value))
-        else {
-            return Ok(());
-        };
-        if option.value == *value {
-            return Ok(());
-        }
-        let before = option.value.clone();
-        self.write_config_option(option_id, value.clone())?;
-        if self.current_model_id() != Some(model.as_str())
-            || self
-                .compaction_option(option_id)
-                .is_none_or(|option| option.value != *value)
-        {
-            return Err(Error::new("ACP Agent 未确认此模型的自动压缩设置"));
-        }
-        self.auto_compaction = Some(Applied {
-            model,
-            option_id: option_id.into(),
-            value: value.clone(),
-            before,
-        });
-        Ok(())
+        Dependencies::wait(
+            self,
+            |chain| chain.then(Self::restore_auto_compaction),
+            Self::handle,
+        )
     }
 
-    pub(super) fn restore_auto_compaction(&mut self) -> Result<()> {
+    pub(super) fn write_auto_compaction(
+        chain: &mut Dependencies<Self>,
+        desired: Option<(String, ConfigValue)>,
+    ) {
+        let policy = desired.clone();
+        chain.then(move |client| {
+            if let Some(applied) = &client.auto_compaction
+                && policy
+                    .as_ref()
+                    .is_some_and(|(id, value)| applied.option_id == *id && applied.value == *value)
+                && client.current_model_id() == Some(applied.model.as_str())
+                && client
+                    .compaction_option(&applied.option_id)
+                    .is_some_and(|option| {
+                        option.value == applied.value && option.accepts(&applied.value)
+                    })
+            {
+                return Ok(None);
+            }
+            client.restore_auto_compaction()
+        });
+        chain.then(move |client| {
+            let Some((option_id, value)) = desired else {
+                return Ok(None);
+            };
+            let Some(model) = client.current_model_id().map(str::to_owned) else {
+                return Ok(None);
+            };
+            let Some(option) = client
+                .compaction_option(&option_id)
+                .filter(|option| option.accepts(&value) && option.value != value)
+            else {
+                return Ok(None);
+            };
+            let before = option.value.clone();
+            client
+                .config_setting(option_id.clone(), value.clone(), move |client| {
+                    if client.current_model_id() != Some(model.as_str()) {
+                        return Err(Error::new("ACP Agent 更换了自动压缩设置所对应的模型"));
+                    }
+                    client.auto_compaction = Some(Applied {
+                        model,
+                        option_id,
+                        value,
+                        before,
+                    });
+                    Ok(())
+                })
+                .map(Some)
+        });
+    }
+
+    pub(super) fn restore_auto_compaction(&mut self) -> Result<Option<Setting<Self>>> {
         let Some(applied) = &self.auto_compaction else {
-            return Ok(());
+            return Ok(None);
         };
-        // Preserve a later Agent or session edit. An older value only belongs
-        // to the model and option that originally announced it.
         if self.current_model_id() == Some(applied.model.as_str())
             && self
                 .compaction_option(&applied.option_id)
@@ -78,18 +85,19 @@ impl Client {
                     option.value == applied.value && option.accepts(&applied.before)
                 })
         {
-            let option_id = applied.option_id.clone();
-            let before = applied.before.clone();
-            self.write_config_option(&option_id, before.clone())?;
-            if self
-                .compaction_option(&option_id)
-                .is_some_and(|option| option.value != before)
-            {
-                return Err(Error::new("ACP Agent 未恢复原来的自动压缩设置"));
-            }
+            return self
+                .config_setting(
+                    applied.option_id.clone(),
+                    applied.before.clone(),
+                    |client| {
+                        client.auto_compaction = None;
+                        Ok(())
+                    },
+                )
+                .map(Some);
         }
         self.auto_compaction = None;
-        Ok(())
+        Ok(None)
     }
 
     fn compaction_option(&self, option_id: &str) -> Option<&ConfigOption> {
@@ -103,6 +111,16 @@ impl Client {
 mod tests {
     use super::*;
     use std::time::{Duration, Instant};
+
+    fn reconcile(client: &mut Client, desired: Option<(&str, &ConfigValue)>) {
+        let desired = desired.map(|(id, value)| (id.to_owned(), value.clone()));
+        Dependencies::wait(
+            client,
+            |chain| Client::write_auto_compaction(chain, desired),
+            Client::handle,
+        )
+        .unwrap();
+    }
 
     fn send_and_finish(client: &mut Client, expected: &str) {
         client.send(expected, &[]).unwrap();
@@ -127,28 +145,26 @@ mod tests {
 
         let boolean = ConfigValue::Boolean(true);
         let selected = Some(("auto_compact_enabled", &boolean));
-        client.reconcile_auto_compaction(selected).unwrap();
-        client.reconcile_auto_compaction(selected).unwrap();
+        reconcile(&mut client, selected);
+        reconcile(&mut client, selected);
         send_and_finish(&mut client, "true");
 
         client.select_model("model/b").unwrap();
         assert_eq!(client.current_model_id(), Some("model/b"));
         assert!(!client.config_options()[1].is_auto_compaction());
         assert!(client.config_options()[1].can_bind_auto_compaction());
-        client.reconcile_auto_compaction(selected).unwrap();
-        client
-            .reconcile_auto_compaction(Some(("opaque/safety", &boolean)))
-            .unwrap();
+        reconcile(&mut client, selected);
+        reconcile(&mut client, Some(("opaque/safety", &boolean)));
         send_and_finish(&mut client, r#""default""#);
 
         let mode = ConfigValue::Select("less".into());
         let custom = Some(("vendor.retention", &mode));
-        client.reconcile_auto_compaction(custom).unwrap();
+        reconcile(&mut client, custom);
         send_and_finish(&mut client, r#""less""#);
         client.load("synthetic", &root, "synthetic-acp").unwrap();
         send_and_finish(&mut client, r#""default""#);
-        client.reconcile_auto_compaction(custom).unwrap();
-        client.reconcile_auto_compaction(None).unwrap();
+        reconcile(&mut client, custom);
+        client.restore_auto_compaction_on_close().unwrap();
         send_and_finish(&mut client, r#""default""#);
         client.shutdown().unwrap();
 
@@ -167,6 +183,5 @@ mod tests {
                 "vendor.retention"
             ]
         );
-        std::fs::remove_dir_all(root).unwrap();
     }
 }

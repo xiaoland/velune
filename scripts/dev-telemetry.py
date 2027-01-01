@@ -1,22 +1,22 @@
 #!/usr/bin/env python3
-"""Launch an isolated client with a private, temporary OTLP development profile."""
 import argparse
 import http.client
 import importlib.util
 import json
 import os
-from pathlib import Path
 import subprocess
 import sys
-import time
 import tempfile
+import time
 import urllib.parse
 import uuid
+from pathlib import Path
+
 from dev_services import backend_ready, ensure
 
 ROOT = Path(__file__).resolve().parent.parent
-BASE = ROOT / "target/telemetry-development"
-BACKEND = ROOT / "target/otlp-backend-probe"
+BASE = ROOT / "build-output/telemetry-development"
+BACKEND = ROOT / "build-output/otlp-backend-probe"
 
 
 def private_json(path, value):
@@ -33,12 +33,10 @@ def workspace_revision():
     try:
         return run("git", "rev-parse", "HEAD", cwd=ROOT)
     except (OSError, subprocess.SubprocessError):
-        # Installed or copied development artifacts need not include a Git checkout.
         return None
 
 
 def backend_json(path, token=None):
-    # This local connection neither uses environment proxies nor follows redirects with credentials.
     connection = http.client.HTTPConnection("127.0.0.1", 30300, timeout=10)
     try:
         connection.request("GET", path, headers={"Authorization": "Bearer " + token} if token else {})
@@ -56,7 +54,6 @@ def backend_json(path, token=None):
 def ready():
     if os.name != "nt":
         ensure("telemetry")
-    # The Mac workspace declares the reverse forward to Windows in svc.json.
     backend_ready()
 
 
@@ -68,12 +65,11 @@ def mac_launcher():
 
 
 def launch(args):
-    # A daily or unsealed bundle is rejected before optional telemetry setup.
     if args.platform == "macos":
-        from macos_identity import validate_bundle
+        from macos_identity import DEVELOPMENT_TEMP, prepare_development_home, validate_bundle
         supplied = args.app
         bundle = supplied if supplied.suffix == ".app" else supplied.parents[2]
-        validate_bundle(bundle, "development")
+        context = validate_bundle(bundle, "development")
     run_id = "dev-" + uuid.uuid4().hex
     directory = BASE / run_id
     directory.mkdir(parents=True, mode=0o700)
@@ -95,22 +91,23 @@ def launch(args):
                 "endpoint": profile["endpoint"] if attached else None, "sampleRatio": 1.0,
                 "attached": attached, "viewer": "http://127.0.0.1:30300", "statusPath": None,
                 "manifestPath": str(directory / "run.json"), "queryTokenPath": str(BACKEND / "query-token.json"), "retentionHours": 72, "workspaceRevision": workspace_revision()}
-    # Isolated clients inherit runtime paths, never unrelated credentials or agent control sockets.
     inherited = ("PATH", "SystemRoot", "windir", "TEMP", "TMP", "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE", "USER", "LOGNAME", "SHELL", "DEVELOPER_DIR", "JAVA_HOME", "ANDROID_HOME", "ANDROID_SDK_ROOT")
     environment = {name: os.environ[name] for name in inherited if name in os.environ}
     environment["NO_PROXY"] = "127.0.0.1,localhost,::1"
     environment["VELUNE_RUN_ID"] = run_id
-    # A missing explicit profile is observable as development_configuration_unavailable.
     environment["VELUNE_TELEMETRY_PROFILE"] = str(local_profile)
     if args.platform == "macos":
-        home = Path(tempfile.mkdtemp(prefix="velune-dev-"))
+        home = Path(tempfile.mkdtemp(prefix="velune-dev-", dir=DEVELOPMENT_TEMP))
+        prepare_development_home(home, context["scope"])
+        app_profile = home / "telemetry-profile.json"
+        if attached:
+            private_json(app_profile, profile)
         started = mac_launcher().start(workspace=ROOT, app=bundle, home=home,
-            extra_environment={"VELUNE_RUN_ID": run_id, "VELUNE_TELEMETRY_PROFILE": str(local_profile)})
+            extra_environment={"VELUNE_RUN_ID": run_id, "VELUNE_TELEMETRY_PROFILE": str(app_profile)})
         application = started
         manifest.update(appPath=application["bundlePath"], processId=application["pid"],
                         statusPath=str(home / "telemetry/status.json"), homeDirectory=str(home))
     elif args.platform == "windows":
-        # Remote control has a Unix socket; keep run directories short.
         home = Path(tempfile.mkdtemp(prefix="velune-dev-"))
         os_home = home / "os-home"
         os_home.mkdir()
@@ -142,12 +139,11 @@ def launch(args):
         relative = f"no_backup/development-telemetry/{run_id}.json"
         device_profile = f"/data/user/0/{args.package}/{relative}"
         if attached:
-            # Authentication travels on stdin, never in an argument or world-readable /sdcard file.
             run(adb, "-s", args.device, "shell", "-T", "run-as", args.package, "sh", "-c", f"'umask 077; cat > {relative}'",
                 input=json.dumps(profile))
         run(adb, "-s", args.device, "shell", "am", "start", "-S", "-n", args.package + "/app.velune.android.MainActivity",
             "--es", "velune.telemetry.profile", device_profile, "--es", "velune.telemetry.run", run_id)
-        manifest.update(device=args.device, package=args.package, statusPath=f"no_backup/telemetry/status.json")
+        manifest.update(device=args.device, package=args.package, statusPath="no_backup/telemetry/status.json")
     private_json(directory / "run.json", manifest)
     print(json.dumps(manifest, ensure_ascii=False, indent=2))
 
@@ -180,14 +176,25 @@ def query(args):
     start = manifest["startedUnixMs"] // 1000
     end = int(time.time())
     run_id = manifest["runId"]
+    run_literal = json.dumps(run_id, ensure_ascii=False)
     schema = args.schema_version
     trace_filter = ' && resource.velune.telemetry.schema.version = "2"' if schema == "2" else (' && resource.velune.telemetry.schema.version = nil' if schema == "legacy" else "")
     log_filter = ' | velune_telemetry_schema_version="2"' if schema == "2" else (' | velune_telemetry_schema_version=""' if schema == "legacy" else "")
     metric_filter = ',velune_telemetry_schema_version="2"' if schema == "2" else (',velune_telemetry_schema_version=""' if schema == "legacy" else "")
+    series_filter = ""
+    for field, value in (("velune.operation", args.operation), ("velune.mcp.tool", args.mcp_tool)):
+        if value is not None:
+            literal = json.dumps(value, ensure_ascii=False)
+            label = field.replace(".", "_")
+            trace_filter += f" && span.{field} = {literal}"
+            log_filter += f" | {label}={literal}"
+            series_filter += f",{label}={literal}"
+    if args.event is not None:
+        log_filter += " | velune_event_name=" + json.dumps(args.event, ensure_ascii=False)
     requests = {
-        "traces": ("tempo/api/search", {"q": '{ resource.velune.run.id = "' + run_id + '"' + trace_filter + ' }', "start": start, "end": end, "limit": 100}),
-        "logs": ("loki/loki/api/v1/query_range", {"query": '{service_name=~"velune[.].*"} | velune_run_id="' + run_id + '"' + log_filter, "start": str(start * 10**9), "end": str(end * 10**9), "limit": 100}),
-        "metrics": ("prometheus/api/v1/query", {"query": '{__name__=~"velune_.*"} and on(job,instance) target_info{velune_run_id="' + run_id + '"' + metric_filter + '}', "time": end}),
+        "traces": ("tempo/api/search", {"q": '{ resource.velune.run.id = ' + run_literal + trace_filter + ' }', "start": start, "end": end, "limit": 100}),
+        "logs": ("loki/loki/api/v1/query_range", {"query": '{service_name=~"velune[.].*"} | velune_run_id=' + run_literal + log_filter, "start": str(start * 10**9), "end": str(end * 10**9), "limit": 100}),
+        "metrics": ("prometheus/api/v1/query", {"query": '{__name__=~"velune_.*"' + series_filter + '} and on(job,instance) target_info{velune_run_id=' + run_literal + metric_filter + '}', "time": end}),
     }
     path, parameters = requests[args.signal]
     data = backend_json("/api/datasources/proxy/uid/" + path + "?" + urllib.parse.urlencode(parameters), token)
@@ -196,7 +203,7 @@ def query(args):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description='Launch an isolated client with a private, temporary OTLP development profile.')
     commands = parser.add_subparsers(dest="command", required=True)
     launch_parser = commands.add_parser("launch")
     launch_parser.add_argument("platform", choices=("macos", "windows", "android", "ios-simulator"))
@@ -211,7 +218,12 @@ def main():
     query_parser.add_argument("manifest", type=Path)
     query_parser.add_argument("signal", choices=("traces", "logs", "metrics"))
     query_parser.add_argument("--schema-version", choices=("2", "legacy", "all"), default="2", help="遥测契约版本；legacy 为无版本标记的旧数据，all 保留混合原始结果")
+    query_parser.add_argument("--operation", help="按操作名筛选，例如 mcp.tool.call")
+    query_parser.add_argument("--mcp-tool", help="按调用工具名筛选，例如 velune_read")
+    query_parser.add_argument("--event", help="按日志事件名筛选，例如 velune.mcp.feedback")
     args = parser.parse_args()
+    if args.command == "query" and args.event is not None and args.signal != "logs":
+        parser.error("--event 仅适用于 logs")
     if args.command == "launch":
         if args.platform in ("macos", "windows") and not args.app:
             parser.error("桌面启动需要 --app")
@@ -226,6 +238,5 @@ if __name__ == "__main__":
     try:
         main()
     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError, http.client.HTTPException) as error:
-        # Subprocess stderr can contain a receiver's response; keep credentials out of command output.
         print(f"开发遥测操作失败：{type(error).__name__}", file=sys.stderr)
         sys.exit(1)

@@ -1,0 +1,33 @@
+#!/bin/sh
+# Installed as xcodebuild, xcrun, swift and swiftc in ~/.local/bin. Blocks agent builds only.
+name=${0##*/}
+tool=$name
+query=
+if [ "$name" = xcrun ]; then
+    skip=
+    tool=
+    for a in "$@"; do
+        if [ -n "$skip" ]; then skip=; continue; fi
+        if [ -z "$tool" ]; then
+            case "$a" in
+                --sdk|-sdk|--toolchain|-toolchain) skip=1 ;;
+                -f|--find|-find|--show-*|-show-*|--version|-version|-h|--help) query=1; break ;;
+                -*) ;;
+                *) tool=${a##*/}; first=1 ;;
+            esac
+        elif [ -n "$first" ]; then sub=$a; first=; fi
+    done
+else
+    sub=${1-}
+fi
+all=" $* "
+build=
+case "$tool" in
+    xcodebuild) case "$all" in *" -version "*|*" -list "*|*" -showsdks "*|*" -showBuildSettings "*|*" -help "*) ;; *) build=1 ;; esac ;;
+    swift) case "${sub-}" in build|run|test) build=1 ;; esac ;;
+    swiftc) case "$all" in *" -parse "*|*" --version "*|*" -version "*|*" -print-target-info "*) ;; *) build=1 ;; esac ;;
+esac
+if [ -n "$build" ] && [ -z "$query" ]; then
+    "$HOME/.local/libexec/velune/local-build-ban" "$tool" || exit 75
+fi
+exec "/usr/bin/$name" "$@"

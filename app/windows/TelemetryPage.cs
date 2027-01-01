@@ -1,7 +1,5 @@
-using System.Text.Json;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
-using Windows.ApplicationModel.DataTransfer;
 
 namespace Velune;
 
@@ -10,20 +8,23 @@ sealed class TelemetryPage : UserControl
     readonly Core core;
     readonly Hub hub;
     readonly SettingsWindow window;
-    readonly StackPanel panel = new() { Spacing = 8, Padding = new Thickness(24), MaxWidth = 900 };
-    readonly ComboBox preference = new() { Items = { "未设置", "关闭", "开启" } };
-    readonly TextBox endpoint = new() { PlaceholderText = "http://localhost:4317" };
-    readonly Slider ratio = new() { Minimum = 0, Maximum = 100, StepFrequency = 1, Value = 100, MinWidth = 160 };
-    readonly StackPanel headers = new() { Spacing = 8 };
-    readonly List<(TextBox Name, PasswordBox Value)> metadata = [];
-    readonly TextBlock status = new() { TextWrapping = TextWrapping.Wrap, IsTextSelectionEnabled = true };
+    readonly Fields local = new();
+    readonly Fields target = new();
+    readonly TextBlock status = Ui.Muted("");
+    readonly TextBlock feedback = Ui.Text("");
+    readonly TextBlock stale = Ui.Muted("");
+    ulong currentRevision;
     readonly InfoBar failure = Ui.FailureBar();
-    readonly ComboBox source = new() { DisplayMemberPath = "Name", SelectedValuePath = "PeerId", PlaceholderText = "选择设备", MinWidth = 180 };
-    readonly StackPanel sharing = new() { Spacing = 8 };
-    readonly TextBox invitation = new() { IsReadOnly = true, TextWrapping = TextWrapping.Wrap, Visibility = Visibility.Collapsed };
-    readonly DispatcherTimer refresh = new() { Interval = TimeSpan.FromSeconds(2) };
-    ulong revision;
-    string? sharingKey;
+    readonly ComboBox devices = new() { PlaceholderText = L10n.Text("选择设备"), MinWidth = 180 };
+    readonly StackPanel remote = new() { Spacing = 8, Visibility = Visibility.Collapsed };
+    readonly TextBlock remoteStatus = Ui.Muted("");
+    readonly InfoBar remoteFailure = Ui.FailureBar();
+    readonly Button saveTarget;
+    readonly Button copy;
+    (string Peer, string Name)[] members = [];
+    VeluneTelemetryStatusObserver? observation;
+    string? peer;
+    bool updatingMembers;
     bool visible;
     bool busy;
     int display;
@@ -31,162 +32,323 @@ sealed class TelemetryPage : UserControl
     internal TelemetryPage(Core core, Hub hub, SettingsWindow window)
     {
         this.core = core; this.hub = hub; this.window = window;
-        panel.Children.Add(Ui.Text("遥测", "SubtitleTextBlockStyle"));
-        panel.Children.Add(Ui.Card(Ui.Text("本机遥测"), preference));
-        panel.Children.Add(Ui.Card(Ui.Text("OTLP/gRPC 地址"), endpoint));
-        panel.Children.Add(Ui.Card(Ui.Text("新链路采样率（%）"), ratio));
-        panel.Children.Add(headers);
-        panel.Children.Add(Button("添加认证字段", () => { if (metadata.Count < 16) AddHeader("authorization", ""); }));
-        panel.Children.Add(new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, Children =
+        var panel = new StackPanel { Spacing = 8, Padding = new Thickness(24), MaxWidth = 900 };
+        panel.Children.Add(Ui.Text(L10n.Text("本机遥测"), "SubtitleTextBlockStyle"));
+        panel.Children.Add(stale);
+        panel.Children.Add(local.Panel);
+        local.Panel.Children.Add(new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, Children =
         {
-            Button("保存", () => Run(async () =>
-            {
-                var profile = Profile(); var expected = revision; var choice = (TelemetryPreference)preference.SelectedIndex;
-                var state = await Task.Run(() => { core.Telemetry.Save(expected, choice, profile); return core.Telemetry.Binding.Snapshot(); });
-                if (visible) { revision = state.Revision; Show(state); }
-            })),
-            Button("发送测试事件", () => Run(async () =>
-            {
-                var profile = Profile() ?? throw new InvalidOperationException("请填写遥测地址");
-                var result = await Task.Run(() => core.Telemetry.Binding.SendTest(profile));
-                if (visible) status.Text = $"Traces：{TestText(result.Traces)}；Logs：{TestText(result.Logs)}；Metrics：{TestText(result.Metrics)}";
-            })),
+            Button(L10n.Text("保存"), () => SaveLocal(null)),
+            Button(L10n.Text("发送测试事件"), Test),
         }});
-        panel.Children.Add(status); panel.Children.Add(failure);
-        panel.Children.Add(Ui.Heading("从设备复制")); panel.Children.Add(source);
-        panel.Children.Add(Button("复制遥测配置（含认证）", () => Run(async () =>
+        panel.Children.Add(status);
+        panel.Children.Add(feedback);
+        panel.Children.Add(failure);
+        panel.Children.Add(Button(L10n.Text("重新载入"), Load));
+        panel.Children.Add(Ui.Heading(L10n.Text("其他设备")));
+        panel.Children.Add(devices);
+        devices.SelectionChanged += (_, _) =>
         {
-            var peer = source.SelectedValue as string ?? throw new InvalidOperationException("请选择来源设备");
-            var expected = revision;
-            var result = await Task.Run(() =>
-            {
-                var profile = core.Remote().ReadTelemetryProfile(peer) ?? throw new InvalidOperationException("来源设备尚未保存遥测配置");
-                core.Telemetry.Save(expected, core.Telemetry.Binding.Snapshot().Preference, profile);
-                return (core.Telemetry.Binding.Snapshot(), profile);
-            });
-            if (!visible) return;
-            Fill(result.Item1, result.profile);
-            if (Uri.TryCreate(result.profile.Endpoint, UriKind.Absolute, out var uri) && uri.IsLoopback)
-                status.Text = "已复制；来源地址为回环地址，请调整并测试";
-        })));
-        panel.Children.Add(Ui.Heading("允许读取本机配置（含认证）"));
-        panel.Children.Add(sharing);
-        panel.Children.Add(Button("生成遥测分享邀请", () => Run(async () =>
-        {
-            var created = await Task.Run(() => core.Remote().CreateTelemetryInvitation(300));
-            if (visible) { invitation.Text = created.Encoded; invitation.Visibility = Visibility.Visible; }
-        })));
-        panel.Children.Add(invitation);
-        panel.Children.Add(Button("复制邀请", () =>
-        {
-            if (invitation.Text.Length == 0) return;
-            try { var data = new DataPackage(); data.SetText(invitation.Text); Clipboard.SetContent(data); }
-            catch (Exception problem) { Ui.Show(failure, Core.Describe(problem)); }
-        }));
+            if (updatingMembers) return;
+            Select(devices.SelectedIndex < 0 ? null : members[devices.SelectedIndex].Peer);
+        };
+        panel.Children.Add(remote);
+        copy = Button(L10n.Text("复制到本机（含认证，保留本机开关）"), () => SaveLocal(peer));
+        target.Panel.Children.Insert(0, copy);
+        target.Panel.Children.Insert(1, Button(L10n.Text("推送本机已保存的设置…"), () => Write(true)));
+        saveTarget = Button("", () => Write(false));
+        target.Panel.Children.Add(saveTarget);
+        remote.Children.Add(target.Panel);
+        remote.Children.Add(remoteStatus);
+        remote.Children.Add(remoteFailure);
+        remote.Children.Add(Button(L10n.Text("重新载入"), ReadTarget));
         Content = new ScrollViewer { Content = panel };
-        Loaded += (_, _) => { visible = true; display++; Load(); refresh.Start(); };
-        Unloaded += (_, _) => { visible = false; display++; refresh.Stop(); metadata.Clear(); headers.Children.Clear(); invitation.Text = ""; };
-        refresh.Tick += (_, _) => Refresh();
+        Loaded += (_, _) =>
+        {
+            visible = true;
+            HubChanged();
+            observation = core.Telemetry.Binding.ObserveStatus();
+            _ = FollowStatus(observation);
+            Load();
+        };
+        Unloaded += (_, _) => Stop();
     }
 
-    internal void Stop() { visible = false; display++; refresh.Stop(); }
+    internal void Stop()
+    {
+        visible = false;
+        display++;
+        busy = false;
+        observation?.Cancel();
+        observation = null;
+        local.Fill(null);
+        Select(null);
+    }
+
+    internal void HubChanged()
+    {
+        if (!visible) return;
+        var paused = hub.State?.Contacts.Where(contact => contact.Paused).Select(contact => contact.PeerId).ToHashSet() ?? [];
+        var next = hub.State?.Members.Where(member => !paused.Contains(member.PeerId))
+            .Select(member => (Peer: member.PeerId, Name: hub.TrustedName(member))).ToArray() ?? [];
+        updatingMembers = true;
+        if (!members.SequenceEqual(next))
+        {
+            members = next;
+            devices.ItemsSource = members.Select(member => member.Name).ToArray();
+        }
+        devices.PlaceholderText = members.Length == 0 ? L10n.Text("没有可用的信任组设备") : L10n.Text("选择设备");
+        devices.IsEnabled = members.Length > 0;
+        devices.SelectedIndex = Array.FindIndex(members, member => member.Peer == peer);
+        updatingMembers = false;
+        if (devices.SelectedIndex < 0) Select(null);
+        else saveTarget.Content = L10n.Text("保存到「{value}」…", members[devices.SelectedIndex].Name);
+    }
+
+    void Select(string? id)
+    {
+        peer = id;
+        target.Fill(null);
+        remoteStatus.Text = "";
+        Ui.Show(remoteFailure, "");
+        remote.Visibility = id == null ? Visibility.Collapsed : Visibility.Visible;
+        if (id != null)
+        {
+            saveTarget.Content = L10n.Text("保存到「{value}」…", members[devices.SelectedIndex].Name);
+            ReadTarget();
+        }
+    }
 
     static Button Button(string name, Action action)
     {
         var button = new Button { Content = name };
-        button.Click += (_, _) => action(); return button;
+        button.Click += (_, _) => action();
+        return button;
     }
-    void AddHeader(string name, string value)
+
+    void Load() => Run(null, () => Task.Run(core.Telemetry.Binding.SavedSettings), FillLocal);
+
+    void FillLocal(TelemetrySettings state)
     {
-        var key = new TextBox { Text = name, PlaceholderText = "Metadata 名称", MinWidth = 140 };
-        var secret = new PasswordBox { Password = value, PlaceholderText = "值", MinWidth = 180 };
-        var row = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
-        row.Children.Add(key); row.Children.Add(secret);
-        row.Children.Add(Button("移除", () => { metadata.Remove((key, secret)); headers.Children.Remove(row); }));
-        metadata.Add((key, secret)); headers.Children.Add(row);
+        local.Fill(state);
+        ShowStale();
+        copy.IsEnabled = true;
+        if (!state.Applied) feedback.Text = L10n.Text("已保存，尚未应用");
     }
-    TelemetryProfile? Profile()
+
+    void SaveLocal(string? source)
     {
-        if (endpoint.Text.Trim().Length == 0) return null;
-        var values = new Dictionary<string, string>(StringComparer.Ordinal);
-        foreach (var (key, secret) in metadata)
-            if (!values.TryAdd(key.Text, secret.Password)) throw new InvalidOperationException("认证字段名称不能重复");
-        return new TelemetryProfile(endpoint.Text.Trim(), values, ratio.Value / 100);
+        if (local.Revision is not { } revision) return;
+        Run(null, () =>
+        {
+            var profile = source == null ? local.Profile() : null;
+            var preference = local.Preference;
+            return Task.Run(() =>
+            {
+                if (source != null)
+                {
+                    profile = core.Remote().ReadTelemetrySettings(source).Profile
+                        ?? throw new InvalidOperationException(L10n.Text("来源设备尚未保存遥测配置"));
+                    preference = core.Telemetry.Binding.SavedSettings().Preference;
+                }
+                ulong committed;
+                try
+                {
+                    core.Telemetry.Save(revision, preference, profile);
+                    committed = revision + 1;
+                }
+                catch (ClientTelemetry.ActivationFailed error) { committed = error.Revision; }
+                var current = core.Telemetry.Binding.SavedSettings();
+                if (current.Revision != committed) throw new InvalidOperationException(L10n.Text("本机设置已更改，请重新载入后再编辑。"));
+                return current;
+            });
+        }, state =>
+        {
+            FillLocal(state);
+            if (source != null && state.Applied)
+                feedback.Text = Uri.TryCreate(state.Profile?.Endpoint, UriKind.Absolute, out var uri) && uri.IsLoopback
+                    ? L10n.Text("已复制；来源地址为回环地址，请调整并测试") : L10n.Text("已复制到本机");
+        });
     }
-    void Load() => Run(async () =>
+
+    void Test() => Run(null, () =>
     {
-        var result = await Task.Run(() => (core.Telemetry.Binding.Snapshot(), core.Telemetry.Binding.ProfileForEditing()));
-        if (visible) Fill(result.Item1, result.Item2);
-        RenderSharing();
-    });
-    void Fill(TelemetrySnapshot state, TelemetryProfile? profile)
+        var profile = local.Profile() ?? throw new InvalidOperationException(L10n.Text("请填写遥测地址"));
+        return Task.Run(() => core.Telemetry.Binding.SendTest(profile));
+    }, result => feedback.Text = L10n.Text("追踪：{0}；日志：{1}；指标：{2}", TestText(result.Traces), TestText(result.Logs), TestText(result.Metrics)));
+
+    void ReadTarget()
     {
-        revision = state.Revision; preference.SelectedIndex = (int)state.Preference;
-        endpoint.Text = profile?.Endpoint ?? state.Endpoint ?? ""; ratio.Value = (profile?.SampleRatio ?? state.SampleRatio) * 100;
-        metadata.Clear(); headers.Children.Clear();
-        foreach (var (key, value) in profile?.Headers ?? []) AddHeader(key, value);
-        Show(state);
+        if (peer is not { } id) return;
+        Run(id, () => Task.Run(() => core.Remote().ReadTelemetrySettings(id)), FillTarget);
     }
-    async void Run(Func<Task> action)
+
+    void FillTarget(TelemetrySettings state)
     {
-        if (busy || !visible) return;
-        var ticket = display; busy = true; IsEnabled = false; Ui.Show(failure, "");
-        try { await action(); }
-        catch (Exception problem) { if (visible && ticket == display) Ui.Show(failure, Core.Describe(problem)); }
-        finally { busy = false; if (visible) IsEnabled = true; }
+        target.Fill(state);
+        copy.IsEnabled = local.Revision != null;
+        remoteStatus.Text = state.Applied ? L10n.Text("已应用配置（修订号 {value}）", state.Revision.ToString()) : L10n.Text("已保存，尚未应用");
     }
-    async void Refresh()
+
+    void Write(bool fromLocal)
+    {
+        if (peer is not { } id || target.Revision is not { } revision) return;
+        var name = members[devices.SelectedIndex].Name;
+        var ticket = display;
+        Run<TelemetrySettings?>(id, async () =>
+        {
+            var saved = fromLocal ? await Task.Run(core.Telemetry.Binding.SavedSettings) : null;
+            if (!Current(ticket, id)) return null;
+            var choice = saved?.Preference ?? target.Preference;
+            var profile = saved == null ? target.Profile()
+                : saved.Profile ?? throw new InvalidOperationException(L10n.Text("本机尚未保存遥测配置"));
+            var setting = choice switch
+            {
+                TelemetryPreference.On => L10n.Text("开"),
+                TelemetryPreference.Off => L10n.Text("关"),
+                _ => L10n.Text("未设置"),
+            };
+            var message = fromLocal
+                ? L10n.Text("将用本机已保存的地址、采样率和认证覆盖目标配置，遥测开关将设为「{value}」。", setting)
+                : profile == null
+                    ? L10n.Text("将清除目标设备的地址和认证，遥测开关将设为「{value}」。", setting)
+                    : L10n.Text("将保存目标设备的地址、采样率和认证，遥测开关将设为「{value}」。", setting);
+            if (profile != null)
+            {
+                var auth = profile.Headers.Count == 0 ? L10n.Text("未配置认证") : L10n.Text("已配置认证");
+                message += "\n" + profile.Endpoint + "\n" + L10n.Text("新链路采样率")
+                    + $" {profile.SampleRatio * 100:0}%" + L10n.Text("，") + auth;
+            }
+            var dialog = new ContentDialog
+            {
+                Title = L10n.Text("更新「{value}」的遥测设置？", name),
+                Content = Ui.Text(message),
+                PrimaryButtonText = L10n.Text("确认更新"),
+                CloseButtonText = L10n.Text("取消"),
+                DefaultButton = ContentDialogButton.Close,
+            };
+            if (await window.ShowDialog(dialog) != ContentDialogResult.Primary || !Current(ticket, id)) return null;
+            return await Task.Run(() => core.Remote().UpdateTelemetrySettings(id, revision, choice, profile));
+        }, result => { if (result != null) FillTarget(result); });
+    }
+
+    bool Current(int ticket, string? id) => visible && ticket == display && (id == null || id == peer);
+
+    async void Run<T>(string? id, Func<Task<T>> action, Action<T> apply)
     {
         if (busy || !visible) return;
         var ticket = display;
+        busy = true;
+        IsEnabled = false;
+        var error = id == null ? failure : remoteFailure;
+        Ui.Show(error, "");
+        if (id == null) feedback.Text = "";
         try
         {
-            var state = await Task.Run(() => core.Telemetry.Binding.Snapshot());
-            if (!visible || ticket != display || busy) return;
-            Show(state); RenderSharing();
+            var result = await action();
+            if (Current(ticket, id)) apply(result);
         }
-        catch (Exception problem) { if (visible && ticket == display) Ui.Show(failure, Core.Describe(problem)); }
+        catch (Exception problem) { if (Current(ticket, id)) Ui.Show(error, Core.Describe(problem)); }
+        finally
+        {
+            if (display == ticket) { busy = false; IsEnabled = true; }
+        }
     }
+
+    async Task FollowStatus(VeluneTelemetryStatusObserver observer)
+    {
+        try
+        {
+            while (ReferenceEquals(observer, observation))
+            {
+                var state = await Task.Run(observer.NextChange);
+                if (ReferenceEquals(observer, observation)) Show(state);
+            }
+        }
+        catch (BindingException.Diagnostic closed) when (closed.failureClass == FailureClass.Closed) { }
+        catch (Exception problem)
+        {
+            if (ReferenceEquals(observer, observation)) Ui.Show(failure, Core.Describe(problem));
+        }
+        finally { observer.Dispose(); }
+    }
+    void ShowStale()
+    {
+        stale.Visibility = local.Revision < currentRevision ? Visibility.Visible : Visibility.Collapsed;
+        stale.Text = L10n.Text("本机设置已更改，请重新载入后再编辑。");
+    }
+
     void Show(TelemetrySnapshot state)
     {
-        status.Text = state.Status == "development_configuration_unavailable" ? "开发启动配置不可用，遥测未接入"
-            : !state.ConfigurationAvailable ? "配置无法读取，遥测未启用；原文件已保留"
-            : !state.Applied ? "已保存，尚未应用"
-            : state.RustActiveRevision == null ? "已关闭"
-            : $"{(state.DevelopmentOverride ? "开发启动配置 · " : "")}已应用 · 修订 {state.Revision} · Rust：{Health(state.RustExport)} · Windows：{Health(state.NativeExport)}";
+        currentRevision = state.Revision;
+        ShowStale();
+        status.Text = state.Status == "development_configuration_unavailable" ? L10n.Text("开发启动配置不可用，遥测未接入")
+            : !state.ConfigurationAvailable ? L10n.Text("配置无法读取，遥测未启用；原文件已保留")
+            : !state.Applied ? L10n.Text("已保存，尚未应用")
+            : state.RustActiveRevision == null ? L10n.Text("已关闭")
+            : (state.DevelopmentOverride ? L10n.Text("开发启动配置：") : "")
+                + L10n.Text("已应用配置（修订号 {value}）", state.Revision.ToString())
+                + $"\nRust: {Health(state.RustExport)}\nWindows: {Health(state.NativeExport)}";
     }
-    static string Health(TelemetryExportHealth health) => health.LastTransportResult switch { "rpc_completed" => "最近 RPC 完成", null => "尚无回执", _ => "最近导出失败" };
-    static string TestText(string result) => result switch { "accepted" => "接收端已接受", "partially_rejected" => "部分拒绝", "unauthenticated" or "permission_denied" => "认证被拒绝", "timeout" => "超时", "unavailable" => "无法连接", _ => "被拒绝" };
-    void RenderSharing()
+    static string Health(TelemetryExportHealth health) => health.LastTransportResult switch { "rpc_completed" => L10n.Text("最近 RPC 完成"), null => L10n.Text("尚无回执"), _ => L10n.Text("最近导出失败") };
+    static string TestText(string result) => result switch { "accepted" => L10n.Text("接收端已接受"), "partially_rejected" => L10n.Text("部分拒绝"), "unauthenticated" or "permission_denied" => L10n.Text("认证被拒绝"), "timeout" => L10n.Text("超时"), "unavailable" => L10n.Text("无法连接"), _ => L10n.Text("被拒绝") };
+
+    sealed class Fields
     {
-        if (!visible || hub.State is not { } state) return;
-        var key = JsonSerializer.Serialize(new { state.Contacts, state.IncomingGrants, state.TelemetryProfileGrants, state.IncomingPairings });
-        if (sharingKey == key) return;
-        sharingKey = key;
-        var selected = source.SelectedValue;
-        source.ItemsSource = state.Contacts.Where(contact => contact.Confirmation is ContactConfirmation.Confirmed).ToArray();
-        source.SelectedValue = selected;
-        var names = state.Contacts.Where(contact => contact.Confirmation is ContactConfirmation.Confirmed).ToDictionary(contact => contact.PeerId, contact => contact.Name);
-        foreach (var grant in state.IncomingGrants.Concat(state.TelemetryProfileGrants)) names[grant.PeerId] = grant.Name;
-        var allowed = state.TelemetryProfileGrants.Select(grant => grant.PeerId).ToHashSet();
-        sharing.Children.Clear();
-        foreach (var (peer, name) in names.OrderBy(pair => pair.Value))
+        internal StackPanel Panel { get; } = new() { Spacing = 8, Visibility = Visibility.Collapsed };
+        readonly ComboBox preference = new() { Items = { L10n.Text("未设置"), L10n.Text("关"), L10n.Text("开") } };
+        readonly TextBox endpoint = new() { PlaceholderText = "http://localhost:4317" };
+        readonly Slider ratio = new() { Minimum = 0, Maximum = 100, StepFrequency = 1, Value = 100, MinWidth = 160 };
+        readonly StackPanel headers = new() { Spacing = 8 };
+        readonly List<(TextBox Name, PasswordBox Value)> metadata = [];
+        internal ulong? Revision { get; private set; }
+        static readonly TelemetryPreference[] choices = [TelemetryPreference.Unset, TelemetryPreference.Off, TelemetryPreference.On];
+        internal TelemetryPreference Preference => choices[preference.SelectedIndex];
+
+        internal Fields()
         {
-            var granted = allowed.Contains(peer);
-            sharing.Children.Add(Ui.Card(Ui.Text(name), Button(granted ? "撤销" : "允许", () => Run(async () =>
-            {
-                await Task.Run(() => { if (granted) core.Remote().RevokeTelemetryProfile(peer); else core.Remote().AllowTelemetryProfile(peer); });
-            }))));
+            Panel.Children.Add(Ui.Card(Ui.Text(L10n.Text("启用")), preference));
+            Panel.Children.Add(Ui.Card(Ui.Text(L10n.Text("OTLP/gRPC 地址")), endpoint));
+            Panel.Children.Add(Ui.Card(Ui.Text(L10n.Text("新链路采样率（%）")), ratio));
+            Panel.Children.Add(headers);
+            Panel.Children.Add(Button(L10n.Text("添加认证字段"), () => { if (metadata.Count < 16) AddHeader("authorization", ""); }));
         }
-        foreach (var pairing in state.IncomingPairings.Where(pairing => pairing.Permission == PairingPermission.TelemetryProfileRead && pairing.Phase == PairingPhase.AwaitingApproval))
+
+        internal void Fill(TelemetrySettings? state)
         {
-            invitation.Text = "";
-            sharing.Children.Add(Ui.Card(Ui.TwoLines(pairing.Name + " · 遥测配置（含认证）", Hub.FormatCode(pairing.VerificationCode)),
-                new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, Children =
-                {
-                    Button("核对一致，允许", () => Run(async () => { await Task.Run(() => core.Remote().ApprovePairing(pairing.AttemptId, pairing.PeerId)); })),
-                    Button("拒绝", () => Run(async () => { await Task.Run(() => core.Remote().RejectPairing(pairing.AttemptId, pairing.PeerId)); })),
-                }}));
+            Revision = state?.Revision;
+            preference.SelectedIndex = Array.IndexOf(choices, state?.Preference ?? TelemetryPreference.Unset);
+            endpoint.Text = state?.Profile?.Endpoint ?? "";
+            ratio.Value = (state?.Profile?.SampleRatio ?? 1) * 100;
+            metadata.Clear();
+            headers.Children.Clear();
+            foreach (var (key, value) in state?.Profile?.Headers ?? []) AddHeader(key, value);
+            Panel.Visibility = state == null ? Visibility.Collapsed : Visibility.Visible;
+        }
+
+        void AddHeader(string name, string value)
+        {
+            var key = new TextBox { Text = name, PlaceholderText = L10n.Text("Metadata 名称"), MinWidth = 140 };
+            var secret = new PasswordBox { Password = value, PlaceholderText = L10n.Text("值"), MinWidth = 180 };
+            var row = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
+            row.Children.Add(key);
+            row.Children.Add(secret);
+            row.Children.Add(Button(L10n.Text("移除"), () => { metadata.Remove((key, secret)); headers.Children.Remove(row); }));
+            metadata.Add((key, secret));
+            headers.Children.Add(row);
+        }
+
+        internal TelemetryProfile? Profile()
+        {
+            if (endpoint.Text.Trim().Length == 0)
+            {
+                if (Preference == TelemetryPreference.On || metadata.Count > 0) throw new InvalidOperationException(L10n.Text("请填写遥测地址"));
+                return null;
+            }
+            var values = new Dictionary<string, string>(StringComparer.Ordinal);
+            foreach (var (key, secret) in metadata)
+                if (!values.TryAdd(key.Text, secret.Password)) throw new InvalidOperationException(L10n.Text("认证字段名称不能重复"));
+            return new TelemetryProfile(endpoint.Text.Trim(), values, ratio.Value / 100);
         }
     }
 }

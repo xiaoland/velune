@@ -1,4 +1,3 @@
-//! Typed execution settings are encoded once inside the runtime's extensible settings map.
 use crate::{Failure as Error, config::RuntimeInstance};
 use serde::{Deserialize, Serialize};
 
@@ -24,7 +23,6 @@ pub enum RuntimeHome {
     Existing {
         path: String,
     },
-    /// Local roots are assigned under VELUNE_HOME; SSH roots belong to the remote machine.
     Managed {
         remote_root: Option<String>,
     },
@@ -40,14 +38,16 @@ pub struct RuntimeExecution {
 
 impl RuntimeExecution {
     pub fn validate(&self) -> Result<(), Error> {
-        let absolute = |value: &str| value.starts_with('/') && !value.contains('\0');
+        let posix_absolute = |value: &str| value.starts_with('/') && !value.contains('\0');
+        let local_absolute =
+            |value: &str| std::path::Path::new(value).is_absolute() && !value.contains('\0');
         if let RuntimeTransport::Ssh {
             binary,
             destination,
             port,
         } = &self.transport
         {
-            if !absolute(binary)
+            if !local_absolute(binary)
                 || destination.is_empty()
                 || destination.starts_with('-')
                 || destination
@@ -60,24 +60,24 @@ impl RuntimeExecution {
             if self
                 .remote_resources_directory
                 .as_deref()
-                .is_some_and(|path| !absolute(path))
+                .is_some_and(|path| !posix_absolute(path))
             {
                 return Err(Error::invalid("远端辅助资源必须是绝对目录"));
             }
         }
-        // A local HOME is a path of the machine this core runs on, by its own
-        // rules (C:\… on Windows); an SSH target's is a Unix path.
-        let local_absolute =
-            |value: &str| std::path::Path::new(value).is_absolute() && !value.contains('\0');
         match (&self.transport, &self.home) {
             (RuntimeTransport::Local, RuntimeHome::Existing { path }) if !local_absolute(path) => {
                 return Err(Error::invalid("HOME 必须是执行机器上的绝对目录"));
             }
-            (RuntimeTransport::Ssh { .. }, RuntimeHome::Existing { path }) if !absolute(path) => {
+            (RuntimeTransport::Ssh { .. }, RuntimeHome::Existing { path })
+                if !posix_absolute(path) =>
+            {
                 return Err(Error::invalid("HOME 必须是执行机器上的绝对目录"));
             }
             (RuntimeTransport::Ssh { .. }, RuntimeHome::Managed { remote_root })
-                if remote_root.as_deref().is_none_or(|path| !absolute(path)) =>
+                if remote_root
+                    .as_deref()
+                    .is_none_or(|path| !posix_absolute(path)) =>
             {
                 return Err(Error::invalid("远端 managed HOME 必须指定远端绝对根目录"));
             }
@@ -111,7 +111,7 @@ impl RuntimeInstance {
 
     pub fn execution(&self) -> Result<RuntimeExecution, Error> {
         let execution = self.execution_settings()?;
-        if self.type_id != crate::RuntimeKind::Acp
+        if !self.type_id.uses_acp_client()
             && matches!(execution.transport, RuntimeTransport::Ssh { .. })
             && execution.remote_resources_directory.is_none()
         {

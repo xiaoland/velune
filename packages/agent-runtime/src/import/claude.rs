@@ -1,6 +1,15 @@
 use super::*;
 use std::collections::HashMap;
 
+pub(crate) fn empty_claude_record(session_id: &str, cwd: &Path) -> Result<Value> {
+    Ok(
+        json!({"type":"system","subtype":"turn_duration","durationMs":0,
+        "uuid":uuid4()?,"parentUuid":null,"isSidechain":false,
+        "sessionId":session_id,"cwd":cwd,"timestamp":iso_time(now_unix_ms()),
+        "veluneEmptyImport":true}),
+    )
+}
+
 fn content(blocks: &[Block], ids: &HashMap<&str, String>) -> Vec<Value> {
     blocks.iter().map(|block| match block {
         Block::Text { text } => json!({"type":"text","text":text}),
@@ -32,7 +41,7 @@ pub fn import_claude_conversation_with_origins(
     std::collections::BTreeMap<String, Vec<String>>,
 )> {
     import_claude_conversation_owned(execution, config_dir, cwd, context, cli_version)
-        .map(|(imported, origins, _)| (imported, origins))
+        .map(|copy| (copy.conversation, copy.origins))
 }
 
 pub fn import_claude_conversation_owned(
@@ -49,15 +58,11 @@ pub fn import_claude_conversation_owned(
     let mut parent = None;
     let now = now_unix_ms();
     if context.messages.is_empty() {
-        // A native non-message record gives history discovery a cwd/session
-        // identity. No fabricated human prompt enters the model context.
-        records.push(json!({"type":"queue-operation","operation":"dequeue",
-            "sessionId":session_id,"cwd":cwd,"timestamp":iso_time(now),
-            "veluneEmptyImport":true}));
+        records.push(empty_claude_record(&session_id, cwd)?);
     }
     for (ordinal, message) in context.messages.iter().enumerate() {
         let uuid = uuid4()?;
-        if message.role == Role::User
+        if message.user_input()
             && let Some(source) = &message.source_message_id
         {
             origins
@@ -84,16 +89,30 @@ pub fn import_claude_conversation_owned(
                 "end_turn"
             });
         }
-        records.push(
-            json!({"type":role,"uuid":uuid,"parentUuid":parent,"isSidechain":false,
+        let mut row = json!({"type":role,"uuid":uuid,"parentUuid":parent,"isSidechain":false,
             "timestamp":iso_time(now + ordinal as i64),"cwd":cwd,"sessionId":session_id,
-            "version":cli_version,"userType":"external","entrypoint":"velune","message":native}),
-        );
+            "version":cli_version,"userType":"external","entrypoint":"velune","message":native});
+        if message.context_only() {
+            row["isMeta"] = json!(true);
+            if message.purpose == ContextPurpose::Maintenance {
+                row["veluneInput"] = json!("maintenance");
+            }
+        } else if message.purpose == ContextPurpose::Steer {
+            row["veluneInput"] = json!("steer");
+        } else if message.user_input() {
+            row["promptSource"] = json!("velune");
+        }
+        records.push(row);
         parent = Some(uuid);
     }
-    let path = claude_project_directory(config_dir, cwd).join(format!("{session_id}.jsonl"));
+    let project = claude_project_directory(execution, config_dir, cwd);
+    let path = execution.join_path(&project, Path::new(&format!("{session_id}.jsonl")));
     write_jsonl(execution, &path, &records)?;
     let imported = ImportedConversation::ClaudeCode { session_id };
     let ownership = ImportOwnership::capture(execution, path, imported.clone())?;
-    Ok((imported, origins, ownership))
+    Ok(OwnedImport {
+        conversation: imported,
+        origins,
+        ownership,
+    })
 }

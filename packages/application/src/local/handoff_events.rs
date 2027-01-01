@@ -1,5 +1,3 @@
-//! Presentation facts for portable-summary preparation. The source native
-//! transcript and its token/accounting facts remain unchanged.
 use super::*;
 use crate::conversation::{ConversationSnapshot, Message, MessageBlock, MessageRole};
 
@@ -47,6 +45,9 @@ pub(super) fn compaction_message(work_id: &str, state: &HandoffCompactionState) 
         turn_settings: None,
         turn_usage: None,
         branch_point: None,
+        agent_source: None,
+        phase: None,
+        delivery: Default::default(),
         blocks: vec![MessageBlock::ContextCompaction { text }],
     }
 }
@@ -73,8 +74,6 @@ impl CoreRuntime {
             })
             .map(|snapshot| snapshot.messages.last().map(|message| message.id.clone()))
     }
-    /// Replaced from the service's already bounded work registry; no history,
-    /// filesystem or runtime preparation is involved in snapshot decoration.
     pub(crate) fn replace_handoff_compaction_events(
         &mut self,
         events: Vec<HandoffCompactionEvent>,
@@ -104,8 +103,6 @@ fn append_events(
     events: &[HandoffCompactionEvent],
 ) {
     for event in events {
-        // Source history changed after this work's boundary. Its terminal
-        // receipt must not migrate to the bottom of a newer conversation.
         if event
             .source_anchor
             .as_ref()

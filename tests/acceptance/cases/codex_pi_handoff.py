@@ -1,12 +1,3 @@
-"""Codex to Pi handoff through a portable summary.
-
-A real Codex turn seeds the source, and an encrypted-only compaction is
-appended so the handoff must prepare a portable summary. The handoff is then
-queued, cancelled, failed and retried before it reaches a real Pi target, and
-cancelled again while the Pi SDK is still starting. All model traffic goes to
-a loopback provider whose summary and target answers are held behind file
-gates the case releases.
-"""
 from __future__ import annotations
 
 import json
@@ -35,11 +26,6 @@ TARGET_MODEL = "beta"
 
 
 class LoopbackProvider:
-    """Responses API for Codex (seed and summary), Chat Completions for Pi.
-
-    A held stage waits until `release-<stage>` or `fail-<stage>` appears in
-    `gates`, or until the client disconnects, which is how a cancelled
-    summary is observed."""
 
     def __init__(self, gates: Path):
         self.gates = gates
@@ -63,7 +49,6 @@ class LoopbackProvider:
             seed is None or (SEED_INPUT in json.dumps(entry["body"].get("input", []))) == seed)]
 
     def gate(self, stage: str, client: socket.socket) -> str:
-        (self.gates / f"{stage}-progress").touch()
         if stage == "seed":
             return "release"
         deadline = time.monotonic() + 600
@@ -139,8 +124,6 @@ class LoopbackProvider:
                 action = provider.gate(stage, self.connection)
                 if action == "disconnected":
                     return
-                # An HTTP-successful empty answer is a semantic failure, not a
-                # transport error that a CLI may retry.
                 answer = "" if action == "fail" else SEED_REPLY if stage == "seed" else SUMMARY_TEXT
                 item = {"type": "message", "id": f"synthetic-{stage}-message", "status": "completed",
                         "role": "assistant", "phase": "final_answer",
@@ -215,7 +198,6 @@ def pi_config(pi_home: Path, endpoint: str) -> None:
 
 
 def encrypted_compaction() -> str:
-    """A compaction Pi cannot read, which forces a portable summary."""
     return json.dumps({"timestamp": "2026-11-12T00:00:00.000Z", "type": "compacted", "payload": {
         "message": "", "replacement_history": [
             {"type": "message", "id": "fixture-retained-user", "role": "user",
@@ -231,8 +213,6 @@ def find_rollout(codex_home: Path, state: Path, native_id: str) -> Path:
     for path in rollouts:
         if native_id in path.name:
             return path
-    # A logical draft alias can differ from the physical thread the first
-    # send created; resolve it through Velune's own association metadata.
     links_path = state / "conversation-links.json"
     if links_path.exists():
         link = next((entry for entry in json.loads(links_path.read_text()).get("links", [])
@@ -257,21 +237,12 @@ def texts(snapshot) -> list[str]:
 
 
 def maintenance(snapshot, work_id: str):
-    """The single system event that carries a handoff's preparation."""
     matches = [] if snapshot is None else [message for message in snapshot.messages
                                            if message.id == f"velune-handoff-compaction:{work_id}"]
     assert len(matches) == 1 and any(variant(block, "context_compaction") for block in matches[0].blocks), \
         f"expected one maintenance event for work {work_id}"
     assert matches[0].role.name == "SYSTEM", "portable summary appeared as a user or assistant message"
     return matches[0]
-
-
-def summary_wire(model_id: str) -> tuple[str, str | None]:
-    prefix = "velune:codex-speed:"
-    if model_id.startswith(prefix):
-        base, tier = json.loads(model_id[len(prefix):])
-        return base, tier
-    return model_id, None
 
 
 def run(ctx: Context) -> None:
@@ -318,8 +289,6 @@ def run(ctx: Context) -> None:
         raise TimeoutError(label)
 
     def close_idle():
-        # A final reply can precede native metadata settlement; a cold reopen
-        # must follow an ordinary idle close, never a forced stop.
         deadline = time.monotonic() + limit
         while True:
             try:
@@ -331,7 +300,6 @@ def run(ctx: Context) -> None:
             time.sleep(0.1)
 
     def seed_source():
-        """Finish one real Codex turn, close, and make its context unportable."""
         created = app.create_conversation(SOURCE, str(workspace), native(SOURCE_MODEL)).snapshot
         assert created is not None, "Codex source conversation was not returned"
         cid = created.conversation.id
@@ -384,13 +352,11 @@ def run(ctx: Context) -> None:
         app.read_conversation(SOURCE, cid)
         input_ready(cid)
         catalog = requirements(cid).summary_basis.catalog or []
-        candidates = [(model.selection.provider_id, model.selection.model_id) for model in catalog
-                      if variant(model.selection, "NATIVE") and model.selection.provider_id == "synthetic"
-                      and model.selection.model_id != SOURCE_MODEL]
-        assert candidates, "summary picker offered no source-provider model other than the source's"
-        summary_model_id = candidates[0][1]
-        summary_model = native(summary_model_id)
-        ctx.facts["summary_model"] = summary_model_id
+        assert any(variant(model.selection, "NATIVE") and model.selection.provider_id == "synthetic"
+                   and model.selection.model_id == SUMMARY_MODEL for model in catalog), \
+            f"summary picker did not offer the fixture's {SUMMARY_MODEL}"
+        summary_model = native(SUMMARY_MODEL)
+        ctx.facts["summary_model"] = SUMMARY_MODEL
         ctx.passed("encrypted_context_requires_a_portable_summary")
 
         target_selection = native(TARGET_MODEL)
@@ -424,13 +390,12 @@ def run(ctx: Context) -> None:
         assert not targets(), "summary cancel dispatched a target request"
         ctx.passed("summary_cancel_stops_its_model_and_keeps_the_queue")
 
-        # An empty but successful answer fails preparation, with no hidden
-        # model retry and no target.
         requirements(cid)
         (gates / "fail-summary").touch()
         failed = app.retry_queued_handoff_summary(SOURCE, cid, head, summary_model, None)
         assert failed.queued_message_id == head, "retry added a duplicate queue item"
         failed_status = work_reaches(failed.work_id, "FAILED")
+        assert failed_status.code == "summary_requires_text_only_response", (failed_status.code, failed_status.detail)
         snapshot = wait_for(lambda: queue_is([head, tail], paused=True), "failed preparation lost or unpaused the queue")
         event = maintenance(snapshot, failed.work_id)
         diagnosis = next(block.text for block in event.blocks if variant(block, "CONTEXT_COMPACTION"))
@@ -457,8 +422,6 @@ def run(ctx: Context) -> None:
         assert TAIL_INPUT not in json.dumps(targets()[0]["body"]), "the tail crossed the preparation gate"
         ctx.passed("ready_preparation_dispatches_only_the_queue_head")
 
-        # The target accepted the head but its answer is held: cancelling the
-        # preparation must stop the native target and keep the tail.
         cancel_started = time.monotonic()
         accepted = app.cancel_handoff_summary(final.work_id)
         ctx.facts["accepted_cancel_seconds"] = round(time.monotonic() - cancel_started, 2)
@@ -471,8 +434,6 @@ def run(ctx: Context) -> None:
 
         (gates / "release-target").touch()
         app.send_queue(TARGET, cid, api.SendQueueOperation.RESUME())
-        # read_conversation is the durable path; snapshot() may be None after
-        # a completed handoff.
         done = wait_for(lambda: (lambda s: s if s is not None and s.context_runtime_id == TARGET
                                  and s.run_state.name == "IDLE" and TARGET_REPLY in texts(s) else None)(current()),
                         "target Pi conversation did not complete")
@@ -484,10 +445,10 @@ def run(ctx: Context) -> None:
         assert first.count(SUMMARY_TEXT) == 1 and first.count(TARGET_INPUT) == 1, \
             "target did not receive the summary and the input exactly once"
         assert OPAQUE not in first, "target request carried the encrypted compaction"
-        summary_body = provider.calls("responses", seed=False)[-1]["body"]
-        wire_model, tier = summary_wire(summary_model_id)
-        assert summary_body.get("model") == wire_model and summary_body.get("service_tier") == tier, \
-            f"summary used {summary_body.get('model')!r}/{summary_body.get('service_tier')!r}"
+        for request in provider.calls("responses", seed=False):
+            body = request["body"]
+            assert body.get("model") == SUMMARY_MODEL and body.get("service_tier") is None, \
+                f"summary used {body.get('model')!r}/{body.get('service_tier')!r}"
         assert done.conversation.id == cid, f"logical identity changed: {done.conversation.id}"
         committed = maintenance(done, final.work_id)
         assert committed.completed, "committed handoff maintenance event remained running"
@@ -501,8 +462,6 @@ def run(ctx: Context) -> None:
         assert source_path.read_bytes() == source_bytes, "cold reopen changed the source"
         ctx.passed("maintenance_event_survives_a_cold_reopen")
 
-        # Cancel while the real Pi SDK process is still starting: a node
-        # wrapper holds pi_rpc.mjs before it connects.
         entered, release = gates / "target-preparation-entered", gates / "release-target-preparation"
         cid, source_path, source_bytes = seed_source()
         wrapper = ctx.isolated.root / "gated-node"
@@ -512,7 +471,9 @@ def run(ctx: Context) -> None:
             "if len(sys.argv) > 1 and pathlib.Path(sys.argv[1]).name == 'pi_rpc.mjs':\n"
             "    entered.write_text(str(os.getpid()))\n"
             "    deadline = time.monotonic() + 30\n"
-            "    while not release.exists() and time.monotonic() < deadline: time.sleep(.01)\n"
+            "    while not release.exists():\n"
+            "        if time.monotonic() >= deadline: sys.exit(2)\n"
+            "        time.sleep(.01)\n"
             f"os.execv({str(node)!r}, [{str(node)!r}, *sys.argv[1:]])\n")
         wrapper.chmod(0o700)
         try:
@@ -527,22 +488,22 @@ def run(ctx: Context) -> None:
                 summary_model=None, effort=None))
             wait_for(entered.exists, "the Pi SDK start did not reach its gate")
             outcome = []
+            cancel_call_started = threading.Event()
 
             def cancel():
                 try:
+                    cancel_call_started.set()
                     outcome.append(app.cancel_handoff_summary(started.work_id))
-                except BaseException as error:  # Reported below.
+                except BaseException as error:
                     outcome.append(error)
 
             canceller = threading.Thread(target=cancel)
             canceller.start()
-            # The cancel sets its shared flag before waiting for the occupied
-            # owner; release the SDK only once it is waiting.
-            time.sleep(0.15)
+            assert cancel_call_started.wait(timeout=5), "cancellation caller did not start"
             release.touch()
             canceller.join(timeout=30)
             assert not canceller.is_alive(), "cancel did not finish after the SDK start resumed"
-            assert outcome and not isinstance(outcome[0], BaseException), f"cancel failed: {outcome}"
+            assert len(outcome) == 1 and variant(outcome[0], "CANCELLED"), f"cancel was not confirmed: {outcome}"
             wait_for(lambda: queue_is([started.queued_message_id], paused=True),
                      "cancel before accept did not keep a paused queue head", 10.0)
             assert len(targets()) == sent_before, "a target prompt was sent after cancel during SDK start"
@@ -557,6 +518,6 @@ def run(ctx: Context) -> None:
         if app is not None:
             try:
                 app.shutdown_stopping_work()
-            except Exception:  # Already closed by close_idle().
+            except Exception:
                 pass
         provider.close()

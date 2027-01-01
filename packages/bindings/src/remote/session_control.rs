@@ -1,4 +1,3 @@
-//! A scoped view of the running application. Client protocols translate at this boundary.
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, HashMap},
@@ -8,12 +7,12 @@ use std::{
     },
 };
 use velune_application::ApplicationService;
+use velune_application_api::FailureClass;
 use velune_application_api::{
-    ClientViewId, Command, ComposedTurn, DeliveredSnapshot, ExecutionContext, Failure, FailureKind,
-    Response,
+    ClientViewId, Command, ComposedTurn, DeliveredSnapshot, ExecutionContext, Failure, Response,
     conversation::{
-        ApprovalOptionKind, ConversationSummary, InteractionKind, InteractionOption,
-        RuntimeInteractionReply,
+        ApprovalMode, ApprovalOptionKind, ConversationSummary, InteractionKind, InteractionOption,
+        RuntimeInteraction, RuntimeInteractionReply,
     },
 };
 
@@ -31,7 +30,6 @@ struct Submission {
     result: Option<SendResult>,
 }
 
-/// The grant and its request results live for one activation of a control endpoint.
 #[derive(Clone)]
 pub(super) struct SessionControl {
     application: ApplicationService,
@@ -116,7 +114,10 @@ impl SessionControl {
         operation_id: Option<String>,
     ) -> SendResult {
         if text.trim().is_empty() || text.len() > 64 * 1024 {
-            return Err(Failure::invalid("消息须包含正文且不超过 64 KiB"));
+            return Err(Failure::rejected_input(
+                "消息内容",
+                "消息须包含正文且不超过 64 KiB",
+            ));
         }
         if operation_id
             .as_ref()
@@ -135,20 +136,20 @@ impl SessionControl {
                 if let Some(previous) = submissions.get(key) {
                     if previous.fingerprint != fingerprint {
                         return Err(Failure::new(
-                            FailureKind::Conflict,
+                            FailureClass::Stale,
                             "此操作标识已用于其他消息",
                         ));
                     }
                     return previous.result.clone().unwrap_or_else(|| {
                         Err(Failure::new(
-                            FailureKind::Conflict,
+                            FailureClass::Stale,
                             "正在接纳此消息，请刷新会话",
                         ))
                     });
                 }
                 if submissions.len() >= 4096 {
                     return Err(Failure::new(
-                        FailureKind::Unavailable,
+                        FailureClass::Unavailable,
                         "已达到此次会话共享的消息上限",
                     ));
                 }
@@ -164,6 +165,7 @@ impl SessionControl {
                 source_runtime_id: runtime_id,
                 conversation_id: id,
                 turn: ComposedTurn {
+                    ignore_daily_limit: false,
                     text,
                     effort: None,
                     permission_mode: None,
@@ -193,11 +195,27 @@ impl SessionControl {
         self.run(move |this| {
             let snapshot = this.snapshot(&id)?;
             if !snapshot.actions.can_cancel {
-                return Err(Failure::new(FailureKind::Conflict, "会话没有可停止的轮次"));
+                return Err(Failure::new(FailureClass::Stale, "会话没有可停止的轮次"));
             }
             match this.execute(Command::Cancel {
                 runtime_id: snapshot.context_runtime_id,
                 conversation_id: id,
+            })? {
+                Response::Cancel(_) => Ok(()),
+                _ => Err(invalid_response()),
+            }
+        })
+        .await
+    }
+
+    pub(super) async fn stop_shared_turn(&self, id: &str, turn_id: String) -> Result<(), Failure> {
+        let id = id.to_owned();
+        self.run(move |this| {
+            let runtime_id = this.runtime(&id)?.to_owned();
+            match this.execute(Command::CancelObservedTurn {
+                runtime_id,
+                conversation_id: id,
+                turn_id,
             })? {
                 Response::Cancel(_) => Ok(()),
                 _ => Err(invalid_response()),
@@ -254,16 +272,17 @@ impl SessionControl {
                 .iter()
                 .find(|item| item.id == request_id)
                 .ok_or_else(|| {
-                    Failure::new(FailureKind::StaleInteraction, "此审批已被处理或已失效")
+                    Failure::new(FailureClass::Stale, "此审批已被处理或已失效")
+                        .with_code("stale_interaction")
                 })?;
-            let InteractionKind::Approval { options, .. } = &interaction.kind else {
+            let Some((_, _, options)) = compact_approval(interaction) else {
                 return Err(Failure::new(
-                    FailureKind::Unsupported,
+                    FailureClass::Unsupported,
                     "此请求需要其他类型的答复",
                 ));
             };
             let option_id = option(options).ok_or_else(|| {
-                Failure::new(FailureKind::Unsupported, "此审批不支持该一次性答复")
+                Failure::new(FailureClass::Unsupported, "此审批不支持该一次性答复")
             })?;
             match this.execute(Command::ReplyRuntimeInteraction {
                 runtime_id: snapshot.context_runtime_id,
@@ -286,14 +305,17 @@ impl SessionControl {
     }
 
     fn snapshot(&self, id: &str) -> Result<DeliveredSnapshot, Failure> {
-        let runtime_id = self.runtime(id)?.to_owned();
+        let this_runtime_id = self.runtime(id)?.to_owned();
         match self.execute(Command::ReadConversation {
-            runtime_id,
+            runtime_id: this_runtime_id.clone(),
             conversation_id: id.to_owned(),
         })? {
             Response::ReadConversation(result) => result
                 .snapshot
-                .filter(|snapshot| snapshot.conversation.id == id)
+                .filter(|snapshot| {
+                    snapshot.conversation.id == id
+                        && snapshot.conversation.runtime_id == this_runtime_id
+                })
                 .ok_or_else(conversation_not_shared),
             _ => Err(invalid_response()),
         }
@@ -301,7 +323,7 @@ impl SessionControl {
 
     fn check_active(&self) -> Result<(), Failure> {
         if !self.is_active() {
-            return Err(Failure::new(FailureKind::Closed, "会话共享已关闭"));
+            return Err(Failure::new(FailureClass::Closed, "会话共享已关闭"));
         }
         Ok(())
     }
@@ -327,6 +349,27 @@ impl SessionControl {
     }
 }
 
+/// Remote one-tap surfaces cannot collect explicit confirmation or render
+/// native-only prompts. Check the same condition when executing the reply.
+pub(super) fn compact_approval(
+    request: &RuntimeInteraction,
+) -> Option<(&str, String, &[InteractionOption])> {
+    let InteractionKind::Approval {
+        title,
+        detail,
+        options,
+        mode: ApprovalMode::Standard,
+    } = &request.kind
+    else {
+        return None;
+    };
+    let detail = match request.source.as_ref().filter(|s| s.sub_agent) {
+        Some(source) => format!("{}\n{detail}", source.conversation_id),
+        None => detail.clone(),
+    };
+    Some((title, detail, options))
+}
+
 pub(super) fn one_shot_options(
     options: &[InteractionOption],
 ) -> impl Iterator<Item = &InteractionOption> {
@@ -339,15 +382,13 @@ pub(super) fn one_shot_options(
 }
 
 fn conversation_not_shared() -> Failure {
-    let mut failure = Failure::invalid("会话不存在或未共享");
-    failure.code = "conversation_not_shared".into();
-    failure
+    Failure::new(FailureClass::NotFound, "会话不存在或未共享").with_code("conversation_not_shared")
 }
 
 fn unavailable() -> Failure {
-    Failure::new(FailureKind::Unavailable, "执行端会话服务不可用")
+    Failure::new(FailureClass::Unavailable, "执行端会话服务不可用")
 }
 
 fn invalid_response() -> Failure {
-    Failure::new(FailureKind::Contract, "执行端返回了不匹配的会话响应")
+    Failure::invalid("执行端返回了不匹配的会话响应")
 }

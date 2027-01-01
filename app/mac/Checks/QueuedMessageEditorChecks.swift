@@ -1,6 +1,5 @@
 #if VELUNE_DEV_CHECKS
 import AppKit
-import SwiftUI
 import VeluneBindings
 
 @MainActor private final class QueuedEditorCheckWindow: NSWindow {
@@ -22,8 +21,6 @@ import VeluneBindings
     }
 }
 
-/// Exercise the production editor with queue projections and render its contents
-/// without presenting a sheet, starting a native runtime, or injecting input.
 @MainActor func queuedMessageEditorChecks() -> Never {
     func fail(_ message: String) -> Never {
         FileHandle.standardError.write(Data("FAIL queued editor: \(message)\n".utf8))
@@ -37,18 +34,24 @@ import VeluneBindings
     require(output.path.hasPrefix("/private/tmp/") || output.path.hasPrefix("/tmp/"), "requires a private temporary output directory")
     _ = NSApplication.shared
     if NSApp.activationPolicy() != .prohibited { _ = NSApp.setActivationPolicy(.prohibited) }
-    let frontmost = NSWorkspace.shared.frontmostApplication?.processIdentifier
-    var activated = false
+    var activation: Notification.Name?
     let observers = [NSApplication.didBecomeActiveNotification, NSWindow.didBecomeKeyNotification, NSWindow.didBecomeMainNotification].map { event in
-        NotificationCenter.default.addObserver(forName: event, object: nil, queue: .main) { _ in activated = true }
+        NotificationCenter.default.addObserver(forName: event, object: nil, queue: .main) { note in
+            if activation == nil { activation = note.name }
+        }
     }
     defer { for observer in observers { NotificationCenter.default.removeObserver(observer) } }
-    func safe() {
-        require(!activated && NSApp.activationPolicy() == .prohibited && !NSApp.isActive && !NSRunningApplication.current.isActive
-                && NSWorkspace.shared.frontmostApplication?.processIdentifier == frontmost, "check must remain in the background")
-        require(NSApp.windows.allSatisfy { !$0.isVisible && !$0.isKeyWindow && !$0.isMainWindow }, "check must not present a window")
+    func safe(_ phase: String) {
+        if let activation { fail("\(phase): \(activation.rawValue)") }
+        require(NSApp.activationPolicy() == .prohibited, "\(phase): activation policy changed")
+        require(!NSApp.isActive && !NSRunningApplication.current.isActive, "\(phase): check became active")
+        if let window = NSApp.windows.first(where: { $0.isVisible || $0.isKeyWindow || $0.isMainWindow }) {
+            fail("\(phase): unexpected visible, key or main window \(type(of: window))")
+        }
+        let current = NSWorkspace.shared.frontmostApplication?.processIdentifier
+        require(current != ProcessInfo.processInfo.processIdentifier, "\(phase): check came to the foreground")
     }
-    safe()
+    safe("start")
     let dark = CommandLine.arguments.contains("--queued-editor-dark")
     var states: [String] = []
     func composer(in view: NSView) -> ComposerTextView? {
@@ -59,23 +62,24 @@ import VeluneBindings
         return nil
     }
     func capture(_ name: String, _ session: QueuedMessageEditingSession, _ workspace: ConversationWindowModel) {
-        let view = QueuedMessageEditor(session: session, window: workspace, tab: workspace.focused)
-            .environment(\.colorScheme, dark ? .dark : .light)
-            .background(Color(nsColor: .windowBackgroundColor))
-        let host = NSHostingView(rootView: view)
-        host.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
+        let controller = QueuedMessageEditorController(session: session, window: workspace, tab: workspace.focused)
+        let host = controller.view
+        let appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
+        host.appearance = appearance
+        host.wantsLayer = true
+        appearance?.performAsCurrentDrawingAppearance { host.layer?.backgroundColor = NSColor.windowBackgroundColor.cgColor }
         host.frame = NSRect(x: 0, y: 0, width: 560, height: 300)
         let window = QueuedEditorCheckWindow(contentRect: host.frame, styleMask: [.borderless], backing: .buffered, defer: true)
         window.isReleasedWhenClosed = false
         window.isRestorable = false
-        window.contentView = host
+        window.contentViewController = controller
         host.layoutSubtreeIfNeeded()
         RunLoop.main.run(until: Date().addingTimeInterval(0.1))
         window.setContentSize(NSSize(width: 560, height: max(150, host.fittingSize.height)))
         host.layoutSubtreeIfNeeded()
         RunLoop.main.run(until: Date().addingTimeInterval(0.08))
         host.layoutSubtreeIfNeeded()
-        safe()
+        safe("\(name) layout")
         guard let editor = composer(in: host), editor.window === window,
               editor.string == session.editor.submission else { fail("\(name): production composer did not mount with the current draft") }
         if let container = editor.textContainer { editor.layoutManager?.ensureLayout(for: container) }
@@ -88,44 +92,56 @@ import VeluneBindings
         do { try png.write(to: output.appendingPathComponent("queued-editor-\(name)-\(dark ? "dark" : "light").png")) }
         catch { fail(error.localizedDescription) }
         states.append(name)
-        window.contentView = nil
+        window.contentViewController = nil
         window.close()
-        safe()
+        safe("\(name) close")
     }
 
     ConversationStore.inspectQueuedEditor { workspace, message, project, setCatalog in
         let tab = workspace.focused
         let store = tab.store
-        guard let conversationID = store.loadedConversationID, let context = message.editContext else { fail("missing queue fixture identity") }
+        guard let context = message.editContext else { fail("missing queue fixture identity") }
         let ordinaryFile = output.appendingPathComponent("ordinary-draft.md")
         do { try Data("Ordinary draft attachment".utf8).write(to: ordinaryFile) }
         catch { fail(error.localizedDescription) }
         let ordinary = workspace.composer(for: tab)
-        ordinary.restore("普通草稿保留", attachments: [ordinaryFile])
+        var keyboardEdit: QueuedMessageEditingSession?
+        let queue = SendQueueController(store: store, composer: ordinary, prepareContext: {}, edit: { keyboardEdit = $0 })
+        guard let stack = queue.view as? NSStackView,
+              let table = stack.arrangedSubviews.compactMap({ $0 as? NSScrollView }).first?.documentView as? NSTableView,
+              let enter = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
+                  windowNumber: 0, context: nil, characters: "\r", charactersIgnoringModifiers: "\r", isARepeat: false, keyCode: 36)
+        else { fail("missing queue table") }
+        table.selectRowIndexes(IndexSet(integer: 0), byExtendingSelection: false)
+        table.keyDown(with: enter)
+        require(keyboardEdit?.editor.submission == message.text, "Return must open the selected queued message")
+        ordinary.fillIfEmpty("普通草稿保留", attachments: [ordinaryFile])
         let originalDraft = ordinary.savedDraft
         let originalExecution = store.nextTurn
-        let session = QueuedMessageEditingSession(store: store, conversationID: conversationID, message: message, context: context)
+        let session = QueuedMessageEditingSession(store: store, messageID: message.id)!
         require(session.editor.submission == message.text && session.target.nextTurn?.choice.model == context.selection
                 && session.target.nextTurn?.choice.effort == context.effort, "editor must start from the queue's own instruction")
         require(session.retained.map(\.id) == [0] && session.retained.first?.name == "notes.md"
                 && session.editor.attachments.isEmpty, "host-only attachment must be retained without a local upload")
         capture("initial", session, workspace)
 
-        let catalog = store.modelCatalogs[context.runtimeId]
+        let catalog = store.modelCatalog(for: context.runtimeId)
         setCatalog(.loading)
         var retainedModel = ComposerContext(tab: tab, model: session.editor, editingTarget: session.target)
         require(retainedModel.selectedModelName == "sample-native" && !retainedModel.chosenModelUnavailable,
                 "loading a model catalog must keep the captured model visible")
         setCatalog(.ready([]))
         retainedModel = ComposerContext(tab: tab, model: session.editor, editingTarget: session.target)
-        require(retainedModel.selectedModelName == "sample-native" && retainedModel.chosenModelUnavailable
-                && retainedModel.submission().canSubmitDraft,
-                "a model missing from the catalog must retain its identity without blocking content edits")
-        guard case let .replace(_, _, _, savedSelection, _, _)? = session.operation else { fail("missing retained-model replacement") }
+        require(store.modelCatalog(for: context.runtimeId) == .ready([]), "fixture must offer a loaded, empty model catalog")
+        require(retainedModel.chosenModelUnavailable, "the ready catalog must identify the saved selection as unavailable")
+        require(retainedModel.selectedModelName == "sample-native", "a missing model must retain its original name")
+        require(retainedModel.submission().canSubmitDraft,
+                "a missing original model must permit content-only edits: \(retainedModel.inputIssue ?? "no issue"), canSave=\(session.canSave), loading=\(store.isLoading)")
+        guard let savedSelection = session.replacement?.selection else { fail("missing retained-model replacement") }
         require(savedSelection == context.selection, "saving content must keep the original queued model")
         capture("retained-model", session, workspace)
         session.target.chooseEffort("high")
-        require(!session.canSave && session.operation == nil && session.target.recordedModelName == nil,
+        require(!session.canSave && session.replacement == nil && session.target.recordedModelName == nil,
                 "editing execution settings still requires a model offered by the current catalog")
         session.target.chooseEffort(context.effort)
         require(session.canSave, "restoring the queued execution settings must allow editing content again")
@@ -137,15 +153,15 @@ import VeluneBindings
         session.editor.receiveDraft(.init(text: "", attachments: []))
         let attachmentOnly = ComposerContext(tab: tab, model: session.editor, editingTarget: session.target)
         require(attachmentOnly.submission().canSubmitDraft, "retained attachments also count as input")
-        guard case let .replace(_, _, _, _, keeps, retainedOnly)? = session.operation else { fail("missing attachment-only replacement") }
-        require(keeps == [0] && retainedOnly.attachments.isEmpty, "original attachments must travel as indices, not uploaded local paths")
+        guard let retainedOnly = session.replacement else { fail("missing attachment-only replacement") }
+        require(retainedOnly.retainedAttachments == [0] && retainedOnly.turn.attachments.isEmpty, "original attachments must travel as indices, not uploaded local paths")
         session.removeRetained(0)
         require(!session.canSave, "empty queued instructions must not be saved")
 
         let added = output.appendingPathComponent("new-input.md")
         do { try Data("Synthetic new attachment".utf8).write(to: added) }
         catch { fail(error.localizedDescription) }
-        session.editor.restore("修改排队消息，附上这份轮次检查结果。", attachments: [])
+        session.editor.fillIfEmpty("修改排队消息，附上这份轮次检查结果。", attachments: [])
         session.editor.addAttachments([added])
         let targetRuntime = "sample-review"
         let newSelection = ModelSelection.native(providerId: "sample", modelId: "sample-native")
@@ -153,10 +169,14 @@ import VeluneBindings
         require(session.target.nextTurn?.choice.model == nil, "editor must allow clearing the captured model")
         session.target.chooseRuntime(targetRuntime)
         session.target.chooseModel(newSelection)
+        let resolved = ComposerContext(tab: tab, model: session.editor, editingTarget: session.target)
+        guard let resolvedTurn = session.replacement?.turn else { fail("missing resolved replacement") }
+        require(resolved.nextTurnEffort == "medium" && resolvedTurn.effort == nil,
+                "changing only the queued model must leave the displayed effort implicit in the request")
         session.target.chooseEffort("high")
         let permission = session.target.nextTurn?.permissionModes.first?.id
         if let permission { session.target.choosePermissionMode(permission) }
-        guard case let .replace(id, revision, runtime, selection, retained, turn)? = session.operation else { fail("missing replacement instruction") }
+        guard case let .replace(id, revision, runtime, selection, retained, turn)? = session.replacement?.operation else { fail("missing replacement instruction") }
         require(id == message.id && revision == context.revision && runtime == targetRuntime && selection == newSelection
                 && retained.isEmpty && turn.text == session.editor.submission && turn.attachments == [added.path]
                 && turn.effort == "high" && turn.permissionMode == permission, "replacement must encode edited input, target and revision")
@@ -167,16 +187,16 @@ import VeluneBindings
             targetRuntimeId: context.runtimeId, isPreparing: true, isDispatching: false, canEditMessage: true, canRetrySummary: false)
         project(message, preparation, false)
         require(session.executionLocked, "context preparation must lock this queued instruction's execution settings")
-        let locked = QueuedMessageEditingSession(store: store, conversationID: conversationID, message: message, context: context)
+        let locked = QueuedMessageEditingSession(store: store, messageID: message.id)!
         locked.editor.receiveDraft(.init(text: message.text + "\n补充正在准备发送的内容。", attachments: []))
         require(locked.canSave, "preparation may still allow editing the message before it binds the request")
         capture("preparing", locked, workspace)
 
         project(message, nil, true)
-        require(!session.canSave && session.operation == nil, "another pending operation must block saving")
+        require(!session.canSave && session.replacement == nil, "another pending operation must block saving")
         capture("busy", session, workspace)
         project(message, nil, false)
-        let disconnected = QueuedMessageEditingSession(store: store, conversationID: conversationID, message: message, context: context)
+        let disconnected = QueuedMessageEditingSession(store: store, messageID: message.id)!
         disconnected.editor.receiveDraft(.init(text: "提交失败也保留这一版", attachments: [added]))
         disconnected.save { fail("a disconnected edit must not report success") }
         require(disconnected.failure != nil && disconnected.editor.attachments == [added] &&
@@ -185,15 +205,16 @@ import VeluneBindings
         var changed = message
         changed.editContext?.revision += 1
         project(changed, nil, false)
-        require(!session.canSave && session.operation == nil && session.issue != nil, "a concurrent edit must block stale replacement")
+        require(!session.canSave && session.replacement == nil && session.issue != nil, "a concurrent edit must block stale replacement")
         capture("stale", session, workspace)
         project(nil, nil, false)
-        require(!session.canSave && session.operation == nil && session.issue != nil, "an item that left the queue must not be resubmitted")
+        require(QueuedMessageEditingSession(store: store, messageID: message.id) == nil, "a departed message cannot open a new editor")
+        require(!session.canSave && session.replacement == nil && session.issue != nil, "an item that left the queue must not be resubmitted")
         require(session.editor.submission == turn.text && session.editor.attachments == [added] && ordinary.savedDraft == originalDraft,
                 "stale or dispatched item must leave the edit and ordinary composer intact")
         capture("dispatched", session, workspace)
     }
-    safe()
+    safe("finish")
     do { try Data(("PASS queued editor: " + states.joined(separator: ", ") + "\n").utf8).write(to: output.appendingPathComponent("queued-editor-check.txt")) }
     catch { fail(error.localizedDescription) }
     print("PASS queued editor: \(states.joined(separator: ", "))")

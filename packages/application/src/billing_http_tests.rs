@@ -10,7 +10,6 @@ use std::sync::{Arc, Mutex};
 
 const DAY_MS: i64 = 86_400_000;
 
-// Loopback is available only to this private test client, never to saved configuration.
 async fn fixture(
     service: BillingService,
     mode: &'static str,

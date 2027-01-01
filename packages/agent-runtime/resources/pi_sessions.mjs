@@ -1,8 +1,6 @@
-// Pi SDK session-list projection. CoreRuntime owns process isolation;
-// Pi's SessionManager remains authoritative for session metadata.
 
 import { resolvePiSdk } from "./pi_sdk.mjs";
-import { projectPiDisplayHistory } from "./pi_transcript.mjs";
+import { piMetadataEntries, piDisplaySnapshot, piExecutions, piTurnEnd, projectPiDisplayHistory } from "./pi_transcript.mjs";
 import { readSubagentMetadata } from "./pi_subagents.mjs";
 import { lstat, open } from "node:fs/promises";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
@@ -14,15 +12,12 @@ const value = (name) => {
 };
 const agentDir = value("--agent-dir");
 if (agentDir) process.env.PI_CODING_AGENT_DIR = agentDir;
-// Set the explicit instance root before SDK initialization. The Rust helper
-// transport clears ambient configuration so history cannot select another HOME.
-// Module loading dominates small reads and unchanged listings. Import only the
-// version-pinned session module, and only when Pi must read or modify a session.
 const installation = resolvePiSdk({binary:value("--cli"),runtimeTypeId:value("--runtime-type")});
 const sessionManager = () => installation.importModule("dist/core/session-manager.js");
 const sessionDir = value("--session-dir");
 const sessionsRoot = () => resolve(agentDir, "sessions");
-const inspectPath = value("--inspect-session");
+const isolatedInspectPath = value("--inspect-isolated-session");
+const inspectPath = isolatedInspectPath ?? value("--inspect-session");
 const mutationPath = value("--rename-session") ?? value("--delete-session");
 const exportPath = value("--export-context");
 const deleteMessagePath = value("--delete-message");
@@ -31,7 +26,17 @@ const forkPath = value("--fork-session");
 const maxChildDepth = 16;
 const runID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const runSlot = name => /^run-(0|[1-9][0-9]{0,9})$/.test(name) && Number(name.slice(4)) <= 0xffffffff;
+const revisionOf = ({dev, ino, size, mtimeNs, ctimeNs}) => [dev, ino, size, mtimeNs, ctimeNs].join(":");
 const hasSessionIdentity = header => typeof header?.id === "string" && header.id.length > 0;
+
+function forkParentPath(path, header, subagentParent) {
+  const parent = header?.parentSession;
+  if (subagentParent || typeof parent !== "string" || !isAbsolute(parent)) return null;
+  const candidate = resolve(parent);
+  const within = relative(sessionDir ? resolve(sessionDir) : sessionsRoot(), candidate);
+  return candidate !== path && within && within.split(sep)[0] !== ".." &&
+    !isAbsolute(within) && candidate.endsWith(".jsonl") ? candidate : null;
+}
 
 async function readHeader(path) {
   const file = await open(path, "r");
@@ -48,9 +53,6 @@ async function readHeader(path) {
   }
 }
 
-// Validate an exact source without enumerating projects or sibling sessions.
-// Reverse the same three-component hops used by child discovery, and require
-// every hop to agree with the native header of its child.
 async function inspectSource(path) {
   const root = sessionDir ? resolve(sessionDir) : sessionsRoot();
   const within = relative(root, path);
@@ -71,7 +73,7 @@ async function inspectSource(path) {
   let parentPath = null, previousChild = null, source;
   for (;;) {
     const candidate = join(root, ...parts);
-    const stats = await lstat(candidate).catch(() => null);
+    const stats = await lstat(candidate, { bigint: true }).catch(() => null);
     if (!stats?.isFile()) reject();
     const header = await readHeader(candidate).catch(() => null);
     if (!hasSessionIdentity(header) || (previousChild && previousChild.parentSession !== candidate)) reject();
@@ -83,20 +85,29 @@ async function inspectSource(path) {
     parentPath ??= join(root, ...parts);
     previousChild = header;
   }
-  return {...source, parentPath};
+  return {...source, parentPath, revision: JSON.stringify([path, revisionOf(source.stats)])};
 }
 
-// The SDK does not expose its single-file listing projection. Extract only
-// the list fields the open view needs from entries already read by the SDK.
-function inspectedSummary(path, source, manager, entries, name) {
+// Opening an old file for persistence can migrate it on disk. Listing,
+// inspection and context export only need an in-memory view of its journal.
+function readSession(path, sdk) {
+  const entries = sdk.loadEntriesFromFile(path);
+  const header = entries[0];
+  if (header?.type !== "session" || !hasSessionIdentity(header)) {
+    throw new Error("Invalid Pi session header");
+  }
+  return sdk.SessionManager.inMemory(header.cwd, undefined, entries);
+}
+
+function inspectedSummary(path, source, manager, history) {
   const header = manager.getHeader();
   if (header?.id !== source.header.id || header.parentSession !== source.header.parentSession) {
     throw new Error("Pi session identity changed during history read");
   }
   let firstMessage = "", lastActivity = 0;
-  for (const entry of entries) {
+  for (const {sourceEntry:entry, messages} of history.entries) {
     if (entry.type !== "message") continue;
-    const message = entry.message;
+    const message = messages[0];
     if (message?.role !== "user" && message?.role !== "assistant") continue;
     if (!("content" in message)) continue;
     const timestamp = typeof message.timestamp === "number" ? message.timestamp : Date.parse(entry.timestamp);
@@ -109,12 +120,27 @@ function inspectedSummary(path, source, manager, entries, name) {
   }
   const created = Date.parse(header.timestamp);
   return {
-    path, parentPath: source.parentPath, cwd: manager.getCwd(), name,
+    path, sessionId: header.id, parentPath: source.parentPath, forkParentPath: forkParentPath(path, header, source.parentPath),
+    cwd: manager.getCwd(), name: manager.getSessionName() ?? null,
     createdUnixMs: Number.isFinite(created) ? created : null,
-    modifiedUnixMs: new Date(lastActivity || (Number.isFinite(created) ? created : source.stats.mtimeMs)).getTime(),
+    modifiedUnixMs: new Date(lastActivity || (Number.isFinite(created) ? created : Number(source.stats.mtimeMs))).getTime(),
     firstMessage: firstMessage || "(no messages)",
   };
 }
+
+function effectivePiPrefix(branch, end) {
+  const prefix = branch.slice(0, end);
+  const retained = new Set(prefix.map(entry => entry.id));
+  const latest = new Map(branch.filter(entry => entry.type === "context_edit").map(entry => [entry.targetId, entry]));
+  for (const edit of latest.values()) {
+    if (retained.has(edit.targetId) && !retained.has(edit.id)) {
+      prefix.push({...edit, parentId:prefix.at(-1)?.id ?? null});
+    }
+  }
+  return prefix;
+}
+
+const isPiUser = entry => entry?.type === "message" && entry.message.role === "user";
 
 if (forkPath) {
   const sdk = await sessionManager();
@@ -128,98 +154,77 @@ if (forkPath) {
   let copyStarted = false;
   let targetPath;
   try {
-    const { position, entryId, preservePrefixEdits = false, expectedDigest } = JSON.parse(input);
-    if (preservePrefixEdits && position !== "before") throw new Error("Edit fork requires a before boundary");
-    const original = preservePrefixEdits ? readFileSync(forkPath) : undefined;
-    if (original) {
+    const { position, entryId, throughEntryId, expectedDigest = null } = JSON.parse(input);
+    let original;
+    if (expectedDigest !== null) {
+      if (position !== "before") throw new Error("Edit fork requires a before boundary");
+      original = readFileSync(forkPath);
       if (typeof expectedDigest !== "string" || !/^[0-9a-f]{64}$/.test(expectedDigest)
           || createHash("sha256").update(original).digest("hex") !== expectedDigest) {
         throw new Error("Pi edit source differs from the authorized byte digest");
       }
       const text = new TextDecoder("utf-8", {fatal:true}).decode(original);
       if (!text.endsWith("\n")) throw new Error("Incomplete Pi source");
-      // SDK's tolerant reader must not authorize an edit through malformed input.
       for (const line of text.split("\n").filter(line => line.trim())) JSON.parse(line);
     }
-    // Opening current native format is read-only. Do not let an SDK open
-    // migrate the source as a side effect of creating a different session.
     const entries = loadEntriesFromFile(forkPath);
     if (entries[0]?.type !== "session" || entries[0].version !== CURRENT_SESSION_VERSION) {
       throw new Error("Pi source must use the current native format before forking");
     }
     const source = SessionManager.open(forkPath, sessionDir);
-    const entry = source.getEntry(entryId);
-    if (!entry || !["at", "before"].includes(position)) throw new Error("Invalid Pi fork boundary");
-    const leaf = position === "at" ? entry.id : entry.parentId;
-    let carry = [], expectedProjection, expectedDisplay, retainedEntries = [];
-    if (preservePrefixEdits) {
-      const branch = source.getBranch();
-      if (entry.type !== "message" || entry.message.role !== "user" || !branch.some(item => item.id === entry.id)) {
-        throw new Error("Edit boundary is not an active native user entry");
-      }
-      retainedEntries = leaf ? source.getBranch(leaf) : [];
-      const retained = new Set(retainedEntries.map(item => item.id));
-      const latest = new Map(branch.filter(item => item.type === "context_edit").map(item => [item.targetId, item]));
-      carry = [...latest.values()].filter(item => retained.has(item.targetId) && !retained.has(item.id));
-      const prefix = source.getEntries().slice(0, source.getEntries().findIndex(item => item.id === entry.id));
-      let projectedLeaf = leaf;
-      for (const edit of carry) {
-        prefix.push({...edit, parentId:projectedLeaf});
-        projectedLeaf = edit.id;
-      }
-      expectedProjection = buildSessionProjection(prefix, projectedLeaf);
-      // Model compaction and complete display history are distinct contracts.
-      // Use the same full-branch producer as cold/live readers for identities
-      // and every displayed message before the selected native entry.
-      expectedDisplay = projectPiDisplayHistory(
-        {getBranch:() => [...retainedEntries, ...carry]}, sessionEntryToContextMessages);
-      if (!readFileSync(forkPath).equals(original)) throw new Error("Pi edit source changed before fork");
+    const branch = source.getBranch();
+    const boundary = branch.findIndex(entry => entry.id === entryId);
+    if (!["at", "before", "turn"].includes(position)) throw new Error("Invalid Pi fork position");
+    if (boundary < 0) throw new Error("Pi fork boundary is not on the active branch");
+    if (position === "before" && !isPiUser(branch[boundary])) {
+      throw new Error("Pi before boundary is not a native user entry");
     }
+    const end = position === "turn"
+      ? piTurnEnd(branch, boundary, throughEntryId)
+      : boundary + Number(position === "at");
+    const prefix = effectivePiPrefix(branch, end);
+    const leaf = branch[end - 1]?.id ?? null;
+    const expectedProjection = buildSessionProjection(prefix, prefix.at(-1)?.id ?? null);
+    const expectedDisplay = projectPiDisplayHistory(
+      {getBranch:() => prefix}, sessionEntryToContextMessages);
+    if (original && !readFileSync(forkPath).equals(original)) throw new Error("Pi edit source changed before fork");
+
     copyStarted = true;
+    let target = source;
     if (leaf) {
-      targetPath = source.createBranchedSession(leaf);
+      targetPath = target.createBranchedSession(leaf);
     } else {
-      const target = SessionManager.create(source.getCwd(), source.getSessionDir());
+      target = SessionManager.create(source.getCwd(), source.getSessionDir());
       target.newSession({parentSession:forkPath});
       targetPath = target.getSessionFile();
-      // An empty fork is still an addressable target before its first turn.
-      writeFileSync(targetPath, `${JSON.stringify(target.getHeader())}\n`, {flag:"wx", mode:0o600});
     }
     if (!targetPath) throw new Error("Pi did not create a fork identity");
     if (!existsSync(targetPath)) {
-      // SDK persistence normally waits for conversation content. Materialize
-      // only the SDK-produced new records, never rewrite the source file.
-      const records = [source.getHeader(), ...source.getEntries()];
+      const records = [target.getHeader(), ...target.getEntries()];
       writeFileSync(targetPath, records.map(record => JSON.stringify(record)).join("\n") + "\n", {flag:"wx", mode:0o600});
     }
-    if (preservePrefixEdits) {
-      const target = SessionManager.open(targetPath, sessionDir);
-      for (const edit of carry) target.appendContextEdit(edit.targetId, edit.replacement);
-      // Persist the SDK-selected leaf even when the effective prefix is empty.
-      target.appendSessionInfo(target.getSessionName() ?? "");
-      const reopened = SessionManager.open(targetPath, sessionDir);
-      // The SDK creates a new session header and new carry-edit entry IDs.
-      // Compare effective native message payloads, including images/tool pairs
-      // and custom messages, without confusing those new identities with loss.
-      const normalized = projection => projection.entries.filter(item => item.messages.length)
-        .map(item => item.messages);
-      if (!isDeepStrictEqual(normalized(reopened.buildSessionProjection()), normalized(expectedProjection))) {
-        throw new Error("Pi edit fork did not preserve the effective native prefix");
+    if (prefix.length > end) {
+      target = SessionManager.open(targetPath, sessionDir);
+      for (const edit of prefix.slice(end)) target.appendContextEdit(edit.targetId, edit.replacement);
+    }
+    const reopened = SessionManager.open(targetPath, sessionDir);
+    if (!isDeepStrictEqual(reopened.buildSessionProjection().messages, expectedProjection.messages)) {
+      throw new Error("Pi fork did not preserve the effective native prefix");
+    }
+    const displayIdentity = projection => projection.entries.flatMap(entry =>
+      entry.messages.map((message, ordinal) => ({sourceEntryId:entry.sourceEntry.id, ordinal, message})));
+    if (!isDeepStrictEqual(displayIdentity(projectPiDisplayHistory(reopened, sessionEntryToContextMessages)),
+        displayIdentity(expectedDisplay))) {
+      throw new Error("Pi fork did not preserve the complete display prefix or native message identities");
+    }
+    for (const entry of prefix.filter(item => item.type === "custom" || item.type === "custom_message")) {
+      const copied = reopened.getEntry(entry.id);
+      if (!copied || !isDeepStrictEqual({...copied, parentId:entry.parentId}, entry)) {
+        throw new Error("Pi fork lost native custom data");
       }
-      const displayIdentity = projection => projection.entries.flatMap(entry =>
-        entry.messages.map((message, ordinal) => ({sourceEntryId:entry.sourceEntry.id, ordinal, message})));
-      if (!isDeepStrictEqual(displayIdentity(projectPiDisplayHistory(reopened, sessionEntryToContextMessages)),
-          displayIdentity(expectedDisplay))) {
-        throw new Error("Pi edit fork did not preserve the complete display prefix or native message identities");
-      }
-      // Native custom payloads can affect extensions without rendering a row.
-      for (const entry of retainedEntries.filter(item => item.type === "custom" || item.type === "custom_message")) {
-        if (!isDeepStrictEqual(reopened.getEntry(entry.id), entry)) throw new Error("Pi edit fork lost native custom data");
-      }
+    }
+    if (original) {
       if (!readFileSync(forkPath).equals(original)) throw new Error("Pi edit source changed during fork; recovery copy retained");
-      // Reopening proves visibility, not durability. Flush the complete SDK
-      // target (including carry edits), then its directory, before links may
-      // refer to it. Any error below retains this fork as fork_created.
       const file = openSync(targetPath, "r+");
       try { fsyncSync(file); } finally { closeSync(file); }
       const directory = openSync(dirname(targetPath), "r");
@@ -248,9 +253,6 @@ if (forkPath) {
   const original = await readFile(actual);
   const digest = bytes => createHash("sha256").update(bytes).digest("hex");
   if (digest(original) !== expectedDigest) throw new Error("Session changed before deletion");
-  // SessionManager.open migrates known old formats in place and its parser
-  // skips malformed JSONL lines. Validate every original line before giving
-  // the SDK write access; future/unknown formats must remain byte-for-byte.
   const parseStrict = bytes => {
     const text = new TextDecoder("utf-8", {fatal:true}).decode(bytes);
     if (!text.endsWith("\n")) throw new Error("Incomplete Pi session JSONL");
@@ -315,14 +317,9 @@ if (forkPath) {
   }
   const projection = manager.buildSessionProjection();
   const projected = projection.entries.find(entry => entry.sourceEntry.id === parts[0]);
-  // A tombstone applies to a whole source entry. Refuse compound entries rather
-  // than silently deleting adjacent projected messages.
   if (projected?.messages.length !== 1 || projected.messages[0].role !== "user") throw new Error("Pi deletion needs an exact single user entry");
   if (digest(await readFile(actual)) !== expectedDigest) throw new Error("Session changed during deletion");
   if (truncate) {
-    // Edits live on the active branch's tip, often after the truncation target.
-    // Rewinding must retain their latest effect on surviving source entries,
-    // while dropping edits whose targets belong to the discarded future.
     const retained = new Set(projected.sourceEntry.parentId
       ? manager.getBranch(projected.sourceEntry.parentId).map(entry => entry.id) : []);
     const edits = new Map(manager.getBranch().filter(entry => entry.type === "context_edit")
@@ -331,8 +328,6 @@ if (forkPath) {
     if (projected.sourceEntry.parentId) manager.branch(projected.sourceEntry.parentId);
     else manager.resetLeaf();
     for (const edit of carry) manager.appendContextEdit(edit.targetId, edit.replacement);
-    // branch() only moves the in-memory leaf. Persist a native metadata entry,
-    // so cold readers and the next runtime resume follow the selected branch.
     manager.appendSessionInfo(manager.getSessionName() ?? "");
   } else {
     manager.appendContextEdit(projected.sourceEntry.id, null);
@@ -343,47 +338,49 @@ if (forkPath) {
   if (fresh.entries.some(entry => entry.sourceEntry.id === projected.sourceEntry.id && entry.messages.length)) throw new Error("Pi deletion did not persist; original source is backed up");
   process.stdout.write(JSON.stringify({ok:true, backupPath}));
 } else if (exportPath) {
-  const { SessionManager, buildSessionProjection } = await sessionManager();
+  const sdk = await sessionManager();
+  const { buildSessionProjection } = sdk;
   const { convertToLlm } = await installation.importModule("dist/core/messages.js");
-  const manager = SessionManager.open(exportPath);
+  const manager = readSession(exportPath, sdk);
   const before = value("--before-message-id");
+  const throughTurn = value("--through-turn-message-id");
+  const branch = manager.getBranch();
+  const executions = piExecutions(branch);
   let context;
-  if (before === undefined) {
-    context = manager.buildSessionContext();
+  if (before === undefined && throughTurn === undefined) {
+    context = manager.buildSessionProjection();
   } else {
     const prefix = `pi:${manager.getSessionId()}:`;
-    if (!before.startsWith(prefix)) throw new Error("Pi message belongs to another session");
-    const parts = before.slice(prefix.length).split(":");
-    if (parts.length !== 2 || !/^\d+$/.test(parts[1])) throw new Error("Invalid Pi message boundary");
-    const [entryId, ordinalText] = parts;
-    const ordinal = Number(ordinalText);
-    const entries = manager.getEntries();
-    const boundary = entries.findIndex(entry => entry.id === entryId);
-    if (boundary < 0 || !manager.getBranch().some(entry => entry.id === entryId)) throw new Error("Pi user message is no longer on the active branch");
-    const selected = entries[boundary];
-    // Reconstruct the boundary with the active branch's latest edits to its
-    // surviving entries. Those edits may have been appended in the future we
-    // are discarding; replay only their effects, never future messages/tools.
-    const projectAt = (leaf, end) => {
-      const retained = new Set(leaf ? manager.getBranch(leaf).map(entry => entry.id) : []);
-      const latest = new Map(manager.getBranch().filter(entry => entry.type === "context_edit")
-        .map(entry => [entry.targetId, entry]));
-      const prefix = entries.slice(0, end);
-      for (const edit of latest.values()) {
-        if (!retained.has(edit.targetId) || retained.has(edit.id)) continue;
-        prefix.push({...edit, parentId:leaf});
-        leaf = edit.id;
-      }
-      return buildSessionProjection(prefix, leaf);
+    const locate = id => {
+      if (!id.startsWith(prefix)) throw new Error("Pi message belongs to another session");
+      const parts = id.slice(prefix.length).split(":");
+      if (parts.length !== 2 || !/^\d+$/.test(parts[1])) throw new Error("Invalid Pi message boundary");
+      const [entryId, ordinalText] = parts;
+      const boundary = branch.findIndex(entry => entry.id === entryId);
+      if (boundary < 0) throw new Error("Pi user message is no longer on the active branch");
+      return {boundary, ordinal:Number(ordinalText)};
     };
-    const through = projectAt(selected.id, boundary + 1);
-    const projected = through.entries.find(entry => entry.sourceEntry.id === entryId);
-    if (projected?.messages[ordinal]?.role !== "user") throw new Error("Pi boundary is not a user message");
-    if (ordinal === 0) {
-      context = projectAt(selected.parentId, boundary);
+    const projectAt = end => {
+      const prefix = effectivePiPrefix(branch, end);
+      return buildSessionProjection(prefix, prefix.at(-1)?.id ?? null);
+    };
+    if (throughTurn !== undefined) {
+      const {boundary, ordinal} = locate(throughTurn);
+      if (ordinal !== 0) throw new Error("Pi turn boundary is not a native user entry");
+      context = projectAt(piTurnEnd(branch, boundary, value("--through-entry-id")));
     } else {
-      const at = through.entries.indexOf(projected);
-      context = {messages: through.entries.slice(0, at).flatMap(entry => entry.messages).concat(projected.messages.slice(0, ordinal))};
+      const {boundary, ordinal} = locate(before);
+      const through = projectAt(boundary + 1);
+      const projected = through.entries.find(entry => entry.sourceEntry.id === branch[boundary].id);
+      if (projected?.messages[ordinal]?.role !== "user") throw new Error("Pi boundary is not a user message");
+      if (ordinal === 0) {
+        context = projectAt(boundary);
+      } else {
+        const at = through.entries.indexOf(projected);
+        context = {entries: through.entries.slice(0, at).concat({
+          ...projected, messages:projected.messages.slice(0, ordinal),
+        })};
+      }
     }
   }
   const blocks = content => typeof content === "string" ? [{type:"text", text:content}] : content.flatMap(block => {
@@ -395,13 +392,38 @@ if (forkPath) {
       default: throw new Error(`Unsupported Pi context block: ${block.type}`);
     }
   });
-  const messages = convertToLlm(context.messages).flatMap(message => {
+  // Pi lowers summaries, custom messages and shell output to user-role
+  // content. Capture their purpose before that conversion loses the source.
+  const seenInputs = new Set();
+  const messages = [];
+  for (const {sourceEntry, messages:rows} of context.entries) {
+    for (const source of rows) {
+      messages.push(...convertToLlm([source]).flatMap(message => exportMessage(sourceEntry, source, message)));
+    }
+  }
+  function exportMessage(sourceEntry, source, message) {
     if (message.role === "system") return [];
     if (message.role === "toolResult") return [{role:"user",content:[{type:"tool_result",id:message.toolCallId,content:blocks(message.content),is_error:message.isError}]}];
     if (!["user", "assistant"].includes(message.role)) throw new Error(`Unsupported Pi context role: ${message.role}`);
     const content = blocks(message.content);
-    return content.length ? [{role:message.role,content}] : [];
-  });
+    if (!content.length) return [];
+    const entry = {role:message.role,content};
+    if (message.role === "user") {
+      if (["branchSummary", "compactionSummary"].includes(source.role)
+          || (source.role === "custom" && source.customType === "velune.maintenance")) {
+        entry.purpose = "maintenance";
+      } else if (source.role !== "user") {
+        entry.purpose = "runtime";
+      } else {
+        const work = executions.get(sourceEntry.id);
+        entry.source_message_id = sourceEntry.id;
+        // Only retained inputs count. Compaction may have removed the prompt.
+        if (seenInputs.has(work)) entry.purpose = "steer";
+        seenInputs.add(work);
+      }
+    }
+    return [entry];
+  }
   process.stdout.write(JSON.stringify({messages}));
 } else if (mutationPath) {
   const { SessionManager } = await sessionManager();
@@ -423,81 +445,27 @@ if (forkPath) {
     manager.appendSessionInfo(title.trim());
     if (SessionManager.open(mutationPath).getSessionName() !== title.trim()) throw new Error("Session rename was not persisted");
   } else {
-    // Pi's own selector uses unlink when trash is unavailable. Velune's native
-    // confirmation explicitly describes permanent deletion of this source file.
     await unlink(mutationPath);
   }
   process.stdout.write(JSON.stringify({ok:true}));
 } else
 if (inspectPath) {
-  const source = args.includes("--with-summary") ? await inspectSource(inspectPath) : null;
-  const sdk = await sessionManager();
-  const { SessionManager } = sdk;
-  const manager = SessionManager.open(inspectPath);
-  const entries = manager.getEntries();
-  const name = manager.getSessionName() ?? null;
-  const summary = source ? inspectedSummary(inspectPath, source, manager, entries, name) : undefined;
-  const context = manager.buildSessionContext();
-  const projected = projectPiDisplayHistory(manager, sdk.sessionEntryToContextMessages);
-  const branch = manager.getBranch();
-  const edits = new Map(branch.filter(entry => entry.type === "context_edit").map(entry => [entry.targetId, entry]));
-  const deletedUser = branch.some(entry => entry.type === "message" && entry.message.role === "user"
-    && edits.get(entry.id)?.replacement === null);
-  const retainedReplyIds = [];
-  if (deletedUser) {
-    // The SDK's raw branch retains tombstoned prompts and therefore their
-    // original turn boundaries. Only expose replies still present in its
-    // authoritative effective projection, using the same native identities.
-    const visibleReplies = new Set(projected.entries.flatMap(entry => entry.messages.flatMap((message, ordinal) =>
-      message.role === "assistant" && Array.isArray(message.content)
-        && message.content.at(-1)?.type === "text" && message.content.at(-1).text?.trim()
-        ? [`pi:${manager.getSessionId()}:${entry.sourceEntry.id}:${ordinal}`] : [])));
-    let closing;
-    const close = () => {
-      if (closing && visibleReplies.has(closing)) retainedReplyIds.push(closing);
-      closing = undefined;
-    };
-    for (const entry of branch) {
-      if (entry.type !== "message") continue;
-      if (entry.message.role === "user") close();
-      else if (entry.message.role === "assistant") {
-        const last = Array.isArray(entry.message.content) ? entry.message.content.at(-1) : undefined;
-        closing = last?.type === "text" && last.text?.trim()
-          ? `pi:${manager.getSessionId()}:${entry.id}:0` : undefined;
-      }
-    }
-    close();
+  const source = isolatedInspectPath || args.includes("--with-summary") ? await inspectSource(inspectPath) : null;
+  if (source && source.revision === value("--known-revision")) {
+    process.stdout.write(JSON.stringify({ unchanged: true }));
+  } else {
+    await inspectSession(inspectPath, source, await sessionManager());
   }
-  const virtualEntry = [...manager.getBranch()]
-    .reverse()
-    .find((entry) => entry.type === "custom" && entry.customType === "pi.virtual-model-state");
-  process.stdout.write(JSON.stringify({
-    name,
-    cwd: manager.getCwd(),
-    summary,
-    subAgents: await readSubagentMetadata(inspectPath, entries),
-    retainedReplyIds,
-    messages: projected.entries.flatMap(entry =>
-      entry.messages.map((message, ordinal) => ({...message, id:`pi:${manager.getSessionId()}:${entry.sourceEntry.id}:${ordinal}`}))),
-    model: context.model,
-    thinkingLevel: context.thinkingLevel,
-    virtualState: virtualEntry?.data ?? null,
-  }));
 } else {
-  // Discovery mirrors SessionManager.listAll. Every file is reported with
-  // its identity and, from its first line, the working directory and start
-  // time it records, so the list can group and count without reading
-  // sessions. Only the files the caller names are parsed, by Pi's own
-  // metadata reader through a private directory of links, so Pi stays
-  // authoritative for every listed field.
-  const { readdir, stat, mkdtemp, symlink, link, copyFile, rm } = await import("node:fs/promises");
+  const { readdir, stat } = await import("node:fs/promises");
   const { dirname, basename } = await import("node:path");
-  const { tmpdir } = await import("node:os");
   let input = "";
   for await (const chunk of process.stdin) input += chunk;
-  const want = new Set(JSON.parse(input).want);
+  const request = JSON.parse(input);
+  const want = new Set(request.want);
+  const indexed = Object.values(request.paths ?? {});
   const root = sessionsRoot();
-  const directories = sessionDir
+  const directories = indexed.length ? [] : sessionDir
     ? [sessionDir]
     : await readdir(root, { withFileTypes: true })
         .then((entries) => entries.filter((entry) => entry.isDirectory()).map((entry) => join(root, entry.name)))
@@ -508,8 +476,6 @@ if (inspectPath) {
     return headers.get(path);
   };
   const parentPaths = new Map();
-  // Recognize only the two native child layouts. A directory alone is not
-  // ownership: every nested file must name this already discovered parent.
   const children = async (directory, depth = 0, parent = null, modern = false) => {
     if (depth > maxChildDepth || !(await lstat(directory).catch(() => null))?.isDirectory()) return [];
     const entries = await readdir(directory, { withFileTypes: true }).catch(() => []);
@@ -532,7 +498,6 @@ if (inspectPath) {
           files.push(...await children(join(forks, run.name), depth + 1, file));
         }
       }
-      // pi-subagents 0.80 native foreground/detached child session layout.
       const runs = await readdir(stem, { withFileTypes: true }).catch(() => []);
       for (const run of runs.filter(item => item.isDirectory() && runID.test(item.name))) {
         const directory = join(stem, run.name);
@@ -545,16 +510,22 @@ if (inspectPath) {
     return files;
   };
   const paths = [...new Set((await Promise.all(directories.map(directory => children(directory)))).flat())];
-  // Nanoseconds as a decimal string survive the JSON round trip exactly.
+  for (const path of indexed) {
+    const source = await inspectSource(path).catch(() => null);
+    if (!source) continue;
+    headers.set(path, source.header);
+    if (source.parentPath) parentPaths.set(path, source.parentPath);
+    paths.push(path);
+  }
   const files = (await Promise.all(paths.map(async (path) => {
     try {
       const stats = await stat(path, { bigint: true });
       const start = await header(path);
       const created = typeof start?.timestamp === "string" ? Date.parse(start.timestamp) : NaN;
-      return { path, sessionId: typeof start?.id === "string" ? start.id : null, size: String(stats.size), mtimeNs: String(stats.mtimeNs),
+      return { path, sessionId: typeof start?.id === "string" ? start.id : null, size: String(stats.size), mtimeNs: String(stats.mtimeNs), revision:revisionOf(stats),
         modifiedAtUnixMs: Number(stats.mtimeMs),
         cwd: typeof start?.cwd === "string" && start.cwd ? start.cwd : null,
-        parentSession: typeof start?.parentSession === "string" ? start.parentSession : null,
+        forkParentPath: forkParentPath(path, start, parentPaths.get(path)),
         createdAtUnixMs: Number.isFinite(created) ? created : null };
     } catch {
       return null;
@@ -563,42 +534,51 @@ if (inspectPath) {
   const knownPaths = new Set(files.map(file => file.path));
   for (const file of files) {
     const parent = parentPaths.get(file.path);
-    file.parentPath = parent && knownPaths.has(parent) ? parent : null;
+    file.parentPath = parent && (indexed.length || knownPaths.has(parent)) ? parent : null;
   }
-  const wanted = files.filter((file) => want.has(file.path));
-  let sessions = [];
+  const wanted = files.filter((file) => want.has(file.path) ||
+    (file.sessionId && want.has(`pi-session:${file.sessionId}`)));
+  const sessions = [];
   if (wanted.length) {
-    const { SessionManager } = await sessionManager();
-    const links = await mkdtemp(join(tmpdir(), "velune-pi-list-"));
-    // Windows grants symlinks only to administrators or in Developer Mode; a hard link
-    // (same volume) or, failing that, a copy is read the same way.
-    const stage = async (source, target) => {
+    const sdk = await sessionManager();
+    for (const file of wanted) {
       try {
-        await symlink(source, target);
-      } catch (error) {
-        if (error?.code !== "EPERM") throw error;
-        await link(source, target).catch(() => copyFile(source, target));
+        const source = {header:await header(file.path), parentPath:file.parentPath,
+          stats:{mtimeMs:file.modifiedAtUnixMs}};
+        const manager = readSession(file.path, sdk);
+        const history = projectPiDisplayHistory(manager, sdk.sessionEntryToContextMessages);
+        const summary = inspectedSummary(file.path, source, manager, history);
+        const current = await lstat(file.path, {bigint:true});
+        if (file.revision !== revisionOf(current)) file.unstable = true;
+        sessions.push(summary);
+      } catch {
+        // A disappearing or unreadable session must not hide its siblings.
+        file.unstable = true;
       }
-    };
-    try {
-      await Promise.all(wanted.map((file, index) => stage(file.path, join(links, `${index}.jsonl`))));
-      sessions = (await SessionManager.listAll(links)).map((session) => {
-        const index = Number(session.path.slice(links.length + 1, -".jsonl".length));
-        return {
-          path: wanted[index].path,
-          parentPath: wanted[index].parentPath,
-          id: session.id,
-          cwd: session.cwd,
-          name: session.name ?? null,
-          createdUnixMs: session.created.getTime(),
-          modifiedUnixMs: session.modified.getTime(),
-          messageCount: session.messageCount,
-          firstMessage: session.firstMessage,
-        };
-      });
-    } finally {
-      await rm(links, { recursive: true, force: true });
     }
   }
   process.stdout.write(JSON.stringify({ contractVersion: 3, files, sessions }));
+}
+
+async function inspectSession(path, source, sdk) {
+  const manager = readSession(path, sdk);
+  const history = projectPiDisplayHistory(manager, sdk.sessionEntryToContextMessages);
+  const summary = source ? inspectedSummary(inspectPath, source, manager, history) : undefined;
+  const context = manager.buildSessionContext();
+  const {messages, executionRanges, retainedReplyIds} = piDisplaySnapshot(manager, history);
+  const entries = piMetadataEntries(manager.getBranch());
+  const virtualEntry = [...entries]
+    .reverse()
+    .find((entry) => entry.type === "custom" && entry.customType === "pi.virtual-model-state");
+  process.stdout.write(JSON.stringify({
+    name: manager.getSessionName() ?? null,
+    cwd: manager.getCwd(),
+    summary,
+    revision: source?.revision,
+    subAgents: await readSubagentMetadata(inspectPath, entries),
+    messages, executionRanges, retainedReplyIds,
+    model: context.model,
+    thinkingLevel: context.thinkingLevel,
+    virtualState: virtualEntry?.data ?? null,
+  }));
 }

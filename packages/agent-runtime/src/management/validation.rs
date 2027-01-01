@@ -8,8 +8,6 @@ fn skill_declaration(layout: &Layout, key: &ResourceKey) -> bool {
     let Format::SkillTree { flat_markdown } = layout.format else {
         return false;
     };
-    // DSH treats each root Markdown file as a declaration. Pi only opts such a file in
-    // when it has a description; a plain README remains an editable asset there.
     Path::new(&key.path)
         .file_name()
         .is_some_and(|name| name == "SKILL.md")
@@ -64,8 +62,6 @@ pub(super) fn content(layout: &Layout, key: &ResourceKey, bytes: &[u8]) -> Resul
                 "原生定义的 YAML frontmatter 必须是对象",
             ));
         }
-        // Skill loaders differ on optional names and descriptions; source editing must not impose
-        // a stricter shared schema than the native Harness. Agent definitions require both fields.
         if matches!(layout.format, Format::MarkdownAgents) {
             for field in ["name", "description"] {
                 if value

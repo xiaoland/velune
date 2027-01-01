@@ -1,20 +1,33 @@
-//! The logical source and the current projection are two addresses of one view.
-use super::*;
+use super::{runtime_address::RuntimeAddress, *};
 
-pub(super) struct ConversationAddress {
+pub(crate) struct ConversationAddress {
+    pub logical_id: String,
+    pub native_id: String,
+    addressed_runtime_id: String,
     pub source_runtime_id: String,
     pub context_runtime_id: String,
 }
 
 impl CoreRuntime {
-    /// Browsing may name either the logical source (list/composer) or the tail
-    /// context (snapshot follow). Neither may silently become the send target.
-    pub(super) fn conversation_read_address(
+    pub(in crate::local) fn conversation_link(
+        &self,
+        id: &str,
+    ) -> Option<&crate::config::ConversationLink> {
+        self.conversation_links.iter().find(|link| {
+            link.id == id
+                || link
+                    .segments
+                    .iter()
+                    .any(|segment| segment.native_conversation_id == id)
+        })
+    }
+
+    pub(crate) fn conversation_read_address(
         &self,
         runtime_id: &str,
         id: &str,
     ) -> Result<ConversationAddress, RuntimeError> {
-        resolve(&self.conversation_links, runtime_id, id, false)
+        self.resolve_conversation_address(runtime_id, id, false)
     }
 
     pub(super) fn conversation_source_address(
@@ -22,18 +35,114 @@ impl CoreRuntime {
         runtime_id: &str,
         id: &str,
     ) -> Result<ConversationAddress, RuntimeError> {
-        resolve(&self.conversation_links, runtime_id, id, true)
+        self.resolve_conversation_address(runtime_id, id, true)
+    }
+
+    pub(crate) fn conversation_operation_runtime_id(
+        &self,
+        runtime_id: &str,
+        id: &str,
+    ) -> Result<String, RuntimeError> {
+        Ok(self
+            .conversation_read_address(runtime_id, id)?
+            .addressed_runtime_id)
+    }
+
+    fn resolve_conversation_address(
+        &self,
+        runtime_id: &str,
+        id: &str,
+        source_only: bool,
+    ) -> Result<ConversationAddress, RuntimeError> {
+        let link = self
+            .conversation_link(id)
+            .filter(|link| !source_only || link.id == id);
+        let runtime = match self.resolve_runtime_address(runtime_id) {
+            RuntimeAddress::Configured(instance) => instance.instance(),
+            RuntimeAddress::CohubAgent(agent) => {
+                let target = agent.require_available()?;
+                let account = target.account.instance();
+                let native_id = if let Some(link) = link {
+                    let mut segments = link
+                        .segments
+                        .iter()
+                        .filter(|segment| segment.runtime_instance_id == account.id);
+                    (!source_only)
+                        .then(|| {
+                            segments
+                                .clone()
+                                .find(|segment| segment.native_conversation_id == id)
+                        })
+                        .flatten()
+                        .or_else(|| {
+                            link.segments
+                                .first()
+                                .filter(|segment| segment.runtime_instance_id == account.id)
+                        })
+                        .or_else(|| (!source_only).then(|| segments.next_back()).flatten())
+                        .map(|segment| segment.native_conversation_id.as_str())
+                } else {
+                    Some(id)
+                };
+                let space = native_id
+                    .and_then(|id| id.strip_prefix(&format!("{}:", account.id)))
+                    .and_then(|id| id.split_once('/'))
+                    .filter(|(space, session)| !space.is_empty() && !session.is_empty())
+                    .map(|(space, _)| space)
+                    .ok_or_else(|| {
+                        RuntimeError::invalid_message(format!(
+                            "Cohub 代理「{}」与会话的来源不匹配（会话 ID：{}，实例 ID：{}，注册号：{}）",
+                            self.cohub_diagnostic_name(&target.agent, Some(&target.import)),
+                            id.escape_debug(),
+                            target.agent.instance_id,
+                            target.agent.runtime_id,
+                        ))
+                    })?;
+                if !self.cohub_agent_has_space(&target.agent, space) {
+                    return Err(RuntimeError::invalid_message(format!(
+                        "无法确认 Cohub 代理「{}」的运行时挂接了会话所在的 Space（Space ID：{}，实例 ID：{}，注册号：{}）",
+                        self.cohub_diagnostic_name(&target.agent, Some(&target.import)),
+                        space.escape_debug(),
+                        target.agent.instance_id,
+                        target.agent.runtime_id,
+                    )));
+                }
+                account
+            }
+            RuntimeAddress::Unknown(runtime_id)
+                if link.is_some()
+                    || std::iter::once(&self.session)
+                        .chain(&self.parked)
+                        .any(|session| {
+                            session.presents(id)
+                                && (session.execution_runtime_id() == Some(runtime_id)
+                                    || session.projected().is_some_and(|view| {
+                                        view.conversation.runtime_id == runtime_id
+                                            || view.context_runtime_id == runtime_id
+                                    }))
+                        }) =>
+            {
+                return resolve(link, runtime_id, id, source_only);
+            }
+            RuntimeAddress::Unknown(id) => {
+                return Err(super::browsing::unknown_runtime_instance(id));
+            }
+        };
+        resolve(link, &runtime.id, id, source_only)
     }
 }
 
 fn resolve(
-    links: &[crate::config::ConversationLink],
+    link: Option<&crate::config::ConversationLink>,
     runtime_id: &str,
     id: &str,
     source_only: bool,
 ) -> Result<ConversationAddress, RuntimeError> {
-    let Some(link) = links.iter().find(|link| link.id == id) else {
+    let Some(link) = link else {
         return Ok(ConversationAddress {
+            logical_id: id.into(),
+            native_id: id.into(),
+            addressed_runtime_id: runtime_id.into(),
             source_runtime_id: runtime_id.into(),
             context_runtime_id: runtime_id.into(),
         });
@@ -44,11 +153,20 @@ fn resolve(
         .ok_or_else(|| RuntimeError::invalid("关联会话缺少来源"))?;
     let context = link.segments.last().expect("nonempty conversation link");
     if runtime_id != source.runtime_instance_id
-        && (source_only || runtime_id != context.runtime_instance_id)
+        && (source_only
+            || !link
+                .segments
+                .iter()
+                .any(|segment| segment.runtime_instance_id == runtime_id))
     {
-        return Err(RuntimeError::invalid("会话来源运行时不匹配"));
+        return Err(RuntimeError::invalid_message(format!(
+            "会话「{id}」与运行时「{runtime_id}」不匹配"
+        )));
     }
     Ok(ConversationAddress {
+        logical_id: link.id.clone(),
+        native_id: context.native_conversation_id.clone(),
+        addressed_runtime_id: runtime_id.into(),
         source_runtime_id: source.runtime_instance_id.clone(),
         context_runtime_id: context.runtime_instance_id.clone(),
     })
@@ -153,8 +271,6 @@ mod tests {
                 id: id.into(),
                 segments,
             });
-        // Repeat after eviction: a context-addressed cold load must not depend
-        // on a previously loaded source-addressed projection.
         for _ in 0..2 {
             let ConversationRead::Load(read) = core.prepare_conversation_read("tail", id).unwrap()
             else {
@@ -217,7 +333,7 @@ mod tests {
     }
 
     #[test]
-    fn logical_reads_accept_source_and_current_context_but_writes_keep_source_identity() {
+    fn logical_reads_accept_all_segments_but_writes_keep_source_identity() {
         let segment = |runtime: &str| {
             serde_json::from_value(serde_json::json!({
                 "runtimeInstanceId": runtime,
@@ -232,14 +348,16 @@ mod tests {
             id: "logical:synthetic".into(),
             segments: vec![segment("source"), segment("middle"), segment("tail")],
         };
-        for runtime in ["source", "tail"] {
-            let address = resolve(std::slice::from_ref(&link), runtime, &link.id, false).unwrap();
+        for runtime in ["source", "middle", "tail"] {
+            let address = resolve(Some(&link), runtime, &link.id, false).unwrap();
             assert_eq!(address.source_runtime_id, "source");
             assert_eq!(address.context_runtime_id, "tail");
+            assert_eq!(address.logical_id, link.id);
+            assert_eq!(address.native_id, "tail:native");
         }
-        assert!(resolve(std::slice::from_ref(&link), "tail", &link.id, true).is_err());
-        assert!(resolve(std::slice::from_ref(&link), "middle", &link.id, false).is_err());
-        assert!(resolve(std::slice::from_ref(&link), "unrelated", &link.id, false).is_err());
-        assert!(resolve(std::slice::from_ref(&link), "source", &link.id, true).is_ok());
+        assert!(resolve(Some(&link), "tail", &link.id, true).is_err());
+        assert!(resolve(Some(&link), "middle", &link.id, true).is_err());
+        assert!(resolve(Some(&link), "unrelated", &link.id, false).is_err());
+        assert!(resolve(Some(&link), "source", &link.id, true).is_ok());
     }
 }

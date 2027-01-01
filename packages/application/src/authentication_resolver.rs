@@ -1,4 +1,3 @@
-//! Resolver captures a registry snapshot; unknown IDs never fall back to a secret backend.
 use crate::{Options, provider_authentication::*};
 use std::{future::Future, pin::Pin, sync::Arc};
 use velune_gateway::{
@@ -156,24 +155,14 @@ impl CredentialResolver for ProviderResolver {
                         request_capabilities: Default::default(),
                     });
                 }
-                AuthenticationMaterial::AntigravityCli => {
-                    let crate::config::ExecutionBackend::AntigravityCli {
-                        binary,
-                        ssh_destination,
-                    } = &resource.execution_backend
-                    else {
-                        return Err(CredentialResolutionError::UnauthorizedTarget);
-                    };
+                AuthenticationMaterial::AntigravityCli | AuthenticationMaterial::DevinCli => {
                     resource
                         .validate_composition()
                         .map_err(|_| CredentialResolutionError::UnauthorizedTarget)?;
+                    let launch = crate::acp_subscription::launcher(&resource.execution_backend)
+                        .ok_or(CredentialResolutionError::UnauthorizedTarget)?;
                     return Ok(ResolvedCredential {
-                        material: velune_gateway::CredentialMaterial::AntigravityCli {
-                            launch: Arc::new(crate::antigravity_cli::Launcher::new(
-                                binary.clone(),
-                                ssh_destination.clone(),
-                            )),
-                        },
+                        material: velune_gateway::CredentialMaterial::AcpCli { launch },
                         recovery: velune_gateway::CredentialRecovery::None,
                         request_capabilities: Default::default(),
                     });
@@ -191,8 +180,7 @@ impl CredentialResolver for ProviderResolver {
                     } else {
                         "pi_auth.mjs"
                     };
-                    let mut command =
-                        tokio::process::Command::from(velune_agent_runtime::process::command(node));
+                    let mut command = tokio::process::Command::from(velune_process::command(node));
                     command
                         .env_clear()
                         .arg(options.resources_directory.join(helper))

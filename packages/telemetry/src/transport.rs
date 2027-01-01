@@ -19,7 +19,6 @@ struct PermissionState {
     waiters: Vec<Weak<Mutex<Option<Waker>>>>,
 }
 
-/// The same lock orders revocation against connection admission and every socket write.
 #[derive(Clone, Default)]
 pub(crate) struct Permission(Arc<Mutex<PermissionState>>);
 impl Permission {
@@ -134,6 +133,24 @@ pub(crate) fn metadata(profile: &TelemetryProfile) -> Result<MetadataMap> {
     Ok(metadata)
 }
 
+pub(crate) fn endpoint(profile: &TelemetryProfile) -> Result<Endpoint> {
+    if profile
+        .endpoint
+        .chars()
+        .any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err(Error::InvalidEndpoint);
+    }
+    let endpoint =
+        Endpoint::from_shared(profile.endpoint.clone()).map_err(|_| Error::InvalidEndpoint)?;
+    if endpoint.uri().authority().is_none()
+        || !matches!(endpoint.uri().scheme_str(), Some("http" | "https"))
+    {
+        return Err(Error::InvalidEndpoint);
+    }
+    Ok(endpoint)
+}
+
 pub(crate) fn channel(profile: &TelemetryProfile, permission: Permission) -> Result<Channel> {
     let url = url::Url::parse(&profile.endpoint).map_err(|_| Error::InvalidEndpoint)?;
     let host = url
@@ -142,8 +159,7 @@ pub(crate) fn channel(profile: &TelemetryProfile, permission: Permission) -> Res
         .trim_matches(['[', ']'])
         .to_owned();
     let port = url.port_or_known_default().ok_or(Error::InvalidEndpoint)?;
-    let mut endpoint = Endpoint::from_shared(profile.endpoint.clone())
-        .map_err(|_| Error::InvalidEndpoint)?
+    let mut endpoint = endpoint(profile)?
         .timeout(Duration::from_secs(3))
         .connect_timeout(Duration::from_secs(3));
     if url.scheme() == "https" {

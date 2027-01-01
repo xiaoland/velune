@@ -1,14 +1,19 @@
 #!/usr/bin/env python3
-"""Synthetic checks of transcript continuity versus compacted model context."""
 import json
-from pathlib import Path
+import os
 import subprocess
+import sys
 import tempfile
 import unittest
+from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 RESOURCES = ROOT / 'packages/agent-runtime/resources'
 SESSION = '00000000-0000-4000-8000-000000000001'
+
+
+SOURCE = '\n'.join((RESOURCES / name).read_text() for name in (
+    'claude_context.py', 'claude_summary.py', 'claude_pins.py', 'claude_background.py', 'claude_history.py'))
 
 
 def message(id, parent, text, role='user', **extra):
@@ -16,15 +21,293 @@ def message(id, parent, text, role='user', **extra):
 
 
 class ClaudeHistory(unittest.TestCase):
-    def read(self, records, operation='read'):
+    def read(self, records, operation='read', other_sessions=None, **request_fields):
+        with tempfile.TemporaryDirectory() as directory:
+            for native_id, entries in {SESSION: records, **(other_sessions or {})}.items():
+                path = Path(directory) / (native_id + '.jsonl')
+                path.write_text(''.join(json.dumps(record) + '\n' for record in entries))
+            source = SOURCE
+            reader = Path(directory) / 'claude_history.py'
+            reader.write_text(source, encoding='utf-8')
+            result = subprocess.run([sys.executable, '-X', 'utf8', reader], input=json.dumps(dict(
+                roots=[directory], runtimeId='synthetic', nativeId=SESSION, operation=operation, **request_fields)),
+                encoding='utf-8', capture_output=True, check=True)
+            return json.loads(result.stdout)
+
+    def test_background_delta_ignores_unrelated_content_and_retains_partial_line(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            path = root / (SESSION + '.jsonl')
+            reader = root / 'reader.py'
+            reader.write_text(SOURCE)
+            def read(cursor=None):
+                request = dict(roots=[directory], home=directory, runtimeId='test', nativeId=SESSION,
+                               operation='background_tasks', cursor=cursor)
+                return json.loads(subprocess.check_output([sys.executable, reader],
+                                  input=json.dumps(request), text=True))
+            row = dict(type='attachment', sessionId=SESSION,
+                       attachment=dict(type='task_status', taskId='bfixture', taskType='local_bash', status='running'))
+            path.write_text(json.dumps(dict(row, sessionId='other')) + '\n' + json.dumps(row) + '\n')
+            first = read()
+            self.assertEqual([r['taskId'] for r in first['records']], ['bfixture'])
+            with path.open('a') as file:
+                file.write(json.dumps(dict(row, attachment=dict(row['attachment'], status='completed'))))
+            unfinished = read(first['cursor'])
+            self.assertFalse(unfinished['reset'])
+            self.assertEqual(unfinished['records'], [])
+            with path.open('a') as file:
+                file.write('\n')
+            finished = read(unfinished['cursor'])
+            self.assertEqual([r['status'] for r in finished['records']], ['completed'])
+            self.assertEqual(read(finished['cursor'])['records'], [])
+            replaced = path.with_suffix('.new')
+            replaced.write_text(json.dumps(row) + '\n')
+            replaced.replace(path)
+            self.assertTrue(read(finished['cursor'])['reset'])
+
+    def test_background_task_stop_transport_keeps_correlation_and_errors(self):
+        result = self.read([
+            dict(type='assistant', sessionId=SESSION, message=dict(content=[
+                dict(type='tool_use', id='toolu_stop', name='TaskStop', input=dict(task_id='bfixture')),
+            ])),
+            dict(type='user', sessionId=SESSION, message=dict(content=[
+                dict(type='tool_result', tool_use_id='toolu_stop', is_error=True, content='synthetic error'),
+            ]), toolUseResult=dict(task_id='bfixture', task_type='local_bash', message='synthetic')),
+        ], 'background_tasks', home='/nonexistent')
+        call, receipt = result['records']
+        self.assertEqual(call['blocks'][0]['task_id'], 'bfixture')
+        self.assertEqual(receipt['receipt']['task_type'], 'local_bash')
+        self.assertTrue(receipt['blocks'][0]['is_error'])
+
+    @unittest.skipUnless(os.name == 'posix', 'Claude uses POSIX output directories')
+    def test_background_file_read_is_bounded_and_confined_to_this_session(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            reader = root / 'reader.py'
+            reader.write_text(SOURCE)
+            tasks = root / f'claude-{os.getuid()}' / 'project' / SESSION / 'tasks'
+            tasks.mkdir(parents=True)
+            output = tasks / 'bfixture.output'
+            # The 64 KiB window starts in the middle of a UTF-8 character.
+            tail = ('x' * 1023 + '\n') * 63 + '最新输出\n'
+            output.write_bytes(b'a' * 100 + b'\xf0\x9f\x98\x80' +
+                               b'b' * (65536 - len(tail.encode()) - 3) + b'\n' + tail.encode())
+            outside = root / 'private'
+            outside.write_text('must not read')
+            (tasks / 'blink.output').symlink_to(outside)
+            (tasks / 'bhard.output').hardlink_to(outside)
+            os.mkfifo(tasks / 'bfifo.output')
+            def read(path, task='bfixture', session=SESSION):
+                request = dict(roots=[directory], home=directory, runtimeId='test', nativeId=session,
+                               operation='background_output', path=str(path), project='project', taskId=task)
+                return json.loads(subprocess.check_output([sys.executable, reader],
+                                  input=json.dumps(request), text=True, timeout=5,
+                                  env=dict(os.environ, CLAUDE_CODE_TMPDIR=directory)))
+            value = read(output)
+            self.assertTrue(value['truncated'])
+            self.assertEqual(value['text'], tail)
+            boundary = 'x' * 65535 + '\n'
+            output.write_text('omitted\n' + boundary)
+            self.assertEqual(read(output)['text'], boundary)
+            output.write_text('x' * 66000)
+            self.assertEqual(read(output)['text'], '')
+            self.assertFalse(read(output, session='other')['available'])
+            self.assertFalse(read(outside)['available'])
+            for task in ('blink', 'bhard', 'bfifo'):
+                self.assertFalse(read(tasks / (task + '.output'), task)['available'])
+
+    def test_native_job_pin_requires_unique_session_and_respects_the_cli_lock(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            jobs = home / 'jobs'
+            pins = jobs / 'pins.json'
+            lock = jobs / 'pins.json.lock'
+            job = jobs / 'one'
+            job.mkdir(parents=True)
+            (job / 'state.json').write_text(json.dumps(dict(sessionId=SESSION)))
+            (job / 'order').write_text('1')
+            pins.write_text('["unrelated","one"]')
+            def run(operation, **params):
+                return self.read([message('user', None, 'hello')], operation, home=directory, **params)
+            self.assertTrue(run('index')['entries'][0]['nativePin'])
+            self.assertTrue(run('set_pin', pinned=False)['changed'])
+            self.assertFalse((job / 'order').exists())
+            self.assertFalse(run('index')['entries'][0]['nativePin'])
+            lock.mkdir()
+            with self.assertRaises(subprocess.CalledProcessError):
+                run('set_pin', pinned=True)
+            self.assertTrue(lock.is_dir())
+            lock.rmdir()
+            second = jobs / 'two'
+            second.mkdir()
+            (second / 'state.json').write_text((job / 'state.json').read_text())
+            self.assertNotIn('nativePin', run('index')['entries'][0])
+            self.assertEqual(run('set_pin', pinned=True)['error']['code'], 'job_changed')
+            self.assertEqual(json.loads(pins.read_text()), ['unrelated'])
+
+    def test_incremental_summary_matches_full_history_and_rejects_stale_branches(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / (SESSION + '.jsonl')
-            path.write_text(''.join(json.dumps(r) + '\n' for r in records))
-            source = (RESOURCES / 'claude_context.py').read_text() + '\n' + (RESOURCES / 'claude_history.py').read_text()
-            result = subprocess.run(['python3', '-c', source], input=json.dumps(dict(
-                roots=[directory], runtimeId='synthetic', nativeId=SESSION, operation=operation)),
-                text=True, capture_output=True, check=True)
-            return json.loads(result.stdout)
+            reader = Path(directory) / 'reader.py'
+            reader.write_text(SOURCE)
+            def call(operation, **params):
+                request = dict(operation=operation, roots=[directory], nativeId=SESSION,
+                               runtimeId='test', nativeIds=[SESSION], **params)
+                return json.loads(subprocess.check_output([sys.executable, reader],
+                                  input=json.dumps(request), text=True))
+            def save(rows, mode='a'):
+                with path.open(mode) as file:
+                    for row in rows:
+                        file.write(json.dumps(row) + '\n')
+            def verify(seed=None, resumed=False):
+                page = call('summaries', seeds={SESSION: seed} if seed else {})
+                observation = page['observations'][SESSION]
+                self.assertEqual(observation['resumed'], resumed)
+                actual = page['sessions'][0]
+                expected = call('read')['summary']
+                # Activity belongs to the list. Compare a resumed cursor with a cold scan.
+                expected['nativeActivity'] = call('summaries')['sessions'][0]['nativeActivity']
+                # A resumed cursor keeps only the inferred initiator in the host.
+                actual.setdefault('firstUserText', None)
+                actual.setdefault('entrypoint', None)
+                self.assertEqual(actual, expected)
+                self.assertEqual(observation['revision'], call('index')['entries'][0]['revision'])
+                self.assertNotIn('private-payload', json.dumps(page))
+                return dict(summary=actual, cursor=observation['cursor'])
+            save([message('u', None, 'initial', cwd='/example', timestamp='2026-01-01T00:00:00Z'),
+                  message('a', 'u', 'private-payload'*3000, 'assistant')])
+            first = verify()
+            save([message('next', 'a', 'follow up', timestamp='2026-01-03T00:00:00Z'),
+                  dict(type='custom-title', customTitle='my title')])
+            second = verify(first, True)
+            save([dict(type='ai-title', aiTitle='do not override')])
+            third = verify(second, True)
+            save([message('fork', None, 'new root')])
+            fork = verify(third)
+            save([message('fresh', None, 'truncated')], 'w')
+            short = verify(fork)
+            save([message('fresh', None, 'replacement'), message('last', 'fresh', 'grown')], 'w')
+            verify(short)
+
+    def test_list_uses_the_live_branch_without_returning_transcript_or_execution_data(self):
+        records = [message('discarded', None, 'older branch'),
+                   message('meta', None, 'hidden', isMeta=True),
+                   message('u', 'meta', 'current\n\n[Velune 协作消息] fixture', cwd='/work',
+                           timestamp='2026-12-21T00:00:00Z'),
+                   message('a', 'u', [dict(type='tool_use', id='call', name='Read')], 'assistant'),
+                   message('tool', 'a', [dict(type='tool_result', tool_use_id='call', content='z' * 1000000)]),
+                   message('end', 'tool', 'done', 'assistant', timestamp='2026-12-21T01:00:00Z')]
+        for title in ([], [dict(type='custom-title', customTitle='Named')]):
+            data = records + title
+            expected = self.read(data)['summary']
+            rows = self.read(data, 'summaries', nativeIds=[SESSION])['sessions']
+            expected['nativeActivity'] = dict(contentAtUnixMs=1797811200000, failure=None)
+            self.assertEqual(rows, [expected])
+            self.assertEqual(rows[0]['firstUserText'], '\n\n[Velune 协作消息] fixture')
+
+    def test_summary_uses_the_same_input_evidence_as_the_transcript(self):
+        command = '<command-name>/compact</command-name>'
+        interrupt = [dict(type='text', text='[Request interrupted by user]')]
+        records = [
+            message('hint', None, '<local-command-caveat>local</local-command-caveat>',
+                    isMeta=True, promptId='cmd'),
+            message('command', 'hint', command, promptId='cmd'),
+            message('typed', 'command', interrupt, promptId='typed', promptSource='sdk',
+                    timestamp='2026-12-21T00:00:00Z'),
+            message('stop', 'typed', interrupt, promptId='typed', timestamp='2026-12-21T01:00:00Z'),
+            message('resume', 'stop', '(no content)', promptSource='sdk', turnPosition='first',
+                    turnAttributionKey='resume', timestamp='2026-12-21T02:00:00Z'),
+        ]
+        def summary():
+            item = self.read(records, 'summaries', nativeIds=[SESSION])['sessions'][0]
+            self.assertEqual(item['title'], self.read(records)['summary']['title'])
+            return item['nativeActivity']['contentAtUnixMs']
+        self.assertEqual(summary(), 1797811200000)
+        records.extend([
+            dict(type='attachment', uuid='row', parentUuid='resume', timestamp='2026-12-21T03:00:00Z',
+                 attachment=dict(type='queued_command', commandMode='prompt', prompt='follow-up',
+                                 delivery_id='delivery', source_uuid='queued')),
+            message('tool', 'row', [dict(type='tool_result', tool_use_id='id', content='not an input')]),
+        ])
+        self.assertEqual(summary(), 1797822000000)
+        records.append(dict(type='queue-operation', operation='remove', commandUuid='queued',
+                            deliveryId='delivery', reason='cancelled'))
+        self.assertEqual(summary(), 1797811200000)
+
+    def test_replay_endpoint_must_be_unique_and_obey_queue_disposition(self):
+        records = [message('u', None, 'question'),
+                   dict(type='attachment', uuid='queued', parentUuid='u',
+                        attachment=dict(type='queued_command', commandMode='prompt', prompt='cancelled',
+                                        source_uuid='input', delivery_id='delivery')),
+                   message('a', 'queued', 'answer', 'assistant'),
+                   dict(type='queue-operation', operation='remove', commandUuid='input',
+                        deliveryId='delivery', reason='cancelled')]
+        prefix = self.read(records, 'export_context', throughMessageId='u', expectedEnd='a')
+        self.assertEqual([m['content'][0]['text'] for m in prefix['messages']], ['question', 'answer'])
+        records.append(message('a', 'u', 'different answer', 'assistant'))
+        self.assertFalse(self.read(records, 'contains_replay_message', beforeMessageId='a',
+                                   throughMessageId='u')['found'])
+
+    def test_omitting_the_first_input_does_not_move_steers_into_a_previous_turn(self):
+        def steer(key, parent):
+            return dict(type='attachment', uuid='journal-' + key, parentUuid=parent,
+                        attachment=dict(type='queued_command', commandMode='prompt',
+                                        prompt='same', source_uuid=key, delivery_id=key))
+        records = [message('u', None, 'previous'), message('a', 'u', 'answer', 'assistant'),
+                   message('remove', 'a', 'remove'), steer('b', 'remove'), steer('c', 'journal-b'),
+                   message('done', 'journal-c', 'new answer', 'assistant')]
+        exported = self.read(records, 'export_context_without_many', withoutMessageIds=['remove'])
+        self.assertEqual([(m['source_message_id'], m.get('purpose')) for m in exported['messages']
+                          if 'source_message_id' in m], [('u', None), ('b', None), ('c', 'steer')])
+
+    def test_preview_omits_a_session_continued_in_another_file(self):
+        continued = '00000000-0000-4000-8000-000000000002'
+        active = '00000000-0000-4000-8000-000000000003'
+        records = [message('original', None, 'earlier prompt'),
+                   dict(type='continued-in', continuedInSessionId=continued)]
+        other_sessions = {continued: [message('current', None, 'continued conversation')],
+                          active: [message('active', None, 'active conversation')]}
+        preview = self.read(records, 'preview_index', other_sessions=other_sessions,
+                            limit=2, included=[SESSION, continued], excluded=[SESSION, continued])
+        summaries = {entry['nativeId']: entry for entry in preview['entries']}
+        self.assertEqual(set(summaries), {continued, active})
+        self.assertTrue(summaries[continued]['path'].endswith(continued + '.jsonl'))
+        # The Rust cold-preview reader requires the summary beside the index entry.
+        self.assertEqual(summaries[continued]['summary']['title']['text'], 'continued conversation')
+        indexed = self.read(records, 'index', other_sessions=other_sessions)
+        self.assertEqual({entry['nativeId'] for entry in indexed['entries']}, set(summaries))
+
+    def test_turn_settings_follow_native_user_and_response_records(self):
+        records = [
+            message('u1', None, 'first', permissionMode='default'),
+            dict(uuid='a1', parentUuid='u1', type='assistant', effort='high',
+                 message=dict(model='first-model', content='first reply', stop_reason='end_turn')),
+            message('u2', 'a1', 'second'),
+            dict(uuid='a2', parentUuid='u2', type='assistant',
+                 message=dict(model='second-model', content='second reply', stop_reason='end_turn')),
+        ]
+        settings = {msg['id']: msg['turn_settings']
+                    for msg in self.read(records)['history']['messages'] if msg['role'] == 'user'}
+        self.assertEqual(settings, {
+            'u1': {'model': 'first-model', 'effort': 'high', 'permissionMode': 'default'},
+            'u2': {'model': 'second-model'},
+        })
+
+    def test_settled_usage_uses_a_complete_prompt_in_the_native_tail(self):
+        records = [
+            message('older', None, 'earlier prompt'),
+            dict(type='progress', data='x' * 4096),
+            message('current', 'older', 'prompt'),
+            dict(uuid='reply', parentUuid='current', type='assistant', message=dict(
+                id='response', model='synthetic', content='answer', stop_reason='end_turn', usage=dict(
+                    input_tokens=10, output_tokens=4, cache_read_input_tokens=2, cache_creation_input_tokens=0))),
+        ]
+        usage = self.read(records, 'turn_usage', anchorId='current', tailBytes=1024)['usage']
+        self.assertEqual(usage['outputTokens'], 4)
+        self.assertEqual(usage, self.read(records)['history']['messages'][-2]['turn_usage'])
+        self.assertIsNone(self.read(records, 'turn_usage', anchorId='older', tailBytes=1024)['usage'])
+        del records[-1]['message']['stop_reason']
+        self.assertIsNone(self.read(records, 'turn_usage', anchorId='current', tailBytes=1024)['usage'])
 
     def test_api_failure_preserves_login_reason_after_task_notification(self):
         records = [message('u', None, 'question'),
@@ -96,7 +379,6 @@ class ClaudeHistory(unittest.TestCase):
         self.assertIn('synthetic safety stop reason', str(history['messages'][-1]['blocks']))
         self.assertEqual(history['executions']['records'][0]['outcome'], 'failed')
         self.assertEqual(len(history['executions']['records']), 1)
-        # A later genuine safe answer can complete the native recovery.
         records.append(dict(uuid='a2', parentUuid='i', type='assistant', message=dict(content='safe answer', stop_reason='end_turn')))
         self.assertEqual(self.read(records)['history']['executions']['records'][0]['outcome'], 'completed')
 
@@ -118,7 +400,7 @@ class ClaudeHistory(unittest.TestCase):
 
     def test_compaction_updates_context_without_billing_summary_as_a_turn(self):
         records = [message('u', None, 'question'),
-                   dict(uuid='a', parentUuid='u', type='assistant', message=dict(id='reply', model='test', content='answer', usage=dict(input_tokens=100, output_tokens=20))),
+                   dict(uuid='a', parentUuid='u', type='assistant', message=dict(id='reply', model='test', content='answer', usage=dict(input_tokens=100, output_tokens=20, cache_read_input_tokens=0, cache_creation_input_tokens=0))),
                    dict(uuid='b', parentUuid=None, logicalParentUuid='a', type='system', subtype='compact_boundary', compactMetadata=dict(postTokens=15)),
                    message('s', 'b', 'summary', isCompactSummary=True)]
         usage = self.read(records)['history']['messages'][0]['turn_usage']

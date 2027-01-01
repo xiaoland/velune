@@ -1,6 +1,20 @@
-//! Local application configuration use cases.
 use super::*;
 use crate::RuntimeExecution;
+mod preferences;
+
+#[derive(PartialEq)]
+struct InstalledSourceBasis {
+    generation: u64,
+    sources: Vec<runtime_source::RuntimeSourceKey>,
+    active: Vec<ConversationSummary>,
+    links: Vec<crate::config::ConversationLink>,
+}
+
+pub(super) struct InstalledEntries {
+    basis: InstalledSourceBasis,
+    entries: organization::ListedEntries,
+}
+
 fn empty_default_gateway() -> GatewayConfig {
     GatewayConfig {
         id: "default".into(),
@@ -10,143 +24,9 @@ fn empty_default_gateway() -> GatewayConfig {
     }
 }
 
-enum RuntimeChange {
-    Upsert(RuntimeInstance),
-    Delete(String),
-}
-
 impl CoreRuntime {
-    pub(crate) fn set_conversation_browser_preferences(
-        &mut self,
-        preferences: crate::config::ConversationBrowserPreferences,
-    ) -> Result<crate::ConfigurationSnapshot, RuntimeError> {
-        let previous = std::mem::replace(&mut self.conversation_browser_preferences, preferences);
-        if let Err(error) = self.persist() {
-            self.conversation_browser_preferences = previous;
-            return Err(error);
-        }
-        let current = &self.conversation_browser_preferences;
-        for group in &current.collapsed {
-            if !previous.collapsed.contains(group) {
-                self.release_collapsed_browser_capacity(group);
-            }
-        }
-        if (
-            current.grouping,
-            current.sort,
-            current.oldest_first,
-            &current.runtime_id,
-            &current.project,
-        ) != (
-            previous.grouping,
-            previous.sort,
-            previous.oldest_first,
-            &previous.runtime_id,
-            &previous.project,
-        ) {
-            self.reset_browser_pages();
-        }
-        Ok(self.cached_list())
-    }
-
-    pub(crate) fn set_outline_presentation(
-        &mut self,
-        presentation: crate::config::OutlinePresentation,
-    ) -> Result<crate::config::OutlinePresentation, RuntimeError> {
-        let previous = self.outline_presentation;
-        self.outline_presentation = presentation;
-        if let Err(error) = self.persist() {
-            self.outline_presentation = previous;
-            return Err(error);
-        }
-        Ok(presentation)
-    }
-
-    pub(crate) fn set_linked_conversation_opening(
-        &mut self,
-        opening: crate::config::LinkedConversationOpening,
-    ) -> Result<crate::config::LinkedConversationOpening, RuntimeError> {
-        let previous = self.linked_conversation_opening;
-        self.linked_conversation_opening = opening;
-        if let Err(error) = self.persist() {
-            self.linked_conversation_opening = previous;
-            return Err(error);
-        }
-        Ok(opening)
-    }
-
-    pub(crate) fn set_usage_display(
-        &mut self,
-        display: crate::config::UsageDisplay,
-    ) -> Result<crate::config::UsageDisplay, RuntimeError> {
-        let previous = self.usage_display;
-        self.usage_display = display;
-        if let Err(error) = self.persist() {
-            self.usage_display = previous;
-            return Err(error);
-        }
-        Ok(display)
-    }
-
-    pub(crate) fn set_context_usage_display(
-        &mut self,
-        display: crate::config::UsageDisplay,
-    ) -> Result<crate::config::UsageDisplay, RuntimeError> {
-        let previous = self.context_usage_display;
-        self.context_usage_display = display;
-        if let Err(error) = self.persist() {
-            self.context_usage_display = previous;
-            return Err(error);
-        }
-        Ok(display)
-    }
-
-    pub(crate) fn set_status_line(
-        &mut self,
-        items: Vec<crate::config::StatusLineItem>,
-    ) -> Result<Vec<crate::config::StatusLineItem>, RuntimeError> {
-        let items = crate::config::canonical_status_line(items);
-        let previous = std::mem::replace(&mut self.status_line, items);
-        if let Err(error) = self.persist() {
-            self.status_line = previous;
-            return Err(error);
-        }
-        Ok(self.status_line.clone())
-    }
-
-    pub(crate) fn set_conversation_browser_limits(
-        &mut self,
-        limits: crate::ConversationBrowserLimits,
-    ) -> Result<crate::ConversationBrowserLimits, RuntimeError> {
-        if limits.page == 0 || limits.total == 0 {
-            return Err(RuntimeError::invalid("会话加载数量必须大于零"));
-        }
-        let previous = self.conversation_browser_limits;
-        self.conversation_browser_limits = limits;
-        if let Err(error) = self.persist() {
-            self.conversation_browser_limits = previous;
-            return Err(error);
-        }
-        if limits != previous {
-            self.reset_browser_pages();
-        }
-        Ok(limits)
-    }
-
-    /// The full catalog, including active history needed by identity lookup.
-    pub(super) fn list_sources(
-        &self,
-        complete: bool,
-    ) -> Result<(Vec<organization::ListedSource>, Vec<crate::HistoryFailure>), RuntimeError> {
-        Ok(self.refresh_list_sources(complete, false))
-    }
-
-    fn refresh_list_sources(
-        &self,
-        complete: bool,
-        archive_only: bool,
-    ) -> (Vec<organization::ListedSource>, Vec<crate::HistoryFailure>) {
-        let marked = archive_only.then(|| self.locally_archived_ids());
+    fn refresh_list_sources(&self, archive_only: bool) -> Vec<organization::ListedSource> {
+        let marked = archive_only.then(|| self.archived_conversation_ids().collect());
         let segments = self.link_segment_ids(marked.as_ref());
         let active_runtimes = marked.as_ref().map(|ids| {
             ids.iter()
@@ -154,99 +34,163 @@ impl CoreRuntime {
                 .filter_map(|id| id.split_once(':').map(|(runtime_id, _)| runtime_id))
                 .collect::<std::collections::BTreeSet<_>>()
         });
-        let mut history_failures = Vec::new();
-        for (slot, runtime) in self.runtime_instances.iter().enumerate() {
-            if !runtime.enabled
+        for runtime in &self.runtime_instances {
+            if !self.runtime_availability_for(runtime).execution_enabled
+                || self.cage_history_blocked(&runtime.id)
                 || active_runtimes
                     .as_ref()
                     .is_some_and(|ids| !ids.contains(runtime.id.as_str()))
             {
                 continue;
             }
-            let indexed = self.index_history(runtime).and_then(|()| {
-                if complete {
-                    self.read_unread(runtime)
-                } else {
-                    Ok(())
-                }
-            });
-            if let Err(error) = indexed {
-                history_failures.push(self.list_history_failure(slot, runtime, error));
-            }
+            let _ = self.index_history(runtime);
         }
         self.read_link_segments(&segments);
         *self.archived_listing.borrow_mut() = if self.shows_archived() {
-            let (archived, failures) = self.natively_archived();
-            history_failures.extend(failures);
-            archived
+            self.natively_archived()
         } else {
             BTreeMap::new()
         };
-        *self.history_failures.borrow_mut() = history_failures.clone();
-        (self.cached_sources(), history_failures)
+        self.archive_refresh_required.set(false);
+        self.cached_sources()
     }
 
-    pub(super) fn list_history_failure(
-        &self,
-        slot: usize,
-        runtime: &RuntimeInstance,
-        error: RuntimeError,
-    ) -> crate::HistoryFailure {
-        // A failed runtime contributes no history until a later refresh succeeds.
-        self.forget_index(runtime);
-        tracing::warn!(target:"velune_application",event="runtime_history_read_failed",phase="history_list",failure_kind="history_unavailable",runtime_slot=slot+1,runtime_id=%runtime.id,runtime_name=%runtime.name,runtime_type_id=%runtime.type_id,binary=?runtime.settings.get("binary"),node_binary=?runtime.settings.get("nodeBinary"),agent_dir=?runtime.settings.get("agentDir"),detail=%error);
-        crate::HistoryFailure {
-            runtime_id: runtime.id.clone(),
-            detail: format!(
-                "{}；会话历史无法读取：{error}",
-                super::browsing::runtime_context(runtime)
-            ),
-        }
-    }
-
-    /// The listing from the indexes as they stand. A conversation not read
-    /// yet is provisional: identity and what its file tells, untitled.
     pub(super) fn cached_sources(&self) -> Vec<organization::ListedSource> {
+        if self.shows_archived() && self.archive_refresh_required.replace(false) {
+            *self.archived_listing.borrow_mut() = self.natively_archived();
+        }
+        self.cached_sources_with_archives(&self.archived_listing.borrow())
+    }
+
+    pub(super) fn cached_sources_with_archives(
+        &self,
+        archived: &BTreeMap<String, browsing::HistoryArchive>,
+    ) -> Vec<organization::ListedSource> {
+        self.collect_sources(archived, &self.active_list_summaries(), None)
+    }
+
+    fn active_list_summaries(&self) -> Vec<ConversationSummary> {
+        std::iter::once(&self.session)
+            .chain(&self.parked)
+            .filter(|session| {
+                (session.active_state.live().is_some() || session.pending_native_fork.is_some())
+                    && session.side.is_none()
+            })
+            .filter_map(|session| session.projected().map(|view| view.conversation.clone()))
+            .collect()
+    }
+
+    /// Reuse the ordered sources of the current index. Archives belong to the
+    /// current client view and are assembled with its own native archive reads.
+    pub(super) fn installed_active_entries(&self) -> organization::ListedEntries {
+        let basis = InstalledSourceBasis {
+            generation: self.list_index_generation(),
+            sources: self
+                .runtime_instances
+                .iter()
+                .filter(|runtime| self.runtime_availability_for(runtime).execution_enabled)
+                .filter_map(|runtime| self.runtime_source_key(runtime).ok())
+                .collect(),
+            active: self.active_list_summaries(),
+            links: self.conversation_links.clone(),
+        };
+        let mut cached = self.installed_entries.borrow_mut();
+        if let Some(cached) = &*cached
+            && cached.basis == basis
+        {
+            return cached.entries.clone();
+        }
+        let entries = organization::ListedEntries::new(self.collect_sources(
+            &BTreeMap::new(),
+            &basis.active,
+            None,
+        ));
+        *cached = Some(InstalledEntries {
+            basis,
+            entries: entries.clone(),
+        });
+        entries
+    }
+
+    pub(super) fn installed_browse_entries(&self) -> organization::ListedEntries {
+        if !self.shows_archived() {
+            return self.installed_active_entries();
+        }
+        let marked = self.conversation_links.is_empty().then(|| {
+            self.archived_conversation_ids()
+                .collect::<std::collections::HashSet<_>>()
+        });
+        organization::ListedEntries::new(self.collect_sources(
+            &self.archived_listing.borrow(),
+            &self.active_list_summaries(),
+            marked.as_ref(),
+        ))
+    }
+
+    fn collect_sources(
+        &self,
+        archived: &BTreeMap<String, browsing::HistoryArchive>,
+        active: &[ConversationSummary],
+        marked: Option<&std::collections::HashSet<&str>>,
+    ) -> Vec<organization::ListedSource> {
         let mut conversations = Vec::new();
-        let mut provisional = std::collections::BTreeSet::new();
+        let mut provisional = std::collections::HashSet::new();
         for runtime in self.runtime_instances.iter().filter(|r| r.enabled) {
-            for entry in self.indexed(runtime) {
-                match entry.state {
-                    browsing::EntryState::Read(summary) => conversations.push(summary),
+            let Some(listing) = self.cached_history_listing(runtime) else {
+                continue;
+            };
+            for entry in listing.selected_entries(marked) {
+                // A cold row has no transcript yet; the folder it lives in still names its
+                // directory, so it starts in its project and stays there once read.
+                let cwd = entry.hint.cwd.clone().or_else(|| {
+                    let folder = entry.hint.file_path.as_deref()?.parent()?.file_name()?;
+                    self.cwd_from_encoded_folder(&runtime.id, folder.to_str()?)
+                });
+                match &entry.state {
+                    browsing::EntryState::Read(summary) => {
+                        match cwd.filter(|_| summary.cwd.is_none()) {
+                            Some(cwd) => {
+                                let mut located = summary.projected();
+                                located.cwd = Some(cwd);
+                                conversations.push(located.into());
+                            }
+                            None => conversations.push(summary.clone()),
+                        }
+                    }
                     browsing::EntryState::Unread => {
                         provisional.insert(entry.id.clone());
                         conversations.push(
                             ConversationSummary {
+                                initiator: entry.hint.initiator,
                                 native_read_state: None,
-                                id: entry.id,
+                                id: entry.id.clone(),
                                 title: velune_conversation::ConversationTitle::Untitled,
                                 updated_at_unix_ms: entry.hint.activity_unix_ms,
                                 created_at_unix_ms: entry.hint.created_unix_ms,
                                 runtime_id: runtime.id.clone(),
-                                cwd: entry.hint.cwd,
+                                cwd,
+                                native_activity: None,
                                 can_rename: false,
                                 can_delete: false,
-                                parent_conversation_id: entry.hint.parent_conversation_id,
+                                parent_conversation_id: entry.hint.parent_conversation_id.clone(),
+                                fork_parent_id: entry.hint.fork_parent_id.clone(),
                             }
                             .into(),
                         );
                     }
-                    browsing::EntryState::Unreadable => {}
                 }
             }
         }
-        // Active native drafts, of any open session, are legitimate current
-        // conversations even before their runtime writes history; an agent may
-        // have started one. They disappear when that native session closes.
-        for session in std::iter::once(&self.session).chain(&self.parked) {
-            if (session.active_state.live().is_some() || session.pending_native_fork.is_some())
-                && session.side.is_none()
-                && let Some(view) = session.projected()
-                && !conversations
-                    .iter()
-                    .any(|item| item.id == view.conversation.id)
-            {
-                conversations.push(view.conversation.clone().into());
+        for summary in active {
+            match conversations.iter().position(|item| item.id == summary.id) {
+                Some(position) => {
+                    if let Some(created_at_unix_ms) = summary.created_at_unix_ms {
+                        conversations[position] = conversations[position]
+                            .clone()
+                            .filling_created_at(created_at_unix_ms);
+                    }
+                }
+                None => conversations.push(summary.clone().into()),
             }
         }
         let mut sources: Vec<_> = self
@@ -259,8 +203,7 @@ impl CoreRuntime {
             })
             .collect();
         sources.extend(
-            self.archived_listing
-                .borrow()
+            archived
                 .values()
                 .filter(|archive| archive.source.is_current(self))
                 .flat_map(|archive| {
@@ -280,12 +223,11 @@ impl CoreRuntime {
 
     pub(crate) fn list(&self) -> Result<crate::ConfigurationSnapshot, RuntimeError> {
         let start = std::time::Instant::now();
-        let (sources, history_failures) = self.refresh_list_sources(false, self.shows_archived());
-        // A source refresh can discover new active groups. Reallocate only its
-        // initial budget; explicit additional pages remain owned by this view.
+        self.refresh_project_origins();
+        let sources = self.refresh_list_sources(self.shows_archived());
         let indexed = std::time::Instant::now();
         self.reset_browser_allocation();
-        let result = self.configuration_from_sources(sources, history_failures, false);
+        let result = self.configuration_from_sources(sources, false);
         let finished = std::time::Instant::now();
         if (finished - start).as_millis() >= 100 {
             tracing::info!(target: "velune_application", event = "conversation_list", archived = self.shows_archived(),
@@ -294,28 +236,45 @@ impl CoreRuntime {
         Ok(result)
     }
 
-    /// Apply the current ordinary view to freshly installed native indexes.
+    /// The current view built from what the history worker has installed.
     pub(crate) fn list_refreshed(&self) -> crate::ConfigurationSnapshot {
-        self.read_link_segments(&self.link_segment_ids(None));
-        self.archived_listing.borrow_mut().clear();
-        // Only the initial allocation is recalculated; explicitly loaded pages
-        // still belong to this view.
+        if !self.shows_archived() {
+            self.archived_listing.borrow_mut().clear();
+        }
         self.reset_browser_allocation();
-        self.configuration_from_sources(
-            self.cached_sources(),
-            self.history_failures.borrow().clone(),
-            false,
-        )
+        self.list_installed_window()
     }
 
-    /// Reapply list organization to the indexed history. A read receipt or
-    /// pin changes no native files and must not wait for unrelated runtimes.
+    pub(crate) fn list_installed_window(&self) -> crate::ConfigurationSnapshot {
+        let page = self.browse_entries(self.installed_browse_entries(), None, false, true);
+        self.configuration_from_page(page)
+    }
+
     pub(crate) fn cached_list(&self) -> crate::ConfigurationSnapshot {
-        self.configuration_from_sources(
-            self.cached_sources(),
-            self.history_failures.borrow().clone(),
-            true,
-        )
+        self.configuration_from_sources(self.cached_sources(), true)
+    }
+
+    pub(crate) fn indexed_conversation_directory(&self) -> crate::IndexedDirectory {
+        use crate::{HistoryGap, IndexedDirectory};
+
+        if self.shows_archived() {
+            return IndexedDirectory::Unknown {
+                gaps: vec![HistoryGap::ArchivedView],
+            };
+        }
+        // An indexed update replaces the client's current page. Count the
+        // same directory as the full list or unseen rows lose their paging
+        // controls. The installed window already excludes provisional rows.
+        let (has_complete_source, gaps) = self.indexed_directory_coverage();
+        let snapshot = self.list_installed_window();
+        if !gaps.is_empty() && !has_complete_source && snapshot.conversations.is_empty() {
+            return IndexedDirectory::Unknown { gaps };
+        }
+        if gaps.is_empty() {
+            IndexedDirectory::Complete { snapshot }
+        } else {
+            IndexedDirectory::Partial { snapshot, gaps }
+        }
     }
 
     pub(super) fn list_after_live_rename(
@@ -331,25 +290,27 @@ impl CoreRuntime {
         {
             item.conversation.title = velune_conversation::conversation_title(Some(title), None);
         }
-        self.configuration_from_page(page, self.history_failures.borrow().clone())
+        self.configuration_from_page(page)
     }
 
     fn configuration_from_sources(
         &self,
         sources: Vec<organization::ListedSource>,
-        history_failures: Vec<crate::HistoryFailure>,
         extend_index: bool,
     ) -> crate::ConfigurationSnapshot {
         let page = self.browse_read(sources, None, extend_index);
-        self.configuration_from_page(page, history_failures)
+        self.configuration_from_page(page)
     }
 
-    fn configuration_from_page(
-        &self,
-        page: organization::Page,
-        mut history_failures: Vec<crate::HistoryFailure>,
-    ) -> crate::ConfigurationSnapshot {
-        history_failures.extend(page.history_failures);
+    fn configuration_from_page(&self, page: organization::Page) -> crate::ConfigurationSnapshot {
+        let mut history_failures = self.history_failures.borrow().clone();
+        history_failures.sort_by(|a, b| {
+            (&a.runtime_id, a.stage, &a.conversation_id).cmp(&(
+                &b.runtime_id,
+                b.stage,
+                &b.conversation_id,
+            ))
+        });
         let runtime_types = runtime_types();
         let provider_import_types = std::iter::once(provider_import::descriptor())
             .chain(
@@ -370,7 +331,10 @@ impl CoreRuntime {
             conversation_projects: page.projects,
             working_directory_projects: page.working_directory_projects,
             shows_archived: self.shows_archived(),
+            history_pending: self.browser_history_pending(),
             history_failures,
+            list_failures: self.browser_window.failures.clone(),
+            harness_executable_health: Some(self.executable_health_map()),
             gateways: self.public_gateways(),
             runtime_instances: self.public_runtime_instances(),
             runtime_types,
@@ -379,8 +343,12 @@ impl CoreRuntime {
             outline_presentation: self.outline_presentation,
             linked_conversation_opening: self.linked_conversation_opening,
             usage_display: self.usage_display,
+            device_usage_display: Some(
+                self.device_usage_display_in_view
+                    .unwrap_or(self.usage_display),
+            ),
             context_usage_display: self.context_usage_display,
-            conversation_browser_preferences: self.conversation_browser_preferences.clone(),
+            conversation_browser_preferences: page.preferences,
             status_line: self.status_line.clone(),
             provider_import_types,
             protocols: vec![
@@ -393,19 +361,16 @@ impl CoreRuntime {
                 protocol(crate::config::Protocol::Gemini, "Gemini GenerateContent"),
             ],
             selected_runtime_instance_id: self.next_turn_runtime_id.clone(),
+            browser_runtime_ids: Some(page.runtime_ids),
+            runtime_availability: self.runtime_availability_map(),
         }
     }
 
-    /// Runtime instances as clients see them: ACP launch arguments and
-    /// environment are read only through the explicit editor use case.
     pub(super) fn public_runtime_instances(&self) -> Vec<RuntimeInstance> {
         self.runtime_instances
             .iter()
-            .cloned()
-            .map(|mut runtime| {
-                runtime.settings.remove(ACP_LAUNCH_SETTING);
-                runtime
-            })
+            .map(published_runtime)
+            .chain(self.cohub_agents())
             .collect()
     }
 
@@ -414,13 +379,56 @@ impl CoreRuntime {
         gateway_id: String,
         runtime_id: String,
     ) -> Result<crate::ProviderImportPreview, RuntimeError> {
-        let empty = empty_default_gateway();
+        self.prepare_provider_preview(gateway_id, runtime_id)?()
+    }
+
+    pub(crate) fn prepare_provider_preview(
+        &self,
+        gateway_id: String,
+        runtime_id: String,
+    ) -> Result<
+        impl FnOnce() -> Result<crate::ProviderImportPreview, RuntimeError> + Send + use<>,
+        RuntimeError,
+    > {
         let gateway = match self.gateways.iter().find(|item| item.id == gateway_id) {
-            Some(gateway) => gateway,
-            None if gateway_id == "default" => &empty,
-            None => return Err(RuntimeError::invalid("gateway id")),
+            Some(gateway) => gateway.clone(),
+            None if gateway_id == "default" => empty_default_gateway(),
+            None => return Err(RuntimeError::not_found("网关", &gateway_id)),
         };
-        provider_import::preview(&runtime_id, gateway, &self.options, &self.runtime_instances)
+        let runtime = self
+            .resolve_runtime_address(&runtime_id)
+            .configured_instance()?;
+        let runtime = self.checked_runtime(runtime)?.into_owned();
+        let options = self.options.clone();
+        Ok(move || provider_import::preview(&runtime, &gateway, &options))
+    }
+
+    pub(crate) fn mcp_provider_source(&self, id: &str) -> Option<(String, String, String)> {
+        let runtime = self
+            .runtime_instances
+            .iter()
+            .find(|runtime| runtime.id == id)?;
+        let environment = self
+            .agent_harnesses
+            .iter()
+            .find(|harness| harness.id == id)
+            .and_then(runtime_environment::bound_runtime_id)?;
+        Some((
+            runtime.gateway_id.clone(),
+            runtime.type_id.id().into(),
+            environment.into(),
+        ))
+    }
+
+    pub(crate) fn mcp_provider_sources(&self) -> Vec<String> {
+        self.runtime_instances
+            .iter()
+            .filter(|runtime| {
+                runtime.type_id == RuntimeKind::Pi
+                    || crate::native_provider_import::TYPES.contains(&runtime.type_id)
+            })
+            .map(|runtime| runtime.id.clone())
+            .collect()
     }
 
     pub(crate) fn apply_provider_import(
@@ -434,14 +442,19 @@ impl CoreRuntime {
         let gateway_id = gateway_id.as_str();
         let existing = self.gateways.iter().position(|item| item.id == gateway_id);
         if existing.is_none() && gateway_id != "default" {
-            return Err(RuntimeError::invalid("gateway id"));
+            return Err(RuntimeError::not_found("网关", gateway_id));
         }
+        let runtime = self
+            .resolve_runtime_address(&runtime_id)
+            .require_configured()?
+            .instance();
         let mut imported_gateway = existing
             .map(|index| self.gateways[index].clone())
             .unwrap_or_else(empty_default_gateway);
         let previous = imported_gateway.clone();
+        let resolved = self.checked_runtime(runtime)?;
         let result = provider_import::apply(
-            &runtime_id,
+            &resolved,
             &preview_token,
             &selections,
             replace_existing,
@@ -485,9 +498,15 @@ impl CoreRuntime {
         &mut self,
         mut runtime: RuntimeInstance,
     ) -> Result<crate::RuntimeUpdate, RuntimeError> {
+        if matches!(
+            self.resolve_runtime_address(&runtime.id),
+            super::runtime_address::RuntimeAddress::CohubAgent(_)
+        ) {
+            let imports = self.imports_with(&runtime.id, runtime.enabled)?;
+            return self.save_cohub_imports(imports);
+        }
         self.retain_private_runtime_settings(&mut runtime);
         let compaction_key = velune_application_api::MODEL_AUTO_COMPACTION_SETTING;
-        // This snapshot may predate independent edits made in a model editor.
         runtime.settings.remove(compaction_key);
         if let Some(value) = self
             .runtime_instances
@@ -499,37 +518,23 @@ impl CoreRuntime {
                 .settings
                 .insert(compaction_key.into(), value.clone());
         }
-        // Plain upsert callers do not edit the start policy. A changed type has its own default.
-        if !runtime
-            .settings
-            .contains_key(velune_application_api::NEW_CONVERSATION_SETTING)
-            && let Some(choice) = self
-                .runtime_instances
-                .iter()
-                .find(|stored| stored.id == runtime.id && stored.type_id == runtime.type_id)
-                .and_then(|stored| {
-                    stored
-                        .settings
-                        .get(velune_application_api::NEW_CONVERSATION_SETTING)
-                })
+        if let Some(saved) = self
+            .runtime_instances
+            .iter()
+            .find(|stored| stored.id == runtime.id && stored.type_id == runtime.type_id)
         {
-            runtime.settings.insert(
-                velune_application_api::NEW_CONVERSATION_SETTING.into(),
-                choice.clone(),
-            );
-        }
-        if let crate::config::NewConversationChoice::Chosen { choice } =
-            runtime.new_conversation_choice()?
-        {
-            self.validate_model_selection(&runtime, choice.model.as_ref())?;
-            if let Some(effort) = choice.effort.as_deref() {
-                self.validate_effort(&runtime, choice.model.as_ref(), effort)?;
-            }
-            if let Some(mode) = choice.permission_mode.as_deref() {
-                self.validate_permission_mode(&runtime, mode)?;
+            for key in [
+                velune_application_api::NEW_CONVERSATION_SETTING,
+                velune_application_api::DEFAULT_PERMISSION_SETTING,
+            ] {
+                if !runtime.settings.contains_key(key)
+                    && let Some(value) = saved.settings.get(key)
+                {
+                    runtime.settings.insert(key.into(), value.clone());
+                }
             }
         }
-        self.change_runtimes(RuntimeChange::Upsert(runtime))
+        self.upsert_legacy_harness(runtime)
     }
 
     pub(crate) fn upsert_runtime_with_execution(
@@ -537,6 +542,9 @@ impl CoreRuntime {
         mut runtime: RuntimeInstance,
         execution: RuntimeExecution,
     ) -> Result<crate::RuntimeUpdate, RuntimeError> {
+        if let Some(error) = self.unsupported_cohub_agent_operation(&runtime.id) {
+            return Err(error);
+        }
         runtime.set_execution(execution)?;
         self.upsert_runtime(runtime)
     }
@@ -555,18 +563,20 @@ impl CoreRuntime {
         &mut self,
         id: String,
     ) -> Result<crate::RuntimeUpdate, RuntimeError> {
-        self.change_runtimes(RuntimeChange::Delete(id))
+        self.delete_agent_harness(&id)
     }
 
-    /// A model setting is an independent edit. Read and merge it under the
-    /// configuration owner, including when clients opened different revisions.
     pub(crate) fn set_runtime_model_auto_compaction(
         &mut self,
         runtime_id: &str,
         model: crate::ModelSelection,
         setting: Option<velune_conversation::AutoCompactionSetting>,
     ) -> Result<crate::RuntimeUpdate, RuntimeError> {
-        let mut runtime = self.runtime_instance(runtime_id)?.clone();
+        let mut runtime = self
+            .resolve_runtime_address(runtime_id)
+            .require_configured()?
+            .instance()
+            .clone();
         let mut entries = runtime.model_auto_compactions()?;
         if entries
             .iter()
@@ -575,9 +585,11 @@ impl CoreRuntime {
             == setting.as_ref()
         {
             return Ok(crate::RuntimeUpdate {
+                harness_executable_health: Some(self.executable_health_map()),
                 runtime_instances: self.public_runtime_instances(),
                 runtime_types: runtime_types(),
                 execution_invalidated: false,
+                runtime_availability: self.runtime_availability_map(),
             });
         }
         entries.retain(|entry| entry.model != model);
@@ -588,107 +600,28 @@ impl CoreRuntime {
             entries.push(velune_conversation::ModelAutoCompaction { model, setting });
         }
         runtime.set_model_auto_compactions(entries)?;
-        self.change_runtimes(RuntimeChange::Upsert(runtime))
+        if let Some(mut harness) = self
+            .agent_harnesses
+            .iter()
+            .find(|h| h.id == runtime_id)
+            .cloned()
+        {
+            harness.settings = runtime.settings;
+            harness.settings.remove("execution");
+            self.save_harness(self.agent_runtimes.clone(), harness)
+        } else {
+            self.upsert_legacy_harness(runtime)
+        }
     }
 
-    fn change_runtimes(
+    pub(super) fn refresh_runtime_sessions(
         &mut self,
-        change: RuntimeChange,
+        changed_sources: &BTreeSet<String>,
+        changed_executions: &BTreeSet<String>,
     ) -> Result<crate::RuntimeUpdate, RuntimeError> {
-        match &change {
-            RuntimeChange::Delete(id) if self.runtime_in_use(id) => {
-                return Err(RuntimeError::invalid(
-                    "此运行时仍有会话或后台任务正在运行，请停止后再删除",
-                ));
-            }
-            _ => {}
-        }
-        self.acp_capability_cache.borrow_mut().clear();
-        let previous = self.runtime_instances.clone();
-        let previous_gateways = self.gateways.clone();
-        match change {
-            RuntimeChange::Upsert(runtime) => {
-                if runtime.id.is_empty()
-                    || runtime.name.is_empty()
-                    || (runtime.gateway_id != "default"
-                        && !self
-                            .gateways
-                            .iter()
-                            .any(|item| item.id == runtime.gateway_id))
-                {
-                    return Err(RuntimeError::invalid("runtime instance"));
-                }
-                if runtime
-                    .settings
-                    .get("automaticNaming")
-                    .is_some_and(|v| !matches!(v.as_str(), "true" | "false"))
-                {
-                    return Err(RuntimeError::invalid("自动命名开关无效"));
-                }
-                if runtime.enabled
-                    && runtime
-                        .settings
-                        .get("automaticNaming")
-                        .is_some_and(|v| v == "true")
-                {
-                    let key = runtime
-                        .settings
-                        .get("automaticNamingModel")
-                        .filter(|v| !v.is_empty())
-                        .ok_or_else(|| RuntimeError::invalid("请选择自动命名使用的模型"))?;
-                    self.gateways
-                        .iter()
-                        .find(|g| g.id == runtime.gateway_id)
-                        .ok_or_else(|| RuntimeError::invalid("命名模型的网关不存在"))?
-                        .resolve_dispatch(key)
-                        .map_err(RuntimeError::invalid)?;
-                }
-                if runtime.enabled {
-                    runtime
-                        .validate_execution_paths()
-                        .map_err(RuntimeError::invalid)?;
-                }
-                if runtime.gateway_id == "default"
-                    && !self.gateways.iter().any(|g| g.id == "default")
-                {
-                    self.gateways.push(GatewayConfig {
-                        id: "default".into(),
-                        name: "默认网关".into(),
-                        providers: Vec::new(),
-                        routes: Vec::new(),
-                    });
-                }
-                self.runtime_instances.retain(|item| item.id != runtime.id);
-                self.runtime_instances.push(runtime);
-                if let Err(error) = self.persist() {
-                    self.runtime_instances = previous.clone();
-                    self.gateways = previous_gateways.clone();
-                    return Err(error);
-                }
-            }
-            RuntimeChange::Delete(id) => {
-                self.runtime_instances.retain(|item| item.id != id);
-                if let Err(error) = self.persist() {
-                    self.runtime_instances = previous.clone();
-                    self.gateways = previous_gateways.clone();
-                    return Err(error);
-                }
-                self.discard_runtime_bindings(&id);
-                self.discard_runtime_choices(&id);
-            }
-        }
-        // Native projections are source-scoped, including fallbacks kept outside the main index.
-        for old in &previous {
-            let same = self
-                .runtime_instances
-                .iter()
-                .find(|runtime| runtime.id == old.id)
-                .is_some_and(|runtime| runtime.enabled && self.same_runtime_source(old, runtime));
-            if !same {
-                self.discard_runtime_source_caches(&old.id);
-            }
-        }
-        // Each open session checks whether the edit reaches its source or execution.
+        self.signal_owner(OwnerEvent::Sessions);
+        self.signal_owner(OwnerEvent::Cohub);
+        self.signal_owner(OwnerEvent::Scheduled);
         let mut execution_invalidated = false;
         self.for_each_session(|core| {
             let source_ids: Vec<String> = if let Some(projection) = &core.session.logical_projection
@@ -704,32 +637,24 @@ impl CoreRuntime {
                     .map(|view| vec![view.conversation.runtime_id])
                     .unwrap_or_default()
             };
-            let changed = |id: &String, execution: bool| match (
-                previous.iter().find(|runtime| &runtime.id == id),
-                core.runtime_instances
-                    .iter()
-                    .find(|runtime| &runtime.id == id),
-            ) {
-                (Some(before), Some(after)) if execution => {
-                    before.execution_configuration() != after.execution_configuration()
-                }
-                (Some(before), Some(after)) => {
-                    before.enabled != after.enabled || !core.same_runtime_source(before, after)
-                }
-                (None, None) => false,
-                _ => true,
-            };
-            let source_changed = source_ids.iter().any(|id| changed(id, false));
+            let source_changed = source_ids.iter().any(|id| changed_sources.contains(id));
             let invalidated = source_changed
                 || core
                     .session
-                    .execution_runtime_id
-                    .as_ref()
-                    .is_some_and(|id| changed(id, true));
+                    .execution_runtime_id()
+                    .is_some_and(|id| changed_executions.contains(id))
+                || (matches!(core.session.active_state, ActiveState::History(_))
+                    && core.session.projected().is_some_and(|view| {
+                        changed_executions.contains(&view.context_runtime_id)
+                            && core
+                                .resolve_runtime_address(&view.context_runtime_id)
+                                .configured_instance()
+                                .is_ok_and(|runtime| runtime.type_id == RuntimeKind::Cohub)
+                    }));
             if invalidated && core.preserves_connection_configuration() {
                 return Ok(());
             }
-            if invalidated && core.session.executing() {
+            if invalidated && core.session.holds_host_runtime() {
                 core.session.configuration_changed = true;
                 return Ok(());
             }
@@ -737,8 +662,6 @@ impl CoreRuntime {
             if invalidated {
                 core.invalidate_execution()?;
                 if source_changed {
-                    // A native ID is scoped to the source configuration used to
-                    // load it. Editing that source requires an explicit reopen.
                     core.session.active_state = ActiveState::Empty;
                     core.session.logical_projection = None;
                     core.session.model_record_key = None;
@@ -746,12 +669,19 @@ impl CoreRuntime {
             }
             Ok(())
         })?;
-        if self.next_turn_runtime_id.as_ref().is_some_and(|id| {
-            !self
-                .runtime_instances
-                .iter()
-                .any(|runtime| &runtime.id == id && runtime.enabled)
-        }) {
+        let selection_retired = |id: &String| match self
+            .resolve_runtime_address(id)
+            .require_available()
+        {
+            Err(crate::Error::Contract(failure)) => failure.code != "runtime_environment_disabled",
+            Err(_) => true,
+            Ok(_) => false,
+        };
+        if self
+            .next_turn_runtime_id
+            .as_ref()
+            .is_some_and(selection_retired)
+        {
             self.next_turn_runtime_id = None;
         }
         self.runtime_quota.retain(
@@ -759,25 +689,44 @@ impl CoreRuntime {
                 .runtime_instances
                 .iter()
                 .filter_map(|runtime| {
-                    crate::native_quota_source::Capture::from_runtime(runtime)
+                    self.native_quota_source(runtime)
                         .ok()
                         .map(|capture| (runtime.id.clone(), capture))
                 })
                 .collect(),
         );
         Ok(crate::RuntimeUpdate {
+            harness_executable_health: Some(self.executable_health_map()),
             runtime_instances: self.public_runtime_instances(),
             runtime_types: runtime_types(),
             execution_invalidated,
+            runtime_availability: self.runtime_availability_map(),
         })
     }
 
     pub(super) fn persist(&self) -> Result<(), RuntimeError> {
+        self.persist_catalog(
+            &self.gateways,
+            &self.agent_runtimes,
+            &self.agent_harnesses,
+            &self.workspace_target_generations,
+        )
+    }
+
+    pub(super) fn persist_catalog(
+        &self,
+        gateways: &[GatewayConfig],
+        runtimes: &[crate::config::AgentRuntime],
+        harnesses: &[crate::config::AgentHarness],
+        workspace_target_generations: &BTreeMap<String, String>,
+    ) -> Result<(), RuntimeError> {
         let config = crate::repository::PersistedConfig {
             schema_version: crate::repository::CURRENT_SCHEMA_VERSION,
             model_templates: self.model_templates.clone(),
-            gateways: self.gateways.clone(),
-            runtime_instances: self.runtime_instances.clone(),
+            gateways: gateways.to_vec(),
+            agent_runtimes: runtimes.to_vec(),
+            workspace_target_generations: workspace_target_generations.clone(),
+            agent_harnesses: harnesses.to_vec(),
             conversation_browser_group_limit: self
                 .client_baseline
                 .as_ref()
@@ -818,251 +767,18 @@ impl CoreRuntime {
                 .map_or_else(|| self.status_line.clone(), |view| view.status.clone()),
         };
         self.repository.store(&config)?;
-        if self.client_baseline.is_none() {
-            *self.local_presentation_commit.borrow_mut() = Some(config.presentation_defaults());
-        }
         Ok(())
     }
 }
 
 #[cfg(test)]
-mod runtime_start_tests {
-    use super::*;
-    use crate::config::{NewConversationChoice, RuntimeComposerChoices, TurnChoice};
+mod runtime_start_tests;
 
-    #[test]
-    fn runtime_policy_is_one_configuration_commit_and_keeps_old_type_choices() {
-        let mut nonce = [0; 8];
-        getrandom::fill(&mut nonce).unwrap();
-        let root = std::env::temp_dir().join(format!(
-            "velune-runtime-policy-{:x}",
-            u64::from_le_bytes(nonce)
-        ));
-        fs::create_dir(&root).unwrap();
-        let mut application = crate::Application::open(crate::Options {
-            home_directory: root.clone(),
-            resources_directory: root.clone(),
-        })
-        .unwrap();
-        let core = &mut application.runtime;
-        let mut runtime = RuntimeInstance {
-            enabled: false,
-            id: "synthetic".into(),
-            name: "Synthetic".into(),
-            type_id: RuntimeKind::Acp,
-            gateway_id: "default".into(),
-            settings: BTreeMap::new(),
-        };
-        core.upsert_acp_runtime(
-            runtime.clone(),
-            RuntimeExecution::default(),
-            crate::AcpLaunch::default(),
-        )
-        .unwrap();
-        core.set_runtime_composer_choices(RuntimeComposerChoices {
-            runtime_id: runtime.id.clone(),
-            runtime_type: RuntimeKind::Acp,
-            last_chosen: TurnChoice {
-                model: Some(crate::ModelSelection::Native {
-                    provider_id: None,
-                    model_id: "synthetic-model".into(),
-                }),
-                ..TurnChoice::default()
-            },
-        })
-        .unwrap();
-        let composer = fs::read(root.join("composer-choices.json")).unwrap();
-        fs::create_dir(root.join("composer-choices.json.tmp")).unwrap();
-        runtime.type_id = RuntimeKind::ClaudeCode;
-        let policy = NewConversationChoice::Chosen {
-            choice: TurnChoice {
-                permission_mode: Some("manual".into()),
-                ..TurnChoice::default()
-            },
-        };
-        runtime.set_new_conversation_choice(policy.clone()).unwrap();
-        core.upsert_runtime_with_execution(runtime.clone(), RuntimeExecution::default())
-            .unwrap();
-        assert_eq!(
-            fs::read(root.join("composer-choices.json")).unwrap(),
-            composer
-        );
-        assert_eq!(
-            core.runtime_start_choice(runtime.id.clone())
-                .unwrap()
-                .permission_mode
-                .as_deref(),
-            Some("manual")
-        );
-        let committed = fs::read(root.join("generic-config.json")).unwrap();
-        fs::create_dir(root.join("generic-config.json.tmp")).unwrap();
-        runtime.type_id = RuntimeKind::Codex166;
-        runtime
-            .set_new_conversation_choice(NewConversationChoice::LastChosen)
-            .unwrap();
-        assert!(
-            core.upsert_runtime_with_execution(runtime.clone(), RuntimeExecution::default())
-                .is_err()
-        );
-        assert_eq!(
-            core.runtime_instance(&runtime.id).unwrap().type_id,
-            RuntimeKind::ClaudeCode
-        );
-        assert_eq!(
-            core.runtime_instance(&runtime.id)
-                .unwrap()
-                .new_conversation_choice()
-                .unwrap(),
-            policy
-        );
-        assert_eq!(
-            fs::read(root.join("generic-config.json")).unwrap(),
-            committed
-        );
-        fs::remove_dir(root.join("generic-config.json.tmp")).unwrap();
-        let mut invalid = core.runtime_instance(&runtime.id).unwrap().clone();
-        invalid
-            .set_new_conversation_choice(NewConversationChoice::Chosen {
-                choice: TurnChoice {
-                    permission_mode: Some("wrong-type".into()),
-                    ..TurnChoice::default()
-                },
-            })
-            .unwrap();
-        assert!(core.upsert_runtime(invalid).is_err());
-        assert_eq!(
-            fs::read(root.join("generic-config.json")).unwrap(),
-            committed
-        );
-        drop(application);
-        let reopened = crate::Application::open(crate::Options {
-            home_directory: root.clone(),
-            resources_directory: root.clone(),
-        })
-        .unwrap();
-        let saved = reopened.runtime.runtime_instance(&runtime.id).unwrap();
-        assert_eq!(saved.type_id, RuntimeKind::ClaudeCode);
-        assert_eq!(saved.new_conversation_choice().unwrap(), policy);
-        assert_eq!(
-            reopened.runtime.composer_choices.runtimes[0].runtime_type,
-            RuntimeKind::Acp
-        );
-        drop(reopened);
-        fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn model_auto_compaction_saves_survive_parallel_model_edits_and_stale_runtime_forms() {
-        use velune_application_api::{ClientViewId, Command, Response};
-        use velune_conversation::{
-            AutoCompactionSetting, ModelSelection, acp_config::AcpConfigValue,
-        };
-
-        let mut nonce = [0; 8];
-        getrandom::fill(&mut nonce).unwrap();
-        let home = std::env::temp_dir().join(format!(
-            "velune-model-auto-compaction-{:x}",
-            u64::from_le_bytes(nonce)
-        ));
-        fs::create_dir(&home).unwrap();
-        let app = crate::ApplicationService::open(crate::Options {
-            home_directory: home.clone(),
-            resources_directory: home.clone(),
-        })
-        .unwrap();
-        let runtime = RuntimeInstance {
-            enabled: false,
-            id: "synthetic-acp".into(),
-            name: "Synthetic ACP".into(),
-            type_id: RuntimeKind::Acp,
-            gateway_id: "default".into(),
-            settings: BTreeMap::new(),
-        };
-        let launch = crate::AcpLaunch {
-            args: vec!["synthetic-private-launch-argument".into()],
-            environment: BTreeMap::new(),
-        };
-        let execute =
-            |view: &str, command| app.execute(ClientViewId(view.into()), command).unwrap();
-        execute(
-            "setup",
-            Command::UpsertAcpRuntime {
-                runtime: runtime.clone(),
-                execution: RuntimeExecution::default(),
-                launch: launch.clone(),
-            },
-        );
-        let model = |id: &str| ModelSelection::Native {
-            provider_id: None,
-            model_id: id.into(),
-        };
-        let command = |id, setting| Command::SetRuntimeModelAutoCompaction {
-            runtime_id: runtime.id.clone(),
-            model: model(id),
-            setting,
-        };
-        let custom = |value| AutoCompactionSetting::Acp {
-            option_id: "vendor.retention".into(),
-            value: AcpConfigValue::Boolean(value),
-        };
-        let simultaneous = std::sync::Barrier::new(2);
-        std::thread::scope(|threads| {
-            for (name, value) in [("model-a", true), ("model-b", false)] {
-                let pending = command(name, Some(custom(value)));
-                let execute = &execute;
-                let simultaneous = &simultaneous;
-                threads.spawn(move || {
-                    simultaneous.wait();
-                    assert!(matches!(
-                        execute(name, pending),
-                        Response::SetRuntimeModelAutoCompaction(_)
-                    ));
-                });
-            }
-        });
-        // The runtime editor may have opened before a model setting was saved.
-        let mut stale = runtime.clone();
-        stale.name = "Renamed runtime".into();
-        stale.set_model_auto_compactions(vec![]).unwrap();
-        execute("runtime-editor", Command::UpsertRuntime { runtime: stale });
-        let temporary_target = home.join("generic-config.json.tmp");
-        fs::create_dir(&temporary_target).unwrap();
-        let Response::SetRuntimeModelAutoCompaction(no_op) =
-            execute("setup", command("absent", None))
-        else {
-            panic!("missing configuration response");
-        };
-        fs::remove_dir(&temporary_target).unwrap();
-        let saved = no_op
-            .runtime_instances
-            .iter()
-            .find(|saved| saved.id == runtime.id)
-            .unwrap();
-        assert!(!no_op.execution_invalidated);
-        assert_eq!(saved.name, "Renamed runtime");
-        assert_eq!(
-            saved.model_auto_compaction(&model("model-a")).unwrap(),
-            Some(custom(true))
-        );
-        assert_eq!(
-            saved.model_auto_compaction(&model("model-b")).unwrap(),
-            Some(custom(false))
-        );
-        assert!(
-            !saved
-                .settings
-                .contains_key(super::super::ACP_LAUNCH_SETTING)
-        );
-        let Response::ReadAcpLaunch(saved_launch) = execute(
-            "setup",
-            Command::ReadAcpLaunch {
-                runtime_id: runtime.id,
-            },
-        ) else {
-            panic!("missing ACP launch response");
-        };
-        assert_eq!(saved_launch, launch);
-        app.close(false).unwrap();
-        fs::remove_dir_all(home).unwrap();
-    }
+pub(super) fn published_runtime(runtime: &RuntimeInstance) -> RuntimeInstance {
+    let mut runtime = runtime.clone();
+    runtime.settings.remove(ACP_LAUNCH_SETTING);
+    runtime
+        .settings
+        .remove(velune_application_api::COHUB_RUNTIME_AGENTS_SETTING);
+    runtime
 }

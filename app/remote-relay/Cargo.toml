@@ -1,0 +1,40 @@
+[package]
+name = "velune-relay"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+velune-telemetry = { path = "../../packages/telemetry" }
+velune-mcp = { path = "../../packages/mcp", features = ["server", "observability"] }
+anyhow = "1"
+axum = "0.8"
+base64 = "0.22"
+clap = { version = "4", features = ["derive"] }
+iroh-relay = { version = "=1.3.0", default-features = false, features = ["server"] }
+rmcp = { version = "=3.5.1", default-features = false, features = ["server", "transport-streamable-http-server"] }
+rustls = { version = "=0.23.46", default-features = false, features = ["ring", "std"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "=0.10.9"
+hmac = "0.12"
+subtle = "2.6"
+tempfile = "3"
+tokio = { version = "1", features = ["fs", "macros", "net", "rt-multi-thread", "signal"] }
+toml = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "json", "form"] }
+velune-remote = { path = "../../packages/remote" }
+
+[dev-dependencies]
+velune-process = { path = "../../packages/process" }
+velune-telemetry = { path = "../../packages/telemetry", features = ["test-receiver"] }
+velune-application-api = { path = "../../packages/application-api" }
+
+[target.'cfg(any(target_os = "macos", target_os = "linux"))'.dev-dependencies]
+iroh = { version = "=1.3.0", default-features = false, features = ["tls-ring"] }
+velune-test-support = { path = "../../packages/test-support" }
+rmcp = { version = "=3.5.1", default-features = false, features = ["client"] }
+tokio = { version = "1", features = ["process"] }
+velune-application = { path = "../../packages/application" }

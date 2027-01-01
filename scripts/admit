@@ -1,0 +1,4 @@
+#!/bin/sh
+# Run a heavy command once the host has memory for it. See scripts/host_admission.py.
+scripts=$(cd "$(dirname "$0")" && pwd -P) || exit 1
+exec python3 -B "$scripts/host_admission.py" run "$@"

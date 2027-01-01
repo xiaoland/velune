@@ -2,8 +2,6 @@ import AppKit
 import Combine
 import VeluneBindings
 
-/// A restored window keeps identities and associations, including displaced
-/// unfinished input. Layout changes move these identities; they never copy text.
 struct SavedComposerWorkspace: Codable, Equatable {
     fileprivate enum SchemaVersion: Int, Codable {
         case v3 = 3
@@ -11,7 +9,7 @@ struct SavedComposerWorkspace: Codable, Equatable {
         init(from decoder: Decoder) throws {
             let version = try decoder.singleValueContainer().decode(Int.self)
             guard let schema = Self(rawValue: version) else {
-                throw NSError(domain: "VelunePersistence", code: 25, userInfo: [NSLocalizedDescriptionKey: "窗口草稿恢复点 schema \(version) 不受支持"])
+                throw NSError(domain: "VelunePersistence", code: 25, userInfo: [NSLocalizedDescriptionKey: L10n.text("窗口草稿恢复点 schema {value} 不受支持", version)])
             }
             self = schema
         }
@@ -65,11 +63,11 @@ struct SavedComposerWorkspace: Codable, Equatable {
     init(device: DeviceStore) {
         self.device = device
         shared = ComposerModel()
-        register(shared, name: "共享输入")
+        register(shared, name: L10n.text("共享输入"))
         deviceWatch = device.composerInputs.changes.sink { [weak self] in self?.synchronize() }
     }
 
-    private func register(_ model: ComposerModel, name: String) {
+    private func register(_ model: ComposerModel, name: String?) {
         guard models[model.id] == nil else { return }
         models[model.id] = model; names[model.id] = name
         watches[model.id] = model.draftChanges.sink { [weak self, weak model] in
@@ -80,8 +78,6 @@ struct SavedComposerWorkspace: Codable, Equatable {
         }
     }
 
-    /// Preserve an independently edited input without changing the selected
-    /// conversation draft. Later edits use the existing registered save chain.
     func retain(_ model: ComposerModel, name: String) {
         register(model, name: name)
         device?.composerInputs.save(model.id, draft: model.savedDraft)
@@ -99,11 +95,10 @@ struct SavedComposerWorkspace: Codable, Equatable {
         navigate(to: id, tab: tab)
     }
 
-    /// Tab navigation and group focus both select the destination input.
     func checkpoint() {
         if let previous = activeContext, !previous.hasPrefix("tab:") {
             conversations[previous] = shared.id
-            device?.composerInputs.bind(previous, input: shared)
+            device?.composerInputs.flushScheduledSave(for: shared.id)
         }
     }
     func navigate(to id: String, tab: ConversationTab, checkpointPrevious: Bool = true) {
@@ -138,7 +133,7 @@ struct SavedComposerWorkspace: Codable, Equatable {
         if !needsCopy, let key, let kept = models[key] { model = kept }
         else {
             model = ComposerModel(id: needsCopy ? UUID() : key ?? UUID())
-            let legacyID = ConversationStore.draftConversationPrefix + "new-conversation"
+            let legacyID = ConversationStore.legacyNewConversationID
             let legacy = tab.store.restoresLegacyUnsentInput && id == tab.store.unsentContextID
                 ? conversations[legacyID].flatMap { models[$0]?.savedDraft }
                     ?? device?.composerInputs.inputID(for: legacyID).flatMap { device?.composerInputs.draft($0) }
@@ -146,21 +141,18 @@ struct SavedComposerWorkspace: Codable, Equatable {
             let state = key.flatMap { models[$0]?.savedDraft ?? device?.composerInputs.draft($0) }
                 ?? legacy ?? SavedComposerDraft(text: "", attachments: [])
             model.restoreSavedDraft(state)
-            register(model, name: tab.title + " 的输入")
+            register(model, name: L10n.text("{value} 的草稿", tab.title))
         }
         conversations[id] = model.id
         if needsCopy {
-            // Old shared composers could leave multiple session bindings to
-            // one input. Retain the original and rebind only this copy via CAS.
             device?.composerInputs.bind(id, input: model)
-        } else if !id.hasPrefix("tab:"), !id.hasPrefix("side-chat:"), synced == nil, !resolving.contains(id), let device {
+        } else if !id.hasPrefix("tab:"), localConversation(conversationId: id) != .sideChat, synced == nil, !resolving.contains(id), let device {
             resolving.insert(id)
             device.composerInputs.ensure(id, model: model) { [weak self, weak model] resolved in
                 guard let self, let model else { return }
                 self.resolving.remove(id)
                 guard self.conversations[id] == model.id else { return }
                 if resolved != model.id, self.device?.composerInputs.isDirty(model.id) == true {
-                    // Editing before loading completes remains the same visible work.
                     self.device?.composerInputs.bind(id, input: model)
                     return
                 }
@@ -222,13 +214,10 @@ struct SavedComposerWorkspace: Codable, Equatable {
         var changedCursor = false
         for (id, model) in models {
             if let state = device.composerInputs.draft(id), state != model.savedDraft { model.receiveDraft(state) }
-            // Availability and downloaded bytes can change without changing
-            // the content value. The editor must reevaluate submission access.
             model.objectWillChange.send()
         }
         for context in Array(conversations.keys) {
             if let id = device.composerInputs.inputID(for: context) {
-                // A not-yet-saved editor must not disappear behind an incoming baseline.
                 if let old = conversations[context], device.composerInputs.isDirty(old), old != id { continue }
                 if let old = conversations[context], old != id { keep(old) }
                 if conversations[context] != id { changedCursor = true }
@@ -243,10 +232,9 @@ struct SavedComposerWorkspace: Codable, Equatable {
         changes.send()
     }
 
-    /// Layout transfers the current editor, preserving its native undo state.
     func move(_ model: ComposerModel, to owner: Owner, tab: ConversationTab) {
         guard model.hasUnfinishedInput else { return }
-        register(model, name: tab.title + " 的输入")
+        register(model, name: L10n.text("{value} 的草稿", tab.title))
         switch owner {
         case .shared:
             if shared !== model { keep(shared.id) }
@@ -260,7 +248,7 @@ struct SavedComposerWorkspace: Codable, Equatable {
             if let previous = conversations[id], previous != model.id { keep(previous) }
             conversations[id] = model.id
             if activeContext == id { shared = model }
-            if id != ConversationStore.draftConversationPrefix + "new-conversation" { device?.composerInputs.bind(id, input: model) }
+            if id != ConversationStore.legacyNewConversationID { device?.composerInputs.bind(id, input: model) }
         }
         retained.removeAll { $0 == model.id }
         targetTab = tab
@@ -268,37 +256,10 @@ struct SavedComposerWorkspace: Codable, Equatable {
         changes.send()
     }
 
-    func alternatives(to current: ComposerModel) -> [(model: ComposerModel, name: String)] {
-        if let state = device?.composerInputs.state {
-            let referenced = Set(state.bindings.map(\.inputId))
-            for input in state.inputs where !referenced.contains(input.id) {
-                guard let id = UUID(uuidString: input.id), models[id] == nil, let saved = device?.composerInputs.draft(id), !saved.text.isEmpty || !saved.attachments.isEmpty else { continue }
-                let model = ComposerModel(id: id)
-                model.restoreSavedDraft(saved); register(model, name: "保留的输入"); keep(id)
-            }
-        }
-        return retained.compactMap { id in
-            guard id != current.id, let model = models[id], model.hasUnfinishedInput else { return nil }
-            let first = model.submission.split(whereSeparator: \.isNewline).first.map(String.init)
-            let summary = first.map { String($0.prefix(36)) } ?? "\(model.attachments.count) 个附件"
-            return (model, (names[id] ?? "保留的输入") + "：" + summary)
-        }
-    }
-
-    func select(_ selected: ComposerModel, replacing current: ComposerModel, owner: Owner, tab: ConversationTab) {
-        if current !== selected { keep(current.id) }
-        let context: String? = if case .conversation(let id) = owner { id } else { activeContext }
-        let model: ComposerModel
-        if let context, isBoundElsewhere(selected.id, than: context) {
-            model = ComposerModel()
-            model.restoreSavedDraft(selected.savedDraft)
-            if let device {
-                model.registerNavigationUndo(current.savedDraft, choices: tab.store.composerNavigationChoices,
-                    context: context, client: device.composerInputs,
-                    currentChoices: { [weak store = tab.store] in store?.composerNavigationChoices })
-            }
-        } else { model = selected }
-        register(model, name: tab.title + " 的输入")
+    func newDraft(replacing current: ComposerModel, owner: Owner, tab: ConversationTab) {
+        keep(current.id)
+        let model = ComposerModel()
+        register(model, name: L10n.text("{value} 的草稿", tab.title))
         switch owner {
         case .shared:
             shared = model
@@ -314,17 +275,11 @@ struct SavedComposerWorkspace: Codable, Equatable {
         targetContext = tab.store.selectedConversationID ?? tab.store.loadedConversationID ?? "tab:\(tab.id)"
         changes.send()
     }
-    func newDraft(replacing current: ComposerModel, owner: Owner, tab: ConversationTab) {
-        select(ComposerModel(), replacing: current, owner: owner, tab: tab)
-    }
-    /// A cross-window handoff takes the native editor state with it. Any
-    /// source-window references keep the same content identity in a new local
-    /// editor, rather than sharing the departing model's text view and undo.
     func releaseEditingModel(_ model: ComposerModel) -> ComposerModel? {
         guard models[model.id] === model else { return nil }
         let replacement = ComposerModel(id: model.id)
         replacement.restoreSavedDraft(device?.composerInputs.draft(model.id) ?? model.savedDraft)
-        let name = names[model.id] ?? "会话输入"
+        let name = names[model.id] ?? L10n.text("会话输入")
         watches[model.id] = nil
         models[model.id] = nil
         register(replacement, name: name)
@@ -333,15 +288,13 @@ struct SavedComposerWorkspace: Codable, Equatable {
         return replacement
     }
     func adopt(_ model: ComposerModel, conversationID: String, tab: ConversationTab) {
-        // The shared client remains the content authority. An incoming editor
-        // keeps its undo only while it still represents that current content.
         if let current = device?.composerInputs.draft(model.id), current != model.savedDraft { model.receiveDraft(current) }
         if let previous = models[model.id], previous !== model {
             watches[model.id] = nil
             models[model.id] = nil
             if shared === previous { shared = model }
         }
-        register(model, name: tab.title + " 的输入")
+        register(model, name: L10n.text("{value} 的草稿", tab.title))
         conversations[conversationID] = model.id
         cursorChanges.send(); changes.send()
     }
@@ -349,7 +302,7 @@ struct SavedComposerWorkspace: Codable, Equatable {
     var saved: SavedComposerWorkspace {
         let referenced = Set(conversations.values).union(retained).union([shared.id])
         return SavedComposerWorkspace(drafts: models.values.filter { referenced.contains($0.id) }.map { model in
-            .init(id: model.id, name: names[model.id] ?? "输入", state: model.savedDraft, conversationID: conversations.first { $0.value == model.id }?.key, editedAt: editedAt[model.id], pending: device?.composerInputs.isDirty(model.id), revision: device?.composerInputs.revision(model.id))
+            .init(id: model.id, name: names[model.id] ?? L10n.text("输入"), state: model.savedDraft, conversationID: conversations.first { $0.value == model.id }?.key, editedAt: editedAt[model.id], pending: device?.composerInputs.isDirty(model.id), revision: device?.composerInputs.revision(model.id))
         }.sorted { $0.id.uuidString < $1.id.uuidString }, conversations: conversations, shared: shared.id, retained: retained, activeContext: activeContext, targetContext: targetContext,
             synchronizedRevision: synchronizedRevision, pendingBindings: conversations.reduce(into: restoredBindings) { if let input = device?.composerInputs.pendingBinding($1.key) { $0[$1.key] = input } }, pendingPromotions: device?.composerInputs.pendingPromotions, pendingTargets: restoredTargets.merging(device?.composerInputs.pendingTargets ?? [:]) { _, pending in pending })
     }
@@ -380,16 +333,14 @@ struct SavedComposerWorkspace: Codable, Equatable {
             restoredTargets.removeAll()
         }
         for (conversation, input) in saved.pendingPromotions ?? [:] { device?.composerInputs.restorePromotion(conversation, value: input) }
-        register(shared, name: "共享输入")
+        register(shared, name: L10n.text("共享输入"))
         device?.composerInputs.poll(force: true)
     }
-    /// Legacy shared content has no reliable current context. Stage it in an
-    /// unbound input instead of writing through the initial tab's live model.
     func restoreLegacy(_ saved: SavedComposerDraft?) {
         guard let saved else { return }
         let model = ComposerModel()
         model.restoreSavedDraft(saved)
-        register(model, name: "恢复的输入")
+        register(model, name: L10n.text("恢复的草稿"))
         shared = model; sharedInitialized = true
         activeContext = nil; targetContext = nil; targetTab = nil
     }
@@ -402,7 +353,7 @@ struct SavedComposerWorkspace: Codable, Equatable {
         for id in ids { conversations[id] = nil }
     }
     func reassociate(_ model: ComposerModel, from previous: String, to id: String, runtimeID: String? = nil, targetTab: ConversationTab? = nil, publish: Bool = true) {
-        register(model, name: "会话输入")
+        register(model, name: L10n.text("会话输入"))
         conversations[id] = model.id
         if conversations[previous] == model.id { conversations[previous] = nil }
         if activeContext == previous, shared === model { activeContext = id }

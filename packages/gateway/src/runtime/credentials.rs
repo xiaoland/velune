@@ -1,4 +1,3 @@
-//! The resolver through which the gateway obtains each attempt's credential.
 use crate::config::{ExecutionBackend, Protocol};
 use velune_ai::OperationFuture;
 pub use velune_ai_provider::config::{
@@ -28,8 +27,6 @@ pub trait CredentialResolver: Send + Sync {
         reference: String,
         target: CredentialTarget,
     ) -> OperationFuture<Result<ResolvedCredential, CredentialResolutionError>>;
-    /// Recover the rejected credential once. The token lets an implementation reuse
-    /// a concurrently renewed session instead of rotating its refresh token twice.
     fn refresh(
         &self,
         _reference: String,
@@ -38,7 +35,6 @@ pub trait CredentialResolver: Send + Sync {
     ) -> OperationFuture<Result<ResolvedCredential, CredentialResolutionError>> {
         Box::pin(async { Err(CredentialResolutionError::Unavailable) })
     }
-    /// Mark only the still-current rejected session as requiring login.
     fn invalidate(
         &self,
         _reference: String,

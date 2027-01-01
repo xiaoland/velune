@@ -8,15 +8,36 @@ permissions:
   contents: read
   pull-requests: read
 
+concurrency:
+  group: pr-checks-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
 jobs:
+  mac-fixtures:
+    name: Mac process and admission fixtures
+    runs-on: macos-15
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Exercise system-volume, kqueue and build admission behavior
+        run: |
+          set -euo pipefail
+          for check in macos-composer-runner macos-dev host-admission; do
+            python3 -B "scripts/check-$check.py"
+          done
+
   validate:
+    needs: mac-fixtures
     name: validate
     runs-on: ubuntu-latest
     steps:
-      - name: Check out pull request head
+      - name: Check out the proposed merge
         uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.pull_request.head.sha }}
+          ref: ${{ github.sha }}
           fetch-depth: 0
       - name: Detect changed Rust owners
         id: changes
@@ -27,19 +48,23 @@ jobs:
           set -euo pipefail
           git fetch --no-tags origin "$BASE_REF"
           git diff --check "$BASE_SHA...HEAD"
-          python3 - "$BASE_SHA" "$GITHUB_OUTPUT" <<'PY'
-          import subprocess,sys
-          base,output=sys.argv[1:]
-          names=subprocess.check_output(['git','diff','--name-only',f'{base}...HEAD'],text=True).splitlines()
-          rust_files={'Cargo.lock','Cargo.toml','rust-toolchain.toml','clippy.toml','.cargo/config.toml','.github/workflows/pr-checks.yml'}
-          rust=any(
-              name.endswith('.rs') or name in rust_files or name.endswith('/Cargo.toml')
-              or name.startswith('packages/ai-provider/relaykit-bridge/')
-              for name in names
-          )
-          with open(output,'a') as stream:
-              stream.write(f'rust={str(rust).lower()}\n')
-          PY
+          python3 scripts/ci-inputs.py "$BASE_SHA" "$GITHUB_OUTPUT"
+      - name: Check documentation links
+        run: python3 -B scripts/check-doc-links.py
+      - name: Check scheduled recovery and subprocess write budgets
+        if: steps.changes.outputs.rust == 'true'
+        working-directory: models
+        run: |
+          set -euo pipefail
+          jar="$RUNNER_TEMP/tla2tools.jar"
+          curl -fsSL --retry 3 https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar -o "$jar"
+          echo "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88  $jar" | sha256sum -c -
+          for config in ScheduledRestart WriteReservations WriteReservationsTight; do
+            java -Xmx256m -cp "$jar" tlc2.TLC -workers 1 -config "$config.cfg" "${config%Tight}.tla"
+          done
+      - name: Check Rust formatting
+        if: steps.changes.outputs.rust == 'true'
+        run: cargo fmt --all --check
       - name: Validate release metadata
         run: |
           set -euo pipefail
@@ -58,30 +83,59 @@ jobs:
           assert package['force-tag-creation'] is True
           assert isinstance(manifest['.'], str) and manifest['.']
           PY
+      - name: Check release assets and xURL installation
+        run: |
+          set -euo pipefail
+          python3 -B scripts/check-release-assets.py
+          python3 -B scripts/check-install-xurl.py
       - name: Check shell syntax and whitespace
         run: |
           set -euo pipefail
-          bash -n scripts/build-macos.sh scripts/build-ios.sh scripts/build-ios-native.sh scripts/build-android.sh scripts/build-android-native.sh
+          for script in scripts/build-macos.sh scripts/build-ios.sh scripts/build-ios-native.sh \
+                        scripts/build-android.sh scripts/build-android-native.sh; do
+            bash -n "$script"
+          done
       - name: Set up Node for the runtime helper checks
         uses: actions/setup-node@v4
         with:
-          node-version: '22.18.0'
+          node-version: '24.22.1'
+      - name: Check source file and Rust function sizes
+        run: |
+          set -euo pipefail
+          npm install --prefix "$RUNNER_TEMP/source-size" --no-audit --no-fund @ast-grep/cli@0.40.5
+          PATH="$RUNNER_TEMP/source-size/node_modules/.bin:$PATH" python3 -B scripts/check-source-size.py
+      - name: Lint the Python scripts
+        run: |
+          set -euo pipefail
+          python3 -m pip install --quiet ruff==0.17.8
+          python3 -B scripts/check-dev-tooling.py ruff
       - name: Run the synthetic script checks
         run: |
           set -euo pipefail
-          for check in build-cache build-support claude-history composer-migration runtime-start-policy \
-                       service-tier-migration macos-dev; do
+          for check in ci-inputs build-cache build-support claude-history composer-migration runtime-start-policy \
+                       service-tier-migration macos-signing ios-acceptance dev-loop-metrics; do
             python3 "scripts/check-$check.py"
           done
           for check in pi-background-work pi-subagent-metadata runtime-background-tasks; do
             node "scripts/check-$check.mjs"
           done
-          python3 -B tests/acceptance/test_runner.py
+          node --test packages/agent-runtime/tests/scripts/cohub-*.test.mjs
+          python3 -B -m unittest discover -s tests/acceptance -p 'test_*.py'
+      - name: Exercise the Pi SDK against isolated sessions and a loopback model
+        run: |
+          set -euo pipefail
+          npm install --prefix "$RUNNER_TEMP/pi-sdk" --ignore-scripts --no-audit --no-fund @earendil-works/pi-coding-agent@1.4.0
+          pi="$RUNNER_TEMP/pi-sdk/node_modules/.bin/pi"
+          node scripts/check-pi-executions.mjs "$pi"
+          node scripts/check-pi-projection-snapshot.mjs "$pi"
+          node scripts/check-pi-dialogs.mjs "$pi"
+          python3 -B scripts/check-pi-child-history.py --pi "$pi"
       - name: Set up Go for the Linux RelayKit link prerequisite
         if: steps.changes.outputs.rust == 'true'
         uses: actions/setup-go@v5
         with:
-          go-version: '1.25.1'
+          go-version: '1.26.11'
+          cache-dependency-path: packages/ai-provider/relaykit-bridge/go.sum
       - name: Cache Linux Rust build inputs
         if: steps.changes.outputs.rust == 'true'
         uses: actions/cache@v4
@@ -89,11 +143,12 @@ jobs:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
-            target/host-rust
-          key: pr-linux-rust-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
-      - name: Check Rust formatting
+            target
+            build-output/build-tools
+          key: pr-linux-rust-layout-v3-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+      - name: Check application wire version and contract
         if: steps.changes.outputs.rust == 'true'
-        run: cargo fmt --all --check
+        run: cargo run --locked -p velune-xtask -- wire-contract
       - name: Lint the Rust workspace and bindings feature sets
         if: steps.changes.outputs.rust == 'true'
         run: |
@@ -103,17 +158,43 @@ jobs:
           cargo clippy --locked -p velune-bindings --no-default-features --features remote --all-targets -- -D warnings
       - name: Keep the remote-only bindings free of local runtime crates
         if: steps.changes.outputs.rust == 'true'
-        run: |
-          set -euo pipefail
-          tree=$(cargo tree --locked -p velune-bindings --no-default-features --features remote -e normal --prefix none)
-          if forbidden=$(grep -E '^velune-(application|agent-runtime|gateway|ai-provider) ' <<<"$tree"); then
-            echo "::error::remote-only velune-bindings depends on local runtime crates:"
-            echo "$forbidden"
-            exit 1
-          fi
-      - name: Link the shared Rust core and bindings on Linux
+        run: python3 -B scripts/build-support.py check-remote-bindings
+      - name: Install nextest and cargo-deny
         if: steps.changes.outputs.rust == 'true'
-        run: cargo build --locked --package velune-bindings --lib
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest@0.9.154,cargo-deny@0.22.3
+      - name: Check licenses, sources and duplicate versions
+        if: steps.changes.outputs.rust == 'true'
+        run: python3 -B scripts/check-dev-tooling.py deny
       - name: Run the Rust workspace tests
         if: steps.changes.outputs.rust == 'true'
-        run: cargo test --locked --workspace --no-fail-fast
+        timeout-minutes: 30
+        run: |
+          set -euo pipefail
+          bash scripts/install-runtime-support.sh
+          export VELUNE_TEST_RUNTIME_MODULES="$PWD/build-output/runtime-support/node_modules"
+          cargo nextest run --locked --workspace --no-fail-fast --profile ci
+          cargo test --locked --workspace --doc
+      - name: Check Pi session edits, reload and handoff through Rust
+        if: steps.changes.outputs.rust == 'true'
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          export VELUNE_TEST_PI_BINARY="$RUNNER_TEMP/pi-sdk/node_modules/.bin/pi"
+          VELUNE_TEST_NODE_BINARY="$(command -v node)"
+          export VELUNE_TEST_NODE_BINARY
+          cargo nextest run --locked --workspace --run-ignored ignored-only --test-threads 2 real_pi_sdk_
+      - name: Link the Rust core and run acceptance through the generated Python bindings
+        id: python_acceptance
+        if: steps.changes.outputs.rust == 'true'
+        run: python3 tests/acceptance/run.py --build
+      - name: Upload synthetic Python acceptance failure evidence
+        if: ${{ failure() && !cancelled() && steps.python_acceptance.outcome == 'failure' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: python-acceptance-failure-${{ github.run_attempt }}
+          path: |
+            build-output/verification/acceptance/*/*.json
+            build-output/verification/acceptance/*/*.log
+          if-no-files-found: ignore

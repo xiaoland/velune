@@ -1,9 +1,3 @@
-"""An existing Codex conversation across send, cold reopen, an external
-writer, queue, stop and restart. Real Codex CLI, loopback model, private HOME.
-
-Run it against two builds and compare the manifests to check parity between
-them.
-"""
 from __future__ import annotations
 
 import fcntl
@@ -93,8 +87,6 @@ def run(ctx: Context) -> None:
         assert texts(reopened).count(PROMPT["seed"]) == texts(reopened).count(REPLY["seed"]) == 1
         ctx.passed("cold_reopen_history_and_send_access")
 
-        # Hold the writer lock the Codex adapter observes. This models an
-        # external controller without running an external turn.
         with rollouts[0].open() as rollout:
             native_id = json.loads(rollout.readline())["payload"]["id"]
         lock = codex / "thread-writer-locks" / f"{native_id}.lock"

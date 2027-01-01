@@ -6,28 +6,22 @@ using Microsoft.UI.Xaml.Shapes;
 
 namespace Velune;
 
-// The 分析 window: what the upstream requests of this PC's LLM gateway
-// reported, today or over the last 7 or 30 days. 概览 sums them up, 提供商与模型
-// compares the sources and 请求 lists single requests. A report stays with
-// the query it answered: while a refresh runs or after it fails the window
-// keeps showing it, and a refresh keeps each page's place.
 sealed class AnalyticsWindow : Window
 {
     const uint RequestStep = 100;
     const uint RequestMost = 500;
     const string ReadKey = "analytics";
-    const string TotalDefinition = "总量单位为 Token，仅合计输入和输出均已报告的请求。输入、输出列分别合计各自已报告部分，覆盖可能不同，不能直接相加比较。";
-    const string SpeedDefinition = "有效输出速率 = 已报告输出 Token ÷ 上游派发至业务终态的请求耗时，包含等待；汇总按可计算请求加权，不是单次速率的平均值。";
+    static readonly string TotalDefinition = L10n.Text("总量单位为 Token，仅合计输入和输出均已报告的请求。输入、输出列分别合计各自已报告部分，覆盖可能不同，不能直接相加比较。");
+    static readonly string SpeedDefinition = L10n.Text("有效输出速率 = 已报告输出 Token ÷ 上游派发至业务终态的请求耗时，包含等待；汇总按可计算请求加权，不是单次速率的平均值。");
 
     enum Page { Overview, Breakdown, Requests }
 
-    // Scope narrows the report to a provider or one of its models.
     sealed record Scope(string Name, string? ProviderId, string? ModelRecordKey);
 
     readonly Core core;
     readonly SelectorBar pages = new();
     readonly ComboBox period = new() { MinWidth = 140 };
-    readonly Button refresh = Ui.IconButton("\uE72C", "刷新");
+    readonly Button refresh = Ui.IconButton("\uE72C", L10n.Text("刷新"));
     readonly TextBlock context = new() { Style = Ui.Style("SecondaryTextStyle"), TextTrimming = TextTrimming.CharacterEllipsis };
     readonly TextBlock updated = new() { Style = Ui.Style("SecondaryTextStyle") };
     readonly InfoBar notice = new() { IsClosable = false, Margin = new Thickness(0, 8, 0, 0) };
@@ -40,23 +34,22 @@ sealed class AnalyticsWindow : Window
     readonly Grid breakdown = new();
     readonly SelectorBar breakdownMode = new();
     readonly ListView breakdownList = new() { SelectionMode = ListViewSelectionMode.Single, IsDoubleTapEnabled = true };
-    readonly Button showRequests = new() { Content = "查看请求…" };
+    readonly Button showRequests = new() { Content = L10n.Text("查看请求…") };
 
     readonly Grid requests = new();
     readonly TextBlock filter = new() { VerticalAlignment = VerticalAlignment.Center };
-    readonly Button clearFilter = new() { Content = "清除筛选" };
-    readonly Button showDetail = new() { Content = "显示详情…" };
+    readonly Button clearFilter = new() { Content = L10n.Text("清除筛选") };
+    readonly Button showDetail = new() { Content = L10n.Text("显示详情…") };
     readonly ListView requestList = new() { SelectionMode = ListViewSelectionMode.Single, IsDoubleTapEnabled = true };
     readonly TextBlock requestCount = new() { Style = Ui.Style("SecondaryTextStyle"), VerticalAlignment = VerticalAlignment.Center };
-    readonly Button more = new() { Content = "加载更多" };
-    readonly TextBlock most = new() { Text = "最多展示最近 500 条", Style = Ui.Style("SecondaryTextStyle"), VerticalAlignment = VerticalAlignment.Center };
+    readonly Button more = new() { Content = L10n.Text("加载更多") };
+    readonly TextBlock most = new() { Text = L10n.Text("最多展示最近 500 条"), Style = Ui.Style("SecondaryTextStyle"), VerticalAlignment = VerticalAlignment.Center };
 
-    Scope scope = new("全部提供商", null, null);
+    Scope scope = new(L10n.Text("全部提供商"), null, null);
     uint requestLimit = RequestStep;
-    // The report on show, the query and scope it answered, and when.
     AnalyticsReport? report;
     AnalyticsQuery? loaded;
-    Scope loadedScope = new("全部提供商", null, null);
+    Scope loadedScope = new(L10n.Text("全部提供商"), null, null);
     DateTimeOffset loadedAt;
     bool loading;
     bool failed;
@@ -67,20 +60,20 @@ sealed class AnalyticsWindow : Window
     public AnalyticsWindow(Core core, Action openProblems)
     {
         this.core = core;
-        var root = Ui.Chrome(this, "分析");
+        var root = Ui.Chrome(this, L10n.Text("分析"));
 
-        foreach (var (page, name) in new[] { (Page.Overview, "概览"), (Page.Breakdown, "提供商与模型"), (Page.Requests, "请求") })
+        foreach (var (page, name) in new[] { (Page.Overview, L10n.Text("概览")), (Page.Breakdown, L10n.Text("提供商与模型")), (Page.Requests, L10n.Text("请求")) })
         {
             pages.Items.Add(new SelectorBarItem { Text = name, Tag = page });
         }
         pages.SelectedItem = pages.Items[0];
         pages.SelectionChanged += (_, _) => ShowPage();
-        foreach (var (days, name) in new[] { (1, "今天"), (7, "最近 7 天"), (30, "最近 30 天") })
+        foreach (var (days, name) in new[] { (1, L10n.Text("今天")), (7, L10n.Text("最近 7 天")), (30, L10n.Text("最近 30 天")) })
         {
             period.Items.Add(new ComboBoxItem { Content = name, Tag = days });
         }
         period.SelectedIndex = 1;
-        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(period, "时间范围");
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(period, L10n.Text("时间范围"));
         period.SelectionChanged += (_, _) => Load();
         refresh.Click += (_, _) => Load();
 
@@ -105,7 +98,7 @@ sealed class AnalyticsWindow : Window
         about.Children.Add(context);
         Grid.SetColumn(updated, 1);
         about.Children.Add(updated);
-        var problems = new Button { Content = "问题" };
+        var problems = new Button { Content = L10n.Text("问题") };
         problems.Click += (_, _) => openProblems();
         notice.ActionButton = problems;
         Grid.SetRow(notice, 1);
@@ -122,7 +115,7 @@ sealed class AnalyticsWindow : Window
         Ui.Row(root, Ui.Divided(host), new GridLength(1, GridUnitType.Star));
         WorkspaceWindow.Size(this, 860, 620, 680, 460);
 
-        foreach (var (name, speed) in new[] { ("Token 用量", false), ("有效输出速率", true) })
+        foreach (var (name, speed) in new[] { (L10n.Text("Token 用量"), false), (L10n.Text("有效输出速率"), true) })
         {
             trendMetric.Items.Add(new SelectorBarItem { Text = name, Tag = speed });
         }
@@ -142,10 +135,9 @@ sealed class AnalyticsWindow : Window
         breakdown.Visibility = any && Shown == Page.Breakdown ? Visibility.Visible : Visibility.Collapsed;
         requests.Visibility = any && Shown == Page.Requests ? Visibility.Visible : Visibility.Collapsed;
         waiting.Visibility = any ? Visibility.Collapsed : Visibility.Visible;
-        waiting.Text = failed ? "读取失败。" : "正在读取…";
+        waiting.Text = failed ? L10n.Text("读取失败。") : L10n.Text("正在读取…");
     }
 
-    // Load asks for the chosen period and scope; only the latest answer shows.
     async void Load()
     {
         var boundaries = Boundaries((int)((ComboBoxItem)period.SelectedItem).Tag);
@@ -170,7 +162,7 @@ sealed class AnalyticsWindow : Window
             failed = false;
             if (answer.StorageWarning is { } warning && warning != reportedWarning)
             {
-                Problems.Report("保存用量记录", answer.DroppedCount > 0 ? $"{warning}（{answer.DroppedCount} 条未保存）" : warning);
+                Problems.Report(L10n.Text("保存用量记录"), answer.DroppedCount > 0 ? L10n.Text("{0}（{1} 条未保存）", L10n.Diagnostic(warning), answer.DroppedCount) : warning);
             }
             reportedWarning = answer.StorageWarning;
             ShowOverview();
@@ -184,7 +176,7 @@ sealed class AnalyticsWindow : Window
                 return;
             }
             failed = true;
-            Problems.Failing(ReadKey, "读取分析", failure);
+            Problems.Failing(ReadKey, L10n.Text("读取分析"), failure);
         }
         finally
         {
@@ -197,8 +189,6 @@ sealed class AnalyticsWindow : Window
         }
     }
 
-    // Boundaries are local midnights from days ago to now: one bucket a day,
-    // the last one ending now.
     static long[] Boundaries(int days)
     {
         var now = DateTime.Now;
@@ -219,8 +209,8 @@ sealed class AnalyticsWindow : Window
             var from = Local(query.FromMs);
             var to = Local(query.ToMs);
             context.Text = $"{from:yyyy-MM-dd}–{to:yyyy-MM-dd} · {TimeZoneInfo.Local.DisplayName} · {loadedScope.Name}";
-            ToolTipService.SetToolTip(context, $"{from:yyyy-MM-dd HH:mm} 至 {to:yyyy-MM-dd HH:mm}（不含结束时刻）");
-            updated.Text = "更新于 " + loadedAt.ToLocalTime().ToString("HH:mm");
+            ToolTipService.SetToolTip(context, L10n.Text("{0} 至 {1}（不含结束时刻）", from.ToString("yyyy-MM-dd HH:mm"), to.ToString("yyyy-MM-dd HH:mm")));
+            updated.Text = L10n.Text("更新于 {value}", loadedAt.ToLocalTime().ToString("HH:mm"));
         }
         else
         {
@@ -229,15 +219,15 @@ sealed class AnalyticsWindow : Window
         }
         if (report != null && loading)
         {
-            Notice(InfoBarSeverity.Informational, "正在读取新范围，当前仍显示上次结果。", false);
+            Notice(InfoBarSeverity.Informational, L10n.Text("正在读取新范围，当前仍显示上次结果。"), false);
         }
         else if (failed)
         {
-            Notice(InfoBarSeverity.Error, report != null ? "读取失败，保留上次结果。" : "读取失败。", true);
+            Notice(InfoBarSeverity.Error, report != null ? L10n.Text("读取失败，保留上次结果。") : L10n.Text("读取失败。"), true);
         }
         else if (report?.StorageWarning != null)
         {
-            Notice(InfoBarSeverity.Warning, "部分用量记录未能保存。", true);
+            Notice(InfoBarSeverity.Warning, L10n.Text("部分用量记录未能保存。"), true);
         }
         else
         {
@@ -253,8 +243,6 @@ sealed class AnalyticsWindow : Window
         notice.IsOpen = true;
     }
 
-    // 概览: reported tokens, performance, how the requests ended, the daily
-    // trend and what the figures mean. Rebuilt in place, its scroll stays.
     void ShowOverview()
     {
         if (report is not { } shown)
@@ -268,22 +256,22 @@ sealed class AnalyticsWindow : Window
         figures.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(2, GridUnitType.Star) });
         figures.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         var tokens = new StackPanel { Spacing = 12 };
-        tokens.Children.Add(Ui.Text("已报告 Token", "BodyStrongTextBlockStyle"));
+        tokens.Children.Add(Ui.Text(L10n.Text("已报告 Token"), "BodyStrongTextBlockStyle"));
         var pair = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 32 };
-        pair.Children.Add(Metric("输入", Tokens(totals.InputTokens), Coverage(totals.InputReportedCount, totals.RequestCount)));
-        pair.Children.Add(Metric("输出", Tokens(totals.OutputTokens), Coverage(totals.OutputReportedCount, totals.RequestCount)));
+        pair.Children.Add(Metric(L10n.Text("输入"), Tokens(totals.InputTokens), Coverage(totals.InputReportedCount, totals.RequestCount)));
+        pair.Children.Add(Metric(L10n.Text("输出"), Tokens(totals.OutputTokens), Coverage(totals.OutputReportedCount, totals.RequestCount)));
         tokens.Children.Add(pair);
         figures.Children.Add(tokens);
         var performance = new StackPanel { Spacing = 12 };
-        performance.Children.Add(Ui.Text("性能", "BodyStrongTextBlockStyle"));
-        performance.Children.Add(Metric("有效输出速率", Speed(totals.OutputTokensPerSecond), $"{totals.EligibleSpeedCount} / {totals.RequestCount} 次请求可计算"));
+        performance.Children.Add(Ui.Text(L10n.Text("性能"), "BodyStrongTextBlockStyle"));
+        performance.Children.Add(Metric(L10n.Text("有效输出速率"), Speed(totals.OutputTokensPerSecond), L10n.Text("{0} / {1} 次请求可计算", totals.EligibleSpeedCount, totals.RequestCount)));
         ToolTipService.SetToolTip(performance, SpeedDefinition);
         Grid.SetColumn(performance, 1);
         figures.Children.Add(performance);
         panel.Children.Add(figures);
 
         var ended = new StackPanel { Spacing = 4 };
-        ended.Children.Add(Ui.Text($"{totals.RequestCount:N0} 次请求", "BodyStrongTextBlockStyle"));
+        ended.Children.Add(Ui.Text(L10n.Text("{value} 次请求", totals.RequestCount.ToString("N0")), "BodyStrongTextBlockStyle"));
         ended.Children.Add(Ui.Muted(Ended(totals)));
         panel.Children.Add(ended);
 
@@ -293,17 +281,17 @@ sealed class AnalyticsWindow : Window
         }
         else
         {
-            panel.Children.Add(Ui.Muted("今日用量与性能见上方汇总。每日趋势可切换至最近 7 天或 30 天。"));
+            panel.Children.Add(Ui.Muted(L10n.Text("今日用量与性能见上方汇总。每日趋势可切换至最近 7 天或 30 天。")));
         }
 
         var notes = new StackPanel { Spacing = 8 };
-        notes.Children.Add(Ui.Muted($"完整报告总量：{Tokens(totals.TotalTokens)} Token（{Coverage(totals.TotalReportedCount, totals.RequestCount)}）"));
+        notes.Children.Add(Ui.Muted(L10n.Text("完整报告总量：{0} Token（{1}）", Tokens(totals.TotalTokens), Coverage(totals.TotalReportedCount, totals.RequestCount))));
         notes.Children.Add(Ui.Muted(TotalDefinition));
         notes.Children.Add(Ui.Muted(SpeedDefinition));
-        notes.Children.Add(Ui.Muted("仅统计 Velune LLM 网关新请求的上游用量报告，不读取 Agent 运行时历史，也没有费用记录。— 表示未知，0 表示已报告为零。"));
+        notes.Children.Add(Ui.Muted(L10n.Text("仅统计 Velune LLM 网关新请求的上游用量报告，不读取代理历史，也没有费用记录。— 表示未知，0 表示已报告为零。")));
         panel.Children.Add(new Expander
         {
-            Header = "指标与数据来源说明",
+            Header = L10n.Text("指标与数据来源说明"),
             Content = notes,
             HorizontalAlignment = HorizontalAlignment.Stretch,
             HorizontalContentAlignment = HorizontalAlignment.Left,
@@ -320,14 +308,12 @@ sealed class AnalyticsWindow : Window
         return metric;
     }
 
-    // Trend draws each day's reported input and output, or its output rate.
-    // Unreported days stay empty rather than zero.
     StackPanel Trend(AnalyticsReport shown)
     {
         var speed = (bool)trendMetric.SelectedItem.Tag;
         var trend = new StackPanel { Spacing = 10 };
         var title = new Grid();
-        title.Children.Add(Ui.Text("每日趋势", "BodyStrongTextBlockStyle"));
+        title.Children.Add(Ui.Text(L10n.Text("每日趋势"), "BodyStrongTextBlockStyle"));
         trendMetric.HorizontalAlignment = HorizontalAlignment.Right;
         if (trendMetric.Parent is Panel previous)
         {
@@ -337,11 +323,11 @@ sealed class AnalyticsWindow : Window
         trend.Children.Add(title);
 
         var buckets = shown.Trend;
-        var reading = Ui.Muted(speed ? "速率包含等待时间。" : "输入、输出按各自报告绘制；未报告不补零。");
+        var reading = Ui.Muted(speed ? L10n.Text("速率包含等待时间。") : L10n.Text("输入、输出按各自报告绘制；未报告不补零。"));
         var any = buckets.Any(bucket => speed ? bucket.Totals.OutputTokensPerSecond != null : bucket.Totals.InputTokens != null || bucket.Totals.OutputTokens != null);
         if (!any)
         {
-            var none = Ui.Muted(speed ? "暂无可计算的有效输出速率" : "暂无已报告的 Token 用量");
+            var none = Ui.Muted(speed ? L10n.Text("暂无可计算的有效输出速率") : L10n.Text("暂无已报告的 Token 用量"));
             none.Height = 160;
             none.TextAlignment = TextAlignment.Center;
             none.Padding = new Thickness(0, 64, 0, 0);
@@ -385,14 +371,13 @@ sealed class AnalyticsWindow : Window
             var label = new TextBlock { Text = day.ToString("MM-dd"), Style = Ui.Style("CaptionTextBlockStyle"), HorizontalAlignment = HorizontalAlignment.Center };
             Grid.SetRow(label, 1);
             column.Children.Add(label);
-            var detail = $"{day:yyyy-MM-dd} · 输入：{Tokens(bucket.Totals.InputTokens)} · 输出：{Tokens(bucket.Totals.OutputTokens)} · 有效输出速率：{Speed(bucket.Totals.OutputTokensPerSecond)}";
+            var detail = L10n.Text("{0} · 输入：{1} · 输出：{2} · 有效输出速率：{3}", day.ToString("yyyy-MM-dd"), Tokens(bucket.Totals.InputTokens), Tokens(bucket.Totals.OutputTokens), Speed(bucket.Totals.OutputTokensPerSecond));
             ToolTipService.SetToolTip(column, detail);
             Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(column, detail);
             column.PointerEntered += (_, _) => reading.Text = detail;
             Grid.SetColumn(column, chart.ColumnDefinitions.Count - 1);
             chart.Children.Add(column);
         }
-        // Too many days to label each: label every few.
         if (buckets.Length > 10)
         {
             foreach (var label in chart.Children.OfType<Grid>().Select(column => column.Children.OfType<TextBlock>().First()).Where((_, i) => i % 5 != 0))
@@ -404,7 +389,7 @@ sealed class AnalyticsWindow : Window
         if (!speed)
         {
             var legend = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 16 };
-            foreach (var (name, fill) in new[] { ("输入", input), ("输出", output) })
+            foreach (var (name, fill) in new[] { (L10n.Text("输入"), input), (L10n.Text("输出"), output) })
             {
                 var key = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6 };
                 key.Children.Add(new Rectangle { Width = 10, Height = 10, Style = fill, RadiusX = 2, RadiusY = 2, VerticalAlignment = VerticalAlignment.Center });
@@ -417,11 +402,10 @@ sealed class AnalyticsWindow : Window
         return trend;
     }
 
-    // 提供商与模型: each source's requests, tokens and rate, side by side.
     void BuildBreakdown()
     {
-        breakdownMode.Items.Add(new SelectorBarItem { Text = "提供商", Tag = false });
-        breakdownMode.Items.Add(new SelectorBarItem { Text = "模型", Tag = true });
+        breakdownMode.Items.Add(new SelectorBarItem { Text = L10n.Text("提供商"), Tag = false });
+        breakdownMode.Items.Add(new SelectorBarItem { Text = L10n.Text("模型"), Tag = true });
         breakdownMode.SelectedItem = breakdownMode.Items[0];
         breakdownMode.SelectionChanged += (_, _) => ShowBreakdown();
         showRequests.Click += (_, _) => ShowRequestsOf(ChosenSource());
@@ -454,14 +438,14 @@ sealed class AnalyticsWindow : Window
             return;
         }
         var models = (bool)breakdownMode.SelectedItem.Tag;
-        breakdownList.Header = Columns(BreakdownWidths, models ? "模型" : "提供商", "请求", "输入", "输出", "有效输出速率");
+        breakdownList.Header = Columns(BreakdownWidths, models ? L10n.Text("模型") : L10n.Text("提供商"), L10n.Text("请求"), L10n.Text("输入"), L10n.Text("输出"), L10n.Text("有效输出速率"));
         Keep(breakdownList, ChosenSource()?.Key, models == (breakdownList.Tag as bool?), () =>
         {
             breakdownList.Tag = models;
             foreach (var source in models ? shown.Models : shown.Providers)
             {
                 FrameworkElement name = models
-                    ? Ui.TwoLines(source.Name, shown.Providers.FirstOrDefault(provider => provider.ProviderId == source.ProviderId)?.Name ?? "未知提供商")
+                    ? Ui.TwoLines(source.Name, shown.Providers.FirstOrDefault(provider => provider.ProviderId == source.ProviderId)?.Name ?? L10n.Text("未知提供商"))
                     : new TextBlock { Text = source.Name, TextTrimming = TextTrimming.CharacterEllipsis, VerticalAlignment = VerticalAlignment.Center };
                 ToolTipService.SetToolTip(name, source.Name);
                 var totals = source.Totals;
@@ -469,15 +453,15 @@ sealed class AnalyticsWindow : Window
                     Figure($"{totals.RequestCount:N0}"),
                     Figure(Tokens(totals.InputTokens), Coverage(totals.InputReportedCount, totals.RequestCount)),
                     Figure(Tokens(totals.OutputTokens), Coverage(totals.OutputReportedCount, totals.RequestCount)),
-                    Figure(Speed(totals.OutputTokensPerSecond), $"{totals.EligibleSpeedCount} / {totals.RequestCount} 次请求可计算"));
+                    Figure(Speed(totals.OutputTokensPerSecond), L10n.Text("{0} / {1} 次请求可计算", totals.EligibleSpeedCount, totals.RequestCount)));
                 var item = new ListViewItem { Content = row, Tag = source, HorizontalContentAlignment = HorizontalAlignment.Stretch };
                 Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(item, source.Name);
-                item.ContextFlyout = Ui.Menu(Ui.MenuItem("查看请求…", () => ShowRequestsOf(source)));
+                item.ContextFlyout = Ui.Menu(Ui.MenuItem(L10n.Text("查看请求…"), () => ShowRequestsOf(source)));
                 breakdownList.Items.Add(item);
             }
             if (breakdownList.Items.Count == 0)
             {
-                breakdownList.Header = Ui.Muted("这段时间没有经 Velune 网关的请求。");
+                breakdownList.Header = Ui.Muted(L10n.Text("这段时间没有经 Velune 网关的请求。"));
                 ((FrameworkElement)breakdownList.Header).Margin = new Thickness(20, 12, 20, 12);
             }
         }, item => ((item as ListViewItem)?.Tag as AnalyticsBreakdown)?.Key);
@@ -489,7 +473,6 @@ sealed class AnalyticsWindow : Window
         new(1, GridUnitType.Star), new(70), new(110), new(110), new(150),
     ];
 
-    // ShowRequestsOf narrows 请求 to a source and goes there.
     void ShowRequestsOf(AnalyticsBreakdown? source)
     {
         if (source == null)
@@ -504,12 +487,11 @@ sealed class AnalyticsWindow : Window
         Load();
     }
 
-    // 请求: single requests, newest first, each with a read-only detail.
     void BuildRequests()
     {
         clearFilter.Click += (_, _) =>
         {
-            scope = new Scope("全部提供商", null, null);
+            scope = new Scope(L10n.Text("全部提供商"), null, null);
             requestLimit = RequestStep;
             Load();
         };
@@ -560,9 +542,9 @@ sealed class AnalyticsWindow : Window
         {
             return;
         }
-        filter.Text = "筛选：" + loadedScope.Name;
+        filter.Text = L10n.Text("筛选：{value}", loadedScope.Name);
         clearFilter.Visibility = loadedScope.ProviderId != null ? Visibility.Visible : Visibility.Collapsed;
-        requestList.Header = Columns(RequestWidths, "时间", "提供商 / 模型", "结果", "输出 Token");
+        requestList.Header = Columns(RequestWidths, L10n.Text("时间"), L10n.Text("提供商 / 模型"), L10n.Text("结果"), L10n.Text("输出 Token"));
         Keep(requestList, ChosenRequest()?.RequestId, sameScope, () =>
         {
             foreach (var request in shown.Requests)
@@ -575,25 +557,23 @@ sealed class AnalyticsWindow : Window
                     Figure(Tokens(request.OutputTokens)));
                 var item = new ListViewItem { Content = row, Tag = request, HorizontalContentAlignment = HorizontalAlignment.Stretch };
                 Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(item, $"{request.ProviderName} {request.ProviderModelId} {Outcome(request.Outcome)}");
-                item.ContextFlyout = Ui.Menu(Ui.MenuItem("显示详情…", () => Detail(request)));
+                item.ContextFlyout = Ui.Menu(Ui.MenuItem(L10n.Text("显示详情…"), () => Detail(request)));
                 requestList.Items.Add(item);
             }
             if (requestList.Items.Count == 0)
             {
-                requestList.Header = Ui.Muted("这段时间没有经 Velune 网关的请求。");
+                requestList.Header = Ui.Muted(L10n.Text("这段时间没有经 Velune 网关的请求。"));
                 ((FrameworkElement)requestList.Header).Margin = new Thickness(20, 12, 20, 12);
             }
         }, item => ((item as ListViewItem)?.Tag as AnalyticsRequest)?.RequestId);
         showDetail.IsEnabled = ChosenRequest() != null;
         var total = shown.Overview.RequestCount;
-        requestCount.Text = $"最近 {shown.Requests.Length} / {total} 条请求记录";
+        requestCount.Text = L10n.Text("最近 {0} / {1} 条请求记录", shown.Requests.Length, total);
         var partial = total > (ulong)shown.Requests.Length;
         more.Visibility = partial && requestLimit < RequestMost ? Visibility.Visible : Visibility.Collapsed;
         most.Visibility = partial && requestLimit >= RequestMost ? Visibility.Visible : Visibility.Collapsed;
     }
 
-    // Detail shows one request read-only: what it was and how it went, its
-    // reasoning and cache usage, and its identifiers.
     async void Detail(AnalyticsRequest? request)
     {
         if (request == null || Content.XamlRoot == null)
@@ -602,39 +582,39 @@ sealed class AnalyticsWindow : Window
         }
         var panel = new StackPanel { Spacing = 16 };
         panel.Children.Add(Facts(
-            ("结果", Outcome(request.Outcome)),
-            ("提供商", request.ProviderName),
-            ("模型 ID", request.ProviderModelId),
-            ("协议", ProtocolName(request.Protocol)),
-            ("开始", Local(request.StartedAtMs).ToString("yyyy-MM-dd HH:mm:ss")),
-            ("输入 Token", Tokens(request.InputTokens)),
-            ("输出 Token", Tokens(request.OutputTokens)),
-            ("有效输出速率", Speed(request.OutputTokensPerSecond)),
-            ("请求耗时", Duration(request.ElapsedMs)),
-            ("首输出延迟", Duration(request.FirstOutputMs))));
+            (L10n.Text("结果"), Outcome(request.Outcome)),
+            (L10n.Text("提供商"), request.ProviderName),
+            (L10n.Text("模型 ID"), request.ProviderModelId),
+            (L10n.Text("协议"), ProtocolName(request.Protocol)),
+            (L10n.Text("开始"), Local(request.StartedAtMs).ToString("yyyy-MM-dd HH:mm:ss")),
+            (L10n.Text("输入 Token"), Tokens(request.InputTokens)),
+            (L10n.Text("输出 Token"), Tokens(request.OutputTokens)),
+            (L10n.Text("有效输出速率"), Speed(request.OutputTokensPerSecond)),
+            (L10n.Text("请求耗时"), Duration(request.ElapsedMs)),
+            (L10n.Text("首输出延迟"), Duration(request.FirstOutputMs))));
         var usage = new StackPanel { Spacing = 8 };
         usage.Children.Add(Facts(
-            ("推理 Token", Tokens(request.ReasoningOutputTokens)),
-            ("普通输入", Tokens(request.UncachedInputTokens)),
-            ("缓存输入", Tokens(request.CachedInputTokens)),
-            ("缓存读取", Tokens(request.CacheReadInputTokens)),
-            ("缓存创建", Tokens(request.CacheCreationInputTokens))));
-        usage.Children.Add(Ui.Muted("缓存字段按上游协议保留，不再次加到已归一的输入中；推理 Token 属于输出子集。"));
-        panel.Children.Add(Section("推理与缓存用量", usage));
-        panel.Children.Add(Section("请求信息", Facts(
-            ("请求编号", request.RequestId),
-            ("HTTP 状态", request.Status?.ToString() ?? "—"),
-            ("业务终态耗时", Duration(request.TerminalElapsedMs)),
-            ("用量报告", request.UsageReported ? request.UsageComplete ? "完整" : "部分" : "未报告"))));
+            (L10n.Text("推理 Token"), Tokens(request.ReasoningOutputTokens)),
+            (L10n.Text("普通输入"), Tokens(request.UncachedInputTokens)),
+            (L10n.Text("缓存输入"), Tokens(request.CachedInputTokens)),
+            (L10n.Text("缓存读取"), Tokens(request.CacheReadInputTokens)),
+            (L10n.Text("缓存创建"), Tokens(request.CacheCreationInputTokens))));
+        usage.Children.Add(Ui.Muted(L10n.Text("缓存字段按上游协议保留，不再次加到已归一的输入中；推理 Token 属于输出子集。")));
+        panel.Children.Add(Section(L10n.Text("推理与缓存用量"), usage));
+        panel.Children.Add(Section(L10n.Text("请求信息"), Facts(
+            (L10n.Text("请求编号"), request.RequestId),
+            (L10n.Text("HTTP 状态"), request.Status?.ToString() ?? "—"),
+            (L10n.Text("业务终态耗时"), Duration(request.TerminalElapsedMs)),
+            (L10n.Text("用量报告"), request.UsageReported ? request.UsageComplete ? L10n.Text("完整") : L10n.Text("部分") : L10n.Text("未报告")))));
         var notes = new StackPanel { Spacing = 8 };
         notes.Children.Add(Ui.Muted(SpeedDefinition));
-        notes.Children.Add(Ui.Muted("首输出延迟从上游派发到首次正文、推理或工具内容；非流式响应未知。请求耗时涵盖完成接收、失败或取消；速率仅使用可确认的业务终态耗时。— 表示未知。"));
-        panel.Children.Add(Section("指标说明", notes));
+        notes.Children.Add(Ui.Muted(L10n.Text("首输出延迟从上游派发到首次正文、推理或工具内容；非流式响应未知。请求耗时涵盖完成接收、失败或取消；速率仅使用可确认的业务终态耗时。— 表示未知。")));
+        panel.Children.Add(Section(L10n.Text("指标说明"), notes));
         var dialog = new ContentDialog
         {
-            Title = "请求详情",
+            Title = L10n.Text("请求详情"),
             Content = new ScrollViewer { Content = panel, MaxHeight = 460 },
-            CloseButtonText = "完成",
+            CloseButtonText = L10n.Text("完成"),
             DefaultButton = ContentDialogButton.Close,
             XamlRoot = Content.XamlRoot,
         };
@@ -649,7 +629,6 @@ sealed class AnalyticsWindow : Window
         };
     }
 
-    // Facts lists labelled values whose text can be selected and copied.
     static Grid Facts(params (string Label, string Value)[] facts)
     {
         var grid = new Grid { ColumnSpacing = 12, RowSpacing = 8 };
@@ -669,8 +648,6 @@ sealed class AnalyticsWindow : Window
         return grid;
     }
 
-    // Keep rebuilds a list in place: the same scope keeps its selection and
-    // scroll position, another starts at the top.
     static void Keep(ListView list, string? selected, bool same, Action rebuild, Func<object, string?> key)
     {
         var scroller = Ui.Descendant<ScrollViewer>(list);
@@ -727,33 +704,33 @@ sealed class AnalyticsWindow : Window
 
     static string Ended(AnalyticsTotals totals)
     {
-        var parts = new List<string> { $"{totals.CompletedCount} 次完成" };
-        foreach (var (count, name) in new[] { (totals.FailedCount, "失败"), (totals.CancelledCount, "取消"), (totals.IncompleteCount, "未完成"), (totals.RejectedCount, "拒绝") })
+        var parts = new List<string> { L10n.Text("{value} 次完成", totals.CompletedCount) };
+        foreach (var (count, name) in new[] { (totals.FailedCount, L10n.Text("失败")), (totals.CancelledCount, L10n.Text("已取消")), (totals.IncompleteCount, L10n.Text("未完成")), (totals.RejectedCount, L10n.Text("被拒绝")) })
         {
             if (count > 0)
             {
-                parts.Add($"{count} 次{name}");
+                parts.Add(L10n.Text("{0} 次{1}", count, name));
             }
         }
         return string.Join(" · ", parts);
     }
 
     static DateTime Local(long ms) => DateTimeOffset.FromUnixTimeMilliseconds(ms).LocalDateTime;
-    static string Coverage(ulong known, ulong total) => $"{known} / {total} 次请求报告";
+    static string Coverage(ulong known, ulong total) => L10n.Text("{0} / {1} 次请求报告", known, total);
     static string Tokens(ulong? value) => value is { } count ? TokenCount.Format(count) : "—";
     static string Speed(double? value) => value is { } rate && double.IsFinite(rate) ? TokenCount.Rate(rate) + " Token/s" : "—";
 
     static string Duration(ulong? ms) => ms is { } value
-        ? value >= 60_000 ? $"{value / 60_000} 分 {value % 60_000 / 1000.0:0.00} 秒" : $"{value / 1000.0:0.00} 秒"
+        ? value >= 60_000 ? L10n.Text("{0} 分 {1} 秒", value / 60_000, (value % 60_000 / 1000.0).ToString("0.00")) : L10n.Text("{value} 秒", (value / 1000.0).ToString("0.00"))
         : "—";
 
     static string Outcome(AnalyticsOutcome outcome) => outcome switch
     {
-        AnalyticsOutcome.Completed => "完成",
-        AnalyticsOutcome.Incomplete => "未完成",
-        AnalyticsOutcome.Failed => "失败",
-        AnalyticsOutcome.Cancelled => "取消",
-        AnalyticsOutcome.Rejected => "拒绝",
+        AnalyticsOutcome.Completed => L10n.Text("已完成"),
+        AnalyticsOutcome.Incomplete => L10n.Text("未完成"),
+        AnalyticsOutcome.Failed => L10n.Text("失败"),
+        AnalyticsOutcome.Cancelled => L10n.Text("已取消"),
+        AnalyticsOutcome.Rejected => L10n.Text("被拒绝"),
         _ => outcome.ToString(),
     };
 

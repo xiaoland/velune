@@ -152,6 +152,7 @@ struct ActiveRelayActor {
     inactive_timeout: Pin<Box<time::Sleep>>,
     /// Token indicating the [`ActiveRelayActor`] should stop.
     stop_token: CancellationToken,
+    local_route_ips: BTreeSet<IpAddr>,
     metrics: Arc<SocketMetrics>,
     my_relay: HomeRelayWatch,
 }
@@ -180,6 +181,12 @@ enum ActiveRelayMessage {
 enum ActiveRelayPrioMessage {
     /// Returns whether or not this relay can reach the EndpointId.
     HasEndpointRoute(EndpointId, oneshot::Sender<bool>),
+}
+
+enum RelayBackoffWake {
+    Elapsed,
+    NewRoute,
+    Shutdown,
 }
 
 /// Configuration needed to start an [`ActiveRelayActor`].
@@ -279,6 +286,7 @@ impl ActiveRelayActor {
             is_home_relay: false,
             inactive_timeout: Box::pin(time::sleep(RELAY_INACTIVE_CLEANUP_TIME)),
             stop_token,
+            local_route_ips: BTreeSet::new(),
             metrics,
             my_relay,
         }
@@ -338,8 +346,10 @@ impl ActiveRelayActor {
                     break;
                 };
                 debug!("retry in {delay:?}");
-                if !self.sleep_backoff(delay).await {
-                    break;
+                match self.sleep_backoff(delay).await {
+                    RelayBackoffWake::Elapsed => {}
+                    RelayBackoffWake::NewRoute => backoff = Self::build_backoff(),
+                    RelayBackoffWake::Shutdown => break,
                 }
             } else {
                 // If the relay connection remained established long enough so that we received a pong
@@ -358,8 +368,8 @@ impl ActiveRelayActor {
     /// disconnected relay cannot have an endpoint route) keeps that lookup from stalling
     /// for however long is left of this relay's own unrelated backoff.
     ///
-    /// Returns `false` if the actor should shut down instead of retrying.
-    async fn sleep_backoff(&mut self, delay: Duration) -> bool {
+    /// A new usable local address makes an earlier dial failure stale.
+    async fn sleep_backoff(&mut self, delay: Duration) -> RelayBackoffWake {
         let sleep = time::sleep(delay);
         tokio::pin!(sleep);
         loop {
@@ -367,12 +377,12 @@ impl ActiveRelayActor {
                 biased;
                 _ = self.stop_token.cancelled() => {
                     debug!("Shutdown.");
-                    return false;
+                    return RelayBackoffWake::Shutdown;
                 }
                 msg = self.prio_inbox.recv() => {
                     let Some(msg) = msg else {
                         warn!("Priority inbox closed, shutdown.");
-                        return false;
+                        return RelayBackoffWake::Shutdown;
                     };
                     match msg {
                         ActiveRelayPrioMessage::HasEndpointRoute(_peer, sender) => {
@@ -380,9 +390,38 @@ impl ActiveRelayActor {
                         }
                     }
                 }
-                _ = &mut sleep => return true,
+                msg = self.inbox.recv() => {
+                    let Some(msg) = msg else {
+                        debug!("Inbox closed, shutdown.");
+                        return RelayBackoffWake::Shutdown;
+                    };
+                    match msg {
+                        ActiveRelayMessage::SetHomeRelay(is_home) => self.set_home_relay(is_home),
+                        ActiveRelayMessage::CheckConnection { local_ips } => {
+                            if self.update_local_route(&local_ips) {
+                                return RelayBackoffWake::NewRoute;
+                            }
+                        }
+                    }
+                }
+                _ = &mut sleep => return RelayBackoffWake::Elapsed,
             }
         }
+    }
+
+    fn update_local_route(&mut self, local_ips: &[IpAddr]) -> bool {
+        let current = local_ips
+            .iter()
+            .copied()
+            .filter(|ip| !ip.is_loopback() && !ip.is_unspecified())
+            .filter(|ip| match ip {
+                IpAddr::V4(ip) => !ip.is_link_local(),
+                IpAddr::V6(ip) => !ip.is_unicast_link_local(),
+            })
+            .collect::<BTreeSet<_>>();
+        let available = !current.is_empty() && current != self.local_route_ips;
+        self.local_route_ips = current;
+        available
     }
 
     fn build_backoff() -> impl Backoff {
@@ -496,9 +535,11 @@ impl ActiveRelayActor {
                         ActiveRelayMessage::SetHomeRelay(is_home) => {
                             self.set_home_relay(is_home);
                         }
-                        ActiveRelayMessage::CheckConnection { .. } => {}
-
-
+                        ActiveRelayMessage::CheckConnection { local_ips } => {
+                            if self.update_local_route(&local_ips) {
+                                dialing_fut.as_mut().set(self.dial_relay());
+                            }
+                        }
                     }
                 }
                 _ = send_datagram_flush.tick() => {
@@ -625,6 +666,7 @@ impl ActiveRelayActor {
                             }
                         }
                         ActiveRelayMessage::CheckConnection { local_ips } => {
+                            self.update_local_route(&local_ips);
                             match client_stream.local_addr() {
                                 Some(addr) if local_ips.contains(&addr.ip()) => {
                                     let data = state.ping_tracker.new_ping();

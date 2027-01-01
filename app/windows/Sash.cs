@@ -4,15 +4,10 @@ using Microsoft.UI.Xaml.Controls;
 
 namespace Velune;
 
-// Sash divides two parts of a window and resizes them: a hairline with a
-// wider grip over it. Dragging changes the sizes live; the layout keeps them
-// on release; a double click restores the default or even sizes.
 sealed class Sash : Grid
 {
     const double Grip = 6;
 
-    // Across tells whether it divides left from right (dragged sideways);
-    // line draws the hairline where nothing else divides the parts.
     public Sash(bool across, Action<double> drag, Action done, Action reset, bool line = false)
     {
         Background = new Microsoft.UI.Xaml.Media.SolidColorBrush(Microsoft.UI.Colors.Transparent);

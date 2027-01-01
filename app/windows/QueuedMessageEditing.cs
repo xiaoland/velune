@@ -28,12 +28,10 @@ public sealed partial class ConversationView
             using var editor = new QueuedMessageEdit(Model, window, conversationID, message, instruction);
             await window.ShowDialog(editor.Dialog);
         }
-        catch (Exception failure) { Problems.Report("编辑排队消息", failure, Model.Device); }
+        catch (Exception failure) { Problems.Report(L10n.Text("编辑排队消息"), failure, Model.Device); }
         finally { showingQueuedEditor = false; }
     }
 
-    // The queue entry owns the submitted instruction. Each original attachment
-    // remains an index into that revision, including a file on the execution host.
     sealed class QueuedMessageEdit : IDisposable
     {
         readonly Conversation conversation;
@@ -43,7 +41,7 @@ public sealed partial class ConversationView
         readonly QueuedMessageEditContext original;
         readonly TurnChoice originalChoice;
         readonly TextBox input = new() { AcceptsReturn = true, TextWrapping = TextWrapping.Wrap, MinHeight = 96, MaxHeight = 280 };
-        readonly Button attach = Ui.IconButton("\uE723", "添加附件");
+        readonly Button attach = Ui.IconButton("\uE723", L10n.Text("添加附件"));
         readonly Button agent = new() { Flyout = new MenuFlyout() };
         readonly Button permission = new() { Flyout = new MenuFlyout() };
         readonly StackPanel chips = new() { Orientation = Orientation.Horizontal, Spacing = 6 };
@@ -56,17 +54,20 @@ public sealed partial class ConversationView
         int uploading;
         bool saving, composing, closed;
 
-        public ContentDialog Dialog { get; } = new() { Title = "编辑排队消息", PrimaryButtonText = "保存修改", CloseButtonText = "取消" };
+        public ContentDialog Dialog { get; } = new() { Title = L10n.Text("编辑排队消息"), PrimaryButtonText = L10n.Text("保存修改"), CloseButtonText = L10n.Text("取消") };
 
         TurnChoice Current => choices[runtimeID];
         NextTurn Execution => conversation.ResolveQueuedExecution(runtimeID, Current);
         string? EntryIssue => conversation.QueuedEditIssue(conversationID, messageID, original.Revision);
         bool CanEdit => !closed && !saving && EntryIssue == null;
         string? ConfigurationIssue(NextTurn next) => conversation.Configuration.Runtime(runtimeID) is not { Enabled: true }
-            ? "所选运行时当前不可用。" : next.ChosenModelUnavailable ? "所选模型当前不可用。" : null;
+            ? L10n.Text("所选代理当前不可用。") : next.ChosenModelUnavailable ? L10n.Text("所选模型当前不可用。")
+            : !next.EffortReady ? Conversation.EffortUnavailableMessage(conversation.QueuedEditCatalog(runtimeID)) : null;
+        bool ExecutionUnchanged => runtimeID == original.RuntimeId && Equals(Current, originalChoice);
+        string? DisplayedEffort(NextTurn next) => ExecutionUnchanged ? originalChoice.Effort : next.EffectiveEffort;
         bool CanSave(NextTurn next) => CanEdit && !conversation.Busy && !composing && uploading == 0
             && (!string.IsNullOrWhiteSpace(input.Text) || attachments.Count != 0)
-            && ((runtimeID == original.RuntimeId && Equals(Current, originalChoice)) || ConfigurationIssue(next) == null);
+            && (ExecutionUnchanged || ConfigurationIssue(next) == null);
 
         public QueuedMessageEdit(Conversation conversation, WorkspaceWindow window, string conversationID, QueuedMessage message, QueuedMessageEditContext instruction)
         {
@@ -139,15 +140,15 @@ public sealed partial class ConversationView
             {
                 ModelSelection.Native native => native.ModelId,
                 ModelSelection.Managed managed => managed.ModelRecordKey,
-                _ => "运行时默认",
+                _ => L10n.Text("代理默认"),
             });
             var runtime = conversation.Configuration.Runtime(runtimeID)?.Name ?? runtimeID;
-            var title = string.Join(" · ", new[] { runtime, modelLabel, Current.Effort }.OfType<string>());
+            var title = string.Join(" · ", new[] { runtime, modelLabel, DisplayedEffort(next) }.OfType<string>());
             agent.Content = new TextBlock { Text = title, MaxWidth = 250, TextTrimming = TextTrimming.CharacterEllipsis };
             ToolTipService.SetToolTip(agent, title);
-            permission.Content = next.PermissionMode?.Label ?? Current.PermissionMode ?? "权限";
+            permission.Content = next.PermissionMode is { } mode ? L10n.Text(mode.Label) : Current.PermissionMode ?? L10n.Text("权限");
             permission.Visibility = Visible(next.PermissionModes.Length != 0 || Current.PermissionMode != null);
-            Dialog.PrimaryButtonText = saving ? "正在保存…" : "保存修改";
+            Dialog.PrimaryButtonText = saving ? L10n.Text("正在保存…") : L10n.Text("保存修改");
             Dialog.IsPrimaryButtonEnabled = CanSave(next);
             notice.Text = string.Join("\n", new[] { EntryIssue, failure, ConfigurationIssue(next) }.Where(text => !string.IsNullOrWhiteSpace(text)).Distinct());
             notice.TextWrapping = TextWrapping.Wrap;
@@ -156,12 +157,12 @@ public sealed partial class ConversationView
             chips.Children.Clear();
             foreach (var entry in attachments)
             {
-                var remove = Ui.IconButton("\uE711", "移除「" + entry.Item.Name + "」");
+                var remove = Ui.IconButton("\uE711", L10n.Text("移除「{value}」", entry.Item.Name));
                 remove.IsEnabled = CanEdit;
                 remove.Click += (_, _) => { if (CanEdit && attachments.Remove(entry)) Render(); };
                 chips.Children.Add(Chip(entry.Item.Image ? "\uEB9F" : "\uE8A5", entry.Item.Name, remove));
             }
-            if (uploading != 0) chips.Children.Add(Chip(null, "正在上传…", null));
+            if (uploading != 0) chips.Children.Add(Chip(null, L10n.Text("正在上传…"), null));
             scroller.Visibility = Visible(chips.Children.Count != 0);
         }
 
@@ -170,9 +171,12 @@ public sealed partial class ConversationView
             menu.Items.Clear();
             if (!CanEdit) return;
             var next = Execution;
-            var runtimeMenu = new MenuFlyoutSubItem { Text = "运行时" };
-            foreach (var runtime in conversation.Configuration.Runtimes.Where(candidate => candidate.Enabled))
-                runtimeMenu.Items.Add(Choice("queued-runtime", runtime.Name, runtime.Id == runtimeID, () =>
+            var currentEffort = DisplayedEffort(next);
+            var runtimeMenu = new MenuFlyoutSubItem { Text = L10n.Text("代理") };
+            if (conversation.Configuration.Catalog.Environment(runtimeID) is { } environment)
+                menu.Items.Add(Heading(L10n.Text("运行环境：{value}", environment.DisplayName())));
+            Ui.AddAgentChoices(runtimeMenu.Items, conversation.Configuration, conversation.Configuration.Runtimes, runtime =>
+                Choice("queued-runtime", runtime.Name, runtime.Id == runtimeID, () =>
                 {
                     if (!CanEdit) return;
                     runtimeID = runtime.Id;
@@ -182,22 +186,21 @@ public sealed partial class ConversationView
                 }));
             menu.Items.Add(runtimeMenu);
 
-            var modelMenu = new MenuFlyoutSubItem { Text = "模型" };
+            var modelMenu = new MenuFlyoutSubItem { Text = L10n.Text("模型") };
             var catalog = conversation.QueuedEditCatalog(runtimeID);
-            if (catalog is { Loading: true }) modelMenu.Items.Add(Heading("正在读取运行时的模型…"));
-            else if (catalog is { Failure.Length: > 0 }) modelMenu.Items.Add(Heading("无法读取运行时的模型"));
-            modelMenu.Items.Add(Choice("queued-model", "运行时默认", Current.Model == null, () => Choose(Current with { Model = null, Effort = null })));
+            if (catalog is { Loading: true }) modelMenu.Items.Add(Heading(L10n.Text("正在读取代理的模型…")));
+            else if (catalog is { Failure.Length: > 0 }) modelMenu.Items.Add(Heading(L10n.Text("无法读取代理的模型")));
+            modelMenu.Items.Add(Choice("queued-model", L10n.Text("代理默认"), Current.Model == null, () => Choose(Current with { Model = null, Effort = null })));
             foreach (var model in next.Models)
                 modelMenu.Items.Add(Choice("queued-model", model.Name, Equals(model.Selection, Current.Model), () =>
-                    Choose(Current with { Model = model.Selection, Effort = model.ReasoningEfforts.Contains(Current.Effort) ? Current.Effort : null })));
-            modelMenu.Items.Add(Item("重新读取模型", () => conversation.LoadCatalog(runtimeID, true), catalog is not { Loading: true }));
+                    Choose(Current with { Model = model.Selection, Effort = model.ReasoningEfforts.Contains(currentEffort) ? currentEffort : null })));
+            modelMenu.Items.Add(Item(L10n.Text("重新读取模型"), () => conversation.LoadCatalog(runtimeID, true), catalog is not { Loading: true }));
             menu.Items.Add(modelMenu);
 
             if (next.Efforts.Length == 0) return;
-            var effortMenu = new MenuFlyoutSubItem { Text = "推理强度" };
-            effortMenu.Items.Add(Choice("queued-effort", "运行时默认", Current.Effort == null, () => Choose(Current with { Effort = null })));
+            var effortMenu = new MenuFlyoutSubItem { Text = currentEffort is { } selected ? L10n.Text("推理强度：{value}", selected) : L10n.Text("推理强度") };
             foreach (var effort in next.Efforts)
-                effortMenu.Items.Add(Choice("queued-effort", effort, effort == Current.Effort, () => Choose(Current with { Effort = effort })));
+                effortMenu.Items.Add(Choice("queued-effort", effort, effort == currentEffort, () => Choose(Current with { Effort = effort })));
             menu.Items.Add(effortMenu);
         }
 
@@ -205,11 +208,11 @@ public sealed partial class ConversationView
         {
             menu.Items.Clear();
             if (!CanEdit) return;
-            menu.Items.Add(Choice("queued-permission", "沿用运行时设置", Current.PermissionMode == null, () => Choose(Current with { PermissionMode = null })));
+            menu.Items.Add(Choice("queued-permission", L10n.Text("沿用代理设置"), Current.PermissionMode == null, () => Choose(Current with { PermissionMode = null })));
             foreach (var mode in Execution.PermissionModes)
             {
-                var item = Choice("queued-permission", mode.Label, mode.Id == Current.PermissionMode, () => Choose(Current with { PermissionMode = mode.Id }));
-                ToolTipService.SetToolTip(item, mode.Detail);
+                var item = Choice("queued-permission", L10n.Text(mode.Label), mode.Id == Current.PermissionMode, () => Choose(Current with { PermissionMode = mode.Id }));
+                ToolTipService.SetToolTip(item, L10n.Text(mode.Detail));
                 menu.Items.Add(item);
             }
         }
@@ -255,7 +258,7 @@ public sealed partial class ConversationView
                 var attachment = await conversation.UploadQueuedAttachment(name, content);
                 if (!closed) attachments.Add((attachment, null));
             }
-            catch (Exception problem) { Fail("无法添加「" + name + "」：" + Core.Describe(problem)); }
+            catch (Exception problem) { Fail(L10n.Text("无法添加「{0}」：{1}", name, Core.Describe(problem))); }
             finally { uploading--; Render(); }
         }
 
@@ -274,7 +277,7 @@ public sealed partial class ConversationView
                 else if (content.Contains(StandardDataFormats.Bitmap))
                 {
                     args.Handled = true;
-                    await AddAttachment($"粘贴的图片 {DateTime.Now:HHmmss}.png", () => ReadPastedImage(content));
+                    await AddAttachment(L10n.Text("粘贴的图片 {value}.png", DateTime.Now.ToString("HHmmss")), () => ReadPastedImage(content));
                 }
             }
             catch (Exception problem) { Fail(Core.Describe(problem)); }
@@ -292,17 +295,19 @@ public sealed partial class ConversationView
 
         async Task Save()
         {
-            if (!CanSave(Execution)) return;
+            var next = Execution;
+            if (!CanSave(next)) return;
+            var choice = Current;
             saving = true;
             failure = "";
             Render();
             bool saved = false;
             try
             {
-                saved = await conversation.ReplaceQueued(conversationID, messageID, original.Revision, runtimeID, Current,
+                saved = await conversation.ReplaceQueued(conversationID, messageID, original.Revision, runtimeID, choice,
                     [.. attachments.Select(entry => entry.OriginalIndex).OfType<uint>()], input.Text,
                     [.. attachments.Where(entry => entry.OriginalIndex == null).Select(entry => entry.Item.Reference)], Fail);
-                if (!saved && failure.Length == 0) Fail("未能保存，当前修改仍保留。");
+                if (!saved && failure.Length == 0) Fail(L10n.Text("未能保存，当前修改仍保留。"));
             }
             catch (Exception problem) { Fail(Core.Describe(problem)); }
             finally { saving = false; }

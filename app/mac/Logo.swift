@@ -1,16 +1,17 @@
-import SwiftUI
+import AppKit
 
-// Exact geometry from the supplied neutral optical masters.
-// Small and medium retain their separate inner returns and inter-piece spacing.
-struct VeluneMark: Shape {
+private struct VeluneMark {
     let smallMaster: Bool
     let rightPiece: Bool
-    func path(in rect: CGRect) -> Path {
+    func path(in rect: CGRect, flipped: Bool = true) -> CGPath {
         let side = min(rect.width, rect.height)
-        return (smallMaster ? small() : medium()).applying(CGAffineTransform(scaleX: side / 1024, y: side / 1024)).applying(CGAffineTransform(translationX: rect.midX - side / 2, y: rect.midY - side / 2))
+        let scale = side / 1024
+        var transform = CGAffineTransform(a: scale, b: 0, c: 0, d: flipped ? scale : -scale,
+                                          tx: rect.midX - side / 2, ty: rect.midY + (flipped ? -side / 2 : side / 2))
+        return (smallMaster ? small() : medium()).copy(using: &transform) ?? CGMutablePath()
     }
-    private func small() -> Path {
-        var p = Path()
+    private func small() -> CGPath {
+        let p = CGMutablePath()
         if rightPiece {
             p.move(to: CGPoint(x: 750, y: 238))
             p.addLine(to: CGPoint(x: 920, y: 238))
@@ -44,8 +45,8 @@ struct VeluneMark: Shape {
         }
         return p
     }
-    private func medium() -> Path {
-        var p = Path()
+    private func medium() -> CGPath {
+        let p = CGMutablePath()
         if rightPiece {
             p.move(to: CGPoint(x: 740, y: 241))
             p.addLine(to: CGPoint(x: 910, y: 241))
@@ -81,13 +82,18 @@ struct VeluneMark: Shape {
     }
 }
 
-struct VeluneLogo: View {
-    @Environment(\.colorScheme) private var colorScheme
-    let size: CGFloat
-    var body: some View {
-        ZStack {
-            VeluneMark(smallMaster: size < 32, rightPiece: false).fill(colorScheme == .dark ? VeluneTheme.darkLeft : VeluneTheme.graphiteLeft)
-            VeluneMark(smallMaster: size < 32, rightPiece: true).fill(colorScheme == .dark ? VeluneTheme.darkRight : VeluneTheme.graphiteRight)
-        }.frame(width: size, height: size).accessibilityLabel("Velune")
+@MainActor enum VeluneLogoImage {
+    static func make(size: CGFloat) -> NSImage {
+        NSImage(size: NSSize(width: size, height: size), flipped: false) { rect in
+            guard let context = NSGraphicsContext.current?.cgContext else { return false }
+            let dark = NSAppearance.currentDrawing().bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            for rightPiece in [false, true] {
+                let mark = VeluneMark(smallMaster: size < 32, rightPiece: rightPiece)
+                context.addPath(mark.path(in: rect, flipped: false))
+                context.setFillColor(VeluneTheme.brandColor(dark: dark, rightPiece: rightPiece).cgColor)
+                context.fillPath()
+            }
+            return true
+        }
     }
 }

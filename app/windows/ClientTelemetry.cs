@@ -20,54 +20,118 @@ sealed class ClientTelemetry
     public VeluneTelemetry Binding { get; }
     readonly object transition = new();
     Generation? current;
+    VeluneTelemetryStatusObserver? activationObserver;
 
     public ClientTelemetry(string home)
     {
         Binding = VeluneTelemetry.Open(new BindingTelemetryOptions(home, "windows", "0.1 beta.1",
             Environment.GetEnvironmentVariable("VELUNE_TELEMETRY_PROFILE"), Environment.GetEnvironmentVariable("VELUNE_RUN_ID"), true));
     }
+    public sealed class ActivationFailed(ulong revision) : Exception
+    {
+        public ulong Revision { get; } = revision;
+    }
+
     public void Start()
     {
         lock (transition)
         {
+            if (activationObserver != null) return;
             var state = Binding.Snapshot();
-            if (!state.ConfigurationAvailable || state.Status == "development_configuration_unavailable") return;
-            try
+            if (state.Status == "stopped") return;
+            if (state.ConfigurationAvailable && state.Status is not ("development_configuration_unavailable" or "awaiting_native"))
             {
-                if (state.Preference == TelemetryPreference.On || state.Preference == TelemetryPreference.Unset && state.DevelopmentOverride) Apply(Binding.PrepareSaved());
-                else Binding.ConfirmNative(state.Revision, true);
+                try
+                {
+                    if (state.Preference == TelemetryPreference.On || state.Preference == TelemetryPreference.Unset && state.DevelopmentOverride) Commit(Binding.PrepareSaved());
+                    else Binding.ConfirmNative(state.Revision, true);
+                }
+                catch { ConfirmFailure(state.Revision); }
             }
-            catch { Binding.ConfirmNative(Binding.Snapshot().Revision, false); }
+            var observer = Binding.ObserveStatus();
+            activationObserver = observer;
+            new Thread(() => FollowActivations(observer)) { IsBackground = true, Name = "Velune telemetry activation" }.Start();
         }
     }
-    public void Save(ulong revision, TelemetryPreference preference, TelemetryProfile? profile)
+
+    void FollowActivations(VeluneTelemetryStatusObserver observer)
     {
-        lock (transition) Apply(Binding.Prepare(revision, preference, profile));
-    }
-    void Apply(TelemetryPreparation candidate)
-    {
-        Transport? prepared;
-        try { prepared = candidate.Profile is { } profile ? new Transport(profile) : null; }
-        catch { Binding.CancelPreparation(candidate.Id); throw; }
-        ulong revision;
-        try { revision = Binding.Commit(candidate.Id); }
-        catch { prepared?.Revoke(); Binding.CancelPreparation(candidate.Id); throw; }
-        // Disposing the retired listeners before creating replacements prevents overlapping Activity sampling.
         try
         {
+            while (true)
+            {
+                var state = observer.NextChange();
+                if (state.Status == "stopped") return;
+                if (state.Status != "awaiting_native") continue;
+                lock (transition)
+                {
+                    if (activationObserver != observer) return;
+                    // Recheck inside the lock: a local save may already have confirmed this revision.
+                    if (Binding.PendingActivation(state.Revision) is not { } candidate) continue;
+                    try { Activate(candidate, () => candidate.Profile is { } profile ? new Transport(profile) : null); }
+                    catch (ActivationFailed) { } // Reported to the owner. Keep listening for the next revision.
+                }
+            }
+        }
+        catch (BindingException) { }
+        finally
+        {
+            lock (transition)
+            {
+                if (activationObserver == observer)
+                {
+                    activationObserver = null;
+                    Interlocked.Exchange(ref current, null)?.Dispose();
+                }
+            }
+            observer.Dispose();
+        }
+    }
+
+    public void Save(ulong revision, TelemetryPreference preference, TelemetryProfile? profile)
+    {
+        lock (transition) Commit(Binding.Prepare(revision, preference, profile));
+    }
+
+    void Commit(TelemetryPreparation candidate)
+    {
+        Transport? prepared = null;
+        try
+        {
+            prepared = candidate.Profile is { } profile ? new Transport(profile) : null;
+            Binding.Commit(candidate.Id);
+        }
+        catch { prepared?.Revoke(); Binding.CancelPreparation(candidate.Id); throw; }
+        Activate(candidate, () => prepared);
+    }
+
+    void ConfirmFailure(ulong revision)
+    {
+        try { Binding.ConfirmNative(revision, false); }
+        catch (BindingException) { } // Already superseded or stopped.
+    }
+
+    void Activate(TelemetryPreparation candidate, Func<Transport?> prepare)
+    {
+        Generation? next = null;
+        try
+        {
+            // Remote changes are committed before native setup, so retire the old destination first.
             Interlocked.Exchange(ref current, null)?.Dispose();
-            var next = prepared == null ? null : new Generation(prepared, candidate, Binding);
+            if (prepare() is { } transport) next = new Generation(transport, candidate, Binding);
+            Binding.ConfirmNative(candidate.Revision, true);
             Volatile.Write(ref current, next);
-            Binding.ConfirmNative(revision, true);
             Operation(NativeOperation.Activation, _ => Task.FromResult(true)).GetAwaiter().GetResult();
         }
         catch
         {
-            Interlocked.Exchange(ref current, null)?.Dispose(); prepared?.Revoke();
-            Binding.ConfirmNative(revision, false);
-            throw;
+            Volatile.Write(ref current, null);
+            next?.Dispose();
+            ConfirmFailure(candidate.Revision);
+            throw new ActivationFailed(candidate.Revision);
         }
     }
+
     public async Task<T> Operation<T>(NativeOperation category, Func<TraceCarrier?, Task<T>> body)
     {
         var generation = Volatile.Read(ref current);
@@ -86,7 +150,6 @@ sealed class ClientTelemetry
         using var span = generation.Source.StartActivity(operation, ActivityKind.Internal);
         span?.SetTag("velune.operation", operation); span?.SetTag("velune.operation.id", id);
         TraceCarrier? carrier = null;
-        // The .NET SDK skips local children of unsampled activities; propagate their existing context.
         var context = span?.Context ?? Activity.Current?.Context;
         if (context is { } propagationContext)
         {
@@ -97,8 +160,7 @@ sealed class ClientTelemetry
         var started = Stopwatch.GetTimestamp();
         var outcome = "success";
         try { return await body(carrier); }
-        catch (BindingException.RemoteRequest error) when (error.kind == BindingFailureKind.OutcomeUnknown) { outcome = "unknown"; throw; }
-        catch (BindingException.Diagnostic error) when (error.kind == BindingFailureKind.OutcomeUnknown) { outcome = "unknown"; throw; }
+        catch (BindingException.Diagnostic error) when (error.failureClass == FailureClass.OutcomeUnknown) { outcome = "unknown"; throw; }
         catch (OperationCanceledException) { outcome = "cancelled"; throw; }
         catch { outcome = "failure"; span?.SetStatus(ActivityStatusCode.Error); throw; }
         finally
@@ -127,8 +189,13 @@ sealed class ClientTelemetry
     {
         lock (transition)
         {
-            var previous = Interlocked.Exchange(ref current, null);
-            previous?.Flush(); Binding.Shutdown(); previous?.Dispose();
+            activationObserver?.Cancel();
+            activationObserver = null;
+            using (var previous = Interlocked.Exchange(ref current, null))
+            {
+                if (previous != null && Binding.Snapshot().NativeActiveRevision == previous.Revision) previous.Flush();
+            }
+            Binding.Shutdown();
         }
     }
 
@@ -145,7 +212,7 @@ sealed class ClientTelemetry
             endpoint = profile.Endpoint;
             Client = new HttpClient(new FeedbackHandler(this, new SocketsHttpHandler { AllowAutoRedirect = false, UseCookies = false })) { Timeout = TimeSpan.FromSeconds(3) };
             foreach (var (key, value) in profile.Headers)
-                if (!Client.DefaultRequestHeaders.TryAddWithoutValidation(key, value)) throw new InvalidOperationException("遥测认证 metadata 无效");
+                if (!Client.DefaultRequestHeaders.TryAddWithoutValidation(key, value)) throw new InvalidOperationException(L10n.Text("遥测认证 metadata 无效"));
         }
         public OtlpExporterOptions Options() => new() { Endpoint = new Uri(endpoint), Protocol = OtlpExportProtocol.Grpc, Headers = "", Compression = OtlpExportCompression.None, TimeoutMilliseconds = 3000, HttpClientFactory = () => Client };
         public void Revoke()
@@ -163,7 +230,6 @@ sealed class ClientTelemetry
                 try
                 {
                     var response = await base.SendAsync(request, cancellationToken).ConfigureAwait(false);
-                    // A gRPC acknowledgment is small; cap untrusted receiver replies before inspecting trailers.
                     await response.Content.LoadIntoBufferAsync(32 * 1024, cancellationToken).ConfigureAwait(false);
                     var status = response.TrailingHeaders.TryGetValues("grpc-status", out var trailing) ? trailing.FirstOrDefault()
                         : response.Headers.TryGetValues("grpc-status", out var headers) ? headers.FirstOrDefault() : null;
@@ -187,12 +253,12 @@ sealed class ClientTelemetry
         public Counter<long> Counter { get; }
         public Histogram<double> Duration { get; }
         readonly VeluneTelemetry owner;
-        readonly ulong revision;
+        public ulong Revision { get; }
         long completed;
         long failed;
         public Generation(Transport transport, TelemetryPreparation candidate, VeluneTelemetry binding)
         {
-            Transport = transport; owner = binding; revision = candidate.Revision;
+            Transport = transport; owner = binding; Revision = candidate.Revision;
             transport.Feedback = success =>
             {
                 if (success) Interlocked.Increment(ref completed); else Interlocked.Increment(ref failed);
@@ -220,7 +286,6 @@ sealed class ClientTelemetry
             }
             catch
             {
-                // A partially built generation can already own process-wide Activity/Meter listeners.
                 transport.Revoke(); loggers?.Dispose(); logs?.Dispose(); metrics?.Dispose(); traces?.Dispose(); meter.Dispose(); Source.Dispose();
                 throw;
             }
@@ -229,11 +294,10 @@ sealed class ClientTelemetry
         public void Dispose()
         {
             Transport.Revoke(); Source.Dispose(); meter.Dispose();
-            using (SdkDropListener.Observe(owner, revision)) { traces.Dispose(); loggers.Dispose(); }
+            using (SdkDropListener.Observe(owner, Revision)) { traces.Dispose(); loggers.Dispose(); }
             metrics.Dispose();
         }
     }
-    // Event 32 is emitted synchronously by shutdown; outside this scope it has no provider identity.
     sealed class SdkDropListener : EventListener
     {
         static readonly SdkDropListener listener = new();

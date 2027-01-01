@@ -1,9 +1,8 @@
 import Foundation
 
 enum TokenCount {
-    static let inputError = "Token 数须为正整数，可用 K、M、B（如 272K、1.5M），且不超过 4.294967295B；最大输出不能超过上下文窗口。"
+    static let inputError = L10n.text("Token 数须为正整数，可用 K、M、B（如 272K、1.5M），且不超过 4.294967295B；最大输出不能超过上下文窗口。")
 
-    // 显示值也会填入编辑器，保留余数才能让未修改的配置无损保存。
     static func format<T: BinaryInteger>(_ value: T) -> String {
         for (scale, suffix) in [(1_000_000_000, "B"), (1_000_000, "M"), (1_000, "K")] {
             let divisor = T(scale)
@@ -17,26 +16,6 @@ enum TokenCount {
             }
         }
         return String(value)
-    }
-
-    /// A measured count to read at a glance: three significant digits
-    /// (521K, 52.1K, 1.05M). Editors keep `format`, which is exact.
-    static func approximate(_ value: UInt64) -> String {
-        guard value >= 1_000 else { return String(value) }
-        for (scale, suffix) in [(1e9, "B"), (1e6, "M"), (1e3, "K")] where Double(value) >= scale {
-            let scaled = Double(value) / scale
-            let digits = scaled >= 100 ? 0 : scaled >= 10 ? 1 : 2
-            let text = scaled.formatted(.number.locale(Locale(identifier: "en_US_POSIX")).grouping(.never).precision(.fractionLength(0...digits)))
-            // 999.9K rounds up to the next unit.
-            if text == "1000", suffix != "B" { return suffix == "K" ? "1M" : "1B" }
-            return text + suffix
-        }
-        return String(value)
-    }
-
-    static func rate(_ value: Double) -> String {
-        let (scale, suffix): (Double, String) = value >= 1_000_000_000 ? (1_000_000_000, "B") : value >= 1_000_000 ? (1_000_000, "M") : value >= 1_000 ? (1_000, "K") : (1, "")
-        return (value / scale).formatted(.number.locale(Locale(identifier: "en_US_POSIX")).grouping(.never).precision(.fractionLength(0...2))) + suffix
     }
 
     static func parse(_ text: String) -> UInt32? {

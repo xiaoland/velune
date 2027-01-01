@@ -1,4 +1,3 @@
-//! Bounded, explicitly private native transport evidence for the synthetic S1 probe.
 use crate::{BindingError, VeluneTransportProbe};
 use std::{
     collections::VecDeque,
@@ -56,8 +55,6 @@ struct Collector(Arc<Mutex<Events>>);
 struct Fields(Vec<BindingNativeTransportField>);
 impl Visit for Fields {
     fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
-        // White-listed events contain addresses/path IDs only. Bound each value even
-        // if the upstream dependency changes its formatting or candidate capacity.
         let mut value = format!("{value:?}");
         if value.len() > 4096 {
             let mut end = 4096;
@@ -80,8 +77,6 @@ impl<S: Subscriber> Layer<S> for Collector {
             return;
         }
         let fields = if MDNS_METADATA_TARGETS.contains(&metadata.target()) {
-            // Dependency warnings can format arbitrary peer TXT data. Inspect only
-            // callsite metadata, never their message, fields, errors or span values.
             vec![
                 BindingNativeTransportField {
                     name: "sourceFile".into(),
@@ -134,14 +129,13 @@ pub(crate) fn install() -> Result<(), BindingError> {
     if installed {
         Ok(())
     } else {
-        Err(BindingError::Invalid {
-            detail: "传输探针无法独占原生日志观察，请使用独立诊断进程".into(),
-        })
+        Err(BindingError::invalid(
+            "传输探针无法独占原生日志观察，请使用独立诊断进程",
+        ))
     }
 }
 #[uniffi::export]
 impl VeluneTransportProbe {
-    /// Private address-bearing evidence. Draining does not cause discovery or path probing.
     pub fn native_events(&self) -> Vec<BindingNativeTransportEvent> {
         EVENTS
             .get()

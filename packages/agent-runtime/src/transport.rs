@@ -1,9 +1,6 @@
-//! Bounded per-connection writes and ordered interleaved protocol records.
-//! No transcript scratch files or second durable history are created here.
 use std::{
     collections::VecDeque,
     io::{self, Write},
-    process::ChildStdin,
     sync::{Arc, Mutex, mpsc},
     thread,
     time::Instant,
@@ -12,15 +9,15 @@ use std::{
 const DEFERRED_RECORDS: usize = 256;
 const DEFERRED_BYTES: usize = 8 * 1024 * 1024;
 
+mod readiness;
 mod writer;
+pub(crate) use readiness::Readiness;
 pub(crate) use writer::{NotAdmitted, OwnedFrame, PipeWriter, WriteClass, WriteReceipt};
 
 pub(crate) const fn writer_policy_limit() -> usize {
     writer::LEGACY_ALLOCATION_LIMIT
 }
 
-/// Recorded by the physical writer immediately after write_all + flush.
-/// Observation/harvest time must not be substituted for either timestamp.
 #[derive(Clone, Copy, Debug)]
 pub struct WriteCompletion {
     pub started_at: Instant,
@@ -33,7 +30,6 @@ impl WriteCompletion {
     }
 }
 
-/// Rust-only physical evidence; neither admission nor native acceptance.
 #[derive(Clone, Copy, Debug)]
 pub enum WriteFact {
     Written(WriteCompletion),
@@ -43,23 +39,15 @@ pub enum WriteFact {
 
 #[derive(Debug)]
 pub(crate) enum WriteOutcome {
-    /// Even a late flush is real Written evidence, but is NOT timely/healthy.
     Written(WriteCompletion),
-    /// The physical writer skipped this job without attempting a byte.
     NotWritten(io::Error),
-    /// An attempted write failed, or the writer disconnected ambiguously.
     Indeterminate(io::Error),
-    /// No physical outcome is available yet. Retain the receipt to observe
-    /// later Written/NotWritten; this observation does not cancel the job.
     ObservationTimeout {
         deadline: Instant,
         observed_at: Instant,
     },
 }
 
-/// A response wait must not turn bounded ingress into an unbounded side queue.
-/// Overload is a terminal transport error, never silent loss of approvals or
-/// background events. The harness remains the authority for persisted history.
 #[derive(Default)]
 pub(crate) struct DeferredRecords {
     memory: VecDeque<(serde_json::Value, usize)>,
@@ -97,7 +85,6 @@ impl DeferredRecords {
                 "runtime interleaved event budget full",
             ));
         }
-        // Admission is atomic: failure leaves both ordered queues intact.
         self.memory.append(&mut other.memory);
         self.bytes = bytes;
         other.bytes = 0;

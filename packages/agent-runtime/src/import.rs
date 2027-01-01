@@ -1,11 +1,10 @@
-//! Native handoff. Source adapters export effective model context; target
-//! adapters write it as native messages. Display history is never model input.
 use crate::execution::ExecutionTarget;
 use crate::native::{Error, Result};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use time::OffsetDateTime;
 mod claude;
+pub(crate) use claude::empty_claude_record;
 mod codex;
 mod context;
 mod ownership;
@@ -14,11 +13,8 @@ pub use claude::{
     import_claude_conversation, import_claude_conversation_owned,
     import_claude_conversation_with_origins,
 };
-pub use codex::{
-    import_codex_conversation, import_codex_conversation_owned,
-    import_codex_conversation_with_origins,
-};
-pub use context::{Block, Context, ContextMessage, Role};
+pub use codex::import_codex_conversation_owned;
+pub use context::{Block, Context, ContextMessage, ContextPurpose, Role};
 pub use ownership::{ImportOwnership, OwnedImport, cleanup_owned_import};
 pub use pi::import_pi_conversation;
 
@@ -43,7 +39,6 @@ fn uuid4() -> Result<String> {
     Ok(uuid_string(bytes))
 }
 
-/// A UUIDv7 as Codex names its threads: millisecond time, then random.
 fn uuid7(now_unix_ms: i64) -> Result<String> {
     let mut bytes = random_bytes::<16>()?;
     let ms = ((now_unix_ms.max(0)) as u64 & 0xffff_ffff_ffff).to_be_bytes();
@@ -117,8 +112,6 @@ fn write_jsonl(execution: &ExecutionTarget, path: &Path, records: &[Value]) -> R
         .map_err(|error| Error::new(error.to_string()))
 }
 
-/// A tool name every target accepts: Claude Code requires
-/// `^[a-zA-Z0-9_-]{1,64}$`; the others take any string.
 fn tool_name(name: &str) -> String {
     let cleaned: String = name
         .chars()
@@ -138,15 +131,17 @@ fn tool_name(name: &str) -> String {
     }
 }
 
-/// Claude Code keeps a session under the project folder named after the
-/// process's physical working directory, non-alphanumerics replaced.
-pub(crate) fn claude_project_directory(config_dir: &Path, cwd: &Path) -> PathBuf {
+pub(crate) fn claude_project_directory(
+    execution: &ExecutionTarget,
+    config_dir: &Path,
+    cwd: &Path,
+) -> PathBuf {
     let slug: String = cwd
         .to_string_lossy()
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
         .collect();
-    config_dir.join("projects").join(slug)
+    execution.join_path(config_dir, Path::new(&format!("projects/{slug}")))
 }
 
 fn codex_rollout_name(now_unix_ms: i64, thread_id: &str) -> String {
@@ -155,7 +150,7 @@ fn codex_rollout_name(now_unix_ms: i64, thread_id: &str) -> String {
     format!("rollout-{}-{thread_id}.jsonl", seconds.replace(':', "-"))
 }
 
-fn pi_session_directory(root: &Path, cwd: &Path) -> PathBuf {
+fn pi_session_directory(execution: &ExecutionTarget, root: &Path, cwd: &Path) -> PathBuf {
     let text = cwd.to_string_lossy();
     let stripped = text.trim_start_matches(['/', '\\']);
     let slug: String = stripped
@@ -165,5 +160,5 @@ fn pi_session_directory(root: &Path, cwd: &Path) -> PathBuf {
             c => c,
         })
         .collect();
-    root.join(format!("--{slug}--"))
+    execution.join_path(root, Path::new(&format!("--{slug}--")))
 }

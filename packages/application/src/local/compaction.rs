@@ -1,9 +1,6 @@
-//! User-requested maintenance of the current native context, without a user turn.
 use super::*;
 
 impl CoreRuntime {
-    /// Compact only this conversation's native context, using the selected
-    /// model. Progress and completion arrive in snapshots.
     pub(crate) fn compact_conversation(
         &mut self,
         runtime_id: &str,
@@ -18,7 +15,13 @@ impl CoreRuntime {
         if !snapshot.follow_up.can_compact {
             return Err(RuntimeError::invalid("当前会话不能压缩上下文"));
         }
-        let runtime = self.runtime_instance(&snapshot.context_runtime_id)?.clone();
+        if self.compaction_blocked(&self.session) {
+            return Err(RuntimeError::busy());
+        }
+        let runtime = self
+            .resolve_runtime_address(&snapshot.context_runtime_id)
+            .configured_instance()?
+            .clone();
         self.validate_model_selection(&runtime, selection.as_ref())?;
         if matches!(self.session.active_state, ActiveState::History(_))
             || self.session.model_selection.as_ref() != Some(&selection)
@@ -27,9 +30,12 @@ impl CoreRuntime {
             self.prepare_with_selection(native, selection.as_ref(), false)?;
         }
         let result = (|| {
-            if let Some((gateway_id, session)) = self.backend_session_identity() {
-                self.session_backends()
-                    .begin_user_turn(&gateway_id, &session)
+            self.begin_turn_observation_with_kind(
+                velune_conversation::ExecutionKind::ContextMaintenance,
+            );
+            if let Some(gateway) = self.session.gateway() {
+                gateway
+                    .begin_user_turn()
                     .map_err(|error| RuntimeError::context("上下文压缩准备", error))?;
             }
             if matches!(self.session.active_state, ActiveState::Pi(_))
@@ -48,10 +54,15 @@ impl CoreRuntime {
             }
             Ok::<_, RuntimeError>(())
         })();
-        if result.is_err() && self.session.gateway_runner.is_some() && !self.session.executing() {
-            self.finish_managed_turn()?;
+        if result.is_err() {
+            self.abort_turn_analytics();
+            self.complete_turn_observation(velune_telemetry::Outcome::Failure);
+            if self.session.gateway().is_some() && !self.session.executing() {
+                self.finish_managed_turn()?;
+            }
         }
         result?;
+        self.started_turn_observation();
         self.session.compacting = true;
         self.session.cancel_requested = false;
         self.drain_runtime()?;

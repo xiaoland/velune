@@ -1,0 +1,25 @@
+#!/bin/sh
+# Darwin's mktemp prefers confstr(DARWIN_USER_TEMP_DIR) to TMPDIR for -t
+# and for calls without a template. Pass an explicit template in those cases.
+set -eu
+options=
+prefix=
+directory=${TMPDIR:-/tmp}
+while getopts ':dp:qt:u' flag; do
+    case "$flag" in
+        d|q|u) options="$options$flag" ;;
+        t) prefix=$OPTARG ;;
+        p) directory=$OPTARG ;;
+        *) exec /usr/bin/mktemp "$@" ;;
+    esac
+done
+if [ "$OPTIND" -le "$#" ] && [ -z "$prefix" ]; then
+    exec /usr/bin/mktemp "$@"
+fi
+shift "$((OPTIND - 1))"
+if [ -n "$options" ]; then
+    set -- "-$options" "$directory/${prefix:-tmp}.XXXXXXXXXX" "$@"
+else
+    set -- "$directory/${prefix:-tmp}.XXXXXXXXXX" "$@"
+fi
+exec /usr/bin/mktemp "$@"

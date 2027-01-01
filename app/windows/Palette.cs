@@ -8,19 +8,10 @@ using Windows.UI.Core;
 
 namespace Velune;
 
-// What the palette lists: the commands, the conversations to open, or the
-// next turn's choices.
 enum PaletteMode { Commands, Conversations, Runtime, Model, Effort, Permission }
 
-// One row of the palette. Run receives whether Ctrl+Enter chose it, which
-// opens a conversation in a new tab. Aliases are what it is also found by,
-// never shown (DESIGN.md, 检索别名).
 sealed record PaletteItem(string Id, string Title, Action<bool> Run, string? Detail = null, string? Shortcut = null, bool Checked = false, bool Enabled = true, string[]? Aliases = null);
 
-// Matching typed text against titles, in order but not necessarily
-// together: each word must match, and earlier, tighter matches rank higher.
-// Fields come title first, then aliases, then detail, so a title match
-// outranks the same match in an alias.
 static class FuzzyMatch
 {
     public static int? Score(string query, IEnumerable<string?> fields)
@@ -74,9 +65,6 @@ static class FuzzyMatch
     }
 }
 
-// The palette over the top of a window: a field and the rows it narrows.
-// ↑↓ choose, Enter runs (Ctrl+Enter opens a conversation in a new tab), Esc
-// or a click outside closes it, and the keyboard goes back where it was.
 sealed class CommandPalette
 {
     const double Width = 580;
@@ -89,8 +77,6 @@ sealed class CommandPalette
     List<PaletteItem> all = [];
     List<PaletteItem> shown = [];
     UIElement? returnTo;
-    // Set when a choice sends the keyboard on to the composer, and when an
-    // item ran, which puts the keyboard where it wants.
     bool toComposer;
     bool ran;
 
@@ -122,7 +108,6 @@ sealed class CommandPalette
 
     public bool IsOpen => popup.IsOpen;
 
-    // Show opens the palette in a mode, or closes it when it shows that mode.
     public void Show(PaletteMode mode, XamlRoot root)
     {
         if (Mode == mode && popup.IsOpen)
@@ -146,7 +131,6 @@ sealed class CommandPalette
         query.Focus(FocusState.Programmatic);
     }
 
-    // Close closes it; the keyboard goes back where it was, or to the composer.
     public void Close(bool composer)
     {
         toComposer = composer;
@@ -173,19 +157,20 @@ sealed class CommandPalette
 
     static string Prompt(PaletteMode mode) => mode switch
     {
-        PaletteMode.Commands => "输入命令",
-        PaletteMode.Conversations => "打开会话：按标题、项目或目录搜索",
-        PaletteMode.Runtime => "下一轮的运行时",
-        PaletteMode.Model => "下一轮的模型",
-        PaletteMode.Effort => "下一轮的推理强度",
-        _ => "下一轮的权限模式",
+        PaletteMode.Commands => L10n.Text("输入命令"),
+        PaletteMode.Conversations => L10n.Text("打开会话：按标题、项目或目录搜索"),
+        PaletteMode.Runtime => L10n.Text("下一轮的代理"),
+        PaletteMode.Model => L10n.Text("下一轮的模型"),
+        PaletteMode.Effort => L10n.Text("下一轮的推理强度"),
+        _ => L10n.Text("下一轮的权限模式"),
     };
 
     void Filter(int selected)
     {
         var text = query.Text.Trim();
         shown = text.Length == 0 ? all : all
-            .Select((item, index) => (Item: item, Index: index, Score: FuzzyMatch.Score(text, [item.Title, .. item.Aliases ?? [], item.Detail])))
+            .Select((item, index) => (Item: item, Index: index,
+                Score: FuzzyMatch.Score(text, (string?[])[item.Title, .. item.Aliases ?? Array.Empty<string>(), item.Detail])))
             .Where(entry => entry.Score != null)
             .OrderByDescending(entry => entry.Score).ThenBy(entry => entry.Index)
             .Select(entry => entry.Item)
@@ -197,9 +182,9 @@ sealed class CommandPalette
         }
         empty.Text = Mode switch
         {
-            PaletteMode.Commands => "没有匹配的命令",
-            PaletteMode.Conversations => "没有匹配的会话",
-            _ => "没有可选的项",
+            PaletteMode.Commands => L10n.Text("没有匹配的命令"),
+            PaletteMode.Conversations => L10n.Text("没有匹配的会话"),
+            _ => L10n.Text("没有可选的项"),
         };
         empty.Visibility = shown.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
         list.Visibility = shown.Count == 0 ? Visibility.Collapsed : Visibility.Visible;
@@ -270,7 +255,6 @@ sealed class CommandPalette
         {
             return;
         }
-        // Closed first, so what the item opens or focuses keeps the keyboard.
         ran = true;
         popup.IsOpen = false;
         item.Run(newTab);

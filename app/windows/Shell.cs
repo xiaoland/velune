@@ -7,9 +7,6 @@ using Windows.ApplicationModel.Activation;
 
 namespace Velune;
 
-// What the app's windows share: the core and its remote service, each
-// device's conversation list, the settings window, pairing requests and the
-// saved layout. The app quits with its last workspace window.
 sealed class Shell
 {
     public Core Core { get; }
@@ -20,20 +17,17 @@ sealed class Shell
     readonly LayoutStore store;
     readonly SavedLayout saved;
     readonly List<WorkspaceWindow> windows = [];
-    // The window the user worked in last, where requests from elsewhere show.
     WorkspaceWindow? latest;
     SettingsWindow? settings;
     ProblemsWindow? problems;
     AnalyticsWindow? analytics;
     readonly Dictionary<Device, ArchivedConversationsWindow> archived = [];
     LibraryWindow? library;
-    // The user chose to quit with the library's edits unsaved.
     bool discardDrafts;
+    bool restoringWindows;
     readonly Notifier notifier;
     readonly DispatcherQueue dispatcher;
-    // The window the global shortcuts are registered on.
     WorkspaceWindow? hotKeyHost;
-    // The pairing attempts already put to the user.
     readonly HashSet<string> prompted = [];
     bool approving;
     bool quitting;
@@ -55,11 +49,9 @@ sealed class Shell
         Hub.Changed += HubChanged;
     }
 
-    // Start reopens the windows open when the app last quit, else one window.
     public void Start()
     {
         Hub.Start();
-        // This PC's conversations notify whichever device the windows show.
         Listings.Follow(Device.Local, KeepLocal);
         notifier.Start();
         var reopened = saved.Windows.ToList();
@@ -67,17 +59,18 @@ sealed class Shell
         {
             reopened.Add(new WindowState { Tools = saved.Tools.Copy() });
         }
-        foreach (var state in reopened)
+        restoringWindows = true;
+        try
         {
-            Open(state);
+            foreach (var state in reopened) Open(state);
         }
+        finally { restoringWindows = false; }
+        CheckpointLayout();
         Commands.Changed += SyncHotKeys;
         SyncHotKeys();
         Updates.Start();
     }
 
-    // SyncHotKeys registers the global shortcuts as set, on a workspace
-    // window, and notes those the system or another app holds.
     void SyncHotKeys()
     {
         hotKeyHost = quitting ? null : windows.FirstOrDefault();
@@ -85,7 +78,7 @@ sealed class Shell
             .Select(command => (Command: command, Keys: Commands.Bound(command)))
             .Where(entry => entry.Keys != null)
             .ToList();
-        var failed = Native.SetHotKeys(hotKeyHost, [.. bound.Select(entry => entry.Keys!.Value)], index =>
+        var failed = Native.SetHotKeys(hotKeyHost, bound.Select(entry => entry.Keys!.Value).ToArray(), index =>
             dispatcher.TryEnqueue(() => GlobalPressed(bound[index].Command)));
         Commands.GlobalFailed.Clear();
         foreach (var index in failed)
@@ -94,8 +87,6 @@ sealed class Shell
         }
     }
 
-    // GlobalPressed brings the window used last to the front; 新建会话 starts
-    // a conversation there, its composer taking the keyboard.
     void GlobalPressed(Command command)
     {
         if ((latest ?? windows.LastOrDefault()) is not { } window)
@@ -136,16 +127,14 @@ sealed class Shell
             }
         };
         window.Closed += (_, _) => Closed(window);
+        CheckpointLayout();
         window.Activate();
         return window;
     }
 
-    // NewWindow opens a workspace with the latest tool layout.
     public WorkspaceWindow NewWindow(Device device) =>
         Open(new WindowState { Device = device.PeerId, Tools = saved.Tools.Copy() });
 
-    // OpenConversationWindow opens a window of only the editor for a moved
-    // tab or a conversation; its areas open again as the latest tools had them.
     public void OpenConversationWindow(Device device, Tab? tab, Target? target, Bounds? bounds)
     {
         var tools = saved.Tools.Copy();
@@ -155,7 +144,6 @@ sealed class Shell
             tools.Areas[area].Collapsed = true;
         }
         tools.EditorOnly = open;
-        // Its left area is the conversation's 关联 Agent rather than the list.
         tools.Tools[Tool.Linked] = new ToolState { Place = Place.Dock, Area = Area.Left };
         if (tools.Tools[Tool.List] is { Place: Place.Dock, Area: Area.Left } list)
         {
@@ -164,12 +152,11 @@ sealed class Shell
         var editor = new PaneState();
         if (target != null)
         {
-            editor.Tabs.Add(new TabState(target.RuntimeID, target.ConversationID, target.Title));
+            editor.Tabs.Add(target.Save(target.Title));
         }
         Open(new WindowState { Device = device.PeerId, Bounds = bounds, Tools = tools, Conversation = true, Editor = editor }, tab);
     }
 
-    // WindowAt is the workspace window at a point of the screen, if any.
     public WorkspaceWindow? WindowAt(Windows.Graphics.PointInt32 point) => windows.FirstOrDefault(window => window.Contains(point));
 
     void Closed(WorkspaceWindow window)
@@ -188,7 +175,6 @@ sealed class Shell
             Changed();
             return;
         }
-        // The last window keeps its place in the saved layout, to reopen.
         if (!quitting)
         {
             quitting = true;
@@ -207,8 +193,6 @@ sealed class Shell
         Core.Shutdown();
     }
 
-    // Remember keeps a window's tool layout as the latest, which windows
-    // without their own start from; “只显示编辑区” stays with the window.
     public void Remember(ToolLayout tools)
     {
         var kept = tools.Copy();
@@ -225,7 +209,6 @@ sealed class Shell
         Changed();
     }
 
-    // Changed saves the layout a moment after a window's layout changed.
     public void Changed()
     {
         if (!quitting)
@@ -234,7 +217,13 @@ sealed class Shell
         }
     }
 
-    // Deleted closes the tabs that show a deleted conversation.
+    public bool CheckpointLayout()
+    {
+        if (quitting || restoringWindows) return false;
+        Changed();
+        return store.Flush();
+    }
+
     public void Deleted(Device device, string conversationID)
     {
         foreach (var window in windows.Where(window => window.Device == device).ToList())
@@ -243,14 +232,12 @@ sealed class Shell
         }
     }
 
-    // OpenSettings shows the settings window at a page, reusing an open one.
-    public void OpenSettings(SettingsPage page)
+    public void OpenSettings(SettingsPage page, Device? target = null)
     {
         if (settings == null)
         {
             settings = new SettingsWindow(Core, Hub, Commands, Updates, InstallUpdateAsync, OpenProblems, OpenLibrary, opened =>
             {
-                // Opening a device shows it in the window used last.
                 if (latest != null)
                 {
                     latest.SwitchTo(opened);
@@ -259,7 +246,7 @@ sealed class Shell
             });
             settings.Closed += (_, _) => settings = null;
         }
-        settings.Show(page);
+        settings.Show(page, target);
     }
 
     static void KeepLocal()
@@ -276,27 +263,25 @@ sealed class Shell
             {
                 if (await host.ShowDialog(new ContentDialog
                 {
-                    Title = "请先保存资源库中的修改",
-                    Content = Ui.Text("未保存：" + string.Join("、", Library.Unsaved) + "。保存后再退出并更新。"),
-                    PrimaryButtonText = "打开资源库",
-                    CloseButtonText = "稍后更新",
+                    Title = L10n.Text("请先保存资源库中的修改"),
+                    Content = Ui.Text(L10n.Text("未保存：{value}。保存后再退出并更新。", string.Join(L10n.Text("、"), Library.Unsaved))),
+                    PrimaryButtonText = L10n.Text("打开资源库"),
+                    CloseButtonText = L10n.Text("稍后更新"),
                     DefaultButton = ContentDialogButton.Primary,
                 }) == ContentDialogResult.Primary) OpenLibrary();
                 return;
             }
             var result = await host.ShowDialog(new ContentDialog
             {
-                Title = $"退出并更新到 {Updates.Version}？",
-                Content = Ui.Text("退出会保存窗口布局与输入草稿，并停止这台电脑上正在运行的 Agent。更新完成后会重新打开 Velune。请在合适的时机更新。"),
-                PrimaryButtonText = "退出并更新",
-                CloseButtonText = "稍后更新",
+                Title = L10n.Text("退出并更新到 {value}？", Updates.Version),
+                Content = Ui.Text(L10n.Text("退出会保存窗口布局与输入草稿，并停止这台电脑上正在运行的代理。更新完成后会重新打开 Velune。请在合适的时机更新。")),
+                PrimaryButtonText = L10n.Text("退出并更新"),
+                CloseButtonText = L10n.Text("稍后更新"),
                 DefaultButton = ContentDialogButton.Close,
             });
             if (result != ContentDialogResult.Primary || quitting || !ReferenceEquals(settings, host)
                 || windows.Count == 0 || Library.Unsaved.Count > 0 || !Updates.CanApply) return;
 
-            // Capture all workspaces before closing any. The ordinary last-window
-            // path saves only that last window, whereas an update reopens them all.
             var draftsSaved = true;
             foreach (var window in windows)
             {
@@ -304,14 +289,14 @@ sealed class Shell
             }
             if (!draftsSaved)
             {
-                Updates.Fail(new IOException("输入草稿未能保存，窗口保持打开。请查看“问题”并重试。"));
+                Updates.Fail(new IOException(L10n.Text("输入草稿未能保存，窗口保持打开。请查看“问题”并重试。")));
                 return;
             }
             var layout = new SavedLayout { Tools = saved.Tools, Windows = [.. windows.Select(window => window.Save())] };
             store.Save(() => layout);
             if (!store.Flush())
             {
-                Updates.Fail(new IOException("工作区布局未能保存，窗口保持打开。请查看“问题”并重试。"));
+                Updates.Fail(new IOException(L10n.Text("工作区布局未能保存，窗口保持打开。请查看“问题”并重试。")));
                 return;
             }
             if (!Updates.WaitForExitAndRestart()) return;
@@ -324,7 +309,6 @@ sealed class Shell
         }
     }
 
-    // Flash asks for attention on the window used last.
     public void Flash()
     {
         if ((latest ?? windows.LastOrDefault()) is { } window)
@@ -333,7 +317,6 @@ sealed class Shell
         }
     }
 
-    // InFront tells a workspace window is the one in front.
     public bool InFront => windows.Any(window => window.Foreground);
 
     public void Activate(AppActivationArguments activation)
@@ -350,12 +333,9 @@ sealed class Shell
         }
     }
 
-    // Viewing tells a conversation shows in front, so it needs no notification.
     public bool Viewing(Device device, string conversationID) =>
         windows.Any(window => window.Foreground && window.Device == device && window.ShownID == conversationID);
 
-    // OpenNotified shows a notification's conversation in the window used
-    // last, on the notification's device.
     public void OpenNotified(Device device, Target target)
     {
         if ((latest ?? windows.LastOrDefault()) is not { } window)
@@ -368,22 +348,19 @@ sealed class Shell
         }
         window.Open(target, Opening.NewTab);
         window.Activate();
-        // A request waiting takes the keyboard, else the composer.
-        window.FocusAttention(Listings.Of(device).Active.TryGetValue(target.ConversationID, out var active) && active.PendingInteractions > 0);
+        window.FocusAttention(Listings.Of(device).Active.TryGetValue(target.ConversationID, out var active) && active.NeedsAttention);
     }
 
-    // OpenProblems shows the 问题 window, reusing an open one.
     public void OpenProblems()
     {
         if (problems == null)
         {
-            problems = new ProblemsWindow();
+            problems = new ProblemsWindow(Hub);
             problems.Closed += (_, _) => problems = null;
         }
         problems.Activate();
     }
 
-    // OpenLibrary shows the 资源库 window, reusing an open one.
     public void OpenLibrary()
     {
         if (library == null)
@@ -394,8 +371,6 @@ sealed class Shell
         library.Activate();
     }
 
-    // RequestClose closes a workspace window, unless it is the last and the
-    // user keeps the library's unsaved edits.
     public void RequestClose(WorkspaceWindow window)
     {
         if (MayClose(window))
@@ -404,9 +379,6 @@ sealed class Shell
         }
     }
 
-    // MayClose tells whether a window can close now. Closing the last one
-    // quits, so with unsaved library edits it asks first and closes the
-    // window itself if the user discards them.
     bool MayClose(WorkspaceWindow window)
     {
         if (quitting || discardDrafts || windows.Count > 1 || Library.Unsaved.Count == 0)
@@ -421,11 +393,11 @@ sealed class Shell
     {
         var dialog = new ContentDialog
         {
-            Title = "资源库中有未保存的修改",
-            Content = Ui.Text("未保存：" + string.Join("、", Library.Unsaved) + "。退出后这些修改将丢失。"),
-            PrimaryButtonText = "放弃修改并退出",
-            SecondaryButtonText = "打开资源库",
-            CloseButtonText = "取消",
+            Title = L10n.Text("资源库中有未保存的修改"),
+            Content = Ui.Text(L10n.Text("未保存：{value}。退出后这些修改将丢失。", string.Join(L10n.Text("、"), Library.Unsaved))),
+            PrimaryButtonText = L10n.Text("放弃修改并退出"),
+            SecondaryButtonText = L10n.Text("打开资源库"),
+            CloseButtonText = L10n.Text("取消"),
             DefaultButton = ContentDialogButton.Secondary,
         };
         switch (await window.ShowDialog(dialog))
@@ -451,7 +423,6 @@ sealed class Shell
         window.Activate();
     }
 
-    // OpenAnalytics shows the 分析 window, reusing an open one.
     public void OpenAnalytics()
     {
         if (analytics == null)
@@ -475,8 +446,6 @@ sealed class Shell
         }
     }
 
-    // NextApproval asks about the next pairing waiting for this PC's answer,
-    // in the window used last.
     async void NextApproval()
     {
         var pairing = Hub.State?.IncomingPairings.FirstOrDefault(pairing =>
@@ -503,18 +472,15 @@ sealed class Shell
                     endpoint.RejectPairing(pairing.AttemptId, pairing.PeerId);
                 }
             }
-            catch (BindingException)
+            catch (BindingException error)
             {
-                // The next state shows where the pairing stands.
+                Problems.Report(L10n.Text("配对设备"), error);
             }
         });
         approving = false;
         NextApproval();
     }
 
-    // AskApproval asks whether a device may control this PC. Both devices show
-    // the same code; only the user here can let the other one in. Neither
-    // answer is the default, so a stray Enter or Esc grants nothing.
     async Task<bool> AskApproval(WorkspaceWindow window, PairingStatus pairing)
     {
         var code = new TextBlock
@@ -527,23 +493,21 @@ sealed class Shell
         };
         var dialog = new ContentDialog
         {
-            Title = pairing.Permission == PairingPermission.TelemetryProfileRead ? $"“{pairing.Name}”请求读取遥测配置" : $"“{pairing.Name}”请求控制这台电脑",
+            Title = L10n.Text("「{value}」请求配对", pairing.Name),
             Content = new StackPanel
             {
                 Spacing = 16,
                 Children =
                 {
-                    new TextBlock { Text = pairing.Permission == PairingPermission.TelemetryProfileRead ? "确认两台设备显示相同的核对码。允许后，对方可以读取本机保存的遥测连接、认证和采样配置。" : "确认两台设备显示相同的核对码。允许后，对方可以查看和操作这台电脑上的会话。", TextWrapping = TextWrapping.Wrap },
+                    new TextBlock { Text = L10n.Text("确认两台设备显示相同的核对码。") + "\n" + DevicesPage.TrustExplanation, TextWrapping = TextWrapping.Wrap },
                     code,
                 },
             },
-            PrimaryButtonText = "允许",
-            SecondaryButtonText = "拒绝",
+            PrimaryButtonText = L10n.Text("允许"),
+            SecondaryButtonText = L10n.Text("拒绝"),
             DefaultButton = ContentDialogButton.None,
         };
-        // The question stays until one of the buttons answers it.
         dialog.Closing += (_, e) => e.Cancel = e.Result == ContentDialogResult.None;
-        // The code takes the dialog's focus, so no button is the default.
         dialog.Opened += (_, _) => code.Focus(FocusState.Programmatic);
         return await window.ShowDialog(dialog) == ContentDialogResult.Primary;
     }

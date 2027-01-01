@@ -1,5 +1,3 @@
-//! Gemini GenerateContent transport and response facts. Requests and response
-//! bytes remain native even when a caller also observes their terminal state.
 use crate::{config::HttpEndpoint, metrics::ModelTerminal};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -14,8 +12,6 @@ pub(crate) fn url(
         .as_str()
         .strip_prefix("models/")
         .unwrap_or(model.as_str());
-    // The model is a single resource name within the configured endpoint.
-    // A path, query, percent escape, or verb cannot come from the model ID.
     if name.is_empty()
         || !name.bytes().any(|byte| byte.is_ascii_alphanumeric())
         || !name

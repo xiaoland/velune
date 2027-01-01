@@ -1,39 +1,51 @@
 #if VELUNE_DEV_CHECKS
 import AppKit
-import SwiftUI
 import VeluneBindings
 
-/// Real pane composition and native responder transitions, with synthetic data.
 @MainActor func runtimeInteractionChecks() -> Never {
-    runtimeRecoveryLifecycleChecks()
-    let visible = CommandLine.arguments.contains("--interaction-check-visible")
-    guard !visible || CommandLine.arguments.contains("--allow-foreground-check") else {
-        FileHandle.standardError.write(Data("可见检查会激活应用；仅在用户明确要求前台验收时使用 --allow-foreground-check。\n".utf8))
-        exit(2)
-    }
-    let visibleCase = ProcessInfo.processInfo.environment["VELUNE_VISUAL_CASE"] ?? "async"
-    NSApplication.shared.setActivationPolicy(visible ? .regular : .prohibited)
-    if CommandLine.arguments.contains("--interaction-check-dark") { NSApplication.shared.appearance = NSAppearance(named: .darkAqua) }
-    if visible { NSApplication.shared.finishLaunching() }
+    NSApplication.shared.setActivationPolicy(.prohibited)
+    precondition(NSApp.activationPolicy() == .prohibited)
+    if CommandLine.arguments.contains("--interaction-check-dark") { NSApp.appearance = NSAppearance(named: .darkAqua) }
     let directory = URL(fileURLWithPath: ProcessInfo.processInfo.environment["VELUNE_CHECK_OUTPUT"] ?? "/tmp/velune-interaction-visual", isDirectory: true)
     try! FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
     func settle() { RunLoop.main.run(until: Date().addingTimeInterval(0.12)) }
     @MainActor func descendants(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(descendants) }
+    func scrollFrames(in host: NSView) -> [String] {
+        descendants(host).compactMap { $0 as? NSScrollView }.map {
+            NSStringFromRect(host.convert($0.bounds, from: $0))
+        }
+    }
     @MainActor func capture(_ host: NSView, _ name: String) {
+        host.wantsLayer = true
+        host.effectiveAppearance.performAsCurrentDrawingAppearance {
+            host.layer?.backgroundColor = NSColor.windowBackgroundColor.cgColor
+        }
         host.layoutSubtreeIfNeeded(); settle(); host.layoutSubtreeIfNeeded(); host.displayIfNeeded()
-        let bitmap = host.bitmapImageRepForCachingDisplay(in: host.bounds)!
+        guard let bitmap = host.bitmapImageRepForCachingDisplay(in: host.bounds) else {
+            preconditionFailure("无法捕获原生会话 \(name)，视图尺寸 \(host.bounds)")
+        }
         host.cacheDisplay(in: host.bounds, to: bitmap)
         try! bitmap.representation(using: .png, properties: [:])!.write(to: directory.appendingPathComponent(name + ".png"))
     }
+
+    func mount(_ controller: SplitPaneContainerViewController, size: NSSize) -> NSWindow {
+        let frame = NSRect(origin: .zero, size: size)
+        controller.view.frame = frame
+        let window = NSWindow(contentRect: frame, styleMask: [.borderless], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.isRestorable = false
+        window.contentViewController = controller
+        window.setContentSize(size)
+        return window
+    }
+
     var lifecycleWindow: NSWindow?
-    var lifecycleHost: NSHostingView<AnyView>?
+    var lifecycleHost: NSView?
     ConversationStore.checkInteractionDraftLifetime { workspace, phase in
         if lifecycleHost == nil {
-            let content = PaneGrid(window: workspace, previewEmpty: false).applicationAppearance().background(Color(nsColor: .windowBackgroundColor))
-            let host = NSHostingView(rootView: AnyView(content))
-            let native = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 800, height: 620), styleMask: [.borderless], backing: .buffered, defer: false)
-            native.contentView = host
-            lifecycleWindow = native; lifecycleHost = host
+            let controller = SplitPaneContainerViewController(window: workspace, previewEmpty: false)
+            lifecycleWindow = mount(controller, size: NSSize(width: 800, height: 620))
+            lifecycleHost = controller.view
         }
         guard let host = lifecycleHost else { preconditionFailure() }
         capture(host, "lifetime-" + phase)
@@ -42,7 +54,7 @@ import VeluneBindings
             precondition(editors.contains { $0.string == "切换标签后仍保留的回答\n第二行" }, "真实Pane重新挂载后应显示已填写的回答和所在题目")
         }
     }
-    lifecycleWindow?.contentView = nil
+    lifecycleWindow?.contentViewController = nil
     lifecycleHost = nil; lifecycleWindow = nil
     let questions = [
         InteractionQuestion(id: "scope", text: "这次先处理哪一项？", options: [InteractionOption(id: "runtime", label: "运行时与会话历史（推荐）"), InteractionOption(id: "workspace", label: "工作区与标签页体验")], secret: false),
@@ -64,83 +76,111 @@ import VeluneBindings
         ("long", .asyncUserInput(questions: [InteractionQuestion(id: "long", text: String(repeating: "在保留现有输入、执行配置和会话历史的前提下，你希望如何安排接下来的验证？", count: 3), options: (1...5).map { InteractionOption(id: "opt-\($0)", label: "选项 \($0)：" + String(repeating: "逐项核对完整界面和焦点转换，保留未完成工作。", count: 2)) }, secret: false)], delivery: .conversationInput), false),
         ("readonly", .asyncUserInput(questions: questions, delivery: .conversationInput), true),
         ("native-child", .asyncUserInput(questions: questions, delivery: .nativeReply), true),
-        ("approval", .approval(title: "允许读取这个目录？", detail: String(repeating: "仅检查合成项目目录中的源文件和配置。\n", count: 9), options: [InteractionOption(id: "allow", label: "允许一次"), InteractionOption(id: "deny", label: "拒绝")]), false)
+        ("forwarded-child", .userInput(questions: questions), false),
+        ("approval", .approval(title: "允许读取这个目录？", detail: String(repeating: "仅检查合成项目目录中的源文件和配置。\n", count: 9), options: [InteractionOption(id: "allow", label: "允许一次"), InteractionOption(id: "deny", label: "拒绝")], mode: .standard), false),
+        ("explicit-child", .approval(title: "允许 Write？", detail: "lab.txt", options: [
+            InteractionOption(id: "deny", label: "拒绝"), InteractionOption(id: "allow", label: "允许这一次")
+        ], mode: .explicit), false),
+        ("native-only", .approval(title: "请在 Claude Code 中审阅计划", detail: "在这里可以取消请求。", options: [], mode: .nativeOnly), false)
     ]
     var metrics: [[String: String]] = []
     for (sizeName, width, height) in [("wide", 980.0, 740.0), ("narrow", 360.0, 560.0), ("short", 620.0, 380.0)] {
         for (name, kind, child) in variants {
-            let device = DeviceStore(preview: true)
+            let device = DeviceStore.preview()
             var snapshot = device.previewSnapshots["sample-0"]!
-            snapshot.pendingInteractions = [RuntimeInteraction(id: "visual-\(name)", kind: kind)]
+            let source = ["forwarded-child", "explicit-child"].contains(name) ? InteractionSource(
+                conversationId: name == "explicit-child" ? "claude:550e8400-e29b-41d4-a716-446655440000/agent-abc123" : "codex:01947f30-17d7-7000-8000-00000000b123",
+                turnId: "turn-1", subAgent: true, approval: nil
+            ) : nil
+            snapshot.pendingInteractions = [RuntimeInteraction(id: "visual-\(name)", kind: kind, source: source)]
             if child { snapshot.conversation.parentConversationID = "synthetic-parent" }
             device.keepPreviewSnapshot(snapshot)
             let workspace = ConversationWindowModel(application: device, kind: .workspace)
             workspace.focused.store.selectConversation(id: "sample-0")
             workspace.tools.move(.composer, to: .builtIn)
             let tab = workspace.focused
-            if visible && name == visibleCase && sizeName == "wide" {
-                workspace.openInNewTab("sample-1")
-                workspace.selectTab(tab.id)
-            }
-            let host = NSHostingView(rootView: PaneGrid(window: workspace, previewEmpty: false).applicationAppearance().background(Color(nsColor: .windowBackgroundColor)))
-            let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: width, height: height), styleMask: visible ? [.titled, .closable, .resizable] : [.borderless], backing: .buffered, defer: false)
-            window.title = "Velune 提问视觉验收（合成数据）"
-            window.contentView = host
+            let controller = SplitPaneContainerViewController(window: workspace, previewEmpty: false)
+            let window = mount(controller, size: NSSize(width: width, height: height))
+            let host = controller.view
             let prefix = "\(sizeName)-\(name)"
-            if visible && sizeName == "wide" && name == visibleCase {
-                let ready = directory.appendingPathComponent("continue-visible-check")
-                try? FileManager.default.removeItem(at: ready)
-                let limit = Date().addingTimeInterval(600)
-                let timer = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { _ in
-                    MainActor.assumeIsolated {
-                        if FileManager.default.fileExists(atPath: ready.path) || Date() >= limit {
-                            NSApplication.shared.stop(nil)
-                            let wake = NSEvent.otherEvent(with: .applicationDefined, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: 0, context: nil, subtype: 0, data1: 0, data2: 0)!
-                            NSApplication.shared.postEvent(wake, atStart: false)
-                        }
-                    }
-                }
-                DispatchQueue.main.async {
-                    NSApplication.shared.unhide(nil)
-                    window.makeKeyAndOrderFront(nil)
-                    NSApplication.shared.activate(ignoringOtherApps: true)
-                }
-                NSApplication.shared.run()
-                timer.invalidate()
-                window.orderOut(nil)
-            }
             capture(host, prefix + "-initial")
-            let before = descendants(host).compactMap { $0 as? NSScrollView }.map { NSStringFromRect(host.convert($0.bounds, from: $0)) }
+            if let source {
+                let visibleSource = descendants(host).compactMap { $0 as? NSTextField }.contains {
+                    !$0.isHiddenOrHasHiddenAncestor && $0.stringValue.contains(source.conversationId)
+                        && !$0.visibleRect.isEmpty && $0.visibleRect.width >= $0.bounds.width - 1
+                        && $0.visibleRect.height >= $0.bounds.height - 1
+                }
+                NativeCheck.require(visibleSource, "父会话中的问题必须显示发起请求的子代理：\(prefix)")
+            }
+            let before = scrollFrames(in: host)
+            settle()
+            host.layoutSubtreeIfNeeded()
+            let settled = scrollFrames(in: host)
+            precondition(before == settled, "聚焦前表单布局仍在变化：\(prefix)\n\(before)\n\(settled)")
             tab.focusInteraction(); settle()
             capture(host, prefix + "-focus")
-            let after = descendants(host).compactMap { $0 as? NSScrollView }.map { NSStringFromRect(host.convert($0.bounds, from: $0)) }
+            let after = scrollFrames(in: host)
             precondition(before == after, "聚焦改变了表单/会话/输入滚动区的布局：\(prefix)\n\(before)\n\(after)")
             for field in descendants(host).compactMap({ $0 as? NSTextField }).filter({ $0.isEditable && $0.isEnabled && !$0.isHiddenOrHasHiddenAncestor }) {
                 precondition(window.makeFirstResponder(field), "无法聚焦回答字段"); settle()
-                let focused = descendants(host).compactMap { $0 as? NSScrollView }.map { NSStringFromRect(host.convert($0.bounds, from: $0)) }
+                let focused = scrollFrames(in: host)
                 precondition(focused == after, "直接聚焦字段改变布局：\(prefix)")
             }
-            if let editor = descendants(host).compactMap({ $0 as? NSTextView }).first(where: { $0.isEditable && !($0 is ComposerTextView) }) {
+            if let editor = descendants(host).compactMap({ $0 as? NSTextView }).first(where: { $0.isEditable && !$0.isFieldEditor && !($0 is ComposerTextView) }) {
                 precondition(window.makeFirstResponder(editor), "无法聚焦多行回答")
                 editor.insertText("\n新增约束：" + String(repeating: "输入增长时表单不挤压其他区域。\n", count: 8), replacementRange: NSRange(location: (editor.string as NSString).length, length: 0))
                 capture(host, prefix + "-typing")
-                let typed = descendants(host).compactMap { $0 as? NSScrollView }.map { NSStringFromRect(host.convert($0.bounds, from: $0)) }
+                let typed = scrollFrames(in: host)
                 precondition(typed == after, "多行内容增长改变布局：\(prefix)")
             }
             let buttons = descendants(host).compactMap { $0 as? NSButton }.filter { !$0.isHiddenOrHasHiddenAncestor }
+            if name == "explicit-child" || name == "native-only" {
+                let card = NativeCheck.unwrap(descendants(host).compactMap { $0 as? RuntimeInteractionView }.first, "需要展示原生请求")
+                let actions = buttons.filter { $0.isDescendant(of: card) && $0.isEnabled }
+                NativeCheck.require(actions.contains { $0.title == L10n.text("取消请求") }, "始终允许取消请求")
+                if name == "explicit-child" {
+                    NativeCheck.require(actions.contains { $0.title == L10n.text("允许这一次") }, "需要明确确认的选项不应标出数字快捷键")
+                } else {
+                    NativeCheck.require(!actions.contains { $0.title.contains(L10n.text("允许")) || $0.title.contains(L10n.text("拒绝")) }, "原端专属请求没有本地决定")
+                }
+                let key = NativeCheck.unwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
+                    windowNumber: window.windowNumber, context: nil, characters: "2", charactersIgnoringModifiers: "2",
+                    isARepeat: false, keyCode: 19), "生成数字键事件")
+                card.keyDown(with: key)
+                settle()
+                NativeCheck.require(tab.store.pendingInteractions.contains { $0.id == card.interaction.id }, "数字键不能消费受保护的请求")
+            }
             if let radio = buttons.first(where: { $0.title.contains("运行时与会话历史") }) {
                 radio.performClick(nil); settle()
                 precondition(radio.state == .on, "原生单选应选中")
                 capture(host, prefix + "-selected")
             }
+            if name == "forwarded-child" {
+                let other = NativeCheck.unwrap(buttons.first { $0.title == L10n.text("其他回答") }, "应提供其他回答")
+                let titleSize = (other.title as NSString).size(withAttributes: [.font: other.font ?? NSFont.systemFont(ofSize: 12)])
+                NativeCheck.require(other.bounds.width >= titleSize.width && other.bounds.height < titleSize.height * 2,
+                                    "其他回答应在一行内显示：\(prefix) \(other.bounds)")
+                other.performClick(nil)
+                let answer = descendants(host).compactMap { $0 as? NSTextField }.first {
+                    $0.accessibilityIdentifier() == "interaction-answer-scope"
+                }
+                NativeCheck.require(other.state == .on && answer?.currentEditor() != nil &&
+                                    window.firstResponder === answer?.currentEditor(), "选择其他回答后应能直接键入：\(prefix)")
+                capture(host, prefix + "-other")
+            }
             if name == "closed-default" {
                 precondition(!buttons.contains { $0.state == .on }, "封闭选项不能从隐藏默认文本伪造选择")
             }
-            // In the actual Pane order: transcript, question form, optional
-            // TextEditor and composer. SwiftUI radio labels are not NSButton.title.
-            let scrolls = descendants(host).compactMap { $0 as? NSScrollView }
-            precondition(scrolls.count >= 2, "未找到实际问题滚动区")
-            let scroller = scrolls[1]
+            if name == "secret-options", let other = buttons.first(where: { $0.title == "其他回答" }) {
+                other.performClick(nil)
+                let field = descendants(host).compactMap { $0 as? NSSecureTextField }.first
+                precondition(field?.currentEditor() != nil && window.firstResponder === field?.currentEditor(),
+                             "选择其他回答后应可直接键入")
+            }
+            guard let card = descendants(host).compactMap({ $0 as? RuntimeInteractionView }).first,
+                  let scroller = descendants(card).compactMap({ $0 as? NSScrollView }).first else {
+                preconditionFailure("未找到当前会话的原生问答区")
+            }
             if let document = scroller.documentView {
                 let bottom = max(0, document.bounds.height - scroller.contentView.bounds.height)
                 scroller.contentView.scroll(to: NSPoint(x: 0, y: bottom))
@@ -148,24 +188,29 @@ import VeluneBindings
                 capture(host, prefix + "-scrolled")
             }
             if name == "async" {
-                // Show a filled form through busy/failure, rather than an
-                // empty form paired with a misleading retention notice.
                 let draft = tab.store.interactionDraft(for: snapshot.pendingInteractions[0])
                 draft.selectedOptions[questions[0].id] = [questions[0].options[0].id]
                 draft.values[questions[1].id] = "已填写且在失败后保留的回答\n第二行"
+                draft.page = 1
                 capture(host, prefix + "-answered")
+                let answerID = "interaction-answer-\(questions[1].id)"
+                guard let answer = descendants(card).compactMap({ $0 as? NSTextView })
+                    .first(where: { $0.accessibilityIdentifier() == answerID }) else {
+                    preconditionFailure("应显示原生多行回答字段")
+                }
                 ConversationStore.checkInteractionVisualBusy(tab.store, true, replying: false)
                 precondition(tab.store.interactionReplyStatus(snapshot.pendingInteractions[0].id) == nil,
                              "普通刷新不能被投影为正在提交回答")
                 capture(host, prefix + "-refreshing")
+                precondition(answer.isEditable, "普通刷新时多行回答应可编辑")
                 ConversationStore.checkInteractionVisualBusy(tab.store, true)
                 precondition(tab.store.interactionReplyStatus(snapshot.pendingInteractions[0].id) == "正在提交回答")
                 capture(host, prefix + "-submitting")
-                let busy = descendants(host).compactMap { $0 as? NSTextField }.filter { $0.isEditable && !$0.isHiddenOrHasHiddenAncestor }
-                precondition(busy.allSatisfy { !$0.isEnabled }, "提交时回答字段应禁用")
+                precondition(!answer.isEditable, "提交时多行回答字段应禁用")
                 ConversationStore.checkInteractionVisualBusy(tab.store, false)
                 ConversationStore.checkInteractionVisualFailure(tab.store, "visual-\(name)", "连接暂时不可用，请重试；已填写的回答会保留。")
                 capture(host, prefix + "-failed")
+                precondition(answer.isEditable, "提交失败后应恢复回答编辑")
                 precondition(draft.selectedOptions[questions[0].id] == [questions[0].options[0].id] && draft.values[questions[1].id]?.hasPrefix("已填写") == true, "提交中和失败后应保留已填答案")
                 snapshot.pendingInteractions = []
                 device.keepPreviewSnapshot(snapshot); tab.store.selectConversation(id: "sample-0")
@@ -173,7 +218,7 @@ import VeluneBindings
             }
             metrics.append(["case": prefix, "focusStable": "true", "scrollRegions": before.joined(separator: ";")])
             precondition(!window.isVisible)
-            window.contentView = nil
+            window.contentViewController = nil
             tab.store.close()
         }
     }

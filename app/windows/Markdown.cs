@@ -15,8 +15,6 @@ using XamlInline = Microsoft.UI.Xaml.Documents.Inline;
 
 namespace Velune;
 
-// Markdown draws the model's Markdown with the app's own text elements:
-// selectable rich text for prose, monospace cards for code.
 static class Markdown
 {
     static readonly MarkdownPipeline pipeline = new MarkdownPipelineBuilder()
@@ -26,12 +24,8 @@ static class Markdown
         .UseAutoLinks()
         .Build();
 
-    // The view's handler for the links of the text being drawn; View runs on
-    // the UI thread and sets it for one call.
     static Action<string>? open;
 
-    // View draws text; a link hands its target to open, which decides how,
-    // since a file link is relative to the conversation's directory.
     public static UIElement View(string text, Action<string>? open = null)
     {
         Markdown.open = open;
@@ -194,7 +188,6 @@ static class Markdown
 
     public static FontFamily Mono() => (FontFamily)Application.Current.Resources["MonoFont"];
 
-    // Code is preformatted text on a card, scrolled sideways rather than wrapped.
     public static UIElement Code(string text, double size = 13) => new Border
     {
         Style = Ui.Style("CodeStyle"),

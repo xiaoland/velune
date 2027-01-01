@@ -3,7 +3,6 @@ using Microsoft.UI.Xaml.Controls;
 
 namespace Velune;
 
-// FailureWindow tells why Velune could not start; closing it quits.
 sealed class FailureWindow : Window
 {
     public FailureWindow(string message)

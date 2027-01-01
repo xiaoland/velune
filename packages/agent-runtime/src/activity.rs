@@ -1,44 +1,39 @@
-//! Best-effort observation of native sessions on this machine, including
-//! sessions that Harness processes outside Velune are running. The Harness
-//! stays the source of truth: whether a session is running comes from the
-//! Harness's own liveness record where it keeps one (Codex's thread writer
-//! lock, Claude Code's session registry), and only Pi, which keeps none, is
-//! judged from its processes. Session files are located and watched for
-//! changes; history for display is still read through the Harness adapters.
 use serde_json::Value;
 use std::{
     collections::HashMap,
     fs::{self, File},
-    io::{BufRead, BufReader, Read, Seek, SeekFrom},
+    io::{BufRead, BufReader, Read},
     path::{Path, PathBuf},
     process::Stdio,
     time::{Duration, SystemTime},
 };
 
-/// Native session file layouts this module understands.
+mod claude_children;
+use claude_children::read_session_facts;
+mod tail;
+use tail::unfinished;
+pub use tail::{LastTurnFailure, last_turn_failed, scan_last_turn_failure};
+
+pub use claude_children::{ChildFacts, Notice, SessionFacts, claude_running_ids};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SessionFormat {
-    /// `sessions/YYYY/MM/DD/rollout-<date>-<thread id>.jsonl`; a thread
-    /// continued in a later segment adds `rollout-<date>-<thread id>_<segment id>.jsonl`.
     Codex,
-    /// `projects/<project>/<session id>.jsonl`
     ClaudeCode,
-    /// `<session dir>/<project>/<file>.jsonl`; the native id is the path.
     Pi,
 }
 
 impl SessionFormat {
     pub fn for_runtime(kind: crate::version::RuntimeKind) -> Option<Self> {
-        use crate::version::RuntimeKind;
+        use crate::version::RuntimeKind as Kind;
         match kind {
-            RuntimeKind::Codex166 => Some(Self::Codex),
-            RuntimeKind::ClaudeCode => Some(Self::ClaudeCode),
-            RuntimeKind::Pi => Some(Self::Pi),
-            RuntimeKind::DeepSeek | RuntimeKind::Acp => None,
+            Kind::Codex166 => Some(Self::Codex),
+            Kind::ClaudeCode => Some(Self::ClaudeCode),
+            Kind::Pi => Some(Self::Pi),
+            Kind::DeepSeek | Kind::Acp | Kind::Devin | Kind::Cohub => None,
         }
     }
 
-    /// Directory depth of session files below the session root.
     fn depth(self) -> usize {
         match self {
             Self::Codex => 4,
@@ -49,8 +44,6 @@ impl SessionFormat {
     fn native_id(self, path: &Path) -> Option<String> {
         let stem = path.file_stem()?.to_str()?;
         match self {
-            // The thread id is the UUID ending the rollout name, before any
-            // segment id.
             Self::Codex => {
                 let name = stem.strip_prefix("rollout-")?;
                 let name = name.split_once('_').map_or(name, |(thread, _)| thread);
@@ -62,7 +55,6 @@ impl SessionFormat {
     }
 }
 
-/// Change marker of a session file; native writers only append or replace.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Signature {
     pub modified: SystemTime,
@@ -109,8 +101,12 @@ fn pi_run_slot(name: &std::ffi::OsStr) -> bool {
         })
 }
 
-/// The parent path implied by a supported child layout, independently of its
-/// header. Both facts must agree before admitting a nested native session.
+fn pi_header_id(header: &Value) -> Option<&str> {
+    header["id"]
+        .as_str()
+        .filter(|id| !id.is_empty() && !id.chars().any(char::is_control))
+}
+
 fn pi_layout_parent(path: &Path) -> Option<PathBuf> {
     let source = |stem: &Path| {
         let mut file = stem.as_os_str().to_os_string();
@@ -151,7 +147,7 @@ fn pi_path_admitted(path: &Path, root: &Path, depth: usize) -> bool {
         }
         directory = current.parent();
     }
-    if within.components().count() == 2 {
+    if matches!(within.components().count(), 1 | 2) {
         return path
             .extension()
             .is_some_and(|extension| extension == "jsonl");
@@ -165,10 +161,16 @@ fn pi_path_admitted(path: &Path, root: &Path, depth: usize) -> bool {
         && pi_path_admitted(&parent, root, depth + 1)
 }
 
-/// Session files below `root`, skipping links and Claude Code sub-agent
-/// transcripts, which are not conversations of their own.
-fn session_files(format: SessionFormat, root: &Path, mut visit: impl FnMut(&Path, &fs::Metadata)) {
-    fn walk(directory: &Path, depth: usize, visit: &mut dyn FnMut(&Path, &fs::Metadata)) {
+fn session_files(
+    format: SessionFormat,
+    root: &Path,
+    mut visit: impl FnMut(&Path, &fs::Metadata, Option<&Value>),
+) {
+    fn walk(
+        directory: &Path,
+        depth: usize,
+        visit: &mut dyn FnMut(&Path, &fs::Metadata, Option<&Value>),
+    ) {
         let Ok(entries) = fs::read_dir(directory) else {
             return;
         };
@@ -185,7 +187,7 @@ fn session_files(format: SessionFormat, root: &Path, mut visit: impl FnMut(&Path
                     .is_some_and(|extension| extension == "jsonl")
                 && let Ok(metadata) = entry.metadata()
             {
-                visit(&path, &metadata);
+                visit(&path, &metadata, None);
             }
         }
     }
@@ -196,7 +198,7 @@ fn session_files(format: SessionFormat, root: &Path, mut visit: impl FnMut(&Path
             depth: usize,
             parent: Option<&Path>,
             modern: bool,
-            visit: &mut dyn FnMut(&Path, &fs::Metadata),
+            visit: &mut dyn FnMut(&Path, &fs::Metadata, Option<&Value>),
         ) {
             if depth > 16 {
                 return;
@@ -227,7 +229,7 @@ fn session_files(format: SessionFormat, root: &Path, mut visit: impl FnMut(&Path
                     continue;
                 }
                 if let Ok(metadata) = entry.metadata() {
-                    visit(&path, &metadata);
+                    visit(&path, &metadata, header.as_ref());
                 }
                 if header.is_none() {
                     continue;
@@ -277,7 +279,6 @@ fn session_files(format: SessionFormat, root: &Path, mut visit: impl FnMut(&Path
     }
 }
 
-/// Keep in `found` whichever of it and `path` was written last.
 fn latest(found: &mut Option<(PathBuf, SystemTime)>, path: &Path, metadata: &fs::Metadata) {
     let modified = metadata.modified().unwrap_or(SystemTime::UNIX_EPOCH);
     if found.as_ref().is_none_or(|(_, at)| modified > *at) {
@@ -285,21 +286,19 @@ fn latest(found: &mut Option<(PathBuf, SystemTime)>, path: &Path, metadata: &fs:
     }
 }
 
-/// A runtime's native sessions on this machine.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionStore {
     pub format: SessionFormat,
-    /// The Harness's own directory: `CODEX_HOME`, `CLAUDE_CONFIG_DIR` or the
-    /// Pi agent directory.
     pub agent_dir: PathBuf,
-    /// Root of the session files.
     pub sessions: PathBuf,
 }
 
 impl SessionStore {
-    /// The session file of `native_id`: the latest written of its segments.
     pub fn locate(&self, native_id: &str) -> Option<PathBuf> {
         if self.format == SessionFormat::Pi {
+            if crate::history::pi_session_id(native_id).is_some() {
+                return self.paths().remove(native_id);
+            }
             let path = Path::new(native_id);
             return pi_path_admitted(path, &self.sessions, 0).then(|| path.to_owned());
         }
@@ -323,7 +322,7 @@ impl SessionStore {
             .then_some(path);
         }
         let mut found: Option<(PathBuf, SystemTime)> = None;
-        session_files(self.format, &self.sessions, |path, metadata| {
+        session_files(self.format, &self.sessions, |path, metadata, _| {
             if self.format.native_id(path).as_deref() == Some(native_id) {
                 latest(&mut found, path, metadata);
             }
@@ -331,11 +330,55 @@ impl SessionStore {
         found.map(|(path, _)| path)
     }
 
-    /// The session file of each native id: the latest written of its
-    /// segments. Pi's native id is its path.
+    /// Whether a file event at `relative` (below `sessions`) may change
+    /// `native_id`, judged by the path alone. Events that do not name a
+    /// transcript (watchers may coalesce to directories) conservatively match.
+    /// `None` when identity is not in the path (Pi SDK ids live in headers).
+    pub fn event_may_touch(&self, relative: &Path, native_id: &str) -> Option<bool> {
+        let transcript = relative.extension().is_some_and(|ext| ext == "jsonl");
+        Some(match self.format {
+            SessionFormat::Pi => return None,
+            _ if !transcript => true,
+            SessionFormat::Codex => self.format.native_id(relative).as_deref() == Some(native_id),
+            SessionFormat::ClaudeCode => {
+                let (parent, agent) = match native_id.split_once('/') {
+                    Some((parent, agent)) => (parent, Some(agent)),
+                    None => (native_id, None),
+                };
+                let stem = relative.file_stem().and_then(|stem| stem.to_str());
+                let parts: Vec<_> = relative.iter().filter_map(|part| part.to_str()).collect();
+                match parts.as_slice() {
+                    // <project>/<session>.jsonl; removing a parent also affects its subagents.
+                    [_, _] => stem == Some(parent),
+                    // <project>/<session>/subagents/<agent>.jsonl
+                    [_, session, "subagents", _] => *session == parent && stem == agent,
+                    _ => true,
+                }
+            }
+        })
+    }
+
     pub fn paths(&self) -> HashMap<String, PathBuf> {
+        if self.format == SessionFormat::Pi {
+            let mut by_id: HashMap<String, Option<PathBuf>> = HashMap::new();
+            let mut paths = HashMap::new();
+            session_files(self.format, &self.sessions, |path, _, header| {
+                if let Some(path_text) = path.to_str() {
+                    paths.insert(path_text.to_owned(), path.to_owned());
+                    if let Some(id) = header.and_then(pi_header_id) {
+                        let reference = format!("pi-session:{id}");
+                        by_id
+                            .entry(reference)
+                            .and_modify(|path| *path = None)
+                            .or_insert_with(|| Some(path.to_owned()));
+                    }
+                }
+            });
+            paths.extend(by_id.into_iter().filter_map(|(id, path)| Some((id, path?))));
+            return paths;
+        }
         let mut found = HashMap::<String, Option<(PathBuf, SystemTime)>>::new();
-        session_files(self.format, &self.sessions, |path, metadata| {
+        session_files(self.format, &self.sessions, |path, metadata, _| {
             if let Some(id) = self.format.native_id(path) {
                 latest(found.entry(id).or_default(), path, metadata);
             }
@@ -346,7 +389,6 @@ impl SessionStore {
             .collect()
     }
 
-    /// Native ids of the sessions that a Harness process is running a turn of.
     pub fn running(&self, processes: &mut Processes) -> Vec<String> {
         match self.format {
             SessionFormat::Codex => {
@@ -355,7 +397,7 @@ impl SessionStore {
                     return Vec::new();
                 }
                 let mut segments = HashMap::<String, Option<(PathBuf, SystemTime)>>::new();
-                session_files(self.format, &self.sessions, |path, metadata| {
+                session_files(self.format, &self.sessions, |path, metadata, _| {
                     if let Some(id) = self.format.native_id(path)
                         && writers.contains(&id)
                     {
@@ -377,19 +419,29 @@ impl SessionStore {
                     return Vec::new();
                 }
                 let mut running = Vec::new();
-                session_files(self.format, &self.sessions, |path, metadata| {
+                let mut counts = HashMap::<String, usize>::new();
+                session_files(self.format, &self.sessions, |path, metadata, header| {
+                    let id = header.and_then(pi_header_id);
+                    if let Some(id) = id {
+                        *counts.entry(id.to_owned()).or_default() += 1;
+                    }
                     if pi_running(path, metadata, pis)
-                        && let Some(id) = self.format.native_id(path)
+                        && let Some(path) = path.to_str()
                     {
-                        running.push(id);
+                        running.push((path.to_owned(), id.map(str::to_owned)));
                     }
                 });
                 running
+                    .into_iter()
+                    .map(|(path, id)| match id.as_deref() {
+                        Some(id) if counts[id] == 1 => format!("pi-session:{id}"),
+                        _ => path,
+                    })
+                    .collect()
             }
         }
     }
 
-    /// Whether a Harness process is running a turn of the session at `path`.
     pub fn is_running(&self, native_id: &str, path: &Path, processes: &mut Processes) -> bool {
         match self.format {
             SessionFormat::Codex => {
@@ -410,9 +462,6 @@ impl SessionStore {
             .join(format!("{thread_id}.lock"))
     }
 
-    /// Threads whose writer lock a Codex process holds. Codex holds
-    /// `thread-writer-locks/<thread id>.lock` while a thread is loaded,
-    /// running or not, and leaves the file behind when it exits.
     fn codex_writers(&self) -> Vec<String> {
         let Ok(entries) = fs::read_dir(self.agent_dir.join("thread-writer-locks")) else {
             return Vec::new();
@@ -432,18 +481,13 @@ impl SessionStore {
             .collect()
     }
 
-    /// Sessions that Claude Code's registry reports busy or waiting for the
-    /// user. Claude Code 2.1.286 keeps `sessions/<pid>.json` per process with
-    /// its session id, status (busy, shell, idle, waiting) and process start;
-    /// a crashed process leaves its entry behind.
     fn claude_busy(&self, processes: &mut Processes) -> Vec<String> {
         let Ok(entries) = fs::read_dir(self.agent_dir.join("sessions")) else {
             return Vec::new();
         };
-        entries
+        let live = entries
             .flatten()
             .filter_map(|entry| {
-                // Only `<pid>.json`; the registry directory also holds keys.
                 let path = entry.path();
                 let pid: u32 = path
                     .file_name()?
@@ -452,21 +496,32 @@ impl SessionStore {
                     .parse()
                     .ok()?;
                 let record: Value = serde_json::from_slice(&fs::read(&path).ok()?).ok()?;
-                matches!(record["status"].as_str(), Some("busy" | "waiting")).then_some(())?;
                 (record["pid"].as_u64() == Some(u64::from(pid))).then_some(())?;
                 let session = record["sessionId"].as_str()?.to_owned();
                 processes
                     .alive(pid, record["procStart"].as_str())
-                    .then_some(session)
+                    .then_some((
+                        session,
+                        matches!(record["status"].as_str(), Some("busy" | "waiting")),
+                    ))
             })
-            .collect()
+            .collect::<Vec<_>>();
+        let facts: Vec<SessionFacts> = live
+            .into_iter()
+            .map(|(session, busy)| match self.locate(&session) {
+                Some(transcript) => read_session_facts(&session, &transcript, busy),
+                None => SessionFacts {
+                    session,
+                    busy,
+                    children: Vec::new(),
+                    notices: Vec::new(),
+                },
+            })
+            .collect();
+        claude_running_ids(&facts)
     }
 }
 
-/// A live Pi process in the session's working directory that started before
-/// the session file was last written, and a turn that has not ended. Pi
-/// 1.0.2 keeps no liveness record and writes a file per entry without holding
-/// it open.
 fn pi_running(path: &Path, metadata: &fs::Metadata, pis: &[PiProcess]) -> bool {
     let Ok(modified) = metadata.modified() else {
         return false;
@@ -484,7 +539,6 @@ fn pi_running(path: &Path, metadata: &fs::Metadata, pis: &[PiProcess]) -> bool {
     candidates.iter().any(|process| process.cwd == cwd) && unfinished(SessionFormat::Pi, path)
 }
 
-/// The working directory in a Pi session file's header record.
 fn pi_session_cwd(path: &Path) -> Option<PathBuf> {
     let mut line = String::new();
     BufReader::new(File::open(path).ok()?)
@@ -495,8 +549,6 @@ fn pi_session_cwd(path: &Path) -> Option<PathBuf> {
     header["cwd"].as_str().map(PathBuf::from)
 }
 
-/// Whether another open file description holds a lock on `path`. Asks with
-/// `F_GETLK`, which takes no lock; on macOS it also reports `flock` locks.
 #[cfg(unix)]
 fn locked(path: &Path) -> bool {
     use std::os::fd::AsRawFd;
@@ -521,7 +573,6 @@ struct Process {
     pid: u32,
     parent: u32,
     elapsed: Duration,
-    /// `ps` start time in UTC, as Claude Code records it.
     started: String,
     command: String,
 }
@@ -531,8 +582,6 @@ struct PiProcess {
     started: SystemTime,
 }
 
-/// This machine's processes, read with `ps` on first use and kept for one
-/// observation.
 #[derive(Default)]
 pub struct Processes {
     table: Option<Vec<Process>>,
@@ -544,7 +593,6 @@ impl Processes {
         self.table.get_or_insert_with(read_processes)
     }
 
-    /// Whether `pid` is still the process that started at `started`, when known.
     fn alive(&mut self, pid: u32, started: Option<&str>) -> bool {
         let started = started.map(|value| value.split_whitespace().collect::<Vec<_>>().join(" "));
         self.table().iter().any(|process| {
@@ -555,8 +603,6 @@ impl Processes {
         })
     }
 
-    /// Pi processes other than this process's own children, with their
-    /// working directories.
     fn pi(&mut self) -> &[PiProcess] {
         if self.pis.is_none() {
             let own = std::process::id();
@@ -584,8 +630,6 @@ impl Processes {
     }
 }
 
-/// Pi 1.0.2 titles its processes `pi` and `pi-rpc`; before it does, the
-/// command names its package.
 fn is_pi(command: &str) -> bool {
     matches!(command.split_whitespace().next(), Some("pi" | "pi-rpc"))
         || command
@@ -594,7 +638,7 @@ fn is_pi(command: &str) -> bool {
 }
 
 fn read_processes() -> Vec<Process> {
-    let Ok(output) = crate::process_tree::command("ps")
+    let Ok(output) = velune_process::command("ps")
         .args(["axww", "-o", "pid=,ppid=,etime=,lstart=,command="])
         .env("TZ", "UTC")
         .env("LC_ALL", "C")
@@ -611,7 +655,6 @@ fn read_processes() -> Vec<Process> {
             let pid = fields.next()?.parse().ok()?;
             let parent = fields.next()?.parse().ok()?;
             let elapsed = elapsed(fields.next()?)?;
-            // `lstart` is five fields, such as `Mon Oct 12 04:51:53 2026`.
             let started: Vec<&str> = fields.by_ref().take(5).collect();
             (started.len() == 5).then_some(())?;
             Some(Process {
@@ -625,7 +668,6 @@ fn read_processes() -> Vec<Process> {
         .collect()
 }
 
-/// `ps` elapsed time: `[[dd-]hh:]mm:ss`.
 fn elapsed(value: &str) -> Option<Duration> {
     let (days, clock) = match value.split_once('-') {
         Some((days, clock)) => (days.parse::<u64>().ok()?, clock),
@@ -638,13 +680,12 @@ fn elapsed(value: &str) -> Option<Duration> {
     Some(Duration::from_secs(days * 86_400 + seconds))
 }
 
-/// Working directories of processes, from `lsof`.
 fn working_directories(pids: impl Iterator<Item = u32>) -> HashMap<u32, PathBuf> {
     let pids: Vec<String> = pids.map(|pid| pid.to_string()).collect();
     if pids.is_empty() {
         return HashMap::new();
     }
-    let Ok(output) = crate::process_tree::command("lsof")
+    let Ok(output) = velune_process::command("lsof")
         .args(["-a", "-d", "cwd", "-Fn", "-p", &pids.join(",")])
         .stdin(Stdio::null())
         .stderr(Stdio::null())
@@ -664,223 +705,11 @@ fn working_directories(pids: impl Iterator<Item = u32>) -> HashMap<u32, PathBuf>
     found
 }
 
-/// Bytes read from the end of a session file; records of the latest turn
-/// boundary are normally well within it.
-const TAIL_BYTES: u64 = 256 * 1024;
-
-/// Whether the session's last records describe a turn that has not ended. A
-/// process that died mid-turn looks the same; callers pair this with liveness.
-fn unfinished(format: SessionFormat, path: &Path) -> bool {
-    let Some((tail, truncated)) = read_tail(path) else {
-        return false;
-    };
-    // The first line of a truncated tail is partial; a final line without a
-    // newline may still be being written.
-    let mut lines: Vec<&str> = tail.split('\n').collect();
-    if truncated {
-        lines.remove(0);
-    }
-    let records = lines
-        .iter()
-        .rev()
-        .filter_map(|line| serde_json::from_str::<Value>(line).ok());
-    let boundary = match format {
-        SessionFormat::Codex => codex_boundary(records),
-        // Claude Code's registry reports its status directly.
-        SessionFormat::ClaudeCode => None,
-        SessionFormat::Pi => pi_boundary(records),
-    };
-    // A tail without any boundary belongs to one long turn when truncated.
-    boundary.unwrap_or(truncated && format == SessionFormat::Codex)
-}
-
-/// Whether the session's latest ended turn failed, as the Harness recorded
-/// it: Codex ends it with `task_complete` carrying an `error`, Claude
-/// Code 2.1.286 records the failure as an assistant message with
-/// `isApiErrorMessage`, and Pi 1.0.2 as an assistant message whose
-/// `stopReason` is `error`. A turn the user stopped did not fail.
-pub fn last_turn_failed(format: SessionFormat, path: &Path) -> bool {
-    let Some((tail, truncated)) = read_tail(path) else {
-        return false;
-    };
-    let mut lines: Vec<&str> = tail.split('\n').collect();
-    if truncated {
-        lines.remove(0);
-    }
-    let mut records = lines
-        .iter()
-        .rev()
-        .filter_map(|line| serde_json::from_str::<Value>(line).ok());
-    match format {
-        SessionFormat::Codex => records
-            .filter(|record| record["type"] == "event_msg")
-            .find_map(|record| match record["payload"]["type"].as_str()? {
-                "task_complete" | "turn_complete" => Some(!record["payload"]["error"].is_null()),
-                "task_started" | "turn_started" | "turn_aborted" => Some(false),
-                _ => None,
-            })
-            .unwrap_or(false),
-        SessionFormat::ClaudeCode => records
-            .find(|record| matches!(record["type"].as_str(), Some("user" | "assistant")))
-            .is_some_and(|record| record["isApiErrorMessage"] == true),
-        SessionFormat::Pi => records
-            .find(|record| {
-                record["type"] == "message"
-                    && matches!(
-                        record["message"]["role"].as_str(),
-                        Some("user" | "assistant" | "toolResult")
-                    )
-            })
-            .is_some_and(|record| record["message"]["stopReason"] == "error"),
-    }
-}
-
-fn read_tail(path: &Path) -> Option<(String, bool)> {
-    let mut file = File::open(path).ok()?;
-    let len = file.metadata().ok()?.len();
-    let start = len.saturating_sub(TAIL_BYTES);
-    file.seek(SeekFrom::Start(start)).ok()?;
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes).ok()?;
-    Some((String::from_utf8_lossy(&bytes).into_owned(), start > 0))
-}
-
-/// `Some(true)` when the most recent turn boundary starts a turn.
-fn codex_boundary(records: impl Iterator<Item = Value>) -> Option<bool> {
-    records
-        .filter(|record| record["type"] == "event_msg")
-        .find_map(|record| match record["payload"]["type"].as_str()? {
-            // Native rollouts name these turn events with both spellings.
-            "task_started" | "turn_started" => Some(true),
-            "task_complete" | "turn_complete" | "turn_aborted" => Some(false),
-            _ => None,
-        })
-}
-
-fn pi_boundary(records: impl Iterator<Item = Value>) -> Option<bool> {
-    records
-        .filter(|record| record["type"] == "message")
-        .find_map(|record| match record["message"]["role"].as_str()? {
-            "user" | "toolResult" => Some(true),
-            "assistant" => Some(record["message"]["stopReason"] == "toolUse"),
-            _ => None,
-        })
-}
+#[cfg(test)]
+mod pi_fork_discovery_tests;
 
 #[cfg(test)]
-mod pi_fork_discovery_tests {
-    use super::*;
-    #[test]
-    fn pi_activity_scans_nested_children_without_entering_artifact_trees() {
-        let mut nonce = [0; 8];
-        getrandom::fill(&mut nonce).unwrap();
-        let root = std::env::temp_dir().join(format!(
-            "velune-pi-activity-{:x}",
-            u64::from_le_bytes(nonce)
-        ));
-        let workspace = root.join("--synthetic--");
-        let child = workspace.join("parent.with.dot/forks/run/child.jsonl");
-        let grandchild =
-            workspace.join("parent.with.dot/forks/run/child/forks/next/grandchild.jsonl");
-        let run = "01234567-89ab-4cde-8fab-0123456789ab";
-        let modern = workspace.join(format!("parent.with.dot/{run}/run-0/session.jsonl"));
-        let modern_second = workspace.join(format!("parent.with.dot/{run}/run-1/session.jsonl"));
-        let overflow_slot = workspace.join(format!(
-            "parent.with.dot/{run}/run-4294967296/session.jsonl"
-        ));
-        let padded_slot = workspace.join(format!("parent.with.dot/{run}/run-01/session.jsonl"));
-        let negative_slot = workspace.join(format!("parent.with.dot/{run}/run--1/session.jsonl"));
-        let nested = modern
-            .with_extension("")
-            .join(run)
-            .join("run-0/session.jsonl");
-        let mismatch = workspace.join("parent.with.dot/forks/run/mismatch.jsonl");
-        let modern_mismatch = workspace
-            .join("parent.with.dot/11234567-89ab-4cde-8fab-0123456789ab/run-0/session.jsonl");
-        let wrong_run = workspace.join("parent.with.dot/not-a-run-uuid/run-0/session.jsonl");
-        let wrong_name = modern.parent().unwrap().join("intruder.jsonl");
-        let unrelated = workspace.join("artifacts/unrelated.jsonl");
-        let parent = workspace.join("parent.with.dot.jsonl");
-        let ordinary = workspace.join("ordinary.jsonl");
-        for (path, ancestor) in [
-            (&parent, None),
-            (&ordinary, Some(&parent)),
-            (&child, Some(&parent)),
-            (&grandchild, Some(&child)),
-            (&modern, Some(&parent)),
-            (&modern_second, Some(&parent)),
-            (&nested, Some(&modern)),
-            (&mismatch, Some(&ordinary)),
-            (&modern_mismatch, Some(&ordinary)),
-            (&wrong_run, Some(&parent)),
-            (&wrong_name, Some(&parent)),
-            (&unrelated, Some(&parent)),
-            (&overflow_slot, Some(&parent)),
-            (&padded_slot, Some(&parent)),
-            (&negative_slot, Some(&parent)),
-        ] {
-            fs::create_dir_all(path.parent().unwrap()).unwrap();
-            let mut header = serde_json::json!({"type":"session","version":3,"id":"synthetic","cwd":"/synthetic"});
-            if let Some(ancestor) = ancestor {
-                header["parentSession"] = serde_json::json!(ancestor);
-            }
-            fs::write(path, format!("{header}\n")).unwrap();
-        }
-        let mut rejected = vec![
-            mismatch,
-            modern_mismatch,
-            wrong_run,
-            wrong_name,
-            unrelated,
-            overflow_slot,
-            padded_slot,
-            negative_slot,
-        ];
-        #[cfg(unix)]
-        {
-            let linked = workspace.join("parent.with.dot/21234567-89ab-4cde-8fab-0123456789ab");
-            std::os::unix::fs::symlink(modern.parent().unwrap().parent().unwrap(), &linked)
-                .unwrap();
-            rejected.push(linked.join("run-0/session.jsonl"));
-            let linked_file = child.parent().unwrap().join("linked.jsonl");
-            std::os::unix::fs::symlink(&child, &linked_file).unwrap();
-            rejected.push(linked_file);
-            let linked_workspace = root.join("--linked-workspace--");
-            std::os::unix::fs::symlink(&workspace, &linked_workspace).unwrap();
-            rejected.push(linked_workspace.join("parent.with.dot.jsonl"));
-        }
-        let mut found = Vec::new();
-        session_files(SessionFormat::Pi, &root, |path, _| {
-            found.push(path.to_path_buf())
-        });
-        found.sort();
-        let mut expected = vec![
-            parent,
-            ordinary,
-            child,
-            grandchild,
-            modern,
-            modern_second,
-            nested,
-        ];
-        expected.sort();
-        assert_eq!(found, expected);
-        let store = SessionStore {
-            format: SessionFormat::Pi,
-            agent_dir: root.clone(),
-            sessions: root.clone(),
-        };
-        for file in &expected {
-            assert_eq!(store.locate(file.to_str().unwrap()).as_ref(), Some(file));
-        }
-        rejected.push(workspace.join("../--synthetic--/parent.with.dot.jsonl"));
-        for file in rejected {
-            assert!(
-                store.locate(file.to_str().unwrap()).is_none(),
-                "unverified source admitted: {}",
-                file.display()
-            );
-        }
-        fs::remove_dir_all(root).unwrap();
-    }
-}
+mod claude_children_tests;
+
+#[cfg(test)]
+mod event_identity_tests;

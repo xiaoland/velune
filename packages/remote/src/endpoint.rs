@@ -1,20 +1,16 @@
 use crate::{
-    paths::{ConnectionSlot, ObservedConnection},
-    protocol::{ALPN, Envelope, Reply, Request},
+    paths::ConnectionSlot,
+    protocol::{
+        ALPN, APPLICATION_WIRE_VERSION, DEFLATE_ALPN, Envelope, Reply, Request, read_application,
+    },
     service::{RemoteAccessService, ServiceState},
-    wire::{read_frame, write_frame},
+    wire::{ReplyEncoding, read_frame_bytes, write_frame_with_size},
     *,
 };
-use iroh::{
-    Endpoint, RelayMode,
-    endpoint::{Connection, presets},
-};
+use iroh::{Endpoint, endpoint::Connection};
 use std::{
-    collections::HashMap,
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, AtomicU64, Ordering},
-    },
+    future::Future,
+    sync::{Arc, Mutex},
     time::Duration,
 };
 use tokio::{
@@ -22,191 +18,22 @@ use tokio::{
     task::JoinHandle,
 };
 
-pub(crate) fn validate_config(config: &EndpointConfig) -> Result<()> {
-    if config.request_timeout.is_zero()
-        || config.request_timeout > Duration::from_secs(300)
-        || config.bind_addresses.len() > 16
-    {
-        return Err(RemoteError::Configuration);
-    }
-    if config.relay_credentials.len() > 64 {
-        return Err(RemoteError::Configuration);
-    }
-    let mut credential_urls = std::collections::BTreeSet::new();
-    for credential in &config.relay_credentials {
-        let url = crate::settings::canonical_relay_url(&credential.url)?;
-        let loopback = url
-            .host_str()
-            .and_then(|host| {
-                host.trim_matches(['[', ']'])
-                    .parse::<std::net::IpAddr>()
-                    .ok()
-            })
-            .is_some_and(|ip| ip.is_loopback());
-        if url.scheme() != "https" && !loopback {
-            return Err(RemoteError::Configuration);
-        }
-        if !credential_urls.insert(url)
-            || credential.bearer_token.is_empty()
-            || credential.bearer_token.len() > 8192
-            || !credential
-                .bearer_token
-                .bytes()
-                .all(|byte| byte.is_ascii_graphic())
-        {
-            return Err(RemoteError::Configuration);
-        }
-    }
-    if let RelayConfig::Custom { urls } = &config.relay {
-        if urls.is_empty() || urls.len() > 16 {
-            return Err(RemoteError::Configuration);
-        }
-        for url in urls {
-            crate::settings::canonical_relay_url(url)?;
-        }
-    }
-    if let DiscoveryConfig::CustomPkarr { urls } = &config.discovery {
-        if urls.is_empty() || urls.len() > 4 {
-            return Err(RemoteError::Configuration);
-        }
-        for url in urls {
-            validate_relay_url(url)?;
-        }
-    }
-    if matches!(config.path_policy, PathPolicy::RelayOnly)
-        && (matches!(config.relay, RelayConfig::Disabled) || !config.bind_addresses.is_empty())
-    {
-        return Err(RemoteError::Configuration);
-    }
-    Ok(())
-}
-/// Shared native transport assembly; protocol authorization remains with each caller.
-#[cfg(feature = "diagnostics")]
-pub(crate) async fn bind_transport(
-    key: iroh::SecretKey,
-    config: EndpointConfig,
-    alpn: &[u8],
-) -> Result<Endpoint> {
-    Ok(bind_transport_observed(
-        key,
-        config,
-        alpn,
-        crate::lookup::LookupObservations::default(),
-    )
-    .await?
-    .endpoint)
-}
-struct BoundTransport {
-    endpoint: Endpoint,
-    lookup_urls: Vec<String>,
-}
-async fn bind_transport_observed(
-    key: iroh::SecretKey,
-    config: EndpointConfig,
-    alpn: &[u8],
-    observations: crate::lookup::LookupObservations,
-) -> Result<BoundTransport> {
-    validate_config(&config)?;
-    let relay = match config.relay {
-        RelayConfig::Disabled => RelayMode::Disabled,
-        RelayConfig::DevelopmentPublic => RelayMode::Default,
-        RelayConfig::Custom { urls } => {
-            if urls.is_empty() || urls.len() > 16 {
-                return Err(RemoteError::Configuration);
-            }
-            let urls: Vec<iroh::RelayUrl> = urls
-                .into_iter()
-                .map(|url| validate_relay_url(&url))
-                .collect::<Result<_>>()?;
-            RelayMode::custom(urls)
-        }
-    };
-    let relay_enabled = !matches!(relay, RelayMode::Disabled);
-    if matches!(config.path_policy, PathPolicy::RelayOnly)
-        && (!relay_enabled || !config.bind_addresses.is_empty())
-    {
-        return Err(RemoteError::Configuration);
-    }
-    let mut builder = Endpoint::builder(presets::Minimal)
-        .secret_key(key)
-        .alpns(if alpn == ALPN {
-            vec![alpn.to_vec(), crate::mesh::ALPN.to_vec()]
-        } else {
-            vec![alpn.to_vec()]
-        })
-        .relay_mode(relay)
-        .relay_auth_tokens(
-            config
-                .relay_credentials
-                .into_iter()
-                .map(|credential| {
-                    Ok((
-                        crate::settings::canonical_relay_url(&credential.url)?,
-                        credential.bearer_token,
-                    ))
-                })
-                .collect::<Result<Vec<_>>>()?,
-        );
-    let mut lookup_urls = Vec::new();
-    match config.discovery {
-        DiscoveryConfig::None => {}
-        DiscoveryConfig::DevelopmentPublic => {
-            use iroh::address_lookup::{DnsAddressLookup, PkarrPublisher};
-            let url = if iroh::endpoint::force_staging_infra() {
-                iroh::address_lookup::pkarr::N0_DNS_PKARR_RELAY_STAGING
-            } else {
-                iroh::address_lookup::pkarr::N0_DNS_PKARR_RELAY_PROD
-            };
-            lookup_urls.push(url.into());
-            builder = builder
-                .address_lookup(PkarrPublisher::builder(
-                    url.parse().expect("static lookup URL"),
-                ))
-                .address_lookup(crate::lookup::ObservedResolverBuilder {
-                    url: url.into(),
-                    observations: observations.clone(),
-                })
-                .address_lookup(DnsAddressLookup::n0_dns());
-        }
-        DiscoveryConfig::CustomPkarr { urls } => {
-            use iroh::address_lookup::PkarrPublisher;
-            for url in urls {
-                let url = validate_relay_url(&url)?;
-                lookup_urls.push(url.to_string());
-                builder = builder
-                    .address_lookup(PkarrPublisher::builder(url.clone().into()))
-                    .address_lookup(crate::lookup::ObservedResolverBuilder {
-                        url: url.to_string(),
-                        observations: observations.clone(),
-                    });
-            }
-        }
-    }
-    if matches!(config.path_policy, PathPolicy::RelayOnly) {
-        builder = builder.clear_ip_transports();
-    }
-    if !config.bind_addresses.is_empty() {
-        builder = builder.clear_ip_transports();
-        for address in config.bind_addresses {
-            builder = builder
-                .bind_addr(address)
-                .map_err(|_| RemoteError::Configuration)?;
-        }
-    }
-    // Binding local transports is independent of remote infrastructure reachability.
-    // Waiting for a home relay here would destroy a usable LAN endpoint during a WAN outage.
-    Ok(BoundTransport {
-        endpoint: builder.bind().await.map_err(|_| RemoteError::Unavailable)?,
-        lookup_urls,
-    })
-}
+use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
-struct RegisteredConnection {
-    incoming: bool,
-    mesh: bool,
-    slot: Arc<ConnectionSlot>,
-}
-/// Only this generation and its tracked IO own native endpoint/connection references.
+#[cfg(test)]
+use std::sync::atomic::Ordering;
+
+mod connections;
+#[cfg(all(feature = "diagnostics", debug_assertions))]
+mod traffic_probe;
+mod transport;
+use connections::Connections;
+use transport::{BoundTransport, bind_transport_observed};
+pub(crate) use transport::{
+    bind_transport, built_in_relay_urls, classify_connect_error, validate_config,
+    validate_relay_url,
+};
+
 pub(crate) struct NetworkGeneration {
     endpoint: Mutex<Option<Endpoint>>,
     pub(crate) service: Arc<ServiceState>,
@@ -216,7 +43,11 @@ pub(crate) struct NetworkGeneration {
     #[cfg(test)]
     blocked_outgoing: Mutex<std::collections::BTreeSet<String>>,
     #[cfg(test)]
-    pub(crate) legacy_wire_only: AtomicBool,
+    pub(crate) application_wire: std::sync::atomic::AtomicU16,
+    #[cfg(test)]
+    pub(crate) rejected_application_frames: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
+    pub(crate) hello_probe: Mutex<Option<crate::mesh_acceptance::HelloProbe>>,
     lookup_urls: Vec<String>,
     withdrawn_lookup_urls: std::collections::BTreeSet<String>,
     peer_lookup: crate::lookup::PeerLookup,
@@ -224,21 +55,43 @@ pub(crate) struct NetworkGeneration {
     last_facility_status: Mutex<Vec<FacilityStatus>>,
     mdns: Mutex<Option<iroh_mdns_address_lookup::MdnsAddressLookup>>,
     mdns_updates: tokio::sync::Mutex<()>,
-    closed: AtomicBool,
-    cancelled: tokio::sync::watch::Sender<bool>,
+    cancelled: CancellationToken,
     operations: Arc<RwLock<()>>,
-    connections: Mutex<HashMap<u64, RegisteredConnection>>,
-    next_connection: AtomicU64,
-    tasks: Mutex<Vec<JoinHandle<()>>>,
+    connections: Connections,
+    forced_tasks: Mutex<Vec<JoinHandle<()>>>,
+    cooperative_tasks: TaskTracker,
     requests: Semaphore,
 }
 impl NetworkGeneration {
-    pub(crate) fn supports_wire_version(&self, version: u16) -> bool {
+    pub(crate) fn application_wire(&self) -> u16 {
         #[cfg(test)]
-        if self.legacy_wire_only.load(Ordering::Acquire) {
-            return version == PROTOCOL_VERSION;
+        return self.application_wire.load(Ordering::Acquire);
+        #[cfg(not(test))]
+        return APPLICATION_WIRE_VERSION;
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn observe_hello(&self, request: &Request, routed: bool) {
+        if !matches!(request, Request::Hello) {
+            return;
         }
-        crate::protocol::supports_wire_version(version)
+        let probe = self
+            .hello_probe
+            .lock()
+            .unwrap()
+            .as_mut()
+            .map(|probe| probe.record(routed));
+        if let Some(delay) = probe {
+            tokio::time::sleep(delay).await;
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn observe_rejection<T>(&self, request: &Result<T>) {
+        if matches!(request, Err(RemoteError::ApplicationWireMismatch { .. })) {
+            self.rejected_application_frames
+                .fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     pub(crate) async fn bind(
@@ -261,6 +114,10 @@ impl NetworkGeneration {
             .map(|settings| settings.withdrawn_lookup_urls)
             .unwrap_or_default();
         let lookup_observations = crate::lookup::LookupObservations::default();
+        #[cfg(all(feature = "diagnostics", debug_assertions))]
+        let relay_address_discovery = !service.store.without_relay_address_discovery();
+        #[cfg(not(all(feature = "diagnostics", debug_assertions)))]
+        let relay_address_discovery = true;
         let BoundTransport {
             endpoint,
             lookup_urls,
@@ -269,6 +126,7 @@ impl NetworkGeneration {
             config.clone(),
             ALPN,
             lookup_observations.clone(),
+            relay_address_discovery,
         )
         .await?;
         let registry = match endpoint.address_lookup() {
@@ -281,7 +139,9 @@ impl NetworkGeneration {
         let peer_lookup = crate::lookup::PeerLookup::default();
         registry.add(peer_lookup.clone());
         let mdns = if config.local_discovery {
+            let state = Arc::downgrade(&service);
             let service = match iroh_mdns_address_lookup::MdnsAddressLookup::builder()
+                .discovery_cadence(Duration::from_secs(10))
                 .ipv4_interfaces(interfaces)
                 .build(endpoint.id())
             {
@@ -292,7 +152,29 @@ impl NetworkGeneration {
                     return Err(RemoteError::Unavailable);
                 }
             };
-            registry.add(service.clone());
+            // Filter before the mDNS publisher sees the update. A change to a reflexive
+            // address should neither reannounce an unchanged LAN record nor offer a WAN
+            // candidate to a peer that found the endpoint over multicast.
+            let filter = iroh::address_lookup::AddrFilter::new(move |addresses| {
+                let local = state
+                    .upgrade()
+                    .and_then(|state| {
+                        let facts = state.network_facts.lock().ok()?;
+                        facts.as_ref().map(crate::network::platform_lan_ips)
+                    })
+                    .or_else(crate::network::host_interface_ips);
+                let Some(local) = local else {
+                    return std::borrow::Cow::Borrowed(addresses);
+                };
+                let addresses = addresses.iter().filter(|address| {
+                    !matches!(address, iroh::TransportAddr::Ip(ip) if !local.contains(&ip.ip()))
+                });
+                std::borrow::Cow::Owned(addresses.cloned().collect())
+            });
+            registry.add(iroh::address_lookup::FilteredAddressLookup::new(
+                service.clone(),
+                filter,
+            ));
             Some(service)
         } else {
             None
@@ -306,7 +188,11 @@ impl NetworkGeneration {
             #[cfg(test)]
             blocked_outgoing: Mutex::new(std::collections::BTreeSet::new()),
             #[cfg(test)]
-            legacy_wire_only: AtomicBool::new(false),
+            application_wire: std::sync::atomic::AtomicU16::new(APPLICATION_WIRE_VERSION),
+            #[cfg(test)]
+            rejected_application_frames: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            hello_probe: Mutex::new(None),
             withdrawn_lookup_urls,
             lookup_urls,
             peer_lookup,
@@ -314,21 +200,20 @@ impl NetworkGeneration {
             last_facility_status: Mutex::new(Vec::new()),
             mdns: Mutex::new(mdns),
             mdns_updates: tokio::sync::Mutex::new(()),
-            closed: AtomicBool::new(false),
-            cancelled: tokio::sync::watch::channel(false).0,
+            cancelled: CancellationToken::new(),
             operations: Arc::new(RwLock::new(())),
-            connections: Mutex::new(HashMap::new()),
-            next_connection: AtomicU64::new(1),
-            tasks: Mutex::new(Vec::new()),
+            connections: Connections::default(),
+            forced_tasks: Mutex::new(Vec::new()),
+            cooperative_tasks: TaskTracker::new(),
             requests: Semaphore::new(8),
         }))
     }
     pub(crate) fn start(self: &Arc<Self>) {
         let owner = self.clone();
-        self.track(tokio::spawn(async move {
-            accept_loop(owner).await;
-        }));
+        self.spawn_cooperative(accept_loop(owner));
         crate::mesh::start(self.clone());
+        #[cfg(all(feature = "diagnostics", debug_assertions))]
+        traffic_probe::start(self);
     }
     pub(crate) fn endpoint(&self) -> Result<Endpoint> {
         self.endpoint
@@ -357,8 +242,6 @@ impl NetworkGeneration {
         )?;
         Ok(endpoint)
     }
-    /// Synthetic topology isolation: neither business nor device-mesh dialing can
-    /// reach this identity from this source. Existing outgoing transports retire too.
     #[cfg(test)]
     pub(crate) fn block_outgoing_for_test(&self, peer: &str, blocked: bool) -> Result<()> {
         crate::store::parse_peer(peer)?;
@@ -373,16 +256,7 @@ impl NetworkGeneration {
         }
         drop(peers);
         if blocked {
-            let connections = self
-                .connections
-                .lock()
-                .map_err(|_| RemoteError::Unavailable)?;
-            for registered in connections
-                .values()
-                .filter(|entry| !entry.incoming && entry.slot.status().peer_id == peer)
-            {
-                registered.slot.close(b"synthetic source topology block");
-            }
+            self.connections.block_outgoing_for_test(peer)?;
         }
         Ok(())
     }
@@ -419,8 +293,6 @@ impl NetworkGeneration {
     pub(crate) fn descriptor(&self) -> Result<EndpointDescriptor> {
         let endpoint = self.endpoint.lock().map_err(|_| RemoteError::Unavailable)?;
         let addr = endpoint.as_ref().ok_or(RemoteError::Closed)?.addr();
-        // Peers learn only addresses bound here; they reach the rest through the relay,
-        // after which hole punching validates each path before using it.
         let interfaces = crate::network::host_interface_ips();
         Ok(EndpointDescriptor {
             version: PROTOCOL_VERSION,
@@ -442,16 +314,13 @@ impl NetworkGeneration {
     }
     pub(crate) async fn operation(&self) -> Result<OwnedRwLockReadGuard<()>> {
         let guard = self.operations.clone().read_owned().await;
-        if self.closed.load(Ordering::Acquire) {
+        if self.cancelled.is_cancelled() {
             return Err(RemoteError::Closed);
         }
         Ok(guard)
     }
     pub(crate) async fn cancelled(&self) {
-        let mut cancelled = self.cancelled.subscribe();
-        if !*cancelled.borrow() {
-            let _ = cancelled.changed().await;
-        }
+        self.cancelled.cancelled().await;
     }
     pub(crate) async fn network_change(&self) -> Result<()> {
         let _operation = self.operation().await?;
@@ -497,67 +366,40 @@ impl NetworkGeneration {
         let access = self.service.access()?;
         ServiceState::check_generation(&access, self.id)?;
         let mesh = connection.alpn() == crate::mesh::ALPN;
-        if self.closed.load(Ordering::Acquire)
-            || (incoming && !mesh && !access.ingress && !access.profile_ingress)
-        {
+        if self.cancelled.is_cancelled() || (incoming && !mesh && !access.ingress) {
             connection.close(0u8.into(), b"ingress closed");
             return Err(RemoteError::Closed);
         }
-        let mut connections = self
-            .connections
-            .lock()
-            .map_err(|_| RemoteError::Unavailable)?;
-        if connections.len() >= 128 {
-            connection.close(2u8.into(), b"capacity");
-            return Err(RemoteError::Capacity);
-        }
-        let id = self.next_connection.fetch_add(1, Ordering::Relaxed);
-        let slot = ConnectionSlot::new(ObservedConnection::new(connection));
-        connections.insert(
-            id,
-            RegisteredConnection {
-                incoming,
-                mesh,
-                slot: slot.clone(),
-            },
-        );
-        Ok((id, slot))
+        self.connections.register(connection, incoming, mesh)
     }
     pub(crate) fn remove(&self, id: u64) {
-        if let Ok(mut connections) = self.connections.lock() {
-            connections.remove(&id);
-        }
+        self.connections.remove(id);
     }
     pub(crate) fn close_incoming(&self) {
-        if let Ok(connections) = self.connections.lock() {
-            for connection in connections
-                .values()
-                .filter(|value| value.incoming && !value.mesh)
-            {
-                connection.slot.close(b"ingress closed");
-            }
-        }
+        self.connections.close_incoming();
     }
-    pub(crate) fn revoke_member(&self, peer: &str, preserve_profile: bool) {
-        if let Ok(connections) = self.connections.lock() {
-            for connection in connections.values().filter(|value| {
-                value.slot.status().peer_id == peer && (value.mesh || !preserve_profile)
-            }) {
-                connection.slot.close(b"authorization revoked");
-            }
-        }
+    pub(crate) fn revoke_member(&self, peer: &str) {
+        self.connections.revoke_member(peer);
     }
-    pub(crate) fn track(&self, task: JoinHandle<()>) {
-        let mut tasks = self
-            .tasks
+    pub(crate) fn spawn_cooperative(&self, task: impl Future<Output = ()> + Send + 'static) {
+        let _admission = self
+            .forced_tasks
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
-        tasks.retain(|task| !task.is_finished());
-        if self.closed.load(Ordering::Acquire) {
-            task.abort();
+        if !self.cancelled.is_cancelled() {
+            self.cooperative_tasks.spawn(task);
         }
-        // Even cancelled tasks are retained until the unique close joins their resource destructors.
-        tasks.push(task);
+    }
+
+    fn spawn_forced(&self, task: impl Future<Output = ()> + Send + 'static) {
+        let mut tasks = self
+            .forced_tasks
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if !self.cancelled.is_cancelled() {
+            tasks.retain(|task| !task.is_finished());
+            tasks.push(tokio::spawn(task));
+        }
     }
     pub(crate) fn stop(
         &self,
@@ -565,18 +407,18 @@ impl NetworkGeneration {
         Option<Endpoint>,
         Option<iroh_mdns_address_lookup::MdnsAddressLookup>,
     ) {
-        self.closed.store(true, Ordering::Release);
-        self.cancelled.send_replace(true);
-        if let Ok(connections) = self.connections.lock() {
-            for connection in connections.values() {
-                connection.slot.close(b"network generation closed");
-            }
-        }
-        if let Ok(tasks) = self.tasks.lock() {
+        {
+            let tasks = self
+                .forced_tasks
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            self.cancelled.cancel();
+            self.cooperative_tasks.close();
             for task in tasks.iter() {
                 task.abort();
             }
         }
+        self.connections.close_all();
         if let Ok(endpoint) = self.endpoint()
             && let Ok(registry) = endpoint.address_lookup()
         {
@@ -605,28 +447,20 @@ impl NetworkGeneration {
         } else {
             Ok(())
         };
-        loop {
-            let tasks = std::mem::take(
-                &mut *self
-                    .tasks
-                    .lock()
-                    .unwrap_or_else(|poison| poison.into_inner()),
-            );
-            if tasks.is_empty() {
-                break;
-            }
-            for task in tasks {
-                let _ = task.await;
-            }
+        let forced_tasks = std::mem::take(
+            &mut *self
+                .forced_tasks
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner()),
+        );
+        for task in forced_tasks {
+            let _ = task.await;
         }
+        self.cooperative_tasks.wait().await;
         let _drained = self.operations.write().await;
-        self.connections
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .clear();
+        self.connections.clear();
         drop(endpoint);
         if mdns_result.is_err() {
-            // A failed retirement barrier must never permit a replacement publisher to bind.
             self.service.access()?.closed = true;
         }
         mdns_result
@@ -639,16 +473,21 @@ impl RemoteAccessService {
         session: ClientSession,
     ) -> Result<RemoteClient> {
         let contact = self.state.store.contact(peer)?;
-        if !contact.control_authorized
+        if !contact.hosts_sessions
             || !matches!(contact.confirmation, ContactConfirmation::Confirmed { .. })
         {
             return Err(RemoteError::Unauthorized);
         }
-        let direct = self.connect_direct_client(peer, session.clone());
+        self.connect_member_client(peer, session).await
+    }
+
+    pub(crate) async fn connect_member_client(
+        &self,
+        peer: &str,
+        session: ClientSession,
+    ) -> Result<RemoteClient> {
+        let direct = self.connect_direct_member(peer, session.clone());
         let routed = async {
-            // Give the ordinary authenticated target connection a head start.
-            // A dead target address must not consume the full timeout before a
-            // working trusted intermediary can be used.
             tokio::time::sleep(Duration::from_millis(200)).await;
             crate::mesh::connect(self.network()?, peer, session.clone()).await
         };
@@ -662,6 +501,8 @@ impl RemoteAccessService {
             },
             result = &mut routed => match result {
                 Ok(client) => Ok(client),
+                Err(error @ (RemoteError::ApplicationWireMismatch { .. }
+                    | RemoteError::ApplicationWireUnreported { .. })) => Err(error),
                 Err(_) => direct.await,
             },
         }
@@ -672,7 +513,21 @@ impl RemoteAccessService {
         session: ClientSession,
     ) -> Result<RemoteClient> {
         let contact = self.state.store.contact(peer)?;
-        if !contact.control_authorized
+        if !contact.hosts_sessions
+            || !matches!(contact.confirmation, ContactConfirmation::Confirmed { .. })
+        {
+            return Err(RemoteError::Unauthorized);
+        }
+        self.connect_direct_member(peer, session).await
+    }
+
+    async fn connect_direct_member(
+        &self,
+        peer: &str,
+        session: ClientSession,
+    ) -> Result<RemoteClient> {
+        let contact = self.state.store.contact(peer)?;
+        if !self.state.store.active_member(peer)?
             || !matches!(contact.confirmation, ContactConfirmation::Confirmed { .. })
         {
             return Err(RemoteError::Unauthorized);
@@ -680,22 +535,8 @@ impl RemoteAccessService {
         let mut client = self
             .dial_locator(peer, contact.name, &contact.locator, session, true)
             .await?;
-        client.wire_version = crate::protocol::APPLICATION_WIRE_VERSION;
-        let hello = match client.rpc(Request::Hello).await {
-            Err(RemoteError::IncompatibleVersion) => {
-                client.wire_version = PROTOCOL_VERSION;
-                client.rpc(Request::Hello).await?
-            }
-            result => result?,
-        };
-        match hello {
-            Reply::Hello(current) => {
-                current.validate(peer)?;
-                client.descriptor = current;
-                Ok(client)
-            }
-            _ => Err(RemoteError::Protocol),
-        }
+        client.descriptor = crate::hello::accept(peer, client.rpc(Request::Hello).await?)?;
+        Ok(client)
     }
     pub(crate) async fn dial_locator(
         &self,
@@ -712,10 +553,20 @@ impl RemoteAccessService {
         let network = self.network()?;
         let _operation = network.operation().await?;
         let endpoint = network.prepare_peer(peer, locator)?;
+        let dial = async {
+            let options = iroh::endpoint::ConnectOptions::default()
+                .with_additional_alpns(vec![DEFLATE_ALPN.to_vec(), ALPN.to_vec()]);
+            let connecting = endpoint
+                .connect_with_opts(address, crate::protocol::RETAINED_ALPN, options)
+                .await?;
+            Ok::<_, iroh::endpoint::ConnectError>(connecting.await?)
+        };
         let connection = tokio::select! {
             biased;
             _=network.cancelled()=>return Err(RemoteError::Closed),
-            result=tokio::time::timeout(network.timeout,endpoint.connect(address,ALPN))=>result.map_err(|_|RemoteError::Timeout)?.map_err(classify_connect_error)?,
+            result = tokio::time::timeout(network.timeout, dial) => {
+                result.map_err(|_| RemoteError::Timeout)?.map_err(classify_connect_error)?
+            },
         };
         let (registration, connection) = network.register(connection, false)?;
         Ok(RemoteClient {
@@ -732,7 +583,6 @@ impl RemoteAccessService {
                 direct_addresses: locator.direct_addresses.clone(),
                 lookup_urls: locator.lookup_urls.clone(),
             },
-            wire_version: PROTOCOL_VERSION,
             session,
             route: None,
             authorized,
@@ -745,7 +595,15 @@ async fn accept_loop(network: Arc<NetworkGeneration>) {
         return;
     };
     let permits = Arc::new(Semaphore::new(64));
-    while let Some(incoming) = endpoint.accept().await {
+    loop {
+        let incoming = tokio::select! {
+            biased;
+            _ = network.cancelled() => return,
+            incoming = endpoint.accept() => incoming,
+        };
+        let Some(incoming) = incoming else {
+            return;
+        };
         let allowed = network
             .service
             .access()
@@ -759,11 +617,23 @@ async fn accept_loop(network: Arc<NetworkGeneration>) {
             continue;
         };
         let owner = network.clone();
-        let task = tokio::spawn(async move {
+        network.spawn_forced(async move {
             let _permit = permit;
             let Ok(Ok(connection)) = tokio::time::timeout(owner.timeout, incoming).await else {
                 return;
             };
+            if connection.alpn() == crate::port_forward::ALPN {
+                crate::port_forward::serve(owner, connection).await;
+                return;
+            }
+            if connection.alpn() == crate::mcp::ALPN {
+                crate::mcp::serve(&owner, connection).await;
+                return;
+            }
+            if connection.alpn() == crate::session_share::ALPN {
+                crate::session_share::serve(&owner, connection).await;
+                return;
+            }
             let Ok((registration, connection)) = owner.register(connection, true) else {
                 return;
             };
@@ -779,13 +649,13 @@ async fn accept_loop(network: Arc<NetworkGeneration>) {
             owner.service.pairing_disconnected(connection_id);
             owner.remove(registration);
         });
-        network.track(task);
     }
 }
 async fn serve_connection(network: Arc<NetworkGeneration>, slot: Arc<ConnectionSlot>) {
     let Some(connection) = slot.native() else {
         return;
     };
+    let encoding = ReplyEncoding::negotiated(connection.alpn());
     let permits = Arc::new(Semaphore::new(8));
     loop {
         let streams = tokio::time::timeout(Duration::from_secs(300), connection.accept_bi()).await;
@@ -801,10 +671,10 @@ async fn serve_connection(network: Arc<NetworkGeneration>, slot: Arc<ConnectionS
         let owner = network.clone();
         let request_slot = slot.clone();
         let peer = connection.remote_id().to_string();
-        let task = tokio::spawn(async move {
+        network.spawn_forced(async move {
             let _permit = permit;
             let result = tokio::time::timeout(owner.timeout, async {
-                let _request = owner
+                let request_permit = owner
                     .requests
                     .acquire()
                     .await
@@ -818,53 +688,85 @@ async fn serve_connection(network: Arc<NetworkGeneration>, slot: Arc<ConnectionS
                 } else {
                     16 * 1024
                 };
-                let envelope =
-                    read_frame::<Envelope<crate::protocol::Request>>(&mut recv, limit).await;
-                let version = envelope
-                    .as_ref()
-                    .ok()
-                    .map(|frame| frame.version)
-                    .filter(|version| owner.supports_wire_version(*version))
-                    .unwrap_or(PROTOCOL_VERSION);
-                let reply = match envelope {
-                    Ok(envelope) if owner.supports_wire_version(envelope.version) => {
+                let version = owner.application_wire();
+                let request = match read_frame_bytes(&mut recv, limit).await {
+                    Ok(bytes) => {
+                        tokio::task::spawn_blocking(move || read_application(&bytes, version))
+                            .await
+                            .map_err(|_| RemoteError::Protocol)?
+                    }
+                    Err(error) => Err(error),
+                };
+                #[cfg(test)]
+                {
+                    owner.observe_rejection(&request);
+                    if let Ok(body) = &request {
+                        owner.observe_hello(body, false).await;
+                    }
+                }
+                let mut retained = None;
+                let mut measurement = None;
+                let reply = match request {
+                    Ok(mut body) => {
+                        if let Request::Submit {
+                            command, retained: offer, ..
+                        } = &mut body
+                        {
+                            retained = offer.take();
+                            if tracing::enabled!(target: "velune_remote_debug", tracing::Level::DEBUG) {
+                                measurement = Some((command.kind(), std::time::Instant::now()));
+                            }
+                        }
                         if matches!(
-                            envelope.body,
+                            body,
                             Request::PairBegin { .. }
                                 | Request::PairReady { .. }
                                 | Request::PairStatus { .. }
                                 | Request::PairCancel { .. }
                         ) {
                             let native = request_slot.native().ok_or(RemoteError::Closed)?;
-                            owner.service.dispatch_pairing(
-                                owner.id,
-                                &native,
-                                &request_slot,
-                                envelope.body,
-                            )
+                            owner
+                                .service
+                                .dispatch_pairing(owner.id, &native, &request_slot, body)
                         } else {
-                            // Blocking authorization/storage only retains stable service state, never this generation.
-                            let service = owner.service.clone();
-                            let generation = owner.id;
-                            let descriptor = owner.descriptor()?;
-                            tokio::task::spawn_blocking(move || {
-                                service.dispatch(generation, peer, descriptor, envelope.body)
-                            })
-                            .await
-                            .map_err(|_| RemoteError::Unavailable)?
+                            let descriptor = matches!(body, Request::Hello)
+                                .then(|| owner.descriptor())
+                                .transpose()?;
+                            tokio::select! {
+                                _ = send.stopped() => return Err(RemoteError::Closed),
+                                reply = owner.service.dispatch(
+                                    owner.id,
+                                    peer,
+                                    descriptor,
+                                    body,
+                                    owner.timeout,
+                                    Some(request_permit),
+                                ) => reply,
+                            }
                         }
                     }
-                    Ok(_) => crate::protocol::Reply::Error(RemoteError::IncompatibleVersion),
-                    Err(error) => crate::protocol::Reply::Error(error),
+                    Err(error) => Reply::Error(error),
                 };
-                write_frame(
+                let observation = reply.measured_observation();
+                let encoding = match &reply {
+                    Reply::Status(RequestStatus::Completed(Ok(_))) => encoding,
+                    _ => ReplyEncoding::Json,
+                };
+                let bytes = write_frame_with_size(
                     &mut send,
                     Envelope {
                         version,
-                        body: crate::compatibility::reply_for_wire(version, reply),
+                        body: reply,
                     },
+                    encoding,
+                    retained,
                 )
-                .await
+                .await?;
+                owner.service.record_observation_reply(observation, bytes);
+                if let Some((command, start)) = measurement {
+                    tracing::debug!(target: "velune_remote_debug", ?command, bytes, micros = start.elapsed().as_micros() as u64, "remote.reply");
+                }
+                Ok::<(), RemoteError>(())
             })
             .await;
             if !matches!(result, Ok(Ok(()))) {
@@ -872,49 +774,5 @@ async fn serve_connection(network: Arc<NetworkGeneration>, slot: Arc<ConnectionS
                 let _ = recv.stop(1u8.into());
             }
         });
-        network.track(task);
-    }
-}
-pub(crate) fn validate_relay_url(value: &str) -> Result<iroh::RelayUrl> {
-    let url: iroh::RelayUrl = value.parse().map_err(|_| RemoteError::Configuration)?;
-    if !matches!(url.scheme(), "https" | "http")
-        || url.host_str().is_none()
-        || !url.username().is_empty()
-        || url.password().is_some()
-        || url.query().is_some()
-        || url.fragment().is_some()
-    {
-        return Err(RemoteError::Configuration);
-    }
-    Ok(url)
-}
-
-/// Classify authenticated protocol/identity failures without formatting remote error text.
-fn classify_connect_error(error: iroh::endpoint::ConnectError) -> RemoteError {
-    use iroh::endpoint::{ConnectError, ConnectingError, ConnectionError};
-    fn connection(error: &ConnectionError) -> RemoteError {
-        let code = match error {
-            ConnectionError::VersionMismatch => return RemoteError::IncompatibleVersion,
-            ConnectionError::TransportError(error) => Some(u64::from(error.code)),
-            ConnectionError::ConnectionClosed(error) => Some(u64::from(error.error_code)),
-            _ => None,
-        };
-        match code {
-            // TLS no_application_protocol (120), carried as a QUIC crypto error.
-            Some(0x178) => RemoteError::IncompatibleVersion,
-            // Any other TLS alert means the handshake ran against the wrong peer
-            // (address conflict or interception), not an authorization decision.
-            Some(0x100..=0x1ff) => RemoteError::PeerMismatch,
-            _ => RemoteError::Unavailable,
-        }
-    }
-    match error {
-        ConnectError::Connection { source, .. } => connection(&source),
-        ConnectError::Connecting { source, .. } => match source {
-            ConnectingError::ConnectionError { source, .. } => connection(&source),
-            ConnectingError::HandshakeFailure { .. } => RemoteError::PeerMismatch,
-            _ => RemoteError::Unavailable,
-        },
-        _ => RemoteError::Unavailable,
     }
 }

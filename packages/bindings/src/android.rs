@@ -19,7 +19,6 @@ pub fn initialize<'caller>(
             let vm = env.get_java_vm()?;
             rustls_platform_verifier::android::init_with_env(env, context)?;
             APPLICATION_CONTEXT.get_or_init(|| {
-                // iroh retains raw JNI pointers; this global reference lives until process exit.
                 unsafe {
                     velune_remote::install_android_jni_context(
                         vm.get_raw().cast(),

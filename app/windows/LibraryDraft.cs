@@ -6,40 +6,35 @@ namespace Velune;
 
 enum SubagentModel { Parent, Native, Velune }
 
-// One environment variable or header of an MCP server; its value may be a secret.
 sealed class Pair
 {
     public string Key = "";
     public string Value = "";
 }
 
-// A resource as the library's editor holds it: plain fields for every
-// kind, so an edit outlives the window and the app can tell what is
-// unsaved. The core's template is made from it only to save.
 sealed class Draft
 {
     const string SkillEntry = "SKILL.md";
 
-    // The resource's ID; empty until it is saved.
     public string Id = "";
     public RuntimeResourceKind Kind;
     public string Name = "";
     public bool Dirty;
-    // 指令: the whole file. 技能: its SKILL.md.
     public string Body = "";
-    // A skill's other files, kept as they are.
     public TemplateSkillFile[] Files = [];
     public bool EntryExecutable;
-    // MCP 服务器.
     public bool Http;
     public string Command = "";
     public string Args = "";
     public string Cwd = "";
     public string Url = "";
+    public string Pattern = "";
+    public string ArgumentHint = "";
+    public string HookEvent = "PreToolUse";
+    public string HookMatcher = "";
     public string Timeout = "";
     public List<Pair> Env = [];
     public List<Pair> Headers = [];
-    // 子 Agent.
     public string Description = "";
     public string Instructions = "";
     public SubagentModel Model;
@@ -53,7 +48,7 @@ sealed class Draft
     {
         Kind = kind,
         Dirty = true,
-        Name = kind == RuntimeResourceKind.UserInstructions ? "指令" : "",
+        Name = kind == RuntimeResourceKind.UserInstructions ? L10n.Text("指令") : "",
         Body = kind == RuntimeResourceKind.Skills ? "---\nname: \ndescription: \n---\n\n" : "",
     };
 
@@ -77,6 +72,32 @@ sealed class Draft
                 draft.Kind = RuntimeResourceKind.McpServers;
                 draft.SetTransport(mcp.Transport);
                 draft.Timeout = mcp.TimeoutSeconds?.ToString() ?? "";
+                break;
+            case ResourceTemplateContent.PathRule pathRuleItem:
+                draft.Kind = RuntimeResourceKind.PathRules;
+                draft.Pattern = pathRuleItem.Pattern;
+                draft.Body = pathRuleItem.Body;
+                break;
+            case ResourceTemplateContent.OutputStyle outputStyleItem:
+                draft.Kind = RuntimeResourceKind.OutputStyles;
+                draft.Body = outputStyleItem.Body;
+                break;
+            case ResourceTemplateContent.CommandPolicy commandPolicyItem:
+                draft.Kind = RuntimeResourceKind.CommandPolicies;
+                draft.Body = commandPolicyItem.Body;
+                break;
+            case ResourceTemplateContent.Command commandItem:
+                draft.Kind = RuntimeResourceKind.Commands;
+                draft.Description = commandItem.Description;
+                draft.ArgumentHint = commandItem.ArgumentHint ?? "";
+                draft.Body = commandItem.Body;
+                break;
+            case ResourceTemplateContent.Hook hook:
+                draft.Kind = RuntimeResourceKind.Hooks;
+                draft.HookEvent = hook.Config.Event;
+                draft.HookMatcher = hook.Config.Matcher ?? "";
+                draft.Body = hook.Config.Command;
+                draft.Timeout = hook.Config.TimeoutSeconds?.ToString() ?? "";
                 break;
             case ResourceTemplateContent.Subagent agent:
                 draft.Kind = RuntimeResourceKind.NativeAgentDefinitions;
@@ -112,46 +133,50 @@ sealed class Draft
         }
     }
 
-    // Copy is a new, unsaved resource with this one's content.
     public Draft Copy()
     {
         var copy = (Draft)MemberwiseClone();
         copy.Id = "";
         copy.Dirty = true;
-        copy.Name = Kind == RuntimeResourceKind.UserInstructions ? Name + " 副本" : Name + "-copy";
+        copy.Name = Kind == RuntimeResourceKind.UserInstructions ? L10n.Text("{value} 副本", Name) : Name + "-copy";
         copy.Env = [.. Env.Select(pair => new Pair { Key = pair.Key, Value = pair.Value })];
         copy.Headers = [.. Headers.Select(pair => new Pair { Key = pair.Key, Value = pair.Value })];
         copy.Skills = [.. Skills];
         return copy;
     }
 
-    // Template is the resource to save; a field that does not read throws
-    // FormatException with what is wrong.
     public ResourceTemplate Template() => new(Id, Name.Trim(), Kind switch
     {
         RuntimeResourceKind.UserInstructions => new ResourceTemplateContent.Instructions(Body),
         RuntimeResourceKind.Skills => new ResourceTemplateContent.Skill(
             [new TemplateSkillFile(SkillEntry, Encoding.UTF8.GetBytes(Body), EntryExecutable), .. Files]),
         RuntimeResourceKind.McpServers => new ResourceTemplateContent.Mcp(Transport(), TimeoutSeconds()),
+        RuntimeResourceKind.PathRules => new ResourceTemplateContent.PathRule(Pattern, Body),
+        RuntimeResourceKind.OutputStyles => new ResourceTemplateContent.OutputStyle(Body),
+        RuntimeResourceKind.CommandPolicies => new ResourceTemplateContent.CommandPolicy(Body),
+        RuntimeResourceKind.Commands => new ResourceTemplateContent.Command(Description, ArgumentHint.Length == 0 ? null : ArgumentHint, Body),
+        RuntimeResourceKind.Hooks => new ResourceTemplateContent.Hook(new CommandHook(
+            HookEvent, VeluneBindingsMethods.ResourceHookUsesMatcher(HookEvent) && HookMatcher.Length > 0 ? HookMatcher : null,
+            Body, TimeoutSeconds())),
         _ => new ResourceTemplateContent.Subagent(
             Description,
             Instructions,
-            Model == SubagentModel.Native ? Required(NativeModel, "原生模型 ID") : null,
-            Model == SubagentModel.Velune ? Required(VeluneModel, "Velune 模型") : null,
+            Model == SubagentModel.Native ? Required(NativeModel, L10n.Text("原生模型 ID")) : null,
+            Model == SubagentModel.Velune ? Required(VeluneModel, L10n.Text("Velune 模型")) : null,
             [.. Tools.Split([',', '，', '\n'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)],
             Effort.Length > 0 ? Effort : null,
             [.. Skills]),
     });
 
     static string Required(string value, string what) =>
-        value.Trim() is { Length: > 0 } given ? given : throw new FormatException($"请填写{what}。");
+        value.Trim() is { Length: > 0 } given ? given : throw new FormatException(L10n.Text("请填写{value}。", what));
 
     TemplateMcpTransport Transport() => Http
-        ? new TemplateMcpTransport.Http(Required(Url, "URL"), Map(Headers, "请求头"))
+        ? new TemplateMcpTransport.Http(Required(Url, "URL"), Map(Headers, L10n.Text("请求头")))
         : new TemplateMcpTransport.Stdio(
-            Required(Command, "命令"),
+            Required(Command, L10n.Text("命令")),
             [.. Args.Split('\n').Select(arg => arg.TrimEnd('\r')).Where(arg => arg.Length > 0)],
-            Map(Env, "环境变量"),
+            Map(Env, L10n.Text("环境变量")),
             Cwd.Trim().Length > 0 ? Cwd.Trim() : null);
 
     static Dictionary<string, string> Map(List<Pair> pairs, string what)
@@ -162,11 +187,11 @@ sealed class Draft
             var key = pair.Key.Trim();
             if (key.Length == 0)
             {
-                throw new FormatException($"{what}的名称不能为空。");
+                throw new FormatException(L10n.Text("{value}的名称不能为空。", what));
             }
             if (!map.TryAdd(key, pair.Value))
             {
-                throw new FormatException($"{what}“{key}”重复。");
+                throw new FormatException(L10n.Text("{0}“{1}”重复。", what, key));
             }
         }
         return map;
@@ -176,11 +201,9 @@ sealed class Draft
     {
         "" => null,
         var text when uint.TryParse(text, out var seconds) && seconds > 0 => seconds,
-        _ => throw new FormatException("超时须为正整数秒。"),
+        _ => throw new FormatException(L10n.Text("超时须为正整数秒。")),
     };
 
-    // McpJson is the server's declaration as JSON, the shape MCP
-    // documentation shows, to read or paste over.
     public string McpJson()
     {
         var server = new JsonObject();
@@ -213,10 +236,6 @@ sealed class Draft
         }
     }
 
-    // ReadMcpJson takes a pasted declaration: one server's object, or
-    // {"mcpServers": {name: {...}}} or {name: {...}} with a single server,
-    // whose name fills an empty one. It returns what is wrong, or the
-    // fields it left out.
     public (string? Error, string[] Ignored) ReadMcpJson(string text)
     {
         JsonObject? server;
@@ -227,7 +246,7 @@ sealed class Draft
         }
         catch (JsonException failure)
         {
-            return ("JSON 无法解析：" + failure.Message, []);
+            return (L10n.Text("JSON 无法解析：{value}", failure.Message), []);
         }
         if (server?["mcpServers"] is JsonObject servers)
         {
@@ -240,7 +259,7 @@ sealed class Draft
         }
         if (server == null)
         {
-            return ("需要一个 MCP 服务器的 JSON 对象。", []);
+            return (L10n.Text("需要一个 MCP 服务器的 JSON 对象。"), []);
         }
         try
         {
@@ -263,7 +282,7 @@ sealed class Draft
             }
             else
             {
-                return ("缺少 command 或 url。", []);
+                return (L10n.Text("缺少 command 或 url。"), []);
             }
             if (name != null && Name.Trim().Length == 0)
             {
@@ -273,7 +292,7 @@ sealed class Draft
         }
         catch (Exception failure) when (failure is InvalidOperationException or FormatException)
         {
-            return ("字段的类型不对：" + failure.Message, []);
+            return (L10n.Text("字段的类型不对：{value}", failure.Message), []);
         }
 
         static List<Pair> Pairs(JsonNode? node) =>
@@ -281,11 +300,8 @@ sealed class Draft
     }
 }
 
-// The library's drafts while the app runs: closing the window keeps them,
-// and quitting asks about the unsaved ones.
 static class Library
 {
-    // By resource ID, or "new N" for one not saved yet.
     public static readonly Dictionary<string, Draft> Drafts = [];
     static int created;
 
@@ -296,5 +312,6 @@ static class Library
         return key;
     }
 
-    public static IReadOnlyList<string> Unsaved => [.. Drafts.Values.Where(draft => draft.Dirty).Select(draft => draft.Name.Trim() is { Length: > 0 } name ? name : "未命名")];
+    public static IReadOnlyList<string> Unsaved => Drafts.Values.Where(draft => draft.Dirty)
+        .Select(draft => draft.Name.Trim() is { Length: > 0 } name ? name : L10n.Text("未命名")).ToArray();
 }

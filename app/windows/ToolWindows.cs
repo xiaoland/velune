@@ -4,9 +4,6 @@ using Microsoft.UI.Xaml.Controls;
 
 namespace Velune;
 
-// A window's tool windows and its three dock areas: where each tool is,
-// which areas are open and how big. The tools share one set of states and
-// operations; each tool's content is built once and moves between hosts.
 sealed class ToolWindows
 {
     const double MinSide = 180;
@@ -18,11 +15,8 @@ sealed class ToolWindows
     readonly ColumnDefinition right;
     readonly RowDefinition bottom;
     readonly Dictionary<Tool, FrameworkElement> contents;
-    // The panels built for the areas; emptied before each rebuild so the
-    // tools' content can move.
     readonly List<Border> slots = [];
     readonly List<Sash> sashes = [];
-    // The tools floating or in windows of their own.
     readonly Dictionary<Tool, ToolHost> outside = [];
     readonly Grid body;
     readonly Grid center;
@@ -45,24 +39,21 @@ sealed class ToolWindows
 
     public static string Name(Tool tool) => tool switch
     {
-        Tool.List => "会话列表",
-        Tool.Outline => "会话大纲",
-        Tool.Linked => "关联 Agent",
-        _ => "输入区",
+        Tool.List => L10n.Text("会话列表"),
+        Tool.Outline => L10n.Text("会话大纲"),
+        Tool.Linked => L10n.Text("关联代理"),
+        _ => L10n.Text("输入区"),
     };
 
     static string AreaName(Area area) => area switch
     {
-        Area.Left => "左侧",
-        Area.Right => "右侧",
-        _ => "底部",
+        Area.Left => L10n.Text("左侧"),
+        Area.Right => L10n.Text("右侧"),
+        _ => L10n.Text("底部"),
     };
 
-    // AreaOpen tells whether an area shows: open, with a tool to show.
     public bool AreaOpen(Area area) => !Layout.Areas[area].Collapsed && Layout.InArea(area).Count > 0;
 
-    // Build shows the layout: each area's tools stacked along it, each
-    // with a title bar when it shares the area.
     public void Build()
     {
         foreach (var slot in slots)
@@ -79,8 +70,6 @@ sealed class ToolWindows
         {
             hosts[area].Child = null;
         }
-        // A tool leaving its window, or changing between floating and a
-        // window of its own, gets its content back first.
         foreach (var (tool, host) in outside.ToList())
         {
             if (!Outside(tool) || host.Place != Layout.Tools[tool].Place || host.Closing)
@@ -94,7 +83,6 @@ sealed class ToolWindows
             var open = AreaOpen(area);
             var size = Layout.Areas[area].Size;
             var tools = Layout.InArea(area);
-            // The composer alone in the bottom area is as tall as it is.
             var fitted = area == Area.Bottom && tools is [Tool.Composer];
             switch (area)
             {
@@ -130,9 +118,6 @@ sealed class ToolWindows
 
     bool Outside(Tool tool) => Layout.Tools[tool] is { Shown: true, Place: Place.Floating or Place.Window };
 
-    // Released docks a floating tool let go of near an edge of its window,
-    // or snaps it to the window or another floating tool nearby; a window of
-    // its own only keeps where it is.
     public void Released(ToolHost host)
     {
         var state = Layout.Tools[host.Tool];
@@ -162,8 +147,6 @@ sealed class ToolWindows
     static RectInt32 Frame(Microsoft.UI.Windowing.AppWindow window) =>
         new(window.Position.X, window.Position.Y, window.Size.Width, window.Size.Height);
 
-    // Snap aligns a floating tool's edges with its window's, inside or out,
-    // or with another snapped floating tool's, when they are close.
     void Snap(ToolHost host, RectInt32 frame, int reach)
     {
         var tool = Frame(host.AppWindow);
@@ -204,7 +187,6 @@ sealed class ToolWindows
         }
     }
 
-    // OwnerMoved brings the snapped floating tools along with their window.
     public void OwnerMoved()
     {
         var frame = Frame(window.AppWindow);
@@ -214,8 +196,6 @@ sealed class ToolWindows
         }
     }
 
-    // HostClosed hides a tool whose window the user closed; the composer
-    // returns to each pane.
     public void HostClosed(Tool tool, Bounds bounds)
     {
         outside.Remove(tool);
@@ -236,7 +216,6 @@ sealed class ToolWindows
         Apply();
     }
 
-    // CloseAll closes the tool windows with their window.
     public void CloseAll()
     {
         foreach (var host in outside.Values.ToList())
@@ -289,8 +268,6 @@ sealed class ToolWindows
         return grid;
     }
 
-    // Panel is one tool in its area: its title bar when the area has more
-    // than one, over its content.
     Grid Panel(Tool tool, bool titled)
     {
         var panel = new Grid();
@@ -320,11 +297,11 @@ sealed class ToolWindows
                 }
             };
             place.Flyout = menu;
-            ToolTipService.SetToolTip(place, "位置");
-            Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(place, Name(tool) + "的位置");
+            ToolTipService.SetToolTip(place, L10n.Text("位置"));
+            Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(place, L10n.Text("{value}位置", Name(tool)));
             Grid.SetColumn(place, 1);
             bar.Children.Add(place);
-            var hide = Ui.IconButton("\uE711", "隐藏" + Name(tool));
+            var hide = Ui.IconButton("\uE711", L10n.Text("隐藏{value}", Name(tool)));
             hide.Background = new Microsoft.UI.Xaml.Media.SolidColorBrush(Microsoft.UI.Colors.Transparent);
             hide.BorderThickness = new Thickness(0);
             hide.Click += (_, _) => SetShown(tool, false);
@@ -391,7 +368,6 @@ sealed class ToolWindows
         return sash;
     }
 
-    // AreaSash resizes an area from its inner edge.
     void AreaSash(Area area)
     {
         double? start = null;
@@ -457,7 +433,6 @@ sealed class ToolWindows
         window.ToolsChanged();
     }
 
-    // Apply makes a change of the layout show and keeps it.
     void Apply()
     {
         Build();
@@ -465,8 +440,6 @@ sealed class ToolWindows
         window.PlaceComposers();
     }
 
-    // Move puts a tool at a place: docked in an area, or the outline's button
-    // or the composer in each pane. A tool moved to a collapsed area opens it.
     public void Move(Tool tool, Place place, Area area)
     {
         var state = Layout.Tools[tool];
@@ -487,8 +460,6 @@ sealed class ToolWindows
         var state = Layout.Tools[tool];
         if (state.Place is Place.Button or Place.InPane)
         {
-            // A button or the composer in each pane has nothing to hide; hiding
-            // one docks it hidden where it was last docked.
             state.Place = Place.Dock;
         }
         state.Shown = shown;
@@ -500,8 +471,6 @@ sealed class ToolWindows
         Apply();
     }
 
-    // ToggleArea opens or collapses an area; opening an empty one brings its
-    // usual tool.
     public void ToggleArea(Area area)
     {
         var state = Layout.Areas[area];
@@ -524,7 +493,6 @@ sealed class ToolWindows
         Apply();
     }
 
-    // ToggleEditorOnly collapses every open area, or opens them again.
     public void ToggleEditorOnly()
     {
         if (Layout.EditorOnly is { } collapsed)
@@ -547,8 +515,6 @@ sealed class ToolWindows
         Apply();
     }
 
-    // ToggleTool shows or hides a docked tool; the outline as a button acts
-    // as the button does.
     public void ToggleTool(Tool tool)
     {
         var state = Layout.Tools[tool];
@@ -570,7 +536,6 @@ sealed class ToolWindows
         }
     }
 
-    // PlaceMenu is a tool's place, as a submenu.
     public MenuFlyoutSubItem PlaceMenu(Tool tool, string text)
     {
         var menu = new MenuFlyoutSubItem { Text = text };
@@ -593,27 +558,25 @@ sealed class ToolWindows
         }
         foreach (var area in Enum.GetValues<Area>())
         {
-            items.Add(Radio("停靠在" + AreaName(area), state.Place == Place.Dock && state.Area == area && state.Shown, () => Move(tool, Place.Dock, area)));
+            items.Add(Radio(L10n.Text("停靠在{value}", AreaName(area)), state.Place == Place.Dock && state.Area == area && state.Shown, () => Move(tool, Place.Dock, area)));
         }
-        items.Add(Radio("浮动", state.Place == Place.Floating && state.Shown, () => Move(tool, Place.Floating, state.Area)));
-        items.Add(Radio("独立窗口", state.Place == Place.Window && state.Shown, () => Move(tool, Place.Window, state.Area)));
+        items.Add(Radio(L10n.Text("浮动"), state.Place == Place.Floating && state.Shown, () => Move(tool, Place.Floating, state.Area)));
+        items.Add(Radio(L10n.Text("独立窗口"), state.Place == Place.Window && state.Shown, () => Move(tool, Place.Window, state.Area)));
         if (tool is Tool.Outline or Tool.Linked)
         {
-            items.Add(Radio("标签栏上的按钮", state.Place == Place.Button, () => Move(tool, Place.Button, state.Area)));
+            items.Add(Radio(L10n.Text("标签栏上的按钮"), state.Place == Place.Button, () => Move(tool, Place.Button, state.Area)));
         }
         if (tool == Tool.Composer)
         {
-            items.Add(Radio("在每个面板中", state.Place == Place.InPane, () => Move(tool, Place.InPane, state.Area)));
+            items.Add(Radio(L10n.Text("在每个面板中"), state.Place == Place.InPane, () => Move(tool, Place.InPane, state.Area)));
         }
         if (tool == Tool.List || state.Place is Place.Dock or Place.Floating or Place.Window)
         {
-            items.Add(Radio("隐藏", !state.Shown, () => SetShown(tool, false)));
+            items.Add(Radio(L10n.Text("隐藏"), !state.Shown, () => SetShown(tool, false)));
         }
         return items;
     }
 
-    // LayoutMenu is the whole window's layout, for the tab menu and the
-    // title bar: each tool's place, the areas and only the editor.
     public List<MenuFlyoutItemBase> LayoutItems()
     {
         var items = new List<MenuFlyoutItemBase>();
@@ -624,7 +587,13 @@ sealed class ToolWindows
         items.Add(new MenuFlyoutSeparator());
         foreach (var area in Enum.GetValues<Area>())
         {
-            var toggle = new ToggleMenuFlyoutItem { Text = "显示" + AreaName(area) + "区域", IsChecked = AreaOpen(area) };
+            var title = area switch
+            {
+                Area.Left => L10n.Text("显示左侧区域"),
+                Area.Right => L10n.Text("显示右侧区域"),
+                _ => L10n.Text("显示底部区域"),
+            };
+            var toggle = new ToggleMenuFlyoutItem { Text = title, IsChecked = AreaOpen(area) };
             var at = area;
             toggle.Click += (_, _) => ToggleArea(at);
             toggle.KeyboardAcceleratorTextOverride = window.Commands.Shortcut(at switch
@@ -635,11 +604,11 @@ sealed class ToolWindows
             });
             items.Add(toggle);
         }
-        var editorOnly = new ToggleMenuFlyoutItem { Text = "只显示编辑区", IsChecked = Layout.EditorOnly != null };
+        var editorOnly = new ToggleMenuFlyoutItem { Text = L10n.Text("只显示编辑区"), IsChecked = Layout.EditorOnly != null };
         editorOnly.Click += (_, _) => ToggleEditorOnly();
         editorOnly.KeyboardAcceleratorTextOverride = window.Commands.Shortcut(Command.EditorOnly);
         items.Add(editorOnly);
-        var pinned = new ToggleMenuFlyoutItem { Text = "保持在最前面", IsChecked = window.Pinned };
+        var pinned = new ToggleMenuFlyoutItem { Text = L10n.Text("保持在最前面"), IsChecked = window.Pinned };
         pinned.Click += (_, _) => window.Pinned = !window.Pinned;
         items.Add(pinned);
         return items;

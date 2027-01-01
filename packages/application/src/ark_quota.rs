@@ -1,4 +1,3 @@
-//! Fixed Coding Plan control-plane query; these credentials never reach inference.
 use crate::quota_authentication::AccessKey;
 use hmac::{Hmac, Mac};
 use serde_json::Value;

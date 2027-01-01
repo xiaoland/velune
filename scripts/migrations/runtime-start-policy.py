@@ -1,18 +1,10 @@
 #!/usr/bin/env python3
-"""显式把新会话策略归入实例配置，并为 lastChosen 标记 Adapter Type。
-
-generic-config 保持 schema 11，策略写入实例 settings.newConversation；
-composer-choices 使用 schema 2，只保存带类型的 lastChosen 和原有历史意图。
-先提交实例文件，后提交 composer：中断时旧 composer 仍是恢复源，重跑只接受
-与它相同的已写策略。需退出占用此目录的 Velune；默认预览，--apply 写入。
-"""
 import argparse
 import copy
 import json
 import os
-from pathlib import Path
 import tempfile
-
+from pathlib import Path
 
 KINDS = {"pi-1.0", "codex-0.166", "claude-code-2.1", "dsh-acp-0.2", "acp-v1"}
 POLICY = "newConversation"
@@ -109,7 +101,7 @@ def atomic_json(path, value):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description='显式把新会话策略归入实例配置，并为 lastChosen 标记 Adapter Type。\n\ngeneric-config 保持 schema 11，策略写入实例 settings.newConversation；\ncomposer-choices 使用 schema 2，只保存带类型的 lastChosen 和原有历史意图。\n先提交实例文件，后提交 composer：中断时旧 composer 仍是恢复源，重跑只接受\n与它相同的已写策略。需退出占用此目录的 Velune；默认预览，--apply 写入。\n')
     parser.add_argument("--home", type=Path, required=True)
     parser.add_argument("--apply", action="store_true")
     args = parser.parse_args()
@@ -155,7 +147,6 @@ def main():
                 output.write(data)
                 output.flush()
                 os.fsync(output.fileno())
-        # Old schema 1 remains a recovery source until the complete instance policy is committed.
         if next_config != config:
             atomic_json(config_path, next_config)
         atomic_json(composer_path, next_composer)

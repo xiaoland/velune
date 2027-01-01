@@ -29,21 +29,24 @@ val hasReleaseSigning = releaseSigningValues.all { !it.isNullOrBlank() }
 check(releaseSigningValues.all { it.isNullOrBlank() } || hasReleaseSigning) {
     "Android release signing requires the keystore path, store password, key alias, and key password together"
 }
-if (providers.environmentVariable("VELUNE_REQUIRE_ANDROID_RELEASE_SIGNING").orNull == "true") {
+val officialRelease = providers.environmentVariable("VELUNE_REQUIRE_ANDROID_RELEASE_SIGNING").orNull == "true"
+val signOnMac = providers.environmentVariable("VELUNE_ANDROID_SIGN_ON_MAC").orNull == "true"
+if (officialRelease && !signOnMac) {
     check(hasReleaseSigning) { "Android release signing material is required for this release build" }
 }
 
 android {
     namespace = "app.velune.android"
-    compileSdk = 36
+    compileSdk = providers.gradleProperty("veluneCompileSdk").get().toInt()
     ndkVersion = "30.0.14904198"
     defaultConfig {
         applicationId = providers.gradleProperty("veluneApplicationId").getOrElse("app.velune.android")
-        minSdk = 28
+        manifestPlaceholders["veluneAppLabel"] = if (applicationId == "app.velune.rt3eval") "Velune RT3 Eval" else "Velune"
+        minSdk = providers.gradleProperty("veluneMinSdk").get().toInt()
         targetSdk = 36
         versionCode = veluneBuildNumber
         versionName = veluneVersion
-        ndk { abiFilters += "arm64-v8a" }
+        buildConfigField("boolean", "GITHUB_UPDATES", "false")
     }
     if (hasReleaseSigning) {
         signingConfigs.create("veluneRelease") {
@@ -54,26 +57,35 @@ android {
             keyPassword = requireNotNull(releaseKeyPassword)
         }
     }
-    buildTypes.getByName("release") {
-        if (hasReleaseSigning) signingConfig = signingConfigs.getByName("veluneRelease")
+    buildTypes.getByName("debug") {
+        ndk { abiFilters += if (providers.gradleProperty("veluneEmulator").orNull == "true") "x86_64" else "arm64-v8a" }
     }
-    buildFeatures { compose = true }
+    buildTypes.getByName("release") {
+        ndk { abiFilters += "arm64-v8a" }
+        if (hasReleaseSigning) signingConfig = signingConfigs.getByName("veluneRelease")
+        buildConfigField("boolean", "GITHUB_UPDATES", officialRelease.toString())
+    }
+    buildFeatures {
+        compose = true
+        buildConfig = true
+    }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
     }
     sourceSets["main"].apply {
-        java.srcDir("../../../target/android-bindings")
-        jniLibs.srcDir("../../../target/android-native")
-        // NOTICE.md, the licence texts it cites, and the generated Rust crate notices, shown in “关于与开源许可”.
         assets.srcDir("../licenses")
-        assets.srcDir("../../../target/android-licenses")
+        assets.srcDir("../../i18n")
+        assets.srcDir("../../../build-output/android-licenses")
     }
     packaging {
         jniLibs.useLegacyPackaging = false
-        // Android does not load the Java 9 OSGi bundle descriptors in these SDK jars.
         resources.excludes += "META-INF/versions/9/OSGI-INF/MANIFEST.MF"
     }
+}
+
+androidComponents.onVariants(androidComponents.selector().withBuildType("debug")) { variant ->
+    variant.packaging.dex.useLegacyPackaging.set(true)
 }
 
 kotlin {
@@ -84,12 +96,17 @@ kotlin {
 }
 
 dependencies {
+    implementation(project(":bindings"))
+    testImplementation("junit:junit:4.13.2")
+    // Exercise the existing Android draft format in local JVM tests.
+    testImplementation("org.json:json:20261213")
     implementation(platform("io.opentelemetry:opentelemetry-bom:1.62.0"))
     implementation("io.opentelemetry:opentelemetry-sdk")
     implementation("io.opentelemetry:opentelemetry-exporter-otlp")
     implementation("io.opentelemetry:opentelemetry-extension-kotlin")
     implementation(platform("androidx.compose:compose-bom:2025.10.01"))
     implementation("androidx.activity:activity-compose:1.11.0")
+    implementation("androidx.collection:collection:1.5.0")
     implementation("androidx.compose.material3:material3")
     implementation("androidx.compose.material:material-icons-extended")
     implementation("androidx.lifecycle:lifecycle-runtime-compose:2.9.4")
@@ -98,10 +115,12 @@ dependencies {
     implementation("androidx.camera:camera-lifecycle:1.4.2")
     implementation("androidx.camera:camera-view:1.4.2")
     implementation("com.google.zxing:core:3.5.3")
+    implementation("com.pouyaheydari.updater:directdownload:11.1.0") {
+        exclude(group = "androidx.appcompat", module = "appcompat")
+    }
     implementation("org.commonmark:commonmark:0.24.0")
     implementation("org.commonmark:commonmark-ext-gfm-tables:0.24.0")
     implementation("org.commonmark:commonmark-ext-gfm-strikethrough:0.24.0")
     implementation("org.commonmark:commonmark-ext-autolink:0.24.0")
-    implementation("net.java.dev.jna:jna:5.17.0@aar")
-    implementation(files(rootProject.file("../../target/android-native/rustls-platform-verifier-0.2.0.aar")))
+    implementation(files(rootProject.file("../../build-output/android-native/rustls-platform-verifier-0.2.0.aar")))
 }

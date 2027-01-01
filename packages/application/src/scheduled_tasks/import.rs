@@ -1,4 +1,3 @@
-//! Read only selected task definitions. No authentication or transcript import.
 use super::*;
 use crate::{ScheduledTarget, ScheduledTaskSource};
 use serde::Deserialize;
@@ -32,8 +31,6 @@ struct HostState {
     next_run_at: Option<i64>,
     in_flight: bool,
 }
-/// Known desktop stores, opened read-only and queried only for the selected ID.
-/// A portable task export has no database; it still requires explicit handover.
 fn host_state(path: &Path, id: &str) -> Result<Option<HostState>, Error> {
     use rusqlite::{OpenFlags, OptionalExtension};
     let Some(home) = path.parent().and_then(Path::parent).and_then(Path::parent) else {

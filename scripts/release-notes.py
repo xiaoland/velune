@@ -1,12 +1,10 @@
 #!/usr/bin/env python3
-"""Append idempotent platform signing and installation notes to release notes."""
 
 from __future__ import annotations
 
 import argparse
-from pathlib import Path
 import sys
-
+from pathlib import Path
 
 START = "<!-- velune-installation-notes:start -->"
 END = "<!-- velune-installation-notes:end -->"
@@ -20,19 +18,11 @@ NOTES = f"""{START}
 
 源码压缩包包含对应 tag 的 RelayKit vendored 源码。每个发行包配有 `.build.json`，记录源码提交、版本、构建号、架构、签名状态和 SHA-256；`SHA256SUMS.txt` 覆盖整个 Release 资产集。
 
-## Installation notes
-
-- **macOS**  the two archives contain separate arm64 and x86_64 apps. They are ad-hoc signed and not notarized. If macOS blocks the first launch, open **System Settings → Privacy & Security → Open Anyway** for Velune. [Apple installation guidance](https://support.apple.com/en-gb/102445).
-- **Windows**  prebuilt distribution is deferred while dependency licensing is resolved. Existing dependencies, the project license and cross-protocol conversion remain in place. Installer and update code is prepared for a later release.
-- **Android**  the arm64 APK uses Velune's existing release signing key and can update releases signed with the same key. Keep debug installations signed with a different key until a data transfer path is available. Uninstalling removes private data.
-- **iPad**  in the Mac app, open **Settings → Devices → Install on iPad…** to build, sign with your own Apple team, and install in one action after setup. Prepare Xcode, Rust and the matching source version, connect and trust your Mac, and enable Developer Mode on the iPad. Select your source folder, team and device, then click **Install**.
-
-The source archive contains vendored RelayKit source for the corresponding tag. Each release package has a `.build.json` file with its source commit, version, build number, architecture, signing state, and SHA-256. `SHA256SUMS.txt` covers the complete release asset set.
 {END}"""
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description='Append idempotent platform signing and installation notes to release notes.')
     parser.add_argument("--input", required=True, help="current release notes")
     parser.add_argument("--output", required=True)
     parser.add_argument("--tag", required=True)
@@ -50,9 +40,6 @@ def main() -> int:
     notes = NOTES.replace(
         "源码压缩包包含对应 tag 的 RelayKit vendored 源码。",
         f"源码压缩包 [下载 {source}，含对应 tag 的 RelayKit vendored 源码]({source_url})。",
-    ).replace(
-        "The source archive contains vendored RelayKit source for the corresponding tag.",
-        f"The [source archive]({source_url}) contains vendored RelayKit source for the corresponding tag.",
     )
     Path(args.output).write_text(body.rstrip() + "\n\n" + notes + "\n")
     return 0

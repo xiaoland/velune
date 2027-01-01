@@ -1,45 +1,56 @@
-//! Velune's canonical definitions of reusable native resources, rendered per Harness.
-//! A canonical definition is the template content; rendering produces exactly the source files
-//! or declaration object the native Harness reads, or explains why this Harness cannot hold it.
 use super::{layout, *};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
-use std::{collections::BTreeMap, fmt, path::Path};
+use std::{collections::BTreeMap, fmt, path::Path, time::Duration};
 use velune_conversation::RuntimeKind;
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum Canonical {
-    /// The whole user instruction file.
-    Instructions { body: String },
-    /// A skill bundle: `SKILL.md` and its assets, with paths relative to the bundle.
-    Skill { files: Vec<SkillFile> },
+    Instructions {
+        body: String,
+    },
+    Skill {
+        files: Vec<SkillFile>,
+    },
     Mcp {
         transport: McpTransport,
-        /// How long one tool call may take; each Harness has its own unit and name for it.
         timeout_seconds: Option<u32>,
     },
     Subagent {
         description: String,
-        /// The agent's own system instructions.
         instructions: String,
-        /// Hints that only Harnesses with a place for them keep.
         model: Option<String>,
         tools: Vec<String>,
-        /// A reasoning level in the Harnesses' shared vocabulary.
         #[serde(default)]
         effort: Option<String>,
-        /// Skill names, loaded into the agent where the Harness can.
         #[serde(default)]
         skills: Vec<String>,
-        /// The host supplies the agent to the turns it runs through its
-        /// gateway instead of writing it; such a definition renders no files.
         #[serde(default)]
         per_turn: bool,
     },
+    Command {
+        #[serde(default)]
+        description: String,
+        #[serde(default)]
+        argument_hint: Option<String>,
+        body: String,
+    },
+    PathRule {
+        pattern: String,
+        body: String,
+    },
+    OutputStyle {
+        body: String,
+    },
+    CommandPolicy {
+        body: String,
+    },
+    Hook {
+        config: CommandHook,
+    },
 }
 
-/// The reasoning levels each Harness accepts in an agent definition.
 pub(crate) const CODEX_EFFORTS: [&str; 7] =
     ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
 pub(crate) const CLAUDE_EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
@@ -52,30 +63,11 @@ pub struct SkillFile {
     pub executable: bool,
 }
 
-#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(tag = "transport", rename_all = "camelCase")]
-pub enum McpTransport {
-    Stdio {
-        command: String,
-        args: Vec<String>,
-        env: BTreeMap<String, String>,
-        cwd: Option<String>,
-    },
-    Http {
-        url: String,
-        headers: BTreeMap<String, String>,
-    },
-}
+pub use velune_conversation::resources::McpTransport;
 
-// Environment values and headers may be secrets; nothing of the content is printed.
 impl fmt::Debug for Canonical {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(formatter, "Canonical::{:?}([redacted])", self.kind())
-    }
-}
-impl fmt::Debug for McpTransport {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("McpTransport([redacted])")
     }
 }
 impl fmt::Debug for SkillFile {
@@ -95,11 +87,15 @@ impl Canonical {
             Self::Skill { .. } => ResourceKind::Skills,
             Self::Mcp { .. } => ResourceKind::McpServers,
             Self::Subagent { .. } => ResourceKind::NativeAgentDefinitions,
+            Self::Command { .. } => ResourceKind::Commands,
+            Self::PathRule { .. } => ResourceKind::PathRules,
+            Self::OutputStyle { .. } => ResourceKind::OutputStyles,
+            Self::CommandPolicy { .. } => ResourceKind::CommandPolicies,
+            Self::Hook { .. } => ResourceKind::Hooks,
         }
     }
 }
 
-/// A native file or declaration to write, always in the user scope.
 #[derive(Clone, PartialEq, Eq)]
 pub struct RenderedFile {
     pub key: ResourceKey,
@@ -120,7 +116,6 @@ impl fmt::Debug for RenderedFile {
 pub enum Rendering {
     Files {
         files: Vec<RenderedFile>,
-        /// Fields the Harness has no place for, named without their values.
         notes: Vec<String>,
     },
     Skipped {
@@ -128,7 +123,6 @@ pub enum Rendering {
     },
 }
 
-/// Names become file names or server names, so they stay conservative and portable.
 pub fn validate_name(name: &str) -> Result<()> {
     let valid = !name.is_empty()
         && name.len() <= 64
@@ -188,6 +182,83 @@ pub fn render(runtime: RuntimeKind, name: &str, canonical: &Canonical) -> Result
                 executable: None,
             }]
         }
+        Canonical::PathRule { pattern, body } => {
+            validate_name(name)?;
+            let patterns: Vec<_> = pattern
+                .lines()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .collect();
+            if patterns.is_empty() || body.trim().is_empty() {
+                return Err(Error::new(
+                    ErrorCode::Invalid,
+                    "请填写文件匹配模式和规则正文",
+                ));
+            }
+            let header = if runtime == RuntimeKind::Devin {
+                if patterns.len() != 1 {
+                    return Err(Error::new(
+                        ErrorCode::Invalid,
+                        "Devin 每条规则只接受一个文件匹配模式",
+                    ));
+                }
+                serde_json::json!({"trigger":"glob","globs":patterns[0]})
+            } else {
+                serde_json::json!({"paths":patterns})
+            };
+            vec![RenderedFile {
+                key: key(format!("{name}.md")),
+                bytes: markdown(&header, body)?,
+                executable: None,
+            }]
+        }
+        Canonical::OutputStyle { body } => {
+            validate_name(name)?;
+            style_document(body, None)?;
+            vec![RenderedFile {
+                key: key(format!("{name}.md")),
+                bytes: body.as_bytes().to_vec(),
+                executable: None,
+            }]
+        }
+        Canonical::CommandPolicy { body } => {
+            validate_name(name)?;
+            if body.trim().is_empty() || body.contains('\0') {
+                return Err(Error::new(ErrorCode::Invalid, "请填写 Codex 审批规则"));
+            }
+            vec![RenderedFile {
+                key: key(format!("{name}.rules")),
+                bytes: body.as_bytes().to_vec(),
+                executable: None,
+            }]
+        }
+        Canonical::Hook { config } => {
+            validate_name(name)?;
+            let (path, bytes) = hooks::render(config)?;
+            if codex {
+                notes.push("请在 Codex 的 /hooks 中审阅并信任新建或修改过的命令。".into());
+            }
+            vec![RenderedFile {
+                key: key(path),
+                bytes,
+                executable: None,
+            }]
+        }
+        Canonical::Command {
+            description,
+            argument_hint,
+            body,
+        } => {
+            validate_name(name)?;
+            if body.trim().is_empty() {
+                return Err(Error::new(ErrorCode::Invalid, "命令需要正文"));
+            }
+            vec![RenderedFile {
+                key: key(format!("{name}.md")),
+                bytes: command_document(description, argument_hint.as_deref(), body)?,
+                executable: None,
+            }]
+        }
         Canonical::Subagent {
             description,
             instructions,
@@ -205,6 +276,26 @@ pub fn render(runtime: RuntimeKind, name: &str, canonical: &Canonical) -> Result
                 return Ok(Rendering::Files {
                     files: Vec::new(),
                     notes: vec!["只在经 Velune 网关的轮次中提供，不写入原生定义".into()],
+                });
+            }
+            if runtime == RuntimeKind::Devin {
+                if effort.is_some() || !skills.is_empty() {
+                    notes.push("Devin 定义不支持推理强度和预载技能，未写入".into());
+                }
+                let mut fields = serde_json::json!({"name":name,"description":description});
+                if let Some(model) = model {
+                    fields["model"] = Value::String(model.clone());
+                }
+                if !tools.is_empty() {
+                    fields["allowed-tools"] = serde_json::json!(tools);
+                }
+                return Ok(Rendering::Files {
+                    files: vec![RenderedFile {
+                        key: key(format!("{name}.md")),
+                        bytes: markdown(&fields, instructions)?,
+                        executable: None,
+                    }],
+                    notes,
                 });
             }
             let (harness, accepted): (&str, &[&str]) = if codex {
@@ -280,9 +371,51 @@ fn skill_files(
             executable: Some(file.executable),
         });
     }
-    // The entry point first: a bundle is created entry-first and filled in afterwards.
     rendered.sort_by_key(|file| file.key.path != format!("{name}/SKILL.md"));
     Ok(rendered)
+}
+
+#[derive(Clone, Copy)]
+enum NativeMcpTimeout {
+    ClaudeMilliseconds,
+    CodexSeconds,
+    Seconds,
+}
+
+impl NativeMcpTimeout {
+    fn for_runtime(runtime: RuntimeKind) -> Self {
+        match runtime {
+            RuntimeKind::ClaudeCode => Self::ClaudeMilliseconds,
+            RuntimeKind::Codex166 => Self::CodexSeconds,
+            _ => Self::Seconds,
+        }
+    }
+
+    fn key(self) -> &'static str {
+        match self {
+            Self::CodexSeconds => "tool_timeout_sec",
+            Self::ClaudeMilliseconds | Self::Seconds => "timeout",
+        }
+    }
+
+    fn encode(self, seconds: u32) -> u64 {
+        let seconds = u64::from(seconds);
+        match self {
+            Self::ClaudeMilliseconds => Duration::from_secs(seconds).as_millis() as u64,
+            Self::CodexSeconds | Self::Seconds => seconds,
+        }
+    }
+
+    fn decode(self, value: u64) -> Option<u32> {
+        let seconds = match self {
+            Self::ClaudeMilliseconds => {
+                let duration = Duration::from_millis(value);
+                duration.as_secs() + u64::from(duration.subsec_millis() != 0)
+            }
+            Self::CodexSeconds | Self::Seconds => value,
+        };
+        u32::try_from(seconds).ok()
+    }
 }
 
 fn mcp_object(
@@ -301,6 +434,13 @@ fn mcp_object(
     let mut object = Map::new();
     let claude = runtime == RuntimeKind::ClaudeCode;
     let codex = matches!(runtime, RuntimeKind::Codex166);
+    if runtime == RuntimeKind::Devin {
+        let kind = match transport {
+            McpTransport::Stdio { .. } => "stdio",
+            McpTransport::Http { .. } => "http",
+        };
+        object.insert("transport".into(), kind.into());
+    }
     match transport {
         McpTransport::Stdio {
             command,
@@ -339,18 +479,50 @@ fn mcp_object(
             }
         }
     }
-    // Claude Code takes milliseconds, Codex and Pi seconds.
     if let Some(seconds) = timeout_seconds {
-        let (field, value) = if claude {
-            ("timeout", u64::from(seconds) * 1000)
-        } else if codex {
-            ("tool_timeout_sec", u64::from(seconds))
-        } else {
-            ("timeout", u64::from(seconds))
-        };
-        object.insert(field.into(), value.into());
+        let format = NativeMcpTimeout::for_runtime(runtime);
+        object.insert(format.key().into(), format.encode(seconds).into());
     }
     Value::Object(object)
+}
+
+fn markdown(header: &impl Serialize, body: &str) -> Result<Vec<u8>> {
+    let header = serde_yaml_ng::to_string(header)
+        .map_err(|_| Error::new(ErrorCode::Invalid, "声明头部无法序列化"))?;
+    Ok(format!("---\n{header}---\n\n{}\n", body.trim()).into_bytes())
+}
+
+pub(super) fn style_document(source: &str, session_name: Option<&str>) -> Result<Vec<u8>> {
+    let (mut header, body) = parse::split_frontmatter(source.trim_start_matches('\u{feff}'))
+        .map_err(|_| Error::new(ErrorCode::Invalid, "输出风格头部无效"))?;
+    if body.trim().is_empty() || header.contains_key("force-for-plugin") {
+        return Err(Error::new(
+            ErrorCode::Invalid,
+            "请填写输出风格正文，勿指定 force-for-plugin",
+        ));
+    }
+    if let Some(name) = session_name {
+        header.insert("name".into(), name.into());
+        header.insert("force-for-plugin".into(), true.into());
+    }
+    markdown(&header, body)
+}
+
+fn command_document(description: &str, argument_hint: Option<&str>, body: &str) -> Result<Vec<u8>> {
+    let mut header = serde_yaml_ng::Mapping::new();
+    if !description.trim().is_empty() {
+        header.insert("description".into(), description.into());
+    }
+    if let Some(hint) = argument_hint.filter(|hint| !hint.trim().is_empty()) {
+        header.insert("argument-hint".into(), hint.into());
+    }
+    let body = body.trim_end();
+    if header.is_empty() {
+        return Ok(format!("{body}\n").into_bytes());
+    }
+    let header = serde_yaml_ng::to_string(&header)
+        .map_err(|_| Error::new(ErrorCode::Invalid, "命令头部无法序列化"))?;
+    Ok(format!("---\n{header}---\n\n{body}\n").into_bytes())
 }
 
 fn claude_agent(
@@ -387,7 +559,6 @@ fn claude_agent(
     Ok(format!("---\n{header}---\n\n{}\n", instructions.trim_end()).into_bytes())
 }
 
-/// A Codex agent role: its own keys, then config keys that apply to the agent's threads.
 pub(crate) fn codex_agent(
     name: &str,
     description: &str,
@@ -408,10 +579,8 @@ pub(crate) fn codex_agent(
     document.to_string().into_bytes()
 }
 
-/// A hash of what a native entry means, so that reformatting a declaration by hand or by the
-/// Harness does not look like a content change. MCP objects compare by sorted JSON value.
 pub fn fingerprint(kind: ResourceKind, bytes: &[u8]) -> String {
-    let normalized = if kind == ResourceKind::McpServers {
+    let normalized = if matches!(kind, ResourceKind::McpServers | ResourceKind::Hooks) {
         serde_json::from_slice::<Value>(bytes)
             .ok()
             .map(|value| sorted(&value))
@@ -451,186 +620,6 @@ fn sorted(value: &Value) -> String {
     }
 }
 
-/// The inverse of `render`, best effort: reads native files back into a canonical definition and
-/// names what it could not carry over, without the values. `files` are the entry's own files
-/// with paths relative to the entry (a skill's bundle) or the single native file (`path` is
-/// its file name).
-pub fn parse(
-    runtime: RuntimeKind,
-    kind: ResourceKind,
-    name: &str,
-    files: Vec<SkillFile>,
-) -> Result<(Canonical, Vec<String>)> {
-    let invalid = |message: &str| Error::new(ErrorCode::Invalid, message.to_owned());
-    let text = |file: &SkillFile| {
-        String::from_utf8(file.bytes.clone()).map_err(|_| invalid("文件不是有效的 UTF-8 文本"))
-    };
-    let mut notes = Vec::new();
-    let canonical = match kind {
-        ResourceKind::UserInstructions => {
-            let [file] = files.as_slice() else {
-                return Err(invalid("指令应为单个文件"));
-            };
-            Canonical::Instructions { body: text(file)? }
-        }
-        ResourceKind::Skills => {
-            validate_name(name)?;
-            if !files.iter().any(|file| file.path == "SKILL.md") {
-                return Err(invalid("技能需要根目录的 SKILL.md"));
-            }
-            Canonical::Skill { files }
-        }
-        ResourceKind::McpServers => {
-            validate_name(name)?;
-            let [file] = files.as_slice() else {
-                return Err(invalid("MCP 声明应为单个对象"));
-            };
-            let Value::Object(object) = serde_json::from_slice(&file.bytes)
-                .map_err(|_| invalid("MCP 声明不是 JSON 对象"))?
-            else {
-                return Err(invalid("MCP 声明不是 JSON 对象"));
-            };
-            let strings = |value: Option<&Value>, notes: &mut Vec<String>, field: &str| {
-                let mut map = BTreeMap::new();
-                for (key, value) in value.and_then(Value::as_object).into_iter().flatten() {
-                    match value.as_str() {
-                        Some(value) => {
-                            map.insert(key.clone(), value.to_owned());
-                        }
-                        None => notes.push(format!("{field} 中的 {key} 不是文本，未导入")),
-                    }
-                }
-                map
-            };
-            let claude = runtime == RuntimeKind::ClaudeCode;
-            let codex = matches!(runtime, RuntimeKind::Codex166);
-            let timeout_field = if codex { "tool_timeout_sec" } else { "timeout" };
-            let timeout_seconds = match object.get(timeout_field).and_then(Value::as_u64) {
-                Some(value) if claude => u32::try_from(value.div_ceil(1000)).ok(),
-                Some(value) => u32::try_from(value).ok(),
-                None => None,
-            };
-            let mut known: Vec<&str> = vec![timeout_field];
-            let transport = if let Some(url) = object.get("url").and_then(Value::as_str) {
-                known.extend(["type", "url", "headers", "http_headers"]);
-                let field = if object.contains_key("http_headers") {
-                    "http_headers"
-                } else {
-                    "headers"
-                };
-                McpTransport::Http {
-                    url: url.to_owned(),
-                    headers: strings(object.get(field), &mut notes, field),
-                }
-            } else if let Some(command) = object.get("command").and_then(Value::as_str) {
-                known.extend(["type", "command", "args", "env", "cwd"]);
-                McpTransport::Stdio {
-                    command: command.to_owned(),
-                    args: object
-                        .get("args")
-                        .and_then(Value::as_array)
-                        .into_iter()
-                        .flatten()
-                        .filter_map(|value| value.as_str().map(str::to_owned))
-                        .collect(),
-                    env: strings(object.get("env"), &mut notes, "env"),
-                    cwd: object.get("cwd").and_then(Value::as_str).map(str::to_owned),
-                }
-            } else {
-                return Err(invalid("MCP 声明既没有 command 也没有 url"));
-            };
-            for key in object.keys().filter(|key| !known.contains(&key.as_str())) {
-                notes.push(format!("字段 {key} 没有对应位置，未导入"));
-            }
-            Canonical::Mcp {
-                transport,
-                timeout_seconds,
-            }
-        }
-        ResourceKind::NativeAgentDefinitions => {
-            validate_name(name)?;
-            let [file] = files.as_slice() else {
-                return Err(invalid("子 Agent 应为单个文件"));
-            };
-            let source = text(file)?;
-            if matches!(runtime, RuntimeKind::Codex166) {
-                let document = source
-                    .parse::<toml_edit::DocumentMut>()
-                    .map_err(|_| invalid("子 Agent 定义不是有效的 TOML"))?;
-                let field = |key: &str| document.get(key).and_then(|item| item.as_str());
-                for (key, _) in document.iter() {
-                    if !matches!(
-                        key,
-                        "name"
-                            | "description"
-                            | "developer_instructions"
-                            | "model"
-                            | "model_reasoning_effort"
-                    ) {
-                        notes.push(format!("字段 {key} 没有对应位置，未导入"));
-                    }
-                }
-                Canonical::Subagent {
-                    description: field("description").unwrap_or_default().to_owned(),
-                    instructions: field("developer_instructions")
-                        .unwrap_or_default()
-                        .to_owned(),
-                    model: field("model").map(str::to_owned),
-                    tools: Vec::new(),
-                    effort: field("model_reasoning_effort").map(str::to_owned),
-                    skills: Vec::new(),
-                    per_turn: false,
-                }
-            } else {
-                let rest = source
-                    .strip_prefix("---\n")
-                    .ok_or_else(|| invalid("子 Agent 缺少 frontmatter"))?;
-                let (header, body) = rest
-                    .split_once("\n---")
-                    .ok_or_else(|| invalid("子 Agent frontmatter 未结束"))?;
-                let header: serde_yaml_ng::Mapping = serde_yaml_ng::from_str(header)
-                    .map_err(|_| invalid("子 Agent frontmatter 不是有效的 YAML"))?;
-                let field = |key: &str| header.get(key).and_then(|value| value.as_str());
-                for key in header.keys().filter_map(|key| key.as_str()) {
-                    if !matches!(
-                        key,
-                        "name" | "description" | "tools" | "model" | "effort" | "skills"
-                    ) {
-                        notes.push(format!("字段 {key} 没有对应位置，未导入"));
-                    }
-                }
-                // Claude Code takes a list as a comma-separated string or a sequence.
-                let list = |key: &str| match header.get(key) {
-                    Some(serde_yaml_ng::Value::String(list)) => list
-                        .split(',')
-                        .map(|item| item.trim().to_owned())
-                        .filter(|item| !item.is_empty())
-                        .collect(),
-                    Some(serde_yaml_ng::Value::Sequence(items)) => items
-                        .iter()
-                        .filter_map(|item| item.as_str().map(str::to_owned))
-                        .collect(),
-                    _ => Vec::new(),
-                };
-                let effort = match header.get("effort") {
-                    Some(serde_yaml_ng::Value::String(level)) => Some(level.clone()),
-                    Some(_) => {
-                        notes.push("以数值表示的推理强度没有对应位置，未导入".into());
-                        None
-                    }
-                    None => None,
-                };
-                Canonical::Subagent {
-                    description: field("description").unwrap_or_default().to_owned(),
-                    instructions: body.trim().to_owned(),
-                    model: field("model").map(str::to_owned),
-                    tools: list("tools"),
-                    effort,
-                    skills: list("skills"),
-                    per_turn: false,
-                }
-            }
-        }
-    };
-    Ok((canonical, notes))
-}
+/// 没有 frontmatter 的文档整体视为正文。
+mod parse;
+pub use parse::parse;

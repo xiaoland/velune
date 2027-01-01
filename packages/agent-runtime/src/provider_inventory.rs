@@ -1,11 +1,7 @@
-//! What a local Codex or Claude Code configuration reaches and how, read from
-//! the harness's own files for importing as providers. Only literal keys are
-//! carried, redacted; a Codex `auth.json` login is never opened.
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::path::Path;
 
-/// A secret read from a harness file; it never prints or serializes.
 #[derive(Clone)]
 pub struct Secret(String);
 impl Secret {
@@ -21,25 +17,16 @@ impl std::fmt::Debug for Secret {
 
 pub use velune_ai::Protocol;
 
-/// How the harness sends a literal key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KeyHeader {
     ApiKey,
     Bearer,
 }
 
-/// Where the harness takes an API's key from.
 #[derive(Debug, Clone)]
 pub enum KeySource {
-    Literal {
-        value: Secret,
-        header: KeyHeader,
-    },
-    /// The named variable of the shell that starts the harness.
-    Environment {
-        variable: String,
-    },
-    /// A command the harness runs for the key (Claude Code `apiKeyHelper`).
+    Literal { value: Secret, header: KeyHeader },
+    Environment { variable: String },
     Helper,
     Missing,
 }
@@ -51,7 +38,6 @@ pub enum Access {
         endpoint: String,
         key: KeySource,
     },
-    /// The harness's own Claude Code login, run by the official CLI.
     ClaudeLogin,
 }
 
@@ -60,7 +46,6 @@ pub struct InventoryProvider {
     pub source_provider_id: String,
     pub name: String,
     pub access: Access,
-    /// Provider model IDs the configuration names for this provider.
     pub models: Vec<String>,
     pub issues: Vec<String>,
 }
@@ -69,7 +54,6 @@ pub struct InventoryProvider {
 pub struct Inventory {
     pub providers: Vec<InventoryProvider>,
     pub warnings: Vec<String>,
-    /// Changes with the files read, to bind a preview to what it showed.
     pub fingerprint: String,
     pub source_label: String,
 }
@@ -82,7 +66,6 @@ impl std::fmt::Display for InventoryError {
     }
 }
 
-/// Model aliases the Claude Code CLI accepts for `--model`.
 pub const CLAUDE_CODE_MODEL_ALIASES: [&str; 3] = ["sonnet", "opus", "haiku"];
 
 fn read_optional(path: &Path) -> Result<Option<String>, InventoryError> {
@@ -108,9 +91,6 @@ fn push_unique(models: &mut Vec<String>, value: Option<&str>) {
     }
 }
 
-/// Reads Claude Code's user settings in `config_dir` (the instance's
-/// `CLAUDE_CONFIG_DIR`, the user's `~/.claude` by default): its own login, and
-/// the API its `env` block points at, if any.
 pub fn claude_code(config_dir: &Path) -> Result<Inventory, InventoryError> {
     let path = config_dir.join("settings.json");
     let text = read_optional(&path)?;
@@ -159,7 +139,6 @@ pub fn claude_code(config_dir: &Path) -> Result<Inventory, InventoryError> {
             env["ANTHROPIC_DEFAULT_HAIKU_MODEL"].as_str(),
             env["ANTHROPIC_SMALL_FAST_MODEL"].as_str(),
         ] {
-            // Aliases name Claude Code's own choice, not an upstream model ID.
             if value.is_some_and(|v| !CLAUDE_CODE_MODEL_ALIASES.contains(&v) && v != "default") {
                 push_unique(&mut models, value);
             }
@@ -201,9 +180,6 @@ pub fn claude_code(config_dir: &Path) -> Result<Inventory, InventoryError> {
     })
 }
 
-/// Reads the custom model providers of Codex's `config.toml` in `codex_home`.
-/// Codex's own OpenAI login stays in Codex: use the Codex subscription
-/// template to sign that account in to Velune.
 pub fn codex(codex_home: &Path) -> Result<Inventory, InventoryError> {
     let path = codex_home.join("config.toml");
     let text = read_optional(&path)?;

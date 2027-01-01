@@ -12,7 +12,12 @@ impl Client {
         let update: wire::SessionUpdate = match serde_json::from_value(value.clone()) {
             Ok(update) => update,
             Err(error) if error.to_string().starts_with("unknown variant") => return Ok(()),
-            Err(error) => return Err(Error::new(format!("ACP 会话更新无效：{error}"))),
+            // A single malformed update is not a protocol break: keep the
+            // connection and tell the user instead of tearing it down.
+            Err(error) => {
+                self.notice(&format!("已忽略一条无法解析的 ACP 会话更新：{error}"));
+                return Ok(());
+            }
         };
         match update {
             wire::SessionUpdate::UserMessageChunk(chunk) => {
@@ -37,7 +42,13 @@ impl Client {
                 tool.fields.content,
             ),
             wire::SessionUpdate::ConfigOptionUpdate(update) => {
-                self.options = config::project(update.config_options)?
+                match config::project(update.config_options) {
+                    Ok(options) => {
+                        self.options = options;
+                        self.config_unconfirmed = false;
+                    }
+                    Err(error) => self.notice(&format!("已忽略无效的 ACP 配置更新：{error}")),
+                }
             }
             wire::SessionUpdate::SessionInfoUpdate(update) => {
                 let value =
@@ -84,6 +95,9 @@ impl Client {
                     turn_settings: None,
                     turn_usage: None,
                     branch_point: None,
+                    agent_source: None,
+                    phase: None,
+                    delivery: Default::default(),
                     id: format!("acp:plan:{parent}"),
                     completed: true,
                     role: MessageRole::System,
@@ -91,8 +105,6 @@ impl Client {
                     blocks: vec![MessageBlock::Notice { text: content }],
                 });
             }
-            // No client filesystem, terminal, notices or compaction capabilities are advertised.
-            // Optional commands, modes and usage do not become fabricated conversation messages.
             _ => {}
         }
         Ok(())
@@ -108,8 +120,6 @@ impl Client {
         });
         if !reuse {
             self.complete_stream();
-            // The first live user stream is the agent's authoritative echo of this prompt.
-            // Replace the local placeholder by protocol position, never by matching message text.
             let echo = if role == MessageRole::User {
                 self.pending_user_echo.take()
             } else {
@@ -161,13 +171,15 @@ impl Client {
                 turn_settings: None,
                 turn_usage: None,
                 branch_point: None,
+                agent_source: None,
+                phase: None,
+                delivery: Default::default(),
                 id,
                 completed: false,
                 role,
                 timestamp_unix_ms: None,
                 blocks: Vec::new(),
             });
-        // A user's image comes back in the Agent's echo of the prompt.
         if let (MessageRole::User, wire::ContentBlock::Image(image)) =
             (&message.role, &chunk.content)
         {
@@ -176,6 +188,15 @@ impl Client {
                 source: crate::conversation::ImageSource::Data {
                     data: image.data.clone(),
                 },
+            });
+            self.message(message);
+            return;
+        }
+        if message.role == MessageRole::User
+            && !matches!(&chunk.content, wire::ContentBlock::Text(_))
+        {
+            message.blocks.push(MessageBlock::Notice {
+                text: content_text(chunk.content),
             });
             self.message(message);
             return;
@@ -249,11 +270,16 @@ impl Client {
             turn_settings: None,
             turn_usage: None,
             branch_point: None,
+            agent_source: None,
+            phase: None,
+            delivery: Default::default(),
             id,
             completed: matches!(state, ToolState::Completed | ToolState::Failed),
             role: MessageRole::Tool,
             timestamp_unix_ms: None,
             blocks: vec![MessageBlock::Tool {
+                interrupted: false,
+                activity: None,
                 tool_id: Some(native_id),
                 title: title.unwrap_or(old_title),
                 state,
@@ -277,6 +303,9 @@ impl Client {
             self.message_sequence
         )
     }
+    pub fn reserve_message_positions_through(&mut self, position: u64) {
+        self.message_sequence = self.message_sequence.max(position);
+    }
     pub(super) fn complete_messages(&mut self) {
         if let Some(snapshot) = &mut self.snapshot {
             for message in &mut snapshot.messages {
@@ -284,7 +313,7 @@ impl Client {
             }
         }
     }
-    fn complete_stream(&mut self) {
+    pub(super) fn complete_stream(&mut self) {
         if let Some(stream) = &self.stream
             && let Some(snapshot) = &mut self.snapshot
             && let Some(message) = snapshot
@@ -314,12 +343,37 @@ impl Client {
             snapshot.revision += 1;
         }
     }
+    pub(super) fn record_rate_limit(&mut self, limit: RateLimit) {
+        // Turn usage belongs to the original prompt even if a later steering
+        // message has become the most recent input.
+        if let Some(snapshot) = self.snapshot.as_mut()
+            && let Some(current) = &snapshot.executions.current
+            && let Some(execution) = snapshot
+                .executions
+                .records
+                .iter()
+                .rev()
+                .find(|record| record.id == current.execution_id)
+            && let Some(id) = execution.message_ids.first()
+            && let Some(prompt) = snapshot.messages.iter_mut().rev().find(|m| &m.id == id)
+        {
+            prompt
+                .turn_usage
+                .get_or_insert_default()
+                .rate_limits
+                .push(limit);
+        }
+    }
+
     pub fn notice(&mut self, text: &str) {
         let id = self.next_id("notice");
         self.message(Message {
             turn_settings: None,
             turn_usage: None,
             branch_point: None,
+            agent_source: None,
+            phase: None,
+            delivery: Default::default(),
             id,
             completed: true,
             role: MessageRole::System,
@@ -340,6 +394,9 @@ impl Client {
         }
     }
     pub(super) fn replace_snapshot(&mut self, native_id: &str, cwd: &Path, runtime_id: &str) {
+        let prior_created = (self.native_id.as_deref() == Some(native_id))
+            .then(|| self.snapshot.as_ref()?.conversation.created_at_unix_ms)
+            .flatten();
         self.native_id = Some(native_id.into());
         self.message_sequence = 0;
         self.snapshot = Some(ConversationSnapshot {
@@ -347,16 +404,19 @@ impl Client {
             retained_reply_ids: Vec::new(),
             revision: 1,
             conversation: ConversationSummary {
+                initiator: None,
                 native_read_state: None,
                 id: format!("{runtime_id}:{native_id}"),
                 runtime_id: runtime_id.into(),
                 title: ConversationTitle::Untitled,
                 cwd: Some(cwd.to_string_lossy().into_owned()),
-                created_at_unix_ms: None,
+                created_at_unix_ms: prior_created,
                 updated_at_unix_ms: None,
+                native_activity: None,
                 can_rename: false,
                 can_delete: self.capabilities.delete_session,
                 parent_conversation_id: None,
+                fork_parent_id: None,
             },
             context_runtime_id: runtime_id.into(),
             resource_id: None,

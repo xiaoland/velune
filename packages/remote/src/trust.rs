@@ -1,6 +1,3 @@
-//! Purpose-separated device-network admission and legacy directional permissions.
-//! Only an admitted issuer can admit another member. Transport still authenticates
-//! the original operator and destination; membership never signs business requests.
 use crate::{DeviceLocator, PairingPermission, RemoteError, Result, store::parse_peer};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -18,11 +15,9 @@ const MAX_BUNDLE_BYTES: usize = 768 * 1024;
 #[serde(deny_unknown_fields)]
 pub struct TrustStatement {
     pub version: u16,
-    /// The controlled device whose public key verifies this statement.
     pub issuer: String,
     pub subject: String,
     pub permission: PairingPermission,
-    /// Stable across re-pairing and revocation of this directional permission.
     pub grant_id: String,
     pub revision: u64,
     pub revoked: bool,
@@ -35,7 +30,6 @@ pub struct TrustContact {
     pub peer_id: String,
     pub name: String,
     pub locator: DeviceLocator,
-    /// An availability hint, not authority. Authenticated self reports take precedence.
     #[serde(default)]
     pub can_execute: Option<bool>,
 }
@@ -95,18 +89,12 @@ impl TrustBundle {
     }
 }
 
-fn permission_code(permission: PairingPermission) -> u8 {
-    match permission {
-        PairingPermission::Control => 1,
-        PairingPermission::TelemetryProfileRead => 2,
-    }
-}
 fn relation_id(issuer: &str, subject: &str, permission: PairingPermission) -> Result<String> {
     let mut hash = Sha256::new();
     hash.update(DOMAIN);
     hash.update(parse_peer(issuer)?.as_bytes());
     hash.update(parse_peer(subject)?.as_bytes());
-    hash.update([permission_code(permission)]);
+    hash.update([permission.code()]);
     Ok(format!("{:x}", hash.finalize()))
 }
 impl TrustStatement {
@@ -141,12 +129,11 @@ impl TrustStatement {
         {
             return Err(RemoteError::Protocol);
         }
-        // Fixed-width fields and explicit domain separation, independent of JSON encoding.
         let mut bytes = DOMAIN.to_vec();
         bytes.extend(self.version.to_be_bytes());
         bytes.extend(parse_peer(&self.issuer)?.as_bytes());
         bytes.extend(parse_peer(&self.subject)?.as_bytes());
-        bytes.push(permission_code(self.permission));
+        bytes.push(self.permission.code());
         bytes.extend(self.grant_id.as_bytes());
         bytes.extend(self.revision.to_be_bytes());
         bytes.push(u8::from(self.revoked));
@@ -161,8 +148,6 @@ impl TrustStatement {
     }
 }
 
-/// A directed acceptance into the issuer's device network, independent of Control
-/// or TelemetryProfileRead grants. Its stable identity survives revoke/re-pair.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MembershipStatement {
@@ -181,7 +166,7 @@ pub struct MembershipProof {
     pub member: String,
     pub statements: Vec<MembershipStatement>,
 }
-fn membership_id(issuer: &str, subject: &str) -> Result<String> {
+pub(crate) fn membership_id(issuer: &str, subject: &str) -> Result<String> {
     let mut hash = Sha256::new();
     hash.update(MEMBERSHIP_DOMAIN);
     hash.update(parse_peer(issuer)?.as_bytes());
@@ -235,34 +220,27 @@ impl MembershipStatement {
             .map_err(|_| RemoteError::Unauthorized)
     }
 }
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ExecutionCapability {
     pub can_execute: bool,
     pub self_reported: bool,
 }
 
-#[derive(Clone, Default, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct TrustState {
     pub issuer: Option<String>,
     pub memberships: BTreeMap<String, MembershipStatement>,
-    /// Local consent is authoritative; never populated by wire assertions.
     pub direct_members: BTreeSet<String>,
-    /// Completed direct outgoing Control pins retain the legacy target hint.
     pub direct_control_pins: BTreeSet<String>,
     pub membership_initialized: bool,
     pub local_execution_capability: Option<bool>,
     pub execution_capabilities: BTreeMap<String, ExecutionCapability>,
     pub statements: BTreeMap<String, TrustStatement>,
-    /// v5 explicit pairing provenance retained for migration/recovery; v6 uses
-    /// direct_members and direct_control_pins and never consumes this as authority.
     pub paired_controls: BTreeSet<String>,
-    /// Authenticated introduction sources are routing hints, never authority.
     pub introduced_via: BTreeMap<String, BTreeSet<String>>,
     pub introduced_locators: BTreeSet<String>,
-    /// Local discovery exclusions. Only a new explicit pairing confirmation
-    /// clears one; neither a valid grant nor another introduction does so.
     pub forgotten_contacts: BTreeSet<String>,
 }
 impl TrustState {
@@ -331,8 +309,6 @@ impl TrustState {
                 .values()
                 .filter(|edge| &edge.issuer == issuer)
                 .count();
-            // Propagation cannot consume the slots reserved for local consent
-            // and its tombstones. Both histories are bounded independently.
             if local_count > MAX_LOCAL_STATEMENTS
                 || self.statements.len() - local_count > MAX_FOREIGN_STATEMENTS
             {
@@ -378,13 +354,8 @@ impl TrustState {
             .statements
             .get(&relation_id(issuer, subject, permission)?))
     }
-    pub fn set_local(
-        &mut self,
-        key: &iroh::SecretKey,
-        subject: &str,
-        permission: PairingPermission,
-        revoked: bool,
-    ) -> Result<()> {
+    pub fn set_local(&mut self, key: &iroh::SecretKey, subject: &str, revoked: bool) -> Result<()> {
+        let permission = PairingPermission::Control;
         let previous = self.statement(&key.public().to_string(), subject, permission)?;
         if previous.is_some_and(|old| old.revoked == revoked) {
             return Ok(());
@@ -397,10 +368,12 @@ impl TrustState {
             .insert(statement.grant_id.clone(), statement);
         Ok(())
     }
-    /// Authenticate every statement before calling this. Local statements cannot
-    /// be installed from the wire: the current local grant is the authority.
     pub fn merge(&mut self, statements: &[TrustStatement]) -> Result<()> {
         for statement in statements {
+            // Mixed-version peers may still gossip signed, retired profile grants.
+            if statement.permission != PairingPermission::Control {
+                continue;
+            }
             let old = self.statements.get(&statement.grant_id);
             if self.issuer.as_deref() == Some(&statement.issuer)
                 && old.is_none_or(|old| statement.revision > old.revision)
@@ -441,7 +414,6 @@ impl TrustState {
         self.memberships.insert(id, statement);
         Ok(())
     }
-    /// Local roots cannot be restored or advanced by a forwarded historical copy.
     pub fn merge_memberships(&mut self, statements: &[MembershipStatement]) -> Result<()> {
         for statement in statements {
             let old = self.memberships.get(&statement.membership_id);
@@ -465,8 +437,6 @@ impl TrustState {
         }
         Ok(())
     }
-    /// Admission only follows issuer -> subject from our current local roots.
-    /// Exclusions apply to endpoints and intermediate nodes alike.
     pub fn membership_proof(&self, member: &str) -> Result<MembershipProof> {
         parse_peer(member)?;
         let root = self.issuer.as_deref().ok_or(RemoteError::IdentityStorage)?;
@@ -514,10 +484,6 @@ impl TrustState {
             Err(e) => Err(e),
         }
     }
-    /// Storage relevance follows directed historical membership, including
-    /// tombstones, so a revoke learned before an old grant is never discarded.
-    /// This does not admit members: membership_proof follows only active edges
-    /// and always applies local exclusions. Legacy Control grants play no role.
     pub fn retain_network(&mut self, previous: &Self) -> Result<()> {
         let root = self.issuer.as_deref().ok_or(RemoteError::IdentityStorage)?;
         let mut next = BTreeMap::<&str, Vec<&str>>::new();

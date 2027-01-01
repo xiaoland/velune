@@ -1,4 +1,3 @@
-// Production extension + exact Host v1 frames; synthetic files, no model/CLI.
 import assert from "node:assert/strict";
 import {mkdtemp, mkdir, writeFile, rm, symlink} from "node:fs/promises";
 import {tmpdir} from "node:os";

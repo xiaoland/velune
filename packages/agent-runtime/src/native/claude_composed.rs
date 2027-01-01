@@ -1,4 +1,3 @@
-//! Acceptance of an ordinary composed input by the Claude stream-json child.
 use super::*;
 use crate::transport::{WriteOutcome, WriteReceipt};
 use std::time::Instant;
@@ -18,6 +17,10 @@ pub(super) struct PendingPrompt {
 }
 
 impl PendingPrompt {
+    pub(super) fn next_deadline(&self) -> Option<Instant> {
+        (!self.reported_indeterminate).then_some(self.deadline)
+    }
+
     pub(super) fn new(message: Message, write: WriteReceipt, deadline: Instant) -> Self {
         Self {
             message,
@@ -33,16 +36,38 @@ impl PendingPrompt {
 }
 
 impl NativeSession {
-    /// Ordinary Claude stream-json sessions identify the starting input,
-    /// verified from the supported version floor (2.1.286).
     pub fn supports_claude_composed_acceptance(&self) -> bool {
-        self.config.kind == NativeKind::ClaudeCode && !self.side && !self.claude.commands.enabled
+        self.config.kind == NativeKind::ClaudeCode && !self.side
     }
 
-    /// Starts the ordinary turn and returns its native user UUID after local
-    /// writer admission. Errors at this boundary prove the input was not sent.
-    /// The caller advances the session with poll and consumes the one receipt.
     pub fn send_claude_composed(&mut self, input: &crate::TurnInput) -> Result<String> {
+        let plan = self.plan_input(input);
+        self.send_claude_composed_planned(input, plan)
+    }
+
+    pub fn send_claude_composed_planned(
+        &mut self,
+        input: &crate::TurnInput,
+        plan: SendPlan,
+    ) -> Result<String> {
+        self.submit_claude_composed(input, plan, None)
+    }
+
+    pub fn resume_claude_composed(
+        &mut self,
+        input: &crate::TurnInput,
+        plan: SendPlan,
+        deadline: Instant,
+    ) -> Result<String> {
+        self.submit_claude_composed(input, plan, Some(deadline))
+    }
+
+    fn submit_claude_composed(
+        &mut self,
+        input: &crate::TurnInput,
+        plan: SendPlan,
+        resume_deadline: Option<Instant>,
+    ) -> Result<String> {
         if !self.supports_claude_composed_acceptance() {
             return Err(Error::new("Claude Code 不支持此发送确认路径"));
         }
@@ -52,15 +77,16 @@ impl NativeSession {
                 "operation_pending",
             ));
         }
-        self.start_turn(input, false, true)?;
-        Ok(self
-            .claude
-            .composed_prompt
-            .as_ref()
-            .expect("composed turn stages its user message")
-            .message
-            .id
-            .clone())
+        let message_id = claude::claude_uuid()?;
+        self.start_turn(
+            input,
+            plan,
+            turns::TurnStart::ClaudeComposed {
+                message_id: &message_id,
+                resume_deadline,
+            },
+        )?;
+        Ok(message_id)
     }
 
     pub fn take_claude_composed_acceptance(&mut self) -> Option<ClaudeComposedAcceptance> {
@@ -68,9 +94,11 @@ impl NativeSession {
     }
 
     pub(super) fn claude_observe_composed_acceptance(&mut self, record: &Value) {
+        // queued already proves Claude holds the input while a notification turn runs; it
+        // may be a long time before started. cancelled before started proves it was dropped.
+        let state = record["state"].as_str().unwrap_or_default();
         if record["type"] != "command_lifecycle"
-            // A queued command cannot yet be targeted by the native interrupt.
-            || record["state"] != "started"
+            || !matches!(state, "queued" | "started" | "cancelled")
             || record["session_id"].as_str() != self.native_id.as_deref()
         {
             return;
@@ -82,14 +110,28 @@ impl NativeSession {
         else {
             return;
         };
+        if state == "cancelled" {
+            if !prompt.reported_indeterminate {
+                self.claude.composed_acceptance = Some(ClaudeComposedAcceptance::Rejected {
+                    message_id: prompt.message.id,
+                    detail: "Claude Code 在开始前取消了该输入".into(),
+                });
+            }
+            return;
+        }
         if !prompt.reported_indeterminate {
             self.claude.composed_acceptance = Some(ClaudeComposedAcceptance::Accepted {
                 message_id: prompt.message.id.clone(),
             });
         }
-        // Use the staged row so native history and the live transcript share
-        // an identity, while the live row keeps the input's attachment paths.
-        self.message(prompt.message);
+        let mut message = prompt.message;
+        if state == "queued" {
+            self.claude_track_input(&message, false);
+            message.delivery = MessageDelivery::Written;
+        }
+        if !message.blocks.is_empty() {
+            self.message(message);
+        }
     }
 
     pub(super) fn claude_poll_composed_send(&mut self) {

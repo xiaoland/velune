@@ -2,7 +2,6 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-# The source archive uses the same pin as the packaged binaries.
 IFS=$'\t' read -r revision asset digest url < <(python3 - "$(uname -m)" <<'PY'
 import json
 from pathlib import Path
@@ -18,11 +17,14 @@ print(pin["revision"], asset["name"], asset["sha256"], url, sep="\t")
 PY
 )
 
-destination="$PWD/target/runtime-support/hapi-relay/$revision/$asset"
-if [[ -x "$destination" && "$(shasum -a 256 "$destination" | awk '{print $1}')" == "$digest" ]]; then
-  printf '%s\n' "$destination"
-  exit 0
-fi
+destination="$HOME/Library/Caches/VeluneBuild/runtime-support/hapi-relay/$revision/$asset"
+legacy="$PWD/build-output/runtime-support/hapi-relay/$revision/$asset"
+for artifact in "$destination" "$legacy"; do
+  if [[ -x "$artifact" && "$(shasum -a 256 "$artifact" | awk '{print $1}')" == "$digest" ]]; then
+    printf '%s\n' "$artifact"
+    exit 0
+  fi
+done
 mkdir -p "$(dirname "$destination")"
 temporary=$(mktemp "$destination.XXXXXXXX")
 trap 'rm -f -- "$temporary"' EXIT

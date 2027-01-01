@@ -1,52 +1,78 @@
-//! Reusable resource templates and their managed bindings to runtime instances.
-//! A template is Velune's canonical definition; applying it writes native entries that Velune
-//! then manages. Everything else a runtime owns stays the runtime's.
 use crate::{RuntimeResourceKey, RuntimeResourceKind};
+
+/// Stable across app moves and upgrades. Generated resource IDs never use this namespace.
+pub const VELUNE_MCP_RESOURCE_ID: &str = "builtin:velune-mcp";
+mod assembly;
+pub use assembly::*;
+mod incomplete;
+pub use incomplete::incomplete_detail;
+mod mcp_json;
+pub use mcp_json::{McpJsonImport, mcp_from_json, mcp_to_json};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, fmt};
 
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq, uniffi::Enum)]
 #[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
 pub enum ResourceTemplateContent {
-    /// The whole user instruction file.
-    Instructions { body: String },
-    /// `SKILL.md` and its assets, with paths relative to the bundle.
-    Skill { files: Vec<TemplateSkillFile> },
+    Instructions {
+        body: String,
+    },
+    Skill {
+        files: Vec<TemplateSkillFile>,
+    },
     Mcp {
         transport: TemplateMcpTransport,
         #[serde(default)]
         timeout_seconds: Option<u32>,
     },
+    Command {
+        #[serde(default)]
+        description: String,
+        #[serde(default)]
+        argument_hint: Option<String>,
+        body: String,
+    },
     Subagent {
         description: String,
         instructions: String,
-        /// A model ID the runtime's own provider serves, written into the
-        /// native definition. Turns through Velune's gateway route it to the
-        /// one Velune model with the same provider model ID, if any.
         model: Option<String>,
-        /// A Velune model (record key) instead: the agent is then never
-        /// written and is supplied only to turns through Velune's gateway.
         #[serde(default)]
         velune_model: Option<String>,
         tools: Vec<String>,
-        /// A reasoning level; each runtime writes it where its definition has a place for it.
         #[serde(default)]
         effort: Option<String>,
-        /// Names of skills to load into the agent, where the runtime can.
         #[serde(default)]
         skills: Vec<String>,
     },
+    PathRule {
+        pattern: String,
+        body: String,
+    },
+    OutputStyle {
+        body: String,
+    },
+    CommandPolicy {
+        body: String,
+    },
+    Hook {
+        config: crate::CommandHook,
+    },
 }
 
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq, uniffi::Record)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct TemplateSkillFile {
     pub path: String,
+    /// 标准 base64 编码的文件内容。
+    #[cfg_attr(feature = "schemars", schemars(with = "String"))]
     #[serde(with = "crate::bytes")]
     pub bytes: Vec<u8>,
     pub executable: bool,
 }
 
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq, uniffi::Enum)]
 #[serde(tag = "transport", rename_all = "camelCase", deny_unknown_fields)]
 pub enum TemplateMcpTransport {
@@ -63,7 +89,6 @@ pub enum TemplateMcpTransport {
     },
 }
 
-/// Which model a sub-agent runs, as one of the two places it can come from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SubagentModel<'a> {
     Inherit,
@@ -72,7 +97,6 @@ pub enum SubagentModel<'a> {
 }
 
 impl ResourceTemplateContent {
-    /// The sub-agent's model; a template naming both is refused when stored.
     pub fn subagent_model(&self) -> Option<SubagentModel<'_>> {
         match self {
             Self::Subagent {
@@ -93,12 +117,15 @@ impl ResourceTemplateContent {
             Self::Skill { .. } => RuntimeResourceKind::Skills,
             Self::Mcp { .. } => RuntimeResourceKind::McpServers,
             Self::Subagent { .. } => RuntimeResourceKind::NativeAgentDefinitions,
+            Self::Command { .. } => RuntimeResourceKind::Commands,
+            Self::PathRule { .. } => RuntimeResourceKind::PathRules,
+            Self::OutputStyle { .. } => RuntimeResourceKind::OutputStyles,
+            Self::CommandPolicy { .. } => RuntimeResourceKind::CommandPolicies,
+            Self::Hook { .. } => RuntimeResourceKind::Hooks,
         }
     }
 }
 
-// Environment values and request headers can be secrets, like provider API keys; only an
-// explicit read of a template returns them, and nothing prints them.
 impl fmt::Debug for ResourceTemplateContent {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
@@ -123,26 +150,43 @@ impl fmt::Debug for TemplateSkillFile {
     }
 }
 
-/// A template with its content. An empty `id` on save asks for a new template.
+/// A distributed resource keeps its own local binding key and points at the
+/// original on the publishing node. Names are never used to join catalogs.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, uniffi::Record)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct ResourceTemplate {
-    pub id: String,
-    /// The native name (skill directory, server name, agent file) or, for instructions, a label.
-    pub name: String,
-    pub content: ResourceTemplateContent,
+pub struct ResourceOrigin {
+    pub device_id: String,
+    pub template_id: String,
 }
 
-/// What lists show: no content, so no secrets.
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, uniffi::Record)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[cfg_attr(feature = "schemars", schemars(inline))]
+pub struct ResourceTemplate {
+    pub id: String,
+    pub name: String,
+    pub content: ResourceTemplateContent,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[uniffi(default = None)]
+    #[cfg_attr(feature = "schemars", schemars(skip))]
+    pub origin: Option<ResourceOrigin>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, uniffi::Record)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ResourceTemplateSummary {
     pub id: String,
     pub name: String,
     pub kind: RuntimeResourceKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[uniffi(default = None)]
+    pub origin: Option<ResourceOrigin>,
+    /// Identity of the saved name and content, independent of local keys.
+    #[uniffi(default = "")]
+    pub version: String,
 }
 
-/// One native entry a template wrote, with the fingerprint of what Velune wrote there.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct BoundEntry {
@@ -150,7 +194,6 @@ pub struct BoundEntry {
     pub fingerprint: String,
 }
 
-/// A template applied to one runtime instance.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ResourceBinding {
@@ -159,28 +202,15 @@ pub struct ResourceBinding {
     pub entries: Vec<BoundEntry>,
 }
 
-/// How one resource stands on one runtime instance.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, uniffi::Enum)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum ResourceSyncState {
-    /// Not enabled; enabling writes it.
     NotEnabled,
-    /// This runtime has no place for the resource, or cannot be reached.
-    Unsupported {
-        reason: String,
-    },
+    Unsupported { reason: String },
     Synced,
-    /// Enabled, and the native entries are as Velune wrote them, but the resource changed since:
-    /// the write is still due, usually because a turn was running when it was saved.
     Pending,
-    /// A native entry was changed outside Velune; the user decides.
-    Drifted {
-        paths: Vec<String>,
-    },
-    /// A native entry was removed outside Velune; the user decides.
-    Missing {
-        paths: Vec<String>,
-    },
+    Drifted { paths: Vec<String> },
+    Missing { paths: Vec<String> },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, uniffi::Record)]
@@ -191,22 +221,40 @@ pub struct ResourceSyncStatus {
     pub state: ResourceSyncState,
 }
 
-/// A native entry of a runtime that no resource manages.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, uniffi::Record)]
 #[serde(rename_all = "camelCase")]
 pub struct UnmanagedRuntimeResource {
     pub runtime_id: String,
     pub kind: RuntimeResourceKind,
-    /// The native key path: a skill directory, MCP server name, or agent/instruction file.
     pub path: String,
 }
 
-/// A saved resource and how writing it to its enabled runtimes went.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, uniffi::Record)]
+#[serde(rename_all = "camelCase")]
+pub struct ResourceRuntime {
+    pub runtime_id: String,
+    pub name: String,
+    /// 代理种类（如 claude、codex）。装配规则的「代理」条件按它匹配，同种类的多个实例共用。
+    pub kind: String,
+}
+
+/// 资源库的一次完整读取。客户端据此呈现列表、同步状态和可导入项，不再自行拼装多次读取。
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, uniffi::Record)]
+#[serde(rename_all = "camelCase")]
+pub struct ResourceCatalogSnapshot {
+    pub templates: Vec<ResourceTemplateSummary>,
+    pub statuses: Vec<ResourceSyncStatus>,
+    pub unmanaged: Vec<UnmanagedRuntimeResource>,
+    pub runtimes: Vec<ResourceRuntime>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[uniffi(default = [])]
+    pub rules: Vec<AssemblyRule>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, uniffi::Record)]
 #[serde(rename_all = "camelCase")]
 pub struct ResourceSaveResult {
     pub summary: ResourceTemplateSummary,
-    /// Only runtimes that were written to, or failed to be.
     pub reports: Vec<TemplateApplyReport>,
 }
 
@@ -216,11 +264,8 @@ pub enum TemplateApplyOutcome {
     Create,
     Update,
     Unchanged,
-    /// Entries that block the application until the user chooses to overwrite them.
     Conflict {
-        /// Native entries that exist but are not managed by this template.
         unmanaged: Vec<String>,
-        /// Managed entries changed outside Velune.
         drifted: Vec<String>,
     },
     Skipped {
@@ -229,6 +274,36 @@ pub enum TemplateApplyOutcome {
     Failed {
         reason: String,
     },
+    Partial {
+        failure: crate::Failure,
+    },
+    NotAttempted,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, uniffi::Enum)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum ResourceFileEffect {
+    Written,
+    Removed,
+    AlreadySatisfied,
+    Rejected { failure: crate::Failure },
+    Unknown { failure: crate::Failure },
+    NotAttempted,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, uniffi::Record)]
+#[serde(rename_all = "camelCase")]
+pub struct ResourceFileResult {
+    pub key: RuntimeResourceKey,
+    pub effect: ResourceFileEffect,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, uniffi::Enum)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum ResourceBindingCommit {
+    Committed,
+    Failed { failure: crate::Failure },
+    NotAttempted,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, uniffi::Record)]
@@ -236,43 +311,43 @@ pub enum TemplateApplyOutcome {
 pub struct TemplateApplyReport {
     pub runtime_id: String,
     pub outcome: TemplateApplyOutcome,
-    /// Template fields this runtime has no place for.
     pub notes: Vec<String>,
+    pub files: Vec<ResourceFileResult>,
+    pub binding: ResourceBindingCommit,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, uniffi::Record)]
+#[serde(rename_all = "camelCase")]
+pub struct ResourceBindingReceipt {
+    pub saved_template: Option<ResourceTemplateSummary>,
+    pub target: TemplateApplyReport,
+    pub synchronization: Vec<TemplateApplyReport>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, uniffi::Record)]
 #[serde(rename_all = "camelCase")]
 pub struct TemplateApplyTarget {
     pub runtime_id: String,
-    /// Replace conflicting entries instead of stopping.
     pub overwrite: bool,
 }
 
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, uniffi::Enum)]
 #[serde(rename_all = "camelCase")]
 pub enum ResourceBindingResolution {
-    /// Write the template over the native entries.
     Overwrite,
-    /// Stop managing; the native entries stay as they are.
     Unmanage,
-    /// Delete the native entries and stop managing.
     Remove,
-    /// Update the resource from the native entries, which become its new
-    /// baseline here, and write it to its other runtimes as saving does.
     TakeNative,
 }
 
-/// A template read back from a runtime's native entry; not saved until the user saves it.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, uniffi::Record)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ResourceTemplateImport {
     pub template: ResourceTemplate,
-    /// Native fields the template has no place for.
     pub notes: Vec<String>,
 }
 
-/// One native entry that differs from what the library would write there. Texts are `None`
-/// when that side has no such entry; non-text content is not shown, only reported.
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq, uniffi::Record)]
 #[serde(rename_all = "camelCase")]
 pub struct ResourceDriftFile {
@@ -281,12 +356,58 @@ pub struct ResourceDriftFile {
     pub library: Option<String>,
     pub binary: bool,
 }
-// MCP environment values and headers are part of the texts.
 impl fmt::Debug for ResourceDriftFile {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("ResourceDriftFile")
             .field("path", &self.path)
             .finish_non_exhaustive()
+    }
+}
+
+/// Local receipts. These never travel with the template when it is distributed.
+#[derive(Clone, Default, Serialize, Deserialize, uniffi::Record)]
+pub struct GitLibraryIndex {
+    pub links: std::collections::HashMap<String, GitResourceLink>,
+    pub recent: Option<String>,
+}
+
+#[derive(Clone, Serialize, Deserialize, uniffi::Record)]
+pub struct GitResourceLink {
+    pub directory: String,
+    pub commit: String,
+    pub version: String,
+}
+
+#[derive(Clone, Copy, Serialize, PartialEq, Eq, uniffi::Enum)]
+#[serde(rename_all = "snake_case")]
+pub enum GitResourceState {
+    New,
+    Conflict,
+    Current,
+    Update,
+}
+
+impl GitLibraryIndex {
+    pub fn state(
+        &self,
+        current: Option<&ResourceTemplateSummary>,
+        directory: &str,
+        commit: &str,
+    ) -> GitResourceState {
+        let Some(current) = current else {
+            return GitResourceState::New;
+        };
+        let tracked = self.links.get(&current.id).filter(|link| {
+            current.origin.is_none()
+                && current.id != VELUNE_MCP_RESOURCE_ID
+                && link.directory == directory
+                && link.version == current.version
+        });
+        match tracked {
+            None => GitResourceState::Conflict,
+            Some(link) if link.commit == commit => GitResourceState::Current,
+            Some(_) => GitResourceState::Update,
+        }
     }
 }

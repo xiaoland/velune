@@ -136,6 +136,12 @@ pub(crate) const RELAY_PATH_MAX_IDLE_TIMEOUT: Duration = Duration::from_secs(30)
 /// And finally we round that up to 8 for good measure.
 pub(crate) const MAX_MULTIPATH_PATHS: u32 = 8;
 
+/// How long [`Socket::close`] waits for closed connections to report draining.
+///
+/// A connection normally drains within three probe timeouts; a peer that keeps sending
+/// can keep one from ever reporting it, which held endpoint close (and app quit) open.
+pub(crate) const CLOSE_DRAIN_LIMIT: Duration = Duration::from_secs(5);
+
 /// Maximum number of n0 QUIC NAT Traversal addresses that the QUIC stack should allow.
 ///
 /// This needs to be big enough to accommodate for machines which have lots of network
@@ -1160,7 +1166,15 @@ impl EndpointInner {
         // If this call is skipped, then connections that protocols close just shortly before the
         // call to `Endpoint::close` will in most cases cause connection time-outs on remote ends.
         trace!("wait_all_draining start");
-        self.noq_endpoint().wait_all_draining().await;
+        // A peer that keeps sending can keep a closed connection from ever reporting
+        // draining. Past this bound, the runtime shutdown below still cancels and joins
+        // every connection driver, so the close remains a resource barrier.
+        if time::timeout(CLOSE_DRAIN_LIMIT, self.noq_endpoint().wait_all_draining())
+            .await
+            .is_err()
+        {
+            warn!("connections still draining after {CLOSE_DRAIN_LIMIT:?}; shutting down");
+        }
         trace!("wait_all_draining done");
 
         // Start cancellation of all actors.

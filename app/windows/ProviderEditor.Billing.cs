@@ -12,8 +12,8 @@ sealed partial class ProviderEditor
         {
             return;
         }
-        var open = new Button { Content = "用量与账单…" };
-        var card = Ui.Card(Ui.TwoLines("组织用量与账单", "保存连接与模型认证后，可另行配置组织查询凭据。报表不代表充值余额。", true), open);
+        var open = new Button { Content = L10n.Text("用量与账单…") };
+        var card = Ui.Card(Ui.TwoLines(L10n.Text("组织用量与账单"), L10n.Text("保存连接与模型认证后，可另行配置组织查询凭据。报表不代表充值余额。"), true), open);
         void Update()
         {
             card.Visibility = VeluneBindingsMethods.ProviderBillingService(endpoint.Text.Trim()) == null ? Visibility.Collapsed : Visibility.Visible;
@@ -30,12 +30,12 @@ sealed partial class ProviderEditor
             }
             try
             {
-                var billing = new ProviderBilling(page.Core.Local, saved.Id, service);
+                var billing = new ProviderBilling(page.Core, saved.Id, service);
                 await page.Window.ShowDialog(billing.Dialog);
             }
             catch (Exception problem)
             {
-                Problems.Failing("provider-billing-dialog", "打开用量与账单", problem);
+                Problems.Failing("provider-billing-dialog", L10n.Text("打开用量与账单"), problem);
             }
         };
         body.Children.Add(card);

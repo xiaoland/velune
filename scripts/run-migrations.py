@@ -1,18 +1,12 @@
 #!/usr/bin/env python3
-"""Velune 退出后，手动执行旧开发格式的过渡迁移或数据恢复。
-
-按文件名顺序对指定状态目录运行 scripts/migrations/ 下的脚本，并传入 --apply。
-任一脚本失败时停止，处理所报问题后可重试。正常更新由应用在启动时迁移。
-"""
 import argparse
 import os
-from pathlib import Path
 import subprocess
 import sys
+from pathlib import Path
 
 
 def probe_lock(root):
-    """占用检测只用于诊断；各迁移脚本写入前自行 flock。"""
     lock_path = root / "runtime.lock"
     lock_path.touch(exist_ok=True)
     busy = False
@@ -37,7 +31,7 @@ def probe_lock(root):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description='Velune 退出后，手动执行旧开发格式的过渡迁移或数据恢复。\n\n按文件名顺序对指定状态目录运行 scripts/migrations/ 下的脚本，并传入 --apply。\n任一脚本失败时停止，处理所报问题后可重试。正常更新由应用在启动时迁移。\n')
     parser.add_argument("--home", required=True, type=Path, help="VELUNE_HOME 状态目录")
     args = parser.parse_args()
     root = args.home.expanduser()

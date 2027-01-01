@@ -1,8 +1,6 @@
 import Foundation
 import Darwin
 
-/// The signed bundle declares its purpose. Neither the working directory nor
-/// a missing environment variable may turn a development build into a daily app.
 struct MacExecutionContext {
     enum Purpose: String, Codable { case development, daily }
 
@@ -22,9 +20,12 @@ struct MacExecutionContext {
 
     struct Failure: LocalizedError {
         let detail: String
-        var errorDescription: String? { "启动隔离校验失败：\(detail)" }
+        var errorDescription: String? { L10n.text("启动隔离校验失败：{value}", detail) }
     }
 
+    private static let developmentBundleIDs: Set<String> = [
+        "local.velune.development.dev1", "local.velune.development.dev2", "local.velune.development.dev3"
+    ]
     static let markerName = ".velune-development.json"
     private static let cached: Result<MacExecutionContext, Error> = Result {
         try prepare(info: Bundle.main.infoDictionary ?? [:], executableName: Bundle.main.executableURL?.lastPathComponent,
@@ -41,7 +42,6 @@ struct MacExecutionContext {
 
     static func application() throws -> MacExecutionContext { try cached.get() }
 
-    /// Link consumers are reached after the entry point has admitted this app.
     static var admitted: MacExecutionContext {
         do { return try application() }
         catch { failAndExit(error) }
@@ -52,10 +52,9 @@ struct MacExecutionContext {
         exit(2)
     }
 
-    /// Uses the account record, even when a launcher supplied a synthetic HOME.
     static func realUserHome() throws -> URL {
         guard let record = getpwuid(getuid()), let pointer = record.pointee.pw_dir else {
-            throw Failure(detail: "无法确定当前用户的主目录。")
+            throw Failure(detail: L10n.text("无法确定当前用户的主目录。"))
         }
         return URL(fileURLWithPath: String(cString: pointer), isDirectory: true).standardizedFileURL.resolvingSymlinksInPath()
     }
@@ -64,41 +63,39 @@ struct MacExecutionContext {
         guard let raw = info["VeluneExecutionContext"] as? [String: Any],
               let data = try? JSONSerialization.data(withJSONObject: raw),
               let metadata = try? JSONDecoder().decode(Metadata.self, from: data), metadata.schemaVersion == 1 else {
-            throw Failure(detail: "应用缺少有效的 VeluneExecutionContext（schemaVersion 1）；请重新构建完整应用。")
+            throw Failure(detail: L10n.text("应用缺少有效的 VeluneExecutionContext（schemaVersion 1）；请重新构建完整应用。"))
         }
         guard info["CFBundleIdentifier"] as? String == metadata.bundleIdentifier,
               info["CFBundleExecutable"] as? String == metadata.executable,
               executableName == metadata.executable else {
-            throw Failure(detail: "应用用途元数据与 bundle 标识或可执行文件不一致。")
+            throw Failure(detail: L10n.text("应用用途元数据与 bundle 标识或可执行文件不一致。"))
         }
         switch metadata.purpose {
         case .development:
             guard let scope = metadata.scope,
                   scope.range(of: "^[0-9a-f]{12}$", options: .regularExpression) != nil,
-                  metadata.bundleIdentifier == "local.velune.development.\(scope)", metadata.executable == "VeluneDev" else {
-                throw Failure(detail: "开发应用的 scope、bundle 标识或可执行文件无效。")
+                  developmentBundleIDs.contains(metadata.bundleIdentifier), metadata.executable == "VeluneDev" else {
+                throw Failure(detail: L10n.text("开发应用的 scope、bundle 标识或可执行文件无效。"))
             }
             let schemes = (info["CFBundleURLTypes"] as? [[String: Any]] ?? [])
                 .flatMap { $0["CFBundleURLSchemes"] as? [String] ?? [] }.map { $0.lowercased() }
             guard Set(schemes).isDisjoint(with: ["velune", "agents"]) else {
-                throw Failure(detail: "开发应用不能注册日常 velune 或 agents 链接协议。")
+                throw Failure(detail: L10n.text("开发应用不能注册日常 velune 或 agents 链接协议。"))
             }
         case .daily:
             guard metadata.scope == nil, metadata.bundleIdentifier == "local.velune.prototype", metadata.executable == "Velune" else {
-                throw Failure(detail: "日常应用身份无效；不能把未知应用当作日常版启动。")
+                throw Failure(detail: L10n.text("日常应用身份无效；不能把未知应用当作日常版启动。"))
             }
         }
         return metadata
     }
 
-    /// The injectable inputs keep the filesystem contract testable without
-    /// launching AppKit, opening a core, or touching the account's real data.
     static func prepare(info: [String: Any], executableName: String?, userHome: URL, configuredHome: String?) throws -> MacExecutionContext {
         let metadata = try validateMetadata(info: info, executableName: executableName)
         let userHome = userHome.standardizedFileURL.resolvingSymlinksInPath()
         let configured = configuredHome.flatMap { $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : $0 }
         if let configured, !configured.hasPrefix("/") || configured.contains("\u{0}") {
-            throw Failure(detail: "VELUNE_HOME 必须使用绝对目录路径；留空可使用用途对应的默认目录。")
+            throw Failure(detail: L10n.text("VELUNE_HOME 必须使用绝对目录路径；留空可使用用途对应的默认目录。"))
         }
         let daily = userHome.appendingPathComponent(".velune", isDirectory: true).resolvingSymlinksInPath()
         let chosen = configured.map { URL(fileURLWithPath: $0, isDirectory: true) }
@@ -106,7 +103,7 @@ struct MacExecutionContext {
         let home = chosen.standardizedFileURL.resolvingSymlinksInPath()
         if let scope = metadata.scope {
             guard !isWithin(home, directory: daily), !isWithin(daily, directory: home), home != userHome, home.path != "/" else {
-                throw Failure(detail: "开发应用不能使用日常数据目录、用户主目录或根目录：\(home.path)")
+                throw Failure(detail: L10n.text("开发应用不能使用日常数据目录、用户主目录或根目录：{value}", home.path))
             }
             try admitDevelopmentDirectory(home, scope: scope)
             let harness = home.appendingPathComponent("harness-user", isDirectory: true)
@@ -114,7 +111,7 @@ struct MacExecutionContext {
             return MacExecutionContext(metadata: metadata, userHome: userHome, stateDirectory: home, harnessUserHome: harness)
         }
         guard (try? FileManager.default.attributesOfItem(atPath: home.appendingPathComponent(markerName).path)) == nil else {
-            throw Failure(detail: "日常应用不能使用带开发归属标记的目录：\(home.path)")
+            throw Failure(detail: L10n.text("日常应用不能使用带开发归属标记的目录：{value}", home.path))
         }
         return MacExecutionContext(metadata: metadata, userHome: userHome, stateDirectory: home, harnessUserHome: nil)
     }
@@ -129,21 +126,20 @@ struct MacExecutionContext {
                 guard attributes[.type] as? FileAttributeType == .typeRegular,
                       (attributes[.ownerAccountID] as? NSNumber)?.uint32Value == getuid(),
                       let actual = try? JSONDecoder().decode(DevelopmentMarker.self, from: Data(contentsOf: marker)), actual == expected else {
-                    throw Failure(detail: "开发目录归属标记无效或属于其它 scope：\(home.path)")
+                    throw Failure(detail: L10n.text("开发目录归属标记无效或属于其它 scope：{value}", home.path))
                 }
                 try manager.setAttributes([.posixPermissions: 0o700], ofItemAtPath: home.path)
                 try manager.setAttributes([.posixPermissions: 0o600], ofItemAtPath: marker.path)
                 return
             }
             guard try manager.contentsOfDirectory(atPath: home.path).isEmpty else {
-                throw Failure(detail: "已有非空目录没有当前开发 scope 的归属标记，拒绝使用：\(home.path)")
+                throw Failure(detail: L10n.text("已有非空目录没有当前开发 scope 的归属标记，拒绝使用：{value}", home.path))
             }
         }
         try privateDirectory(home)
         let data = try JSONEncoder().encode(expected)
-        // Exclusive creation cannot overwrite another scope's concurrent marker.
         let descriptor = Darwin.open(marker.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, mode_t(0o600))
-        guard descriptor >= 0 else { throw Failure(detail: "无法创建开发归属标记：\(marker.path)（\(String(cString: strerror(errno)))）") }
+        guard descriptor >= 0 else { throw Failure(detail: L10n.text("无法创建开发归属标记：{0}（{1}）", marker.path, String(cString: strerror(errno)))) }
         let handle = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
         try handle.write(contentsOf: data)
         try handle.close()
@@ -153,7 +149,7 @@ struct MacExecutionContext {
         let attributes = try FileManager.default.attributesOfItem(atPath: directory.path)
         guard attributes[.type] as? FileAttributeType == .typeDirectory,
               (attributes[.ownerAccountID] as? NSNumber)?.uint32Value == getuid() else {
-            throw Failure(detail: "目录必须是当前用户拥有的普通目录：\(directory.path)")
+            throw Failure(detail: L10n.text("目录必须是当前用户拥有的普通目录：{value}", directory.path))
         }
     }
 
@@ -168,15 +164,6 @@ struct MacExecutionContext {
         url.path == directory.path || url.path.hasPrefix(directory.path + "/")
     }
 
-    var runtimeDiscovery: (userHome: String, overrides: [String: String]) {
-        if let harnessUserHome { return (harnessUserHome.path, [:]) }
-        let environment = ProcessInfo.processInfo.environment
-        let keys = ["PI_CODING_AGENT_DIR", "CODEX_HOME", "CLAUDE_CONFIG_DIR", "DSH_HOME"]
-        return (userHome.path, Dictionary(uniqueKeysWithValues: keys.compactMap { key in environment[key].map { (key, $0) } }))
-    }
-
-    /// Native agent directories remain explicit as well as HOME. This isolates
-    /// filesystem configuration; it does not isolate the login user's Keychain.
     func activateDevelopmentEnvironment() throws {
         guard let harnessUserHome else { return }
         let home = harnessUserHome.path
@@ -185,20 +172,17 @@ struct MacExecutionContext {
                       "CLAUDE_CONFIG_DIR": home + "/.claude", "DSH_HOME": home + "/.dsh",
                       "XDG_CONFIG_HOME": home + "/.config", "XDG_CACHE_HOME": home + "/.cache", "XDG_DATA_HOME": home + "/.local/share"]
         for (key, value) in values where setenv(key, value, 1) != 0 {
-            throw Self.Failure(detail: "无法设置开发运行环境：\(key)")
+            throw Self.Failure(detail: L10n.text("无法设置开发运行环境：{value}", key))
         }
-        // Login-shell executable discovery must not source a supplied daily
-        // startup-file directory or shell-specific startup file override.
         for key in ["ZDOTDIR", "ENV", "BASH_ENV"] { unsetenv(key) }
     }
 
-    /// Development checks and previews must not run under the daily app identity.
     func validateLaunchArguments(_ arguments: [String]) throws {
         let prefixes = ["--check-", "--preview", "--experience-", "--composer-check-"]
         if !isDevelopment, let argument = arguments.dropFirst().first(where: { argument in
             prefixes.contains(where: { argument.hasPrefix($0) })
         }) {
-            throw Self.Failure(detail: "日常应用不能执行开发检查或预览（\(argument)）；请使用开发产物。")
+            throw Self.Failure(detail: L10n.text("日常应用不能执行开发检查或预览（{value}）；请使用开发产物。", argument))
         }
     }
 }

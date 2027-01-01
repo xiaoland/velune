@@ -10,7 +10,7 @@ struct CodexWriter(Child);
 impl CodexWriter {
     fn lock(path: &Path) -> Self {
         let mut writer = Self(
-            velune_agent_runtime::process::command("python3")
+            velune_process::command("python3")
                 .args([
                     "-c",
                     r#"import fcntl, sys
@@ -37,7 +37,6 @@ with open(sys.argv[1], 'w') as writer:
 
 impl Drop for CodexWriter {
     fn drop(&mut self) {
-        // EOF releases the subprocess lock, also when an assertion panics.
         drop(self.0.stdin.take());
         let _ = self.0.wait();
     }
@@ -107,23 +106,52 @@ fn codex_snapshot_and_activity_follow_the_external_turn() {
         cwd: None,
         created_at_unix_ms: None,
         updated_at_unix_ms: None,
+        initiator: None,
         native_read_state: None,
+        native_activity: None,
         can_rename: false,
         can_delete: false,
         parent_conversation_id: None,
+        fork_parent_id: None,
     })
     .snapshot
     .unwrap();
     assert_eq!(snapshot.run_state, RunState::Idle);
     core.session.set_history(snapshot);
 
-    // An open history view must show external activity before the sidebar polls.
-    let first = core.current_snapshot().unwrap();
+    let sources = core.external_turn_sources();
+    let (release, hold) = std::sync::mpsc::channel();
+    let started = Instant::now();
+    core.elsewhere.pending = Some(
+        owner_events::Background::spawn("external-activity-test", None, move || {
+            hold.recv_timeout(Duration::from_secs(5)).unwrap();
+            ExternalTurnSample::read(started, sources)
+        })
+        .unwrap(),
+    );
+    assert!(core.conversation_activity(0).sessions.is_empty());
+    assert_eq!(core.delivery_snapshot().unwrap().run_state, RunState::Idle);
+    assert!(core.elsewhere.at.is_none());
+    release.send(()).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let activity = core.conversation_activity(0);
+        if let [entry] = activity.sessions.as_slice() {
+            assert_eq!(entry.conversation_id, conversation_id);
+            assert_eq!(entry.run_state, RunState::Elsewhere);
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "external activity was not published"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let first = core.delivery_snapshot().unwrap();
     assert_eq!(first.run_state, RunState::Elsewhere);
     assert!(!first.actions.can_send);
     assert_external_activity(core, &conversation_id);
 
-    // A loaded thread can retain its writer lock after its turn completes.
     append_turn_event(&rollout, "task_complete", FIRST_TURN);
     core.elsewhere.at = None;
     assert_eq!(core.current_snapshot().unwrap().run_state, RunState::Idle);
@@ -137,7 +165,6 @@ fn codex_snapshot_and_activity_follow_the_external_turn() {
         RunState::Elsewhere
     );
 
-    // A continued conversation's public id differs from its running tail.
     let logical_id = "logical:external-codex";
     let link: crate::config::ConversationLink = serde_json::from_value(json!({
         "id": logical_id,
@@ -156,6 +183,7 @@ fn codex_snapshot_and_activity_follow_the_external_turn() {
     core.present_history(
         native,
         Some(super::super::continuation::LogicalProjection {
+            gaps: Default::default(),
             link,
             origin,
             prefix: Vec::new(),
@@ -171,17 +199,72 @@ fn codex_snapshot_and_activity_follow_the_external_turn() {
     assert_eq!(linked.conversation.id, logical_id);
     assert_eq!(linked.run_state, RunState::Elsewhere);
 
-    // The same physical observation is excluded while local writes settle.
     core.session.last_execution = Some(Instant::now());
     assert!(core.active_conversations().is_empty());
     assert_eq!(core.current_snapshot().unwrap().run_state, RunState::Idle);
     core.session.last_execution = None;
     assert_external_activity(core, logical_id);
 
-    // A stopped writer leaves its lock file and unfinished turn record behind.
     drop(writer);
     assert!(lock.is_file());
     core.elsewhere.at = None;
     assert!(core.active_conversations().is_empty());
     assert_eq!(core.current_snapshot().unwrap().run_state, RunState::Idle);
+}
+
+#[test]
+fn claude_background_tasks_distinguish_unreadable_history_from_empty_and_external_ownership() {
+    let root = TempRoot::new("claude-background-ownership");
+    let mut app = crate::Application::open(crate::Options {
+        home_directory: root.join("app"),
+        resources_directory: root.to_path_buf(),
+    })
+    .unwrap();
+    let core = &mut app.runtime;
+    let runtime = "synthetic-claude";
+    let native_id = "01234567-89ab-4cde-8fab-0123456789ab";
+    let conversation = format!("{runtime}:{native_id}");
+    core.runtime_instances.push(RuntimeInstance {
+        enabled: true,
+        id: runtime.into(),
+        name: "Synthetic Claude".into(),
+        type_id: RuntimeKind::ClaudeCode,
+        gateway_id: "default".into(),
+        settings: BTreeMap::from([(
+            "agentDir".into(),
+            root.join("agent").to_string_lossy().into_owned(),
+        )]),
+    });
+    let unavailable = core
+        .background_tasks(runtime, &conversation, false)
+        .unwrap();
+    assert!(!unavailable.live && unavailable.tasks.is_empty() && unavailable.issue.is_some());
+
+    root.write(
+        format!("agent/projects/synthetic/{native_id}.jsonl"),
+        "{}\n",
+    );
+    let empty = core
+        .background_tasks(runtime, &conversation, false)
+        .unwrap();
+    assert!(
+        empty.live && empty.tasks.is_empty() && empty.issue.is_none() && !empty.managed_elsewhere
+    );
+    core.elsewhere.at = Some(Instant::now());
+    core.elsewhere.found = vec![external_turns::external_turn(runtime, native_id)];
+    let elsewhere = core
+        .background_tasks(runtime, &conversation, false)
+        .unwrap();
+    assert!(
+        elsewhere.live
+            && elsewhere.managed_elsewhere
+            && elsewhere.tasks.is_empty()
+            && elsewhere.issue.is_none()
+    );
+    core.elsewhere.found.clear();
+    assert_eq!(
+        core.background_tasks(runtime, &conversation, false)
+            .unwrap(),
+        empty
+    );
 }

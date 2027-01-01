@@ -1,11 +1,9 @@
 #if VELUNE_DEV_CHECKS
 import AppKit
 
-/// Keep launch checks in their original lifecycle phase. Window checks run
-/// after workspace restoration, in order, and can be combined.
 @MainActor
 enum DevelopmentCheck {
-    private enum Phase { case beforeSwiftUI, inApp }
+    private enum Phase { case beforeAppBootstrap, inApp }
 
     private struct LaunchCheck {
         let flag: String
@@ -22,6 +20,22 @@ enum DevelopmentCheck {
     }
 
     private static let arguments = Set(CommandLine.arguments.dropFirst())
+    static var checksSidebarShortcut: Bool { arguments.contains("--check-sidebar-shortcut") }
+    static var checksAppKitBootstrap: Bool { arguments.contains("--check-appkit-bootstrap") }
+    static var checksQuitRefusal: Bool { arguments.contains("--check-quit-refusal") }
+    static var checksApplicationBootstrap: Bool { checksSidebarShortcut || checksAppKitBootstrap }
+
+    static func configureBackgroundApplication() {
+        let background = Bundle.main.object(forInfoDictionaryKey: "LSBackgroundOnly") as? Bool == true
+        NativeCheck.require(!checksApplicationBootstrap || background, "AppKit bootstrap checks require a background-only bundle")
+        guard background else { return }
+        let app = checksQuitRefusal ? QuitCheckApplication.shared : NSApplication.shared
+        _ = app.setActivationPolicy(.prohibited)
+        NativeCheck.require(app.activationPolicy() == .prohibited && !app.isActive)
+    }
+
+    static var usesCustomSidebarShortcut: Bool { arguments.contains("--sidebar-shortcut-custom") }
+    static let customSidebarShortcut = Shortcut("s", [.option, .control])
     private static let earlyExperienceOptions: Set<String> = [
         "--experience-message-editor-offscreen",
         "--experience-fork-send-only",
@@ -31,46 +45,84 @@ enum DevelopmentCheck {
         "--experience-runtime-editor-only",
         "--experience-model-auto-compaction-only",
         "--experience-compaction-only",
+        "--experience-native-row-order-only",
         "--experience-sidebar-only",
+        "--experience-navigation-only",
+        "--experience-window-lifecycle-only",
         "--experience-runtime-recovery-only",
-        "--experience-workspace-only",
+        "--experience-runtime-resolution-only",
     ]
     private static let retiredComposerChecks: Set<String> = [
+        "--check-composer-sharing",
         "--check-composer-state",
         "--check-composer-recovery-write",
         "--check-composer-recovery-read",
     ]
 
-    // First match wins within each lifecycle phase.
     private static let launchChecks: [LaunchCheck] = [
-        .init("--check-conversation-requests", .beforeSwiftUI, run: conversationRequestChecks),
-        .init("--check-notification-navigation", .beforeSwiftUI, run: notificationNavigationChecks),
-        .init("--check-outgoing-submissions", .beforeSwiftUI, run: outgoingSubmissionChecks),
-        .init("--check-sidebar-toolbar", .beforeSwiftUI, run: sidebarToolbarChecks),
-        .init("--check-telemetry-shutdown", .beforeSwiftUI, run: telemetryShutdownChecks),
-        .init("--check-shell-motion", .beforeSwiftUI, run: shellMotionChecks),
-        .init("--check-background-notifications", .beforeSwiftUI, run: backgroundNotificationChecks),
-        .init("--check-provider-analytics", .beforeSwiftUI, run: providerAnalyticsOffscreenChecks),
-        .init("--check-archived-conversations", .beforeSwiftUI, run: archivedConversationsChecks),
-        .init("--check-palette-ime", .beforeSwiftUI, run: commandPaletteChecks),
-        .init("--check-list-pagination", .beforeSwiftUI, run: conversationPaginationChecks),
-        .init("--check-palette-search", .beforeSwiftUI, run: conversationPaginationChecks),
-        .init("--check-background-tasks", .beforeSwiftUI, run: backgroundTaskChecks),
-        .init("--check-continuation-preparation", .beforeSwiftUI, run: continuationPreparationChecks),
-        .init("--check-queued-message-editor", .beforeSwiftUI, run: queuedMessageEditorChecks),
-        .init("--check-composer-ownership", .beforeSwiftUI, run: composerOwnershipCheck),
-        .init("--check-composer-controls", .beforeSwiftUI, requires: "--check-editor-visual", run: runEditorVisualCheck),
+        .init("--check-runtime-workspaces", .beforeAppBootstrap, run: runtimeWorkspaceChecks),
+        .init("--check-device-settings", .beforeAppBootstrap, run: deviceSettingsChecks),
+        .init("--check-wave4-settings", .beforeAppBootstrap, run: wave4SettingsChecks),
+        .init("--check-project-library", .beforeAppBootstrap, run: projectLibraryChecks),
+        .init("--check-group-creation", .beforeAppBootstrap, run: groupCreationCheck),
+        .init("--check-conversation-requests", .beforeAppBootstrap, run: conversationRequestChecks),
+        .init("--check-cohub-ui", .beforeAppBootstrap, run: cohubUIChecks),
+        .init("--check-usage-info", .beforeAppBootstrap, run: usageInfoChecks),
+        .init("--check-history-window", .beforeAppBootstrap, run: historyWindowChecks),
+        .init("--check-xurl-copy", .beforeAppBootstrap, run: xurlCopyChecks),
+        .init("--check-codex-window", .beforeAppBootstrap, run: codexWindowChecks),
+        .init("--check-notification-navigation", .beforeAppBootstrap, run: notificationNavigationChecks),
+        .init("--check-outgoing-submissions", .beforeAppBootstrap, run: outgoingSubmissionChecks),
+        .init("--check-pane-headers", .beforeAppBootstrap, run: paneHeaderChecks),
+        .init("--check-sidebar-toolbar", .beforeAppBootstrap, run: sidebarToolbarChecks),
+        .init("--check-telemetry-shutdown", .beforeAppBootstrap, run: telemetryShutdownChecks),
+        .init("--check-restart-shutdown", .beforeAppBootstrap, run: restartShutdownChecks),
+        .init("--check-quit-refusal", .beforeAppBootstrap, run: quitRefusalChecks),
+        .init("--check-shell-motion", .beforeAppBootstrap, run: shellMotionChecks),
+        .init("--check-dock-focus", .beforeAppBootstrap, run: dockFocusChecks),
+        .init("--check-session-list-performance", .beforeAppBootstrap, run: sessionListPerformanceChecks),
+        .init("--check-background-notifications", .beforeAppBootstrap, run: backgroundNotificationChecks),
+        .init("--check-provider-analytics", .beforeAppBootstrap, run: providerAnalyticsOffscreenChecks),
+        .init("--check-analytics-e2e", .beforeAppBootstrap, run: analyticsCoreEndToEndChecks),
+        .init("--check-archived-conversations", .beforeAppBootstrap, run: archivedConversationsChecks),
+        .init("--check-palette-ime", .beforeAppBootstrap, run: commandPaletteChecks),
+        .init("--check-list-pagination", .beforeAppBootstrap, run: conversationPaginationChecks),
+        .init("--check-mark-read-evidence", .beforeAppBootstrap, run: markReadEvidenceCheck),
+        .init("--check-session-inbox", .beforeAppBootstrap, run: conversationInboxChecks),
+        .init("--capture-list-keyboard", .beforeAppBootstrap, run: captureListKeyboardPreview),
+        .init("--check-list-reveal", .beforeAppBootstrap, run: conversationListRevealChecks),
+        .init("--check-fork-tree", .beforeAppBootstrap, run: conversationForkTreeChecks),
+        .init("--check-palette-search", .beforeAppBootstrap, run: conversationPaginationChecks),
+        .init("--check-restored-tab-titles", .beforeAppBootstrap, run: conversationPaginationChecks),
+        .init("--check-wave3a-tools", .beforeAppBootstrap, run: wave3AToolChecks),
+        .init("--check-background-tasks", .beforeAppBootstrap, run: backgroundTaskChecks),
+        .init("--check-continuation-preparation", .beforeAppBootstrap, run: continuationPreparationChecks),
+        .init("--check-queued-message-editor", .beforeAppBootstrap, run: queuedMessageEditorChecks),
+        .init("--check-native-side-chat", .beforeAppBootstrap, run: nativeSideChatPresentationChecks),
+        .init("--check-execution-pickers", .beforeAppBootstrap, run: runExecutionPickerChecks),
+        .init("--check-composer-ownership", .beforeAppBootstrap, run: composerOwnershipCheck),
+        .init("--check-composer-controls", .beforeAppBootstrap, requires: "--check-editor-visual", run: runEditorVisualCheck),
         .init("--check-new-tab", .inApp, run: composerOwnershipCheck),
         .init("--check-composer-controls", .inApp, run: composerControlsCheck),
         .init("--check-runtime-interactions", .inApp, run: runtimeInteractionChecks),
         .init("--check-aggregated-list", .inApp, run: aggregatedListChecks),
-        .init("--check-message-experience", earlyExperienceOptions.isDisjoint(with: arguments) ? .inApp : .beforeSwiftUI,
+        .init("--check-message-experience", earlyExperienceOptions.isDisjoint(with: arguments) ? .inApp : .beforeAppBootstrap,
               run: messageExperienceChecks),
     ]
 
-    static func runBeforeSwiftUI(admit: () -> Void) {
-        guard let check = requestedLaunchCheck(in: .beforeSwiftUI) else { return }
+    static func runBeforeAppBootstrap(admit: () -> Void) {
+        let retiredNativeChecks = [
+            "--experience-workspace-only": "navigation",
+            "--experience-visual-only": "appearance-zoom",
+            "--check-credits": "controls",
+        ]
+        for (flag, replacement) in retiredNativeChecks where arguments.contains(flag) {
+            FileHandle.standardError.write(Data("旧检查 \(flag) 已退役；请使用 scripts/check-macos-composer.py \(replacement)。\n".utf8))
+            exit(2)
+        }
+        guard let check = requestedLaunchCheck(in: .beforeAppBootstrap) else { return }
         admit()
+        configureBackgroundApplication()
         check.run()
     }
 
@@ -98,9 +150,12 @@ enum DevelopmentCheck {
         exit(0)
     }
 
-    /// Check fixtures can have no NSWindow while exercising data-driven polling.
-    static var allowsSyntheticPolling: Bool {
-        MacExecutionContext.admitted.isDevelopment && arguments.contains { $0.hasPrefix("--check-") }
+    private static func runExecutionPickerChecks() -> Never {
+        let directory = ProcessInfo.processInfo.environment["VELUNE_CHECK_OUTPUT"].map {
+            URL(fileURLWithPath: $0, isDirectory: true)
+        }
+        checkExecutionPickers(directory: directory)
+        exit(0)
     }
 
     static func runAfterWindowStart(_ window: ConversationWindowModel) {
@@ -118,7 +173,6 @@ enum DevelopmentCheck {
         if arguments.contains("--check-edit-message") { window.focused.checkEditMessage() }
         if arguments.contains("--check-list-actions") { window.checkListActions() }
         if arguments.contains("--check-side-chat") { window.checkSideChat() }
-        if arguments.contains("--check-group-creation") { window.checkGroupCreation() }
         if arguments.contains("--check-dock-areas") {
             window.tools.move(.outline, to: .docked(.left))
             window.tools.move(.list, to: .docked(.right))
@@ -129,7 +183,6 @@ enum DevelopmentCheck {
             window.tools.bottomHeight = Double(ComposerTextView.minimumHeight + 54)
             UserDefaults.standard.set(true, forKey: "NSQuitAlwaysKeepsWindows")
         }
-        if arguments.contains("--check-composer-sharing") { window.checkComposerSharing() }
     }
 }
 #endif

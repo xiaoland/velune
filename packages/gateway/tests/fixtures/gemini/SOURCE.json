@@ -1,0 +1,4 @@
+{
+  "upstream": "https://github.com/vercel/ai/tree/8956ca55ed9c31b4b7680621a10ad0269f9629b1/packages/google/src/__fixtures__",
+  "license": "Apache-2.0"
+}

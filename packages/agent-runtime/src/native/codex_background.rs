@@ -1,8 +1,6 @@
-//! Codex app-server owns the live terminal inventory for a loaded thread.
 use super::*;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
-const CHECK_INTERVAL: Duration = Duration::from_secs(2);
 const LIST_METHOD: &str = "thread/backgroundTerminals/list";
 const STOP_METHOD: &str = "thread/backgroundTerminals/terminate";
 
@@ -11,16 +9,19 @@ pub(super) struct Terminals {
     tasks: BTreeMap<String, Entry>,
     list: Option<List>,
     stops: BTreeMap<u64, (String, Instant)>,
-    next_check: Option<Instant>,
-    shell_in_turn: bool,
-    settle: bool,
-    fresh: bool,
+    inventory: Inventory,
     issue: Option<&'static str>,
-    unsupported: bool,
+}
+
+#[derive(Default, PartialEq, Eq)]
+enum Inventory {
+    #[default]
+    Unobserved,
+    Known,
+    Unknown,
 }
 
 struct Entry {
-    // The app-server process identity, scoped to this connection and thread.
     process: String,
     title: String,
     status: BackgroundTaskStatus,
@@ -29,11 +30,10 @@ struct Entry {
 
 struct List {
     request: u64,
-    required: bool,
     deadline: Instant,
     entries: BTreeMap<String, (Entry, DataRetention)>,
     cursors: BTreeMap<String, DataRetention>,
-    ended: BTreeMap<String, (BackgroundTaskStatus, DataRetention)>,
+    changed: BTreeMap<String, DataRetention>,
 }
 
 impl Entry {
@@ -53,8 +53,9 @@ impl Terminals {
     pub(super) fn active_work(&self) -> impl Iterator<Item = BackgroundTask> + '_ {
         self.tasks
             .values()
-            .filter(|task| task.active())
+            .filter(|task| self.inventory != Inventory::Unknown && task.active())
             .map(|task| BackgroundTask {
+                parent_conversation_id: None,
                 conversation_id: None,
                 state: match task.status {
                     BackgroundTaskStatus::Stopping => BackgroundState::Stopping,
@@ -64,16 +65,47 @@ impl Terminals {
     }
 
     pub(super) fn settling(&self) -> bool {
-        self.settle || self.list.as_ref().is_some_and(|list| list.required)
+        self.inventory == Inventory::Unknown || self.list.is_some()
     }
 
-    fn unavailable(&mut self, issue: &'static str) {
-        self.fresh = false;
+    fn has_active(&self) -> bool {
+        self.tasks.values().any(Entry::active)
+    }
+
+    fn list_failed(&mut self, issue: &'static str) {
+        self.inventory = Inventory::Unknown;
         self.issue = Some(issue);
     }
 
+    pub(super) fn next_deadline(&self) -> Option<Instant> {
+        self.list
+            .as_ref()
+            .map(|list| list.deadline)
+            .into_iter()
+            .chain(self.stops.values().map(|(_, deadline)| *deadline))
+            .min()
+    }
+
+    fn expire_list(&mut self, now: Instant) {
+        if self.list.as_ref().is_some_and(|list| list.deadline <= now) {
+            self.list = None;
+            self.list_failed("Codex 后台终端状态未知，查询超时。");
+        }
+    }
+
+    fn prune(&mut self) {
+        while self.tasks.len() > 128
+            && let Some(id) = self
+                .tasks
+                .iter()
+                .find_map(|(id, entry)| (!entry.active()).then(|| id.clone()))
+        {
+            self.tasks.remove(&id);
+        }
+    }
+
     fn task_list(&self, connected: bool) -> BackgroundTaskList {
-        let live = connected && self.fresh;
+        let live = connected && self.inventory == Inventory::Known;
         let tasks = self
             .tasks
             .iter()
@@ -93,10 +125,13 @@ impl Terminals {
             })
             .collect();
         BackgroundTaskList {
+            managed_elsewhere: false,
             tasks,
             live,
             issue: if connected {
-                self.issue.map(str::to_owned)
+                self.issue
+                    .or(self.list.as_ref().map(|_| "正在核对 Codex 后台终端。"))
+                    .map(str::to_owned)
             } else {
                 None
             },
@@ -106,40 +141,46 @@ impl Terminals {
 
 impl NativeSession {
     pub fn has_active_background_terminals(&self) -> bool {
-        self.codex.terminals.active_work().next().is_some()
+        self.codex.terminals.has_active()
+    }
+
+    pub fn codex_background_checking(&self) -> bool {
+        self.config.kind == NativeKind::Codex166
+            && !self.failed
+            && !self.process_ended
+            && self.codex.terminals.settling()
     }
 
     pub(super) fn codex_background_tasks(&self) -> Result<Retained<BackgroundTaskList>> {
         let retention = self
             .data
             .try_clone(|owner| matches!(owner, DataOwner::Task(_)))?;
+        let connected = !self.failed && !self.process_ended && self.native_id.is_some();
         Ok(Retained::from_parts(
-            self.codex
-                .terminals
-                .task_list(!self.failed && !self.process_ended && self.native_id.is_some()),
+            self.codex.terminals.task_list(connected),
             retention,
         ))
     }
 
     pub fn refresh_background_tasks(&mut self, manual: bool) {
-        if self.config.kind == NativeKind::Codex166 {
-            if manual {
-                self.codex.terminals.next_check = None;
+        if manual {
+            match self.config.kind {
+                NativeKind::Codex166 => self.codex_start_terminal_list(),
+                NativeKind::ClaudeCode => self.claude_refresh_background_tasks(),
+                NativeKind::DeepSeek => {}
             }
-            self.codex_start_terminal_list(false);
-        } else if self.config.kind == NativeKind::ClaudeCode && manual {
-            self.claude_refresh_background_tasks();
         }
     }
 
     pub(super) fn codex_stop_background_task(&mut self, task: &str) -> Result<()> {
+        self.codex_retry_terminal_list();
         let terminals = &mut self.codex.terminals;
         let (Some(thread), Some(entry)) = (&self.native_id, terminals.tasks.get_mut(task)) else {
             return Err(Error::new("当前不能独立停止此 Codex 后台终端"));
         };
         if self.failed
             || self.process_ended
-            || !terminals.fresh
+            || terminals.inventory != Inventory::Known
             || entry.status != BackgroundTaskStatus::Running
         {
             return Err(Error::new("当前不能独立停止此 Codex 后台终端"));
@@ -156,24 +197,15 @@ impl NativeSession {
         Ok(())
     }
 
-    fn codex_start_terminal_list(&mut self, required: bool) {
+    pub(super) fn codex_start_terminal_list(&mut self) {
         let terminals = &mut self.codex.terminals;
-        let now = Instant::now();
-        let required = required || terminals.settle;
-        if self.failed
-            || self.process_ended
-            || terminals.unsupported
-            || terminals.list.is_some()
-            || (!required && terminals.next_check.is_some_and(|next| now < next))
-        {
+        if self.failed || self.process_ended || terminals.list.is_some() {
             return;
         }
         let Some(thread) = &self.native_id else {
             return;
         };
-        let deadline = now + rpc::CONTROL_TIMEOUT;
-        terminals.next_check = Some(now + CHECK_INTERVAL);
-        terminals.settle = false;
+        let deadline = Instant::now() + rpc::CONTROL_TIMEOUT;
         match self
             .rpc
             .enqueue_request(LIST_METHOD, &json!({"threadId": thread}), deadline)
@@ -181,28 +213,20 @@ impl NativeSession {
             Ok(request) => {
                 terminals.list = Some(List {
                     request,
-                    required,
                     deadline,
-                    entries: BTreeMap::new(),
+                    entries: Default::default(),
                     cursors: Default::default(),
-                    ended: BTreeMap::new(),
-                })
+                    changed: Default::default(),
+                });
             }
-            Err(_) => terminals.unavailable("无法查询 Codex 后台终端。"),
+            Err(_) => terminals.list_failed("Codex 后台终端状态未知，查询暂未发出。"),
         }
     }
 
     pub(super) fn codex_poll_terminals(&mut self) {
         let now = Instant::now();
         let terminals = &mut self.codex.terminals;
-        if terminals
-            .list
-            .as_ref()
-            .is_some_and(|list| list.deadline <= now)
-        {
-            terminals.list = None;
-            terminals.unavailable("Codex 后台终端查询超时。");
-        }
+        terminals.expire_list(now);
         terminals.stops.retain(|_, (id, deadline)| {
             if *deadline > now {
                 return true;
@@ -215,60 +239,55 @@ impl NativeSession {
             }
             false
         });
-        if terminals.settle || terminals.tasks.values().any(Entry::active) {
-            self.codex_start_terminal_list(self.codex.terminals.settle);
+    }
+
+    pub(super) fn codex_retry_terminal_list(&mut self) {
+        if self.codex.terminals.inventory == Inventory::Unknown {
+            self.codex_start_terminal_list();
         }
     }
 
-    pub(super) fn codex_settle_terminals(&mut self) {
-        let terminals = &mut self.codex.terminals;
-        terminals.settle |= std::mem::take(&mut terminals.shell_in_turn) && !terminals.unsupported;
-    }
-
-    // Observe completions before the foreground turn filter. A shell may exit
-    // after its original turn or while the next turn is running.
     pub(super) fn codex_terminal_item(&mut self, method: &str, params: &Value) {
         let item = &params["item"];
-        if !matches!(method, "item/started" | "item/completed")
-            || item["type"] != "commandExecution"
-        {
+        if item["type"] != "commandExecution" || item["source"] != "unifiedExecStartup" {
             return;
-        }
-        let terminals = &mut self.codex.terminals;
-        if self.turn_id.is_some() && params["turnId"].as_str() == self.turn_id.as_deref() {
-            terminals.shell_in_turn = true;
         }
         let (Some(item_id), Some(process)) = (item["id"].as_str(), item["processId"].as_str())
         else {
             return;
         };
         let id = terminal_id(&self.epoch, item_id, process);
-        if method == "item/started"
-            && item["source"] == "unifiedExecStartup"
-            && !terminals.unsupported
-        {
-            // The item proves a PTY was allocated, and the inventory proves
-            // whether it is still running independently.
-            terminals.settle = true;
-        }
-        if method != "item/completed" || item["source"] == "unifiedExecInteraction" {
-            return;
-        }
-        let status = match item["status"].as_str() {
-            Some("completed") => BackgroundTaskStatus::Completed,
-            Some("failed" | "declined") => BackgroundTaskStatus::Failed,
-            _ => return,
-        };
-        if let Some(task) = terminals.tasks.get_mut(&id) {
-            task.status = if status == BackgroundTaskStatus::Failed && task.stop_confirmed {
-                BackgroundTaskStatus::Cancelled
-            } else {
-                status
+        let terminals = &mut self.codex.terminals;
+        if method == "item/started" {
+            if let std::collections::btree_map::Entry::Vacant(slot) =
+                terminals.tasks.entry(id.clone())
+            {
+                slot.insert(Entry {
+                    process: process.into(),
+                    title: item["command"].as_str().unwrap_or(process).into(),
+                    status: BackgroundTaskStatus::Running,
+                    stop_confirmed: false,
+                });
+                self.data.retain(DataOwner::Task(id.clone()));
+            }
+        } else if let Some(task) = terminals.tasks.get_mut(&id) {
+            task.status = match item["status"].as_str() {
+                Some("completed") => BackgroundTaskStatus::Completed,
+                Some("failed" | "declined") if task.stop_confirmed => {
+                    BackgroundTaskStatus::Cancelled
+                }
+                Some("failed" | "declined") => BackgroundTaskStatus::Failed,
+                _ => return,
             };
         }
         if let Some(list) = &mut terminals.list {
-            list.ended.insert(id, (status, self.data.branch()));
+            list.changed.insert(id, self.data.branch());
         }
+        terminals.prune();
+        if terminals.inventory == Inventory::Unobserved {
+            terminals.inventory = Inventory::Known;
+        }
+        self.codex_retry_terminal_list();
     }
 
     pub(super) fn codex_terminal_reply(&mut self, record: &Value) -> bool {
@@ -279,6 +298,7 @@ impl NativeSession {
             return false;
         };
         let state = &mut self.codex.terminals;
+        state.expire_list(Instant::now());
         if let Some((id, _)) = state.stops.remove(&request) {
             if let Some(task) = state.tasks.get_mut(&id) {
                 if record["result"]["terminated"] == true {
@@ -291,7 +311,7 @@ impl NativeSession {
                     state.issue = Some("Codex 未确认停止此后台终端。");
                 }
             }
-            state.next_check = None;
+            self.codex_start_terminal_list();
             return true;
         }
         if state
@@ -310,13 +330,7 @@ impl NativeSession {
         let mut list = state.list.take().expect("correlated terminal list");
         let result = &record["result"];
         let Some(items) = result["data"].as_array() else {
-            if record["error"]["code"] == -32601 {
-                state.unsupported = true;
-                state.settle = false;
-                state.unavailable("此版本 Codex 未提供后台终端查询。");
-            } else {
-                state.unavailable("Codex 未返回可用的后台终端清单。");
-            }
+            state.list_failed("Codex 后台终端状态未知，暂未取得清单。");
             return;
         };
         for value in items {
@@ -325,11 +339,11 @@ impl NativeSession {
                 value["processId"].as_str(),
                 value["command"].as_str(),
             ) else {
-                state.unavailable("Codex 返回的后台终端清单不完整。");
+                state.list_failed("Codex 后台终端状态未知，清单不完整。");
                 return;
             };
             if item.is_empty() || process.is_empty() {
-                state.unavailable("Codex 返回的后台终端缺少身份。");
+                state.list_failed("Codex 后台终端状态未知，清单缺少身份。");
                 return;
             }
             let id = terminal_id(&self.epoch, item, process);
@@ -360,16 +374,19 @@ impl NativeSession {
                 list.request = request;
                 state.list = Some(list);
             } else {
-                state.unavailable("无法读取完整的 Codex 后台终端清单。");
+                state.list_failed("Codex 后台终端状态未知，暂未取得完整清单。");
             }
             return;
         }
         for (id, task) in &mut state.tasks {
-            if task.active() && !list.entries.contains_key(id) {
+            if task.active() && !list.entries.contains_key(id) && !list.changed.contains_key(id) {
                 task.status = BackgroundTaskStatus::Unknown;
             }
         }
         for (id, (mut entry, retention)) in list.entries {
+            if list.changed.contains_key(&id) {
+                continue;
+            }
             if let Some(previous) = state.tasks.get(&id) {
                 entry.stop_confirmed = previous.stop_confirmed;
                 entry.status = match previous.status {
@@ -380,26 +397,11 @@ impl NativeSession {
                     status => status,
                 };
             }
-            if let Some((status, _retention)) = list.ended.get(&id) {
-                entry.status = match status {
-                    BackgroundTaskStatus::Failed if entry.stop_confirmed => {
-                        BackgroundTaskStatus::Cancelled
-                    }
-                    status => *status,
-                };
-            }
             self.data.insert(DataOwner::Task(id.clone()), retention);
             state.tasks.insert(id, entry);
         }
-        while state.tasks.len() > 128
-            && let Some(id) = state
-                .tasks
-                .iter()
-                .find_map(|(id, entry)| (!entry.active()).then(|| id.clone()))
-        {
-            state.tasks.remove(&id);
-        }
-        state.fresh = true;
+        state.prune();
+        state.inventory = Inventory::Known;
         state.issue = None;
     }
 }

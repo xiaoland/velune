@@ -1,6 +1,5 @@
 #if VELUNE_DEV_CHECKS
 import AppKit
-import SwiftUI
 import ObjectiveC
 import VeluneBindings
 
@@ -22,7 +21,6 @@ import VeluneBindings
     }
 }
 
-/// Hosts the production split view and native titlebar without presenting a window.
 @MainActor func outgoingSubmissionChecks() -> Never {
     func fail(_ message: String) -> Never {
         FileHandle.standardError.write(Data("FAIL outgoing submissions: \(message)\n".utf8)); exit(1)
@@ -37,7 +35,6 @@ import VeluneBindings
     if NSApp.activationPolicy() != .prohibited { _ = NSApp.setActivationPolicy(.prohibited) }
     require(NSApp.activationPolicy() == .prohibited, "activation policy must actually prohibit activation")
     var activations = 0, keys = 0, mains = 0, systemActivations = 0
-    let frontmost = NSWorkspace.shared.frontmostApplication?.processIdentifier
     let active = NotificationCenter.default.addObserver(forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main) { _ in activations += 1 }
     let key = NotificationCenter.default.addObserver(forName: NSWindow.didBecomeKeyNotification, object: nil, queue: .main) { _ in keys += 1 }
     let main = NotificationCenter.default.addObserver(forName: NSWindow.didBecomeMainNotification, object: nil, queue: .main) { _ in mains += 1 }
@@ -53,10 +50,12 @@ import VeluneBindings
         require(NSApp.activationPolicy() == .prohibited && !NSApp.isActive && !NSRunningApplication.current.isActive,
                 "activation is forbidden throughout the native check")
         require(activations == 0 && keys == 0 && mains == 0 && systemActivations == 0, "unexpected application/key/main activation")
-        require(NSWorkspace.shared.frontmostApplication?.processIdentifier == frontmost, "frontmost application changed")
+        require(NSWorkspace.shared.frontmostApplication?.processIdentifier != ProcessInfo.processInfo.processIdentifier,
+                "the background check must never become frontmost")
         for window in NSApp.windows {
             require(!window.isVisible && !window.isKeyWindow && !window.isMainWindow, "a window became visible, key or main")
-            if !windows.contains(where: { $0 === window }) {
+            if !windows.contains(where: { $0 === window })
+                && !ProblemDetailWindows.shared.windowsForCheck.contains(where: { $0 === window }) {
                 let origin = class_getImageName(type(of: window)).map { String(cString: $0) } ?? ""
                 require(origin.hasPrefix("/System/Library/"), "unexpected non-system window")
             }
@@ -74,13 +73,11 @@ import VeluneBindings
         NSApp.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
         ConversationStore.checkOutgoingAdmissionLifecycle(home: directory.appendingPathComponent(dark ? "dark" : "light")) { model, state in
             let store = model.focused.store
-            let root = VeluneRootView(window: model, store: model.list, tab: model.focused,
-                                      focused: store, previewEmpty: false, previewSettings: false)
             let window = OutgoingSubmissionCheckWindow(contentRect: NSRect(x: 0, y: 0, width: 720, height: 760),
                                                        styleMask: [.titled, .closable, .resizable, .fullSizeContentView], backing: .buffered, defer: true)
             windows.append(window)
             window.isReleasedWhenClosed = false; window.isRestorable = false
-            let shell = WorkspaceShell(window: window, model: model, content: root, previewEmpty: false)
+            let shell = WorkspaceShell(window: window, model: model, previewEmpty: false)
             let host = shell.split
             window.setContentSize(NSSize(width: 720, height: 760))
             for _ in 0..<5 { host.view.layoutSubtreeIfNeeded(); settle() }
@@ -89,16 +86,19 @@ import VeluneBindings
             guard let bitmap = frame.bitmapImageRepForCachingDisplay(in: frame.bounds) else { fail("native window capture unavailable") }
             frame.cacheDisplay(in: frame.bounds, to: bitmap)
             try! bitmap.representation(using: .png, properties: [:])!.write(to: directory.appendingPathComponent(name + ".png"))
-            let expected = store.transcript.rows.map(\.id)
+            let previews = store.transcript.previews
+            let history = store.transcript.rows.map(\.id)
+            let previewIDs = previews.map(\.id)
+            let expected = history + previewIDs
             let expectedSet = Set(expected)
             let cells = descendants(host.view).compactMap { $0 as? TranscriptCellView }.filter { !$0.isHidden && $0.rowID != nil }
-            let sending = store.transcript.rows.filter(\.sending).map(\.id)
+            let sending = previews.filter(\.sending).map(\.id)
             let nativeSending = cells.filter { cell in
                 descendants(cell).compactMap { $0 as? NSTextView }.contains { !$0.isHidden && $0.string == "发送中" }
-            }.compactMap(\.rowID)
+            }.sorted { $0.frame.minY < $1.frame.minY }.compactMap(\.rowID)
             require(nativeSending == sending, "sending caption must match the staged message: \(name), \(nativeSending), \(sending)")
             let nativeIDs = cells.compactMap(\.rowID).filter(expectedSet.contains)
-            evidence.append(["case": name, "transcriptIDs": expected, "nativeIDs": nativeIDs, "sendingIDs": nativeSending,
+            evidence.append(["case": name, "transcriptIDs": history, "submissionIDs": previewIDs, "nativeIDs": nativeIDs, "sendingIDs": nativeSending,
                              "canonicalQueueIDs": store.followUp.queue.map(\.id),
                              "pendingQueueIDs": store.pendingQueuedMessages.map(\.id),
                              "nativeTableRowCounts": descendants(host.view).compactMap { ($0 as? NSTableView)?.numberOfRows },

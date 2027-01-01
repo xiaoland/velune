@@ -1,4 +1,3 @@
-//! Per-peer lookup hints resolve only that peer and never publish this device to contact URLs.
 use crate::*;
 use futures_util::{
     StreamExt,

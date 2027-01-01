@@ -1,28 +1,65 @@
-//! A conversation's native sub-agents: what its snapshot shows of them, and
-//! which conversation the running ones belong to.
 use super::*;
 use crate::conversation::{ConversationSnapshot, MessageBlock, SubAgent};
 use std::{cmp::Reverse, collections::HashMap};
 
+const GENERIC_LINK_TITLES: [&str; 4] = ["工具结果", "任务通知", "Agent", "Task"];
+
 impl CoreRuntime {
-    /// The native sub-agents of this conversation, newest first.
-    /// Native work descriptions take priority over session titles.
     pub(super) fn sub_agents(&self, snapshot: &ConversationSnapshot) -> Vec<SubAgent> {
         let listed = self.listed_sources();
         let failures = self.sub_agent_failures.borrow();
-        // Runtime descriptors carry the native role/task name. Session names
-        // belong to the child tab and need not describe its delegated work.
         let native = &snapshot.sub_agents;
+        let runtime_id = &snapshot.conversation.runtime_id;
+        let aliases: HashMap<_, _> = self
+            .resolve_runtime_address(runtime_id)
+            .configured_instance()
+            .ok()
+            .filter(|runtime| runtime.type_id == RuntimeKind::Pi)
+            .into_iter()
+            .flat_map(|runtime| self.indexed(runtime))
+            .filter_map(|entry| {
+                let path = entry.hint.file_path?;
+                Some((format!("{runtime_id}:{}", path.display()), entry.id))
+            })
+            .collect();
+        let canonical = |id: &str| aliases.get(id).map(String::as_str);
+        // A Claude journal is stored under its host session even when another
+        // child launched it. Keep the host for control and use live ancestry
+        // for the tree whenever the runtime supplied it.
+        let live = self.sub_agent_live();
         let mut found = Vec::<SubAgent>::new();
         let mut add = |id: &str, title: &str| {
-            if found.iter().any(|known| known.conversation_id == id) {
+            let id = canonical(id).unwrap_or(id);
+            if id == snapshot.conversation.id
+                || snapshot.conversation.parent_conversation_id.as_deref() == Some(id)
+                || live
+                    .get(id)
+                    .and_then(|agent| agent.parent_conversation_id.as_deref())
+                    .or_else(|| {
+                        listed
+                            .get(id)
+                            .and_then(|entry| entry.summary.parent_conversation_id.as_deref())
+                    })
+                    .is_some_and(|parent| parent != snapshot.conversation.id)
+                || found.iter().any(|known| known.conversation_id == id)
+            {
                 return;
             }
+            // A linked tool block's own title ("工具结果", "任务通知") names the
+            // tool, not the agent, so it never reaches the panel.
+            let fallback = if title.trim().is_empty() || GENERIC_LINK_TITLES.contains(&title) {
+                format!("子 Agent {}", found.len() + 1)
+            } else {
+                title.to_owned()
+            };
             found.push(SubAgent {
                 conversation_id: id.to_owned(),
                 title: native
                     .iter()
-                    .find(|agent| agent.conversation_id == id && !agent.title.trim().is_empty())
+                    .find(|agent| {
+                        canonical(&agent.conversation_id).unwrap_or(&agent.conversation_id) == id
+                            && !agent.title.trim().is_empty()
+                    })
                     .map(|agent| agent.title.as_str())
                     .or_else(|| {
                         listed
@@ -35,38 +72,58 @@ impl CoreRuntime {
                             })
                             .map(|source| source.summary.title.display_text())
                     })
-                    .unwrap_or(title)
+                    .unwrap_or(&fallback)
                     .to_owned(),
-                failed: native
-                    .iter()
-                    .any(|agent| agent.conversation_id == id && agent.failed)
-                    || failures.get(id).copied().unwrap_or(false),
+                failed: native.iter().any(|agent| {
+                    canonical(&agent.conversation_id).unwrap_or(&agent.conversation_id) == id
+                        && agent.failed
+                }) || failures.get(id).copied().unwrap_or(false),
             });
         };
         let mut first_link_times = HashMap::new();
         for message in &snapshot.messages {
             for block in &message.blocks {
-                if let MessageBlock::Tool {
-                    title,
-                    conversation_id: Some(id),
-                    ..
-                } = block
-                {
+                let MessageBlock::Tool { title, .. } = block else {
+                    continue;
+                };
+                for id in block.child_links(&snapshot.conversation.id) {
                     if let Some(time) = message.timestamp_unix_ms {
-                        first_link_times.entry(id.as_str()).or_insert(time);
+                        first_link_times
+                            .entry(canonical(id).unwrap_or(id))
+                            .or_insert(time);
                     }
-                    add(id, title);
+                    add(
+                        id,
+                        if block.agent_call().is_some_and(|call| call.sender.is_some()) {
+                            ""
+                        } else {
+                            title
+                        },
+                    );
                 }
             }
         }
         for agent in native {
             add(&agent.conversation_id, &agent.title);
         }
+        for child in live.values().filter(|child| {
+            child.parent_conversation_id.as_deref() == Some(&snapshot.conversation.id)
+        }) {
+            add(
+                &child.conversation_id,
+                child.title.as_deref().unwrap_or_default(),
+            );
+        }
         for session in std::iter::once(&self.session).chain(&self.parked) {
             if session.conversation_id() == Some(snapshot.conversation.id.as_str()) {
                 if let Ok(work) = session.work() {
                     for id in work
                         .iter()
+                        .filter(|task| {
+                            task.parent_conversation_id
+                                .as_ref()
+                                .is_none_or(|parent| parent == &snapshot.conversation.id)
+                        })
                         .filter_map(|task| task.conversation_id.as_deref())
                     {
                         add(id, "子 Agent");
@@ -101,8 +158,6 @@ impl CoreRuntime {
                     Some((conversation.id.as_str(), conversation.created_at_unix_ms?))
                 })
                 .collect();
-            // Keep equal and unknown dates in reverse discovery order. An
-            // unfinished child may be known only from its parent's transcript.
             found.reverse();
             found.sort_by_cached_key(|agent| {
                 let id = agent.conversation_id.as_str();
@@ -118,9 +173,14 @@ impl CoreRuntime {
         found
     }
 
-    /// The conversation a native sub-agent belongs to, as listed or as linked
-    /// from an open conversation's transcript.
     pub(super) fn sub_agent_parent(&self, id: &str) -> Option<String> {
+        if let Some(parent) = self
+            .sub_agent_live()
+            .get(id)
+            .and_then(|agent| agent.parent_conversation_id.clone())
+        {
+            return Some(parent);
+        }
         if let Some(parent) = self
             .listed_sources()
             .get(id)
@@ -128,44 +188,58 @@ impl CoreRuntime {
         {
             return Some(parent);
         }
-        if let Some(parent) = std::iter::once(&self.session)
-            .chain(&self.parked)
-            .find(|session| {
-                session.work().is_ok_and(|work| {
-                    work.iter()
+        for session in std::iter::once(&self.session).chain(&self.parked) {
+            if let Ok(work) = session.work()
+                && let Some(task) = work
+                    .iter()
+                    .find(|task| task.conversation_id.as_deref() == Some(id))
+            {
+                return task
+                    .parent_conversation_id
+                    .clone()
+                    .or_else(|| session.conversation_id().map(str::to_owned));
+            }
+            if session.active_state.live().is_some_and(|live| {
+                live.background_tasks().is_ok_and(|background| {
+                    background
+                        .tasks
+                        .iter()
                         .any(|task| task.conversation_id.as_deref() == Some(id))
-                }) || session.active_state.live().is_some_and(|live| {
-                    live.background_tasks().is_ok_and(|background| {
-                        background
-                            .tasks
-                            .iter()
-                            .any(|task| task.conversation_id.as_deref() == Some(id))
-                    })
                 })
-            })
-        {
-            return parent.conversation_id().map(str::to_owned);
+            }) {
+                return session.conversation_id().map(str::to_owned);
+            }
         }
         std::iter::once(&self.session)
             .chain(&self.parked)
             .filter_map(|session| session.projected())
             .find(|view| {
-                view.sub_agents.iter().any(|agent| agent.conversation_id == id)
-                    || view.messages
+                view.sub_agents
                     .iter()
-                    .flat_map(|message| &message.blocks)
-                    .any(|block| {
-                        matches!(block, MessageBlock::Tool { conversation_id: Some(linked), .. } if linked == id)
-                    })
+                    .any(|agent| agent.conversation_id == id)
+                    || view
+                        .messages
+                        .iter()
+                        .flat_map(|message| &message.blocks)
+                        .any(|block| {
+                            block
+                                .child_links(&view.conversation.id)
+                                .any(|linked| linked == id)
+                        })
             })
             .map(|view| view.conversation.id.clone())
     }
 
-    /// A child's live work is tracked by the runtime that spawned it. A
-    /// history read of the child alone may be idle even before its first write.
     pub(super) fn child_run_state(&self, snapshot: &ConversationSnapshot) -> Option<RunState> {
-        snapshot.conversation.parent_conversation_id.as_ref()?;
-        let child_id = snapshot.conversation.id.as_str();
+        self.child_summary_run_state(&snapshot.conversation)
+    }
+
+    pub(super) fn child_summary_run_state(
+        &self,
+        conversation: &ConversationSummary,
+    ) -> Option<RunState> {
+        conversation.parent_conversation_id.as_ref()?;
+        let child_id = conversation.id.as_str();
         let state = self
             .parked
             .iter()
@@ -245,7 +319,10 @@ mod tests {
             updated_at_unix_ms: None,
             created_at_unix_ms: None,
             parent_conversation_id: None,
+            fork_parent_id: None,
+            initiator: None,
             native_read_state: None,
+            native_activity: None,
             can_rename: false,
             can_delete: false,
         };
@@ -296,8 +373,32 @@ mod tests {
             app.runtime.active_conversations().is_empty(),
             "known terminal identities do not imply active work"
         );
-        // Two children have native creation dates. The older one was last
-        // active most recently and is also linked late in the transcript.
+        // A Claude sub-agent launch result links the child under the tool's own
+        // title; it must not become the agent's name.
+        let mut launched = view.clone();
+        launched.sub_agents.clear();
+        launched.messages.push(crate::conversation::Message {
+            delivery: Default::default(),
+            turn_settings: None,
+            turn_usage: None,
+            branch_point: None,
+            agent_source: None,
+            phase: None,
+            completed: true,
+            id: "launch".into(),
+            role: crate::conversation::MessageRole::Tool,
+            timestamp_unix_ms: None,
+            blocks: vec![MessageBlock::Tool {
+                interrupted: false,
+                tool_id: Some("call".into()),
+                title: "工具结果".into(),
+                state: crate::conversation::ToolState::Completed,
+                output: None,
+                conversation_id: Some("pi:/synthetic/unnamed.jsonl".into()),
+                activity: None,
+            }],
+        });
+        assert_eq!(app.runtime.sub_agents(&launched)[0].title, "子 Agent 1");
         let mut older = child.clone();
         older.created_at_unix_ms = Some(10);
         older.updated_at_unix_ms = Some(1000);
@@ -326,6 +427,8 @@ mod tests {
                 id: format!("link-{id}-{time:?}"),
                 role: crate::conversation::MessageRole::Assistant,
                 blocks: vec![MessageBlock::Tool {
+                    interrupted: false,
+                    activity: None,
                     tool_id: None,
                     title: "Agent".into(),
                     state: crate::conversation::ToolState::Completed,
@@ -337,6 +440,9 @@ mod tests {
                 turn_settings: None,
                 turn_usage: None,
                 branch_point: None,
+                agent_source: None,
+                phase: None,
+                delivery: Default::default(),
             });
         }
         assert_eq!(

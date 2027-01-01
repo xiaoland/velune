@@ -1,0 +1,38 @@
+name: Website journeys and screenshots
+on:
+  pull_request:
+    paths: ['website/**', 'docs/manual/**', 'docs/site/**', 'assets/brand/**', 'assets/screenshots/**', '.github/workflows/website.yml']
+  push:
+    branches: [develop]
+    paths: ['website/**', 'docs/manual/**', 'docs/site/**', 'assets/brand/**', 'assets/screenshots/**', '.github/workflows/website.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  website:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: website
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: website/package-lock.json
+      - run: npm ci --ignore-scripts
+      - run: npm run build
+      - run: npx playwright install --with-deps chromium
+      - run: sudo apt-get install -y fonts-noto-cjk
+      - run: npm test
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: website-journeys
+          path: website/test-results/
+          if-no-files-found: warn
+          retention-days: 14

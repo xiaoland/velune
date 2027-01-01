@@ -36,9 +36,21 @@ pub fn import_pi_conversation(
     ];
     let mut parent = None;
     for message in &context.messages {
+        if message.context_only() {
+            let kind = match message.purpose {
+                ContextPurpose::Maintenance => "velune.maintenance",
+                _ => "velune.runtime",
+            };
+            let id = hex_id()?;
+            let timestamp = now + records.len() as i64;
+            records.push(json!({"type":"custom_message","id":id,"parentId":parent,
+                "timestamp":iso_time(timestamp),"customType":kind,"display":false,
+                "content":content(&message.content)}));
+            parent = Some(id);
+            continue;
+        }
         let mut native = Vec::new();
         let mut ordinary = Vec::new();
-        // Results precede the next user text. Preserve their order and images.
         for block in &message.content {
             match block {
                 Block::ToolResult { id, content: output, is_error } => {
@@ -77,6 +89,13 @@ pub fn import_pi_conversation(
             native.push(entry);
         }
         for mut entry in native {
+            if entry["role"] == "user" {
+                entry["veluneInput"] = json!(if message.purpose == ContextPurpose::Steer {
+                    "steer"
+                } else {
+                    "prompt"
+                });
+            }
             let timestamp = now + records.len() as i64;
             entry["timestamp"] = json!(timestamp);
             let id = hex_id()?;
@@ -86,16 +105,19 @@ pub fn import_pi_conversation(
     }
     let root = session_dir
         .map(Path::to_path_buf)
-        .unwrap_or_else(|| agent_dir.join("sessions"));
+        .unwrap_or_else(|| execution.join_path(agent_dir, Path::new("sessions")));
     let directory = if session_dir.is_some() {
         root
     } else {
-        pi_session_directory(&root, cwd)
+        pi_session_directory(execution, &root, cwd)
     };
-    let path = directory.join(format!(
-        "{}_{session_id}.jsonl",
-        iso_time(now).replace([':', '.'], "-")
-    ));
+    let path = execution.join_path(
+        &directory,
+        Path::new(&format!(
+            "{}_{session_id}.jsonl",
+            iso_time(now).replace([':', '.'], "-")
+        )),
+    );
     write_jsonl(execution, &path, &records)?;
     Ok(ImportedConversation::Pi { path })
 }

@@ -55,6 +55,19 @@ pub(super) fn project(options: Vec<wire::SessionConfigOption>) -> Result<Vec<Con
             choices,
         });
     }
+    // Agents that predate the config-option categories still name their model
+    // selector `model`; treat it as the model option so selection works.
+    if !result
+        .iter()
+        .any(|option| option.category.as_deref() == Some("model"))
+        && let Some(option) = result.iter_mut().find(|option| {
+            option.id == "model"
+                && option.category.is_none()
+                && matches!(option.value, ConfigValue::Select(_))
+        })
+    {
+        option.category = Some("model".into());
+    }
     Ok(result)
 }
 fn project_choice(

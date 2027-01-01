@@ -3,19 +3,22 @@ using Microsoft.UI.Xaml.Controls;
 
 namespace Velune;
 
-// The outline as a tool window: the focused tab's user messages; choosing
-// one goes there.
 sealed class OutlineTool : UserControl
 {
     readonly ListView list = new() { SelectionMode = ListViewSelectionMode.Single, IsItemClickEnabled = true };
     readonly TextBlock empty = new() { Style = Ui.Style("SecondaryTextStyle"), TextWrapping = TextWrapping.Wrap, Margin = new Thickness(12, 8, 12, 8) };
+    readonly Button older = new() { Margin = new Thickness(12, 8, 12, 8), Visibility = Visibility.Collapsed };
     ConversationView? view;
-    // The entries shown, by outline ID, so a new snapshot rebuilds only on change.
     List<(string Id, string Text)> shown = [];
 
     public OutlineTool()
     {
         var root = new Grid();
+        root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        root.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
+        root.Children.Add(older);
+        Grid.SetRow(list, 1);
+        Grid.SetRow(empty, 1);
         root.Children.Add(list);
         root.Children.Add(empty);
         Content = root;
@@ -26,9 +29,12 @@ sealed class OutlineTool : UserControl
                 view?.GoToEntry(id);
             }
         };
+        older.Click += async (_, _) =>
+        {
+            if (view != null) await view.LoadEarlierTranscript();
+        };
     }
 
-    // Follow shows a view's outline and follows its changes.
     public void Follow(ConversationView? next)
     {
         if (view == next)
@@ -52,8 +58,10 @@ sealed class OutlineTool : UserControl
     public void Render()
     {
         var entries = view?.OutlineEntries() ?? [];
-        empty.Text = view == null ? "没有打开的会话。" : "还没有用户消息。";
-        empty.Visibility = entries.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
+        if (view != null) view.RenderHistoryPageButton(older);
+        else older.Visibility = Visibility.Collapsed;
+        empty.Text = view == null ? L10n.Text("没有打开的会话。") : L10n.Text("还没有用户消息。");
+        empty.Visibility = entries.Count == 0 && view?.Model.HasOlderHistory != true ? Visibility.Visible : Visibility.Collapsed;
         if (entries.SequenceEqual(shown))
         {
             return;

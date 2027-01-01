@@ -1,4 +1,3 @@
-//! Pi's RPC extension dialogs wait for an explicit response with their native id.
 use crate::conversation::{
     InteractionKind, InteractionOption, InteractionQuestion, RuntimeInteraction,
     RuntimeInteractionReply,
@@ -13,8 +12,10 @@ use std::{
 #[derive(Default)]
 pub(crate) struct Dialogs {
     pending: BTreeMap<String, Dialog>,
+    next_scope: Option<String>,
 }
 struct Dialog {
+    scope: Option<String>,
     kind: String,
     interaction: RuntimeInteraction,
     deadline: Option<Instant>,
@@ -29,9 +30,25 @@ pub(crate) fn is_dialog(event: &Value) -> bool {
 }
 impl Dialogs {
     pub(crate) fn observe(&mut self, event: &Value) {
+        let scope = self.next_scope.take();
+        if event["type"] == "extension_ui_request"
+            && event["method"] == "setStatus"
+            && let Some(token) = event["statusText"].as_str().filter(|s| !s.is_empty())
+        {
+            match event["statusKey"].as_str() {
+                Some("velune.dialog-scope") => self.next_scope = Some(token.to_owned()),
+                Some("velune.dialog-end") => self
+                    .pending
+                    .retain(|_, d| d.scope.as_deref() != Some(token)),
+                _ => {}
+            }
+            return;
+        }
+        // Extension commands can keep asking for input after the agent settles.
+        // The RPC connection owns these requests, independently of model turns.
         if matches!(
             event["type"].as_str(),
-            Some("agent_settled" | "velune_error")
+            Some("velune_closed" | "velune_error")
         ) {
             self.pending.clear();
             return;
@@ -80,7 +97,8 @@ impl Dialogs {
                 .collect::<Vec<_>>()
                 .join("\n"),
                 options,
-                secret: false,
+                secret: event["isSecret"].as_bool().unwrap_or(false)
+                    || event["secret"].as_bool().unwrap_or(false),
                 default_text: event["prefill"].as_str().map(str::to_owned),
                 multiline: method == "editor",
                 allow_other: matches!(method, "input" | "editor"),
@@ -90,8 +108,11 @@ impl Dialogs {
         self.pending.insert(
             id.into(),
             Dialog {
+                scope,
                 kind: method.into(),
                 interaction: RuntimeInteraction {
+                    source: None,
+                    tool_id: None,
                     id: id.into(),
                     kind,
                 },
@@ -102,6 +123,13 @@ impl Dialogs {
             },
         );
     }
+    pub(crate) fn next_deadline(&self) -> Option<Instant> {
+        self.pending
+            .values()
+            .filter_map(|dialog| dialog.deadline)
+            .min()
+    }
+
     pub(crate) fn expire(&mut self) {
         let now = Instant::now();
         self.pending
@@ -113,7 +141,17 @@ impl Dialogs {
             .map(|d| d.interaction.clone())
             .collect()
     }
+    pub(crate) fn is_delegated(&self, id: &str) -> bool {
+        self.pending.get(id).is_some_and(|dialog| {
+            matches!(dialog.kind.as_str(), "select" | "input" | "editor")
+                && dialog
+                    .deadline
+                    .is_none_or(|deadline| deadline > Instant::now())
+        })
+    }
+
     pub(crate) fn clear(&mut self) {
+        self.next_scope = None;
         self.pending.clear();
     }
     pub(crate) fn remove(&mut self, id: &str) {
@@ -212,8 +250,32 @@ mod tests {
             true
         );
         dialogs.observe(&json!({"type":"agent_settled"}));
-        assert!(dialogs.interactions().is_empty());
+        assert_eq!(dialogs.interactions().len(), 3);
     }
+    #[test]
+    fn withdrawing_one_question_after_settlement_leaves_its_identical_sibling_answerable() {
+        let mut dialogs = Dialogs::default();
+        for (scope, id) in [("x", "first"), ("y", "second")] {
+            dialogs.observe(&json!({"type":"extension_ui_request","method":"setStatus","statusKey":"velune.dialog-scope","statusText":scope}));
+            dialogs.observe(
+                &json!({"type":"extension_ui_request","id":id,"method":"input","title":"same"}),
+            );
+        }
+        dialogs.observe(&json!({"type":"agent_settled"}));
+        dialogs.observe(&json!({"type":"extension_ui_request","method":"setStatus","statusKey":"velune.dialog-end","statusText":"y"}));
+        assert!(
+            dialogs
+                .response("second", RuntimeInteractionReply::Cancel)
+                .is_err()
+        );
+        assert_eq!(
+            dialogs
+                .response("first", RuntimeInteractionReply::Cancel)
+                .unwrap()["id"],
+            "first"
+        );
+    }
+
     #[test]
     fn expired_dialogs_cannot_be_answered_late() {
         let mut dialogs = Dialogs::default();
@@ -227,20 +289,19 @@ mod tests {
         assert!(dialogs.interactions().is_empty());
     }
     #[test]
-    fn unrelated_output_does_not_answer_dialogs_and_native_end_or_disconnect_expires_them() {
+    fn only_the_dialog_reply_or_connection_close_resolves_an_untimed_request() {
         let request = json!({"type":"extension_ui_request","id":"input","method":"input","title":"Native input"});
         let mut dialogs = Dialogs::default();
         dialogs.observe(&request);
         for event in [
             json!({"type":"message_end"}),
             json!({"type":"agent_end"}),
+            json!({"type":"agent_settled"}),
             json!({"type":"extension_ui_request","id":"other","method":"notify"}),
         ] {
             dialogs.observe(&event);
             assert_eq!(dialogs.interactions().len(), 1);
         }
-        // Producing a reply does not consume the dialog before its native write
-        // succeeds. PiSession owns the removal after respond_extension_ui.
         let response = dialogs
             .response("input", RuntimeInteractionReply::Cancel)
             .unwrap();
@@ -254,7 +315,7 @@ mod tests {
                 .is_err()
         );
         for event in [
-            json!({"type":"agent_settled"}),
+            json!({"type":"velune_closed"}),
             json!({"type":"velune_error","error":"synthetic disconnected"}),
         ] {
             dialogs.observe(&request);

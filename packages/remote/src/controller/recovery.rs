@@ -1,5 +1,8 @@
 use super::*;
+use std::collections::HashSet;
 use tokio::{sync::watch, task::JoinHandle};
+
+const ROUTE_PROBE_INTERVAL: Duration = Duration::from_secs(20);
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, uniffi::Enum)]
 #[serde(rename_all = "camelCase")]
@@ -22,9 +25,9 @@ pub struct ControllerStatus {
     pub paused: bool,
     pub intent_revision: u64,
     pub connection_epoch: u64,
-    /// Actual intermediate Velune devices; native direct/infra-relay paths have none.
     pub via_device_ids: Vec<String>,
     pub error_code: Option<String>,
+    pub error_detail: Option<String>,
 }
 struct Intent {
     selected: bool,
@@ -39,6 +42,7 @@ pub(super) struct Recovery {
     intent: Mutex<Intent>,
     wake: watch::Sender<u64>,
     task: Mutex<Option<JoinHandle<()>>>,
+    active: Mutex<HashSet<RequestId>>,
 }
 impl Recovery {
     pub(super) fn new(paused: bool) -> Self {
@@ -54,6 +58,29 @@ impl Recovery {
             }),
             wake: watch::channel(0).0,
             task: Mutex::new(None),
+            active: Mutex::default(),
+        }
+    }
+}
+// 请求先持久化再发送。当前的调用负责等待和确认，在此期间恢复循环
+// 不应抢先查询刚记下的 ID。调用被取消时，持久记录仍交给恢复循环。
+pub(super) struct ActiveCall<'a> {
+    recovery: &'a Recovery,
+    id: &'a RequestId,
+}
+impl Recovery {
+    pub(super) fn track<'a>(&'a self, id: &'a RequestId) -> Result<ActiveCall<'a>> {
+        self.active
+            .lock()
+            .map_err(|_| RemoteError::Unavailable)?
+            .insert(id.clone());
+        Ok(ActiveCall { recovery: self, id })
+    }
+}
+impl Drop for ActiveCall<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut active) = self.recovery.active.lock() {
+            active.remove(self.id);
         }
     }
 }
@@ -96,38 +123,118 @@ impl Controller {
             connection_epoch,
             via_device_ids,
             error_code: intent.error.map(|error| error.code().into()),
+            error_detail: intent.error.map(|error| error.to_string()),
         })
     }
-    /// Explicit resume clears a user pause. Foreground/activity reports never clear it.
     pub async fn connect(self: &Arc<Self>) -> Result<()> {
         let owner = self.owner()?;
-        let revision = {
+        let started_in_foreground = {
             let access = owner.state.access()?;
             if access.closed {
                 return Err(RemoteError::Closed);
             }
-            owner.state.store.pause(&self.peer, false)?;
+            if owner.state.store.contact(&self.peer)?.paused {
+                return Err(RemoteError::Closed);
+            }
             let mut intent = self
                 .recovery
                 .intent
                 .lock()
                 .map_err(|_| RemoteError::Unavailable)?;
-            intent.paused = false;
-            intent.blocked = false;
-            intent.selected = true;
-            intent.error = None;
-            intent.phase = ControllerPhase::Connecting;
-            intent.revision = intent.revision.wrapping_add(1);
-            self.recovery.wake.send_replace(intent.revision);
-            intent.revision
+            if !intent.selected || intent.blocked {
+                intent.blocked = false;
+                intent.selected = true;
+                intent.error = None;
+                intent.phase = ControllerPhase::Connecting;
+                intent.revision = intent.revision.wrapping_add(1);
+                self.recovery.wake.send_replace(intent.revision);
+            }
+            intent.foreground
         };
+        let budget = owner.network()?.timeout;
+        let mut wake = self.recovery.wake.subscribe();
         self.start_recovery()?;
-        self.connect_revision(revision).await
+        tokio::time::timeout(budget, async {
+            loop {
+                let revision = {
+                    let access = owner.state.access()?;
+                    let intent = self
+                        .recovery
+                        .intent
+                        .lock()
+                        .map_err(|_| RemoteError::Unavailable)?;
+                    if access.closed || intent.paused {
+                        return Err(RemoteError::Closed);
+                    }
+                    if !intent.selected || (started_in_foreground && !intent.foreground) {
+                        return Err(RemoteError::Unavailable);
+                    }
+                    *wake.borrow_and_update()
+                };
+                tokio::select! {
+                    biased;
+                    _ = wake.changed() => {}
+                    result = self.connect_revision(revision) => {
+                        if !wake.has_changed().unwrap_or(false) {
+                            return result;
+                        }
+                    }
+                }
+            }
+        })
+        .await
+        .map_err(|_| RemoteError::Timeout)?
+    }
+    pub fn set_enabled(self: &Arc<Self>, enabled: bool) -> Result<()> {
+        let owner = self.owner()?;
+        let contact = owner.state.store.contact(&self.peer)?;
+        if !owner.state.store.is_member(&self.peer)? {
+            return Err(RemoteError::Unauthorized);
+        }
+        if !enabled {
+            return self.disconnect();
+        }
+        let access = owner.state.access()?;
+        if access.closed {
+            return Err(RemoteError::Closed);
+        }
+        owner.state.store.pause(&self.peer, false)?;
+        let mut intent = self
+            .recovery
+            .intent
+            .lock()
+            .map_err(|_| RemoteError::Unavailable)?;
+        intent.paused = false;
+        if !contact.hosts_sessions {
+            intent.selected = false;
+        }
+        intent.blocked = false;
+        intent.error = None;
+        intent.revision = intent.revision.wrapping_add(1);
+        intent.phase = if !intent.selected {
+            ControllerPhase::Disconnected
+        } else if !intent.foreground {
+            ControllerPhase::Suspended
+        } else if self.client().is_ok() {
+            ControllerPhase::Connected
+        } else {
+            ControllerPhase::Recovering
+        };
+        self.recovery.wake.send_replace(intent.revision);
+        drop(intent);
+        drop(access);
+        if contact.hosts_sessions {
+            self.start_recovery()?;
+        }
+        Ok(())
     }
     pub fn disconnect(&self) -> Result<()> {
         let owner = self.owner()?;
         let _access = owner.state.access()?;
         owner.state.store.pause(&self.peer, true)?;
+        if let Ok(network) = owner.network() {
+            network.revoke_member(&self.peer);
+        }
         let mut intent = self
             .recovery
             .intent
@@ -149,8 +256,6 @@ impl Controller {
         self.recovery.wake.send_replace(intent.revision);
         Ok(())
     }
-    /// Report one device's connection intent. Repeated facts do not create another recovery loop.
-    /// Needs a Tokio runtime context: it may start the recovery task.
     pub fn set_activity(self: &Arc<Self>, selected: bool, foreground: bool) -> Result<()> {
         let owner = self.owner()?;
         let access = owner.state.access()?;
@@ -163,6 +268,12 @@ impl Controller {
             .lock()
             .map_err(|_| RemoteError::Unavailable)?;
         if intent.selected != selected || intent.foreground != foreground {
+            if selected && foreground {
+                self.connection
+                    .lock()
+                    .map_err(|_| RemoteError::Unavailable)?
+                    .next_route_probe = Instant::now();
+            }
             intent.selected = selected;
             intent.foreground = foreground;
             intent.revision = intent.revision.wrapping_add(1);
@@ -184,7 +295,6 @@ impl Controller {
         drop(access);
         self.start_recovery()
     }
-    // 调用方持有服务 access 锁；新确认使旧拨号结果失效，但不改变用户的连接意图。
     pub(crate) fn pairing_confirmed(&self) -> Result<()> {
         let mut intent = self
             .recovery
@@ -206,8 +316,6 @@ impl Controller {
         self.recovery.wake.send_replace(intent.revision);
         Ok(())
     }
-    // The caller holds the service access lock, ordering this against pairing
-    // confirmation and new submissions. Retire only this destination's client.
     pub(crate) fn trust_revoked(&self) -> Result<()> {
         let mut intent = self
             .recovery
@@ -232,6 +340,9 @@ impl Controller {
     }
     pub(crate) fn network_changed(&self) {
         if let Ok(mut intent) = self.recovery.intent.lock() {
+            if let Ok(mut connection) = self.connection.lock() {
+                connection.next_route_probe = Instant::now();
+            }
             intent.revision = intent.revision.wrapping_add(1);
             self.recovery.wake.send_replace(intent.revision);
             if let Ok(owner) = self.owner() {
@@ -276,12 +387,15 @@ impl Controller {
                 .intent
                 .lock()
                 .map_err(|_| RemoteError::Unavailable)?;
-            if intent.revision != revision || intent.paused {
+            if intent.paused {
                 return Err(RemoteError::Closed);
+            }
+            if intent.revision != revision {
+                return Err(RemoteError::Unavailable);
             }
         }
         let owner = self.owner()?;
-        if !owner.state.store.contact(&self.peer)?.control_authorized {
+        if !owner.state.store.contact(&self.peer)?.hosts_sessions {
             if let Some(client) = self
                 .connection
                 .lock()
@@ -299,10 +413,9 @@ impl Controller {
                     .connection
                     .lock()
                     .map_err(|_| RemoteError::Unavailable)?;
-                if !current.via_device_ids().is_empty()
-                    && connection.last_route_probe.elapsed() >= Duration::from_secs(10)
-                {
-                    connection.last_route_probe = Instant::now();
+                let now = Instant::now();
+                if current.is_routed() && connection.next_route_probe <= now {
+                    connection.next_route_probe = now + ROUTE_PROBE_INTERVAL;
                     true
                 } else {
                     false
@@ -320,7 +433,6 @@ impl Controller {
             {
                 Ok(Ok(direct)) => Arc::new(direct),
                 _ => {
-                    // A failed upgrade probe never tears down a usable routed path.
                     self.phase(revision, ControllerPhase::Connected, None);
                     return Ok(());
                 }
@@ -332,20 +444,24 @@ impl Controller {
                     .await?,
             )
         };
-        // The authenticated result and refreshed locator belong only to this still-current intent.
         let access = owner.state.access()?;
         let intent = self
             .recovery
             .intent
             .lock()
             .map_err(|_| RemoteError::Unavailable)?;
-        if access.closed
-            || intent.revision != revision
-            || intent.paused
-            || !owner.state.store.contact(&self.peer)?.control_authorized
-        {
+        let rejected = if access.closed || intent.paused {
+            Some(RemoteError::Closed)
+        } else if intent.revision != revision {
+            Some(RemoteError::Unavailable)
+        } else if !owner.state.store.contact(&self.peer)?.hosts_sessions {
+            Some(RemoteError::Unauthorized)
+        } else {
+            None
+        };
+        if let Some(error) = rejected {
             client.close();
-            return Err(RemoteError::Closed);
+            return Err(error);
         }
         let descriptor = client.descriptor();
         owner.state.store.update_locator(
@@ -365,30 +481,36 @@ impl Controller {
             old.close();
         }
         connection.epoch = connection.epoch.wrapping_add(1);
-        connection.last_route_probe = Instant::now();
+        connection.next_route_probe = Instant::now() + ROUTE_PROBE_INTERVAL;
         drop(connection);
         drop(intent);
         drop(access);
-        // A route upgrade can keep the Connected phase while changing its
-        // path and epoch. Snapshot consumers still need a new version.
         owner.state.store.touch();
         self.phase(revision, ControllerPhase::Connected, None);
         Ok(())
     }
     async fn reconcile_pending(&self) -> Result<()> {
         let owner = self.owner()?;
-        let pending = owner.state.store.snapshot()?.pending;
+        let request_ids = {
+            let active = self
+                .recovery
+                .active
+                .lock()
+                .map_err(|_| RemoteError::Unavailable)?;
+            let mut ids = owner.state.store.pending_request_ids(
+                &self.peer,
+                &[
+                    PendingStatus::Recorded,
+                    PendingStatus::Running,
+                    PendingStatus::TransportFailed,
+                ],
+            )?;
+            ids.retain(|id| !active.contains(id));
+            ids
+        };
         drop(owner);
-        for operation in pending.into_iter().filter(|operation| {
-            operation.peer_id == self.peer
-                && matches!(
-                    operation.status,
-                    PendingStatus::Recorded
-                        | PendingStatus::Running
-                        | PendingStatus::TransportFailed
-                )
-        }) {
-            match self.query(operation.request_id).await {
+        for id in request_ids {
+            match self.query(id).await {
                 Ok(_) | Err(RemoteError::ServerRestarted) => {}
                 Err(error) => return Err(error),
             }
@@ -445,6 +567,8 @@ async fn recover(controller: Weak<Controller>, mut wake: watch::Receiver<u64>) {
                             | RemoteError::PeerMismatch
                             | RemoteError::Protocol
                             | RemoteError::IncompatibleVersion
+                            | RemoteError::ApplicationWireMismatch { .. }
+                            | RemoteError::ApplicationWireUnreported { .. }
                     ) {
                         ControllerPhase::Blocked
                     } else {
@@ -454,24 +578,45 @@ async fn recover(controller: Weak<Controller>, mut wake: watch::Receiver<u64>) {
                 }
             }
         }
-        // No strong Controller/service reference survives the wait; service teardown can end the loop.
         let jitter_seed = current.peer.bytes().fold(0u64, |seed, byte| {
             seed.wrapping_mul(31).wrapping_add(u64::from(byte))
         });
         drop(current);
-        let delay = if active && failures > 0 {
-            (1u64 << failures.saturating_sub(1).min(4)).min(15)
-        } else {
-            1
-        };
+        let delay = recovery_delay(active, failures);
         let jitter = if failures > 0 {
             jitter_seed.wrapping_add(u64::from(failures.wrapping_mul(73))) % 200
         } else {
             0
         };
         tokio::select! {
-            _=tokio::time::sleep(Duration::from_millis((delay*1000+jitter).min(15_000)))=>{},
+            _=tokio::time::sleep(Duration::from_millis((delay.as_millis() as u64+jitter).min(15_000)))=>{},
             changed=wake.changed()=>{ if changed.is_err(){return;} failures=0; },
         }
     }
+}
+
+fn recovery_delay(active: bool, failures: u32) -> Duration {
+    use backon::BackoffBuilder;
+    if !active {
+        return Duration::from_secs(1);
+    }
+    backon::ExponentialBuilder::new()
+        .with_max_delay(Duration::from_secs(15))
+        .with_max_times(5)
+        .build()
+        .nth(failures.saturating_sub(1).min(4) as usize)
+        .expect("the capped sequence provides five delays")
+}
+
+#[test]
+fn recovery_delay_preserves_active_schedule_and_inactive_wake_interval() {
+    assert_eq!(
+        (0..8)
+            .map(|attempt| recovery_delay(true, attempt).as_secs())
+            .collect::<Vec<_>>(),
+        [1, 1, 2, 4, 8, 15, 15, 15]
+    );
+    assert_eq!(recovery_delay(false, u32::MAX), Duration::from_secs(1));
+    assert_eq!(recovery_delay(true, 0), Duration::from_secs(1));
+    assert_eq!(recovery_delay(true, u32::MAX), Duration::from_secs(15));
 }

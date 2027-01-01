@@ -1,5 +1,3 @@
-//! An API service's own account metadata, read with the provider's key from
-//! the official host its model requests already reach; never another host.
 use crate::QuotaBalanceObservation;
 use chrono::{Datelike, Duration as Days, TimeZone, Utc};
 use serde_json::Value;
@@ -66,7 +64,6 @@ impl Capture {
     }
 }
 
-/// A finite amount, given as a JSON number or a decimal string.
 fn amount(value: &Value) -> Option<f64> {
     value
         .as_f64()
@@ -130,7 +127,6 @@ pub(crate) fn parse(
                 return Err(());
             }
             let available = amount(&value["data"]["available_balance"]).ok_or(())?;
-            // Requests fail once the available balance is not positive.
             Ok(Observation {
                 windows: Vec::new(),
                 balances: vec![balance("balance", available, currency)],
@@ -140,7 +136,6 @@ pub(crate) fn parse(
         Service::OpenRouter => {
             let data = value["data"].as_object().ok_or(())?;
             let Some(limit) = data.get("limit").filter(|v| !v.is_null()) else {
-                // A key without a spending limit reports no ceiling to observe.
                 return Ok(Observation {
                     windows: Vec::new(),
                     balances: Vec::new(),
@@ -182,8 +177,6 @@ pub(crate) fn parse(
         }
     }
 }
-/// The next reset and period length of a key limit. OpenRouter documents
-/// these as UTC days, Monday-started weeks and calendar months.
 fn period(reset: &str, now: i64) -> Option<(i64, i64)> {
     let now = Utc.timestamp_millis_opt(now).single()?;
     let today = now.date_naive();

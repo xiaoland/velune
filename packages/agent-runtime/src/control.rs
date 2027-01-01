@@ -1,5 +1,3 @@
-//! Exclusive native control is independent of activity. Adapters report facts;
-//! the application owns admission and clients consume semantic access reasons.
 use crate::{execution::ExecutionTarget, version::RuntimeKind};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -14,36 +12,40 @@ pub enum Observation {
     Unknown,
 }
 
-/// Physical context identity: aliases of one runtime must not lock their owner out.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Target {
     pub execution: ExecutionTarget,
     pub os_home: Option<PathBuf>,
-    pub kind: RuntimeKind,
     pub agent_dir: PathBuf,
     pub native_id: String,
-    pub node_binary: PathBuf,
-    pub resources: PathBuf,
+    pub probe: Probe,
 }
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum Probe {
+    Codex,
+    DeepSeek {
+        node_binary: PathBuf,
+        resources: PathBuf,
+    },
+}
+
 pub fn reports_control(kind: RuntimeKind) -> bool {
     matches!(kind, RuntimeKind::Codex166 | RuntimeKind::DeepSeek)
 }
 
 impl Target {
-    pub fn reports_control(&self) -> bool {
-        reports_control(self.kind)
+    pub fn kind(&self) -> RuntimeKind {
+        match self.probe {
+            Probe::Codex => RuntimeKind::Codex166,
+            Probe::DeepSeek { .. } => RuntimeKind::DeepSeek,
+        }
     }
     pub fn observe(&self) -> Observation {
         self.observe_with_budget(&crate::probe::ProbeBudget::new(
             std::time::Duration::from_secs(5),
         ))
     }
-    /// The caller retains the worker slot until this returns, even after cancellation.
-    /// Filesystem syscalls cannot be force-cancelled; subprocesses are stopped and reaped.
     pub fn observe_with_budget(&self, budget: &crate::probe::ProbeBudget) -> Observation {
-        if !self.reports_control() {
-            return Observation::NotReported;
-        }
         if budget.finished() {
             return Observation::Unknown;
         }
@@ -55,9 +57,8 @@ impl Target {
         }
     }
     fn try_observe(&self, budget: &crate::probe::ProbeBudget) -> Option<Observation> {
-        let path = match self.kind {
-            RuntimeKind::Codex166 => {
-                // Native IDs are opaque, never caller-controlled filesystem paths.
+        let path = match &self.probe {
+            Probe::Codex => {
                 if self.native_id.is_empty()
                     || !self
                         .native_id
@@ -66,13 +67,20 @@ impl Target {
                 {
                     return None;
                 }
-                self.agent_dir
-                    .join("thread-writer-locks")
-                    .join(format!("{}.lock", self.native_id))
+                self.execution.join_path(
+                    &self.agent_dir,
+                    format!("thread-writer-locks/{}.lock", self.native_id).as_ref(),
+                )
             }
-            RuntimeKind::DeepSeek => {
-                let mut command = crate::process::command(&self.node_binary);
-                command.arg(self.resources.join("huihua_sessions.mjs"));
+            Probe::DeepSeek {
+                node_binary,
+                resources,
+            } => {
+                let mut command = velune_process::command(node_binary);
+                command.arg(
+                    self.execution
+                        .join_path(resources, "huihua_sessions.mts".as_ref()),
+                );
                 let bytes = self
                     .execution
                     .probe_output(
@@ -80,7 +88,7 @@ impl Target {
                         Some(
                             serde_json::to_vec(&json!({
                                 "operation":"locate", "provider":"deepseek", "home":self.agent_dir,
-                                "roots":[self.agent_dir.join("sessions")], "nativeId":self.native_id
+                                "roots":[self.execution.join_path(&self.agent_dir, "sessions".as_ref())], "nativeId":self.native_id
                             }))
                             .ok()?,
                         ),
@@ -92,11 +100,10 @@ impl Target {
                 let source = PathBuf::from(value["path"].as_str()?);
                 source.parent()?.to_owned()
             }
-            _ => return Some(Observation::NotReported),
         };
         #[cfg(unix)]
         if self.execution.is_local() {
-            let path = if self.kind == RuntimeKind::DeepSeek {
+            let path = if self.kind() == RuntimeKind::DeepSeek {
                 path.join("session.lock")
             } else {
                 path
@@ -105,15 +112,14 @@ impl Target {
         }
         #[cfg(windows)]
         if self.execution.is_local() {
-            return Some(observe_windows(&path, self.kind));
+            return Some(observe_windows(&path, self.kind()));
         }
-        // Remote observation executes there, never against a controller's filesystem.
-        let mut command = self.execution.python();
-        command
-            .arg("-c")
-            .arg(include_str!("../resources/control_probe.py"));
+        let command = self.execution.python_helper(
+            "control_probe.py",
+            include_str!("../resources/control_probe.py"),
+        );
         let bytes = self.execution.probe_output(command, Some(serde_json::to_vec(&json!({
-            "kind":if self.kind == RuntimeKind::DeepSeek {"deepseek"} else {"codex"}, "path":path
+            "kind":if self.kind() == RuntimeKind::DeepSeek {"deepseek"} else {"codex"}, "path":path
         })).ok()?), self.os_home.as_deref(), budget).ok()?;
         serde_json::from_slice(&bytes).ok()
     }

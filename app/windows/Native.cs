@@ -5,7 +5,6 @@ using Microsoft.Windows.Storage.Pickers;
 
 namespace Velune;
 
-// What the windows ask of Windows itself.
 static partial class Native
 {
     [LibraryImport("user32.dll")]
@@ -50,32 +49,23 @@ static partial class Native
     [return: MarshalAs(UnmanagedType.Bool)]
     private static partial bool FlashWindowEx(ref FlashInfo info);
 
-    // The taskbar button flashes until the window comes to the front.
     const uint FlashTrayUntilForeground = 0x2 | 0xC;
 
     const uint ExitSizeMove = 0x0232;
     const int OwnerIndex = -8;
 
-    // The windows told when the user stops moving or sizing them.
     static readonly Dictionary<nint, Action> movedWindows = [];
 
     static nint Handle(Window window) => WinRT.Interop.WindowNative.GetWindowHandle(window);
 
-    // Flash asks for attention on the window's taskbar button until the
-    // user brings it to the front.
     public static void Flash(Window window)
     {
         var info = new FlashInfo { Size = (uint)Marshal.SizeOf<FlashInfo>(), Window = Handle(window), Flags = FlashTrayUntilForeground };
         FlashWindowEx(ref info);
     }
 
-    // SetOwner keeps a window above its owner, minimized with it and off the
-    // taskbar, as a tool palette.
     public static void SetOwner(Window window, Window owner) => SetWindowLongPtr(Handle(window), OwnerIndex, Handle(owner));
 
-    // OnMoved calls done each time the user lets go of the window after
-    // moving or sizing it; the call comes from the window procedure, so done
-    // only queues its work.
     public static unsafe void OnMoved(Window window, Action done)
     {
         var handle = Handle(window);
@@ -116,15 +106,10 @@ static partial class Native
 
     const uint HotKeyMessage = 0x0312;
     const uint NoRepeat = 0x4000;
-    // The window the system-wide shortcuts are registered on, how many, and
-    // what a press does; the call comes from the window procedure, so it only
-    // queues its work.
     static nint hotKeyWindow;
     static int hotKeyCount;
     static Action<int>? hotKeyPressed;
 
-    // SetHotKeys registers system-wide shortcuts on a window, replacing those
-    // registered before; it returns the indexes the system or another app holds.
     public static unsafe List<int> SetHotKeys(Window? window, IReadOnlyList<Shortcut> keys, Action<int> pressed)
     {
         if (hotKeyWindow != 0)
@@ -149,7 +134,6 @@ static partial class Native
         for (var i = 0; i < keys.Count; i++)
         {
             var modifiers = keys[i].Modifiers;
-            // RegisterHotKey's flags: Alt 1, Ctrl 2, Shift 4, Win 8.
             var flags = NoRepeat
                 | (modifiers.HasFlag(Windows.System.VirtualKeyModifiers.Menu) ? 1u : 0)
                 | (modifiers.HasFlag(Windows.System.VirtualKeyModifiers.Control) ? 2u : 0)
@@ -173,16 +157,11 @@ static partial class Native
         return DefSubclassProc(window, message, wParam, lParam);
     }
 
-    // Foreground brings the window in front of other apps' windows, which a
-    // global shortcut's press allows.
     public static void Foreground(Window window) => SetForegroundWindow(Handle(window));
 
-    // Cursor is where the pointer is on the screen, in physical pixels as
-    // windows are placed.
     public static Windows.Graphics.PointInt32 Cursor() =>
         GetCursorPos(out var point) ? new(point.X, point.Y) : new(0, 0);
 
-    // Scale is the window's display scale, for sizes given in effective pixels.
     public static double Scale(Window window) =>
         GetDpiForWindow(WinRT.Interop.WindowNative.GetWindowHandle(window)) / 96.0;
 

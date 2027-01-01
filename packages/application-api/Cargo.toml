@@ -4,11 +4,16 @@ version = "0.1.0"
 edition = "2024"
 publish = false
 
+[features]
+schemars = ["dep:schemars", "velune-conversation/schemars"]
+
 [dependencies]
+schemars = { version = "1", optional = true }
 velune-ai = { path = "../ai" }
 base64 = "0.23"
-serde = { version = "1", features = ["derive"] }
+serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"
 thiserror = "2"
+tracing = { version = "0.1", default-features = false, features = ["std"] }
 velune-conversation = { path = "../conversation" }
 uniffi = { version = "=0.32.2", default-features = false }

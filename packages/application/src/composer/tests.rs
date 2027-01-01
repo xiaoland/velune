@@ -1,6 +1,10 @@
 use super::*;
 use crate::{ApplicationService, Options};
 
+mod drafts;
+mod editing;
+mod persistence;
+
 fn call(
     service: &ApplicationService,
     view: &str,
@@ -25,6 +29,105 @@ fn call(
 }
 
 #[test]
+fn oversized_attachment_keeps_one_visible_problem_across_saves_and_reopen() {
+    let home = velune_test_support::TempRoot::new("composer-oversized");
+    let options = Options {
+        home_directory: home.path().into(),
+        resources_directory: home.path().into(),
+    };
+    let service = ApplicationService::open(options.clone()).unwrap();
+    let execute = |command| {
+        service.execute_checked(
+            ClientViewId("desktop".into()),
+            ExecutionContext {
+                expected_revision: None,
+            },
+            command,
+        )
+    };
+    let size = composer_attachment_byte_limit();
+    assert!(
+        execute(Command::DeclareOversizedComposerAttachment {
+            name: "boundary.txt".into(),
+            bytes: size
+        })
+        .is_err()
+    );
+    let Response::UploadComposerAttachment(file) =
+        execute(Command::DeclareOversizedComposerAttachment {
+            name: "too-large.txt".into(),
+            bytes: size + 1,
+        })
+        .unwrap()
+        .response
+    else {
+        panic!("expected a retained attachment")
+    };
+    let reason = file
+        .delivery_issue
+        .as_deref()
+        .expect("attachment exposes its reason");
+    assert!(reason.contains("20 MiB"));
+    assert!(
+        execute(Command::ReadComposerAttachment {
+            attachment_id: file.id.clone()
+        })
+        .is_err()
+    );
+
+    let mut state = call(
+        &service,
+        "desktop",
+        ComposerInputOperation::Read {
+            since_revision: None,
+        },
+    );
+    let id = state.bindings[0].input_id.clone();
+    let save =
+        |service: &ApplicationService, state: &ComposerInputState, text: &str, attachments| {
+            let input = state.inputs.iter().find(|input| input.id == id).unwrap();
+            call(
+                service,
+                "desktop",
+                ComposerInputOperation::Save {
+                    input_id: id.clone(),
+                    expected_revision: Some(input.revision),
+                    content: ComposerInputContent {
+                        text: text.into(),
+                        attachments,
+                    },
+                },
+            )
+        };
+    state = save(&service, &state, "body", vec![file.clone()]);
+    let legacy_file = ComposerAttachment {
+        delivery_issue: None,
+        ..file.clone()
+    };
+    state = save(&service, &state, "body after a retry", vec![legacy_file]);
+    let problems = composer_attachment_problems(state);
+    assert_eq!(problems.len(), 1);
+    assert_eq!(problems[0].detail, reason);
+    service.close(false).unwrap();
+
+    let reopened = ApplicationService::open(options).unwrap();
+    let state = call(
+        &reopened,
+        "restored",
+        ComposerInputOperation::Read {
+            since_revision: None,
+        },
+    );
+    let input = state.inputs.iter().find(|input| input.id == id).unwrap();
+    assert_eq!(input.content.text, "body after a retry");
+    assert_eq!(input.content.attachments, vec![file]);
+    assert_eq!(composer_attachment_problems(state.clone()), problems);
+    let state = save(&reopened, &state, "body after a retry", vec![]);
+    assert!(composer_attachment_problems(state).is_empty());
+    reopened.close(false).unwrap();
+}
+
+#[test]
 fn blank_tab_contexts_keep_independent_content_and_choices_after_promotion() {
     let home = std::env::temp_dir().join(format!("velune-tab-composer-{}", identity()));
     fs::create_dir_all(&home).unwrap();
@@ -33,7 +136,7 @@ fn blank_tab_contexts_keep_independent_content_and_choices_after_promotion() {
     let contexts: Vec<_> = (0..2)
         .map(|_| ComposerContextKey::Conversation {
             owner_id: owner_id.clone(),
-            conversation_id: format!("draft:{}", identity()),
+            conversation_id: LocalConversation::draft_id(&identity()),
         })
         .collect();
     let inputs = [identity(), identity()];
@@ -69,14 +172,92 @@ fn blank_tab_contexts_keep_independent_content_and_choices_after_promotion() {
             .unwrap();
         assert_eq!(store.legacy_input(conversation_id).unwrap().id, inputs[1]);
     }
-    store
-        .operate(ComposerInputOperation::Promote {
-            input_id: inputs[0].clone(),
-            owner_id: owner_id.clone(),
-            conversation_id: "native-created".into(),
-            runtime_id: "runtime-0".into(),
+    let destination = ComposerContextKey::Conversation {
+        owner_id: owner_id.clone(),
+        conversation_id: "native-created".into(),
+    };
+    let choices = store.target(&contexts[0]).unwrap().choices;
+    let mut promotion = ComposerPromotion {
+        input_id: identity(),
+        owner_id: owner_id.clone(),
+        conversation_id: "native-created".into(),
+        runtime_id: "runtime-0".into(),
+        choices: Some(choices.clone()),
+        source_draft_id: None,
+        submission_id: Some("submission:synthetic".into()),
+    };
+    let before = store.stored.state.revision;
+    assert!(
+        store
+            .operate(ComposerInputOperation::PromoteWithTarget {
+                promotion: promotion.clone(),
+            })
+            .is_err()
+    );
+    assert!(store.target(&destination).is_none());
+    assert_eq!(store.stored.state.revision, before);
+
+    promotion.input_id = inputs[0].clone();
+    assert!(
+        store
+            .operate(ComposerInputOperation::PromoteWithTarget {
+                promotion: ComposerPromotion {
+                    conversation_id: contexts[1].conversation_id().to_owned(),
+                    choices: None,
+                    ..promotion.clone()
+                }
+            })
+            .is_err(),
+        "a draft cannot be the destination of a native handoff"
+    );
+    assert_eq!(store.stored.state.revision, before);
+    let committed = store
+        .operate(ComposerInputOperation::PromoteWithTarget {
+            promotion: promotion.clone(),
         })
         .unwrap();
+    assert_eq!(committed.revision, before + 1);
+    assert_eq!(
+        committed.creations[0].submission_id,
+        promotion.submission_id
+    );
+    assert_eq!(store.target(&destination).unwrap().choices, choices);
+    assert_eq!(
+        committed
+            .bindings
+            .iter()
+            .find(|binding| binding.context == destination)
+            .unwrap()
+            .input_id,
+        inputs[0],
+    );
+    promotion.choices = None;
+    assert_eq!(
+        store
+            .operate(ComposerInputOperation::PromoteWithTarget {
+                promotion: promotion.clone(),
+            })
+            .unwrap(),
+        committed
+    );
+    let default_destination = ComposerContextKey::Conversation {
+        owner_id,
+        conversation_id: "native-with-default".into(),
+    };
+    store
+        .operate(ComposerInputOperation::PromoteWithTarget {
+            promotion: ComposerPromotion {
+                conversation_id: default_destination.conversation_id().to_owned(),
+                choices: Some(ComposerTargetChoices::default()),
+                ..promotion
+            },
+        })
+        .unwrap();
+    assert_eq!(
+        store.target(&default_destination).unwrap().choices,
+        ComposerTargetChoices::default(),
+        "an explicit unedited seed continues to follow runtime defaults"
+    );
     drop(store);
     let restored = ComposerInputs::open(&home).unwrap();
     for (index, context) in contexts.iter().enumerate() {
@@ -109,367 +290,6 @@ fn blank_tab_contexts_keep_independent_content_and_choices_after_promotion() {
 }
 
 #[test]
-fn borrowed_input_promotes_without_consuming_new_and_legacy_edits_preserve_content() {
-    let home = std::env::temp_dir().join(format!("velune-composer-{}", identity()));
-    fs::create_dir_all(&home).unwrap();
-    let mut store = ComposerInputs::open(&home).unwrap();
-    let new_id = store.stored.state.bindings[0].input_id.clone();
-    let attachment = store
-        .upload("work.txt".into(), b"synthetic work".to_vec())
-        .unwrap();
-    let input_id = identity();
-    let context = ComposerContextKey::Conversation {
-        owner_id: store.owner_id(),
-        conversation_id: "A".into(),
-    };
-    let content = ComposerInputContent {
-        text: "borrowed X".into(),
-        attachments: vec![attachment.clone()],
-    };
-    store
-        .operate(ComposerInputOperation::Ensure {
-            context: context.clone(),
-            input_id: input_id.clone(),
-            seed: content,
-        })
-        .unwrap();
-    store
-        .operate(ComposerInputOperation::EnsureTarget {
-            context: context.clone(),
-            seed: ComposerTargetChoices {
-                runtime_id: Some("chosen-runtime".into()),
-                runtime_owner_id: Some(store.owner_id()),
-                choices: vec![
-                    ComposerRuntimeChoice {
-                        owner_id: store.owner_id(),
-                        runtime_id: "same-runtime-id".into(),
-                        choice: Default::default(),
-                    },
-                    ComposerRuntimeChoice {
-                        owner_id: identity(),
-                        runtime_id: "same-runtime-id".into(),
-                        choice: Default::default(),
-                    },
-                ],
-                choice_edited: true,
-            },
-        })
-        .unwrap();
-    store
-        .legacy_edit("A".into(), Some("edited X".into()), None)
-        .unwrap();
-    let input = store.legacy_input("A").unwrap();
-    assert_eq!(input.content.attachments, vec![attachment]);
-    assert_eq!(
-        store
-            .stored
-            .state
-            .targets
-            .iter()
-            .find(|target| target.context == context)
-            .unwrap()
-            .choices
-            .choices
-            .len(),
-        2,
-        "same runtime ID on different execution hosts must remain distinct"
-    );
-    assert_eq!(
-        store
-            .stored
-            .state
-            .targets
-            .iter()
-            .find(|target| target.context == context)
-            .unwrap()
-            .choices
-            .runtime_id
-            .as_deref(),
-        Some("chosen-runtime")
-    );
-    let state = store
-        .operate(ComposerInputOperation::Promote {
-            input_id: input_id.clone(),
-            owner_id: store.owner_id(),
-            conversation_id: "created-from-X".into(),
-            runtime_id: "chosen-runtime".into(),
-        })
-        .unwrap();
-    assert_eq!(
-        state
-            .bindings
-            .iter()
-            .find(|binding| binding.context == ComposerContextKey::NewConversation)
-            .unwrap()
-            .input_id,
-        new_id
-    );
-    assert_eq!(
-        state
-            .bindings
-            .iter()
-            .filter(|binding| binding.input_id == input_id)
-            .count(),
-        2
-    );
-    let unchanged = store
-        .update(ComposerInputOperation::Read {
-            since_revision: Some(state.revision),
-        })
-        .unwrap();
-    assert!(unchanged.state.is_none());
-    assert_eq!(state.creations.len(), 1);
-    let rebound = store
-        .operate(ComposerInputOperation::Bind {
-            context: ComposerContextKey::NewConversation,
-            input_id: input_id.clone(),
-            expected_revision: Some(
-                state
-                    .bindings
-                    .iter()
-                    .find(|binding| binding.context == ComposerContextKey::NewConversation)
-                    .unwrap()
-                    .revision,
-            ),
-        })
-        .unwrap();
-    let replayed = store
-        .operate(ComposerInputOperation::Promote {
-            input_id: input_id.clone(),
-            owner_id: store.owner_id(),
-            conversation_id: "created-from-X".into(),
-            runtime_id: "chosen-runtime".into(),
-        })
-        .unwrap();
-    assert_eq!(
-        replayed, rebound,
-        "a recovered creation must not consume a later new-conversation binding"
-    );
-    let stale = store.operate(ComposerInputOperation::Bind {
-        context: ComposerContextKey::NewConversation,
-        input_id: new_id.clone(),
-        expected_revision: Some(1),
-    });
-    assert!(matches!(
-        stale,
-        Err(Error::Contract(Failure {
-            kind: FailureKind::Conflict,
-            ..
-        }))
-    ));
-    let input = state
-        .inputs
-        .iter()
-        .find(|input| input.id == input_id)
-        .unwrap();
-    store
-        .operate(ComposerInputOperation::Save {
-            input_id: input_id.clone(),
-            expected_revision: Some(input.revision),
-            content: Default::default(),
-        })
-        .unwrap();
-    assert!(
-        store
-            .legacy_drafts()
-            .iter()
-            .filter(
-                |draft| draft.conversation_id == "A" || draft.conversation_id == "created-from-X"
-            )
-            .all(|draft| draft.text.is_empty())
-    );
-    fs::remove_dir_all(home).unwrap();
-}
-
-#[test]
-fn current_schema_unknown_nested_input_is_rejected_without_rewrite() {
-    let home = std::env::temp_dir().join(format!("velune-composer-{}", identity()));
-    fs::create_dir_all(&home).unwrap();
-    ComposerInputs::open(&home).unwrap();
-    let path = home.join("composer-inputs.json");
-    let mut value: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-    value["state"]["inputs"][0]["content"]["future"] = serde_json::json!("retain");
-    let bytes = serde_json::to_vec_pretty(&value).unwrap();
-    fs::write(&path, &bytes).unwrap();
-    assert!(ComposerInputs::open(&home).is_err());
-    assert_eq!(fs::read(&path).unwrap(), bytes);
-    fs::remove_dir_all(home).unwrap();
-}
-
-#[test]
-fn directory_and_attachments_outlive_views_and_native_promotion() {
-    let home = std::env::temp_dir().join(format!("velune-composer-{}", identity()));
-    fs::create_dir_all(&home).unwrap();
-    let options = Options {
-        home_directory: home.clone(),
-        resources_directory: home.clone(),
-    };
-    let service = ApplicationService::open(options.clone()).unwrap();
-    let first = call(
-        &service,
-        "desktop",
-        ComposerInputOperation::Read {
-            since_revision: None,
-        },
-    );
-    let input_id = first.bindings[0].input_id.clone();
-    let attachment = match service
-        .execute_checked(
-            ClientViewId("desktop".into()),
-            ExecutionContext {
-                expected_revision: None,
-            },
-            Command::UploadComposerAttachment {
-                name: "pasted.png".into(),
-                bytes: b"synthetic-image".to_vec(),
-            },
-        )
-        .unwrap()
-        .response
-    {
-        Response::UploadComposerAttachment(attachment) => attachment,
-        _ => panic!("unexpected attachment response"),
-    };
-    let payload = ComposerInputContent {
-        text: "UNSENT X".into(),
-        attachments: vec![attachment.clone()],
-    };
-    call(
-        &service,
-        "desktop",
-        ComposerInputOperation::SaveTarget {
-            context: ComposerContextKey::NewConversation,
-            expected_revision: Some(1),
-            choices: ComposerTargetChoices {
-                runtime_id: Some("runtime-a".into()),
-                runtime_owner_id: Some(first.owner_id.clone()),
-                choices: vec![ComposerRuntimeChoice {
-                    owner_id: first.owner_id.clone(),
-                    runtime_id: "runtime-a".into(),
-                    choice: TurnChoice {
-                        model: Some(ModelSelection::Native {
-                            model_id: "model-a".into(),
-                            provider_id: None,
-                        }),
-                        effort: Some("high".into()),
-                        permission_mode: Some("allow-edits".into()),
-                    },
-                }],
-                choice_edited: true,
-            },
-        },
-    );
-    let written = call(
-        &service,
-        "desktop",
-        ComposerInputOperation::Save {
-            input_id: input_id.clone(),
-            expected_revision: Some(1),
-            content: payload.clone(),
-        },
-    );
-    let phone = call(
-        &service,
-        "phone",
-        ComposerInputOperation::Read {
-            since_revision: None,
-        },
-    );
-    assert_eq!(
-        written, phone,
-        "the directory must not swap with ClientState"
-    );
-    service
-        .execute(ClientViewId("desktop".into()), Command::ReleaseView)
-        .unwrap();
-    let reopened = call(
-        &service,
-        "another-view",
-        ComposerInputOperation::Ensure {
-            context: ComposerContextKey::NewConversation,
-            input_id: identity(),
-            seed: Default::default(),
-        },
-    );
-    assert_eq!(reopened, phone, "opening new must not reset its state");
-    let promoted = call(
-        &service,
-        "phone",
-        ComposerInputOperation::Promote {
-            input_id: input_id.clone(),
-            owner_id: first.owner_id.clone(),
-            conversation_id: "created-native-session".into(),
-            runtime_id: "runtime-a".into(),
-        },
-    );
-    assert_eq!(
-        promoted
-            .inputs
-            .iter()
-            .find(|input| input.id == input_id)
-            .unwrap()
-            .content,
-        payload
-    );
-    let new_id = &promoted
-        .bindings
-        .iter()
-        .find(|binding| binding.context == ComposerContextKey::NewConversation)
-        .unwrap()
-        .input_id;
-    assert_ne!(new_id, &input_id);
-    let next = &promoted
-        .inputs
-        .iter()
-        .find(|input| &input.id == new_id)
-        .unwrap()
-        .content;
-    assert!(next.text.is_empty() && next.attachments.is_empty());
-    assert_eq!(
-        promoted
-            .targets
-            .iter()
-            .find(|target| target.context == ComposerContextKey::NewConversation)
-            .unwrap()
-            .choices
-            .runtime_id
-            .as_deref(),
-        Some("runtime-a")
-    );
-    let bytes = match service
-        .execute_checked(
-            ClientViewId("another-view".into()),
-            ExecutionContext {
-                expected_revision: None,
-            },
-            Command::ReadComposerAttachment {
-                attachment_id: attachment.id.clone(),
-            },
-        )
-        .unwrap()
-        .response
-    {
-        Response::ReadComposerAttachment(content) => content.bytes,
-        _ => panic!("unexpected attachment content"),
-    };
-    assert_eq!(bytes, b"synthetic-image");
-    service.close(false).unwrap();
-    let service = ApplicationService::open(options).unwrap();
-    assert_eq!(
-        call(
-            &service,
-            "after-restart",
-            ComposerInputOperation::Read {
-                since_revision: None
-            }
-        ),
-        promoted
-    );
-    service.close(false).unwrap();
-    fs::remove_dir_all(home).unwrap();
-}
-
-#[test]
 fn content_and_target_choices_have_independent_revisions_and_stale_targets_cannot_win() {
     let home = std::env::temp_dir().join(format!("velune-composer-{}", identity()));
     fs::create_dir_all(&home).unwrap();
@@ -493,6 +313,7 @@ fn content_and_target_choices_have_independent_revisions_and_stale_targets_canno
             choices: pi.clone(),
         })
         .unwrap();
+    let target_revision = store.target(&target).unwrap().revision;
     store
         .operate(ComposerInputOperation::Save {
             input_id: id.clone(),
@@ -512,7 +333,7 @@ fn content_and_target_choices_have_independent_revisions_and_stale_targets_canno
             .find(|value| value.context == target)
             .unwrap()
             .revision,
-        1
+        target_revision
     );
     let mut changed = pi.clone();
     changed.choices.push(ComposerRuntimeChoice {
@@ -526,7 +347,7 @@ fn content_and_target_choices_have_independent_revisions_and_stale_targets_canno
     store
         .operate(ComposerInputOperation::SaveTarget {
             context: target.clone(),
-            expected_revision: Some(1),
+            expected_revision: Some(target_revision),
             choices: changed.clone(),
         })
         .unwrap();
@@ -534,7 +355,7 @@ fn content_and_target_choices_have_independent_revisions_and_stale_targets_canno
         store
             .operate(ComposerInputOperation::SaveTarget {
                 context: target.clone(),
-                expected_revision: Some(1),
+                expected_revision: Some(target_revision),
                 choices: pi
             })
             .is_err()
@@ -578,70 +399,236 @@ fn content_and_target_choices_have_independent_revisions_and_stale_targets_canno
 }
 
 #[test]
-fn stale_write_cannot_resurrect_consumed_input_or_attachment_path() {
+fn attachment_path_cannot_escape_storage() {
+    let home = tempfile::tempdir().unwrap();
+    let mut store = ComposerInputs::open(home.path()).unwrap();
+    assert!(store.upload("../escape.png".into(), vec![0]).is_err());
+}
+
+#[test]
+fn forgotten_target_revision_cannot_write_recreated_target_after_reopen() {
+    let home = velune_test_support::TempRoot::new("composer-target-generation");
+    let mut store = ComposerInputs::open(home.path()).unwrap();
+    let owner_id = store.owner_id();
+    let context = ComposerContextKey::Conversation {
+        owner_id: owner_id.clone(),
+        conversation_id: "native-session".into(),
+    };
+    let choices = |runtime: &str| ComposerTargetChoices {
+        runtime_id: Some(runtime.into()),
+        runtime_owner_id: Some(owner_id.clone()),
+        choice_edited: true,
+        ..Default::default()
+    };
+    let save = |expected_revision, choices| ComposerInputOperation::SaveTarget {
+        context: context.clone(),
+        expected_revision,
+        choices,
+    };
+
+    store.operate(save(None, choices("client-a"))).unwrap();
+    let old_revision = store.target(&context).unwrap().revision;
+    store
+        .operate(ComposerInputOperation::Forget {
+            context: context.clone(),
+        })
+        .unwrap();
+    store.operate(save(None, choices("client-b"))).unwrap();
+    drop(store);
+
+    let mut store = ComposerInputs::open(home.path()).unwrap();
+    assert!(matches!(
+        store.operate(save(Some(old_revision), choices("client-a"))),
+        Err(Error::Contract(failure)) if failure.failure_class == FailureClass::Stale
+    ));
+    assert_eq!(store.target(&context).unwrap().choices, choices("client-b"));
+}
+
+#[test]
+fn scoped_discard_requires_unchanged_content_and_binding_and_keeps_other_drafts() {
     let home = std::env::temp_dir().join(format!("velune-composer-{}", identity()));
     fs::create_dir_all(&home).unwrap();
     let mut store = ComposerInputs::open(&home).unwrap();
-    let state = store
-        .operate(ComposerInputOperation::Read {
-            since_revision: None,
+    let context = store.legacy_context("draft:original");
+    let other = store.legacy_context("draft:other");
+    let id = identity();
+    let old = store
+        .operate(ComposerInputOperation::Ensure {
+            context: context.clone(),
+            input_id: id.clone(),
+            seed: ComposerInputContent {
+                text: "retained".into(),
+                ..Default::default()
+            },
         })
         .unwrap();
-    let id = state.bindings[0].input_id.clone();
-    let written = store
+    let binding = old
+        .bindings
+        .iter()
+        .find(|binding| binding.context == context)
+        .unwrap();
+    let binding_revision = binding.revision;
+    store
+        .operate(ComposerInputOperation::Bind {
+            context: other.clone(),
+            input_id: id.clone(),
+            expected_revision: None,
+        })
+        .unwrap();
+    store
         .operate(ComposerInputOperation::Save {
             input_id: id.clone(),
             expected_revision: Some(1),
             content: ComposerInputContent {
-                text: "X".into(),
+                text: "edited elsewhere".into(),
                 ..Default::default()
             },
         })
         .unwrap();
-    let revision = written
-        .inputs
-        .iter()
-        .find(|input| input.id == id)
-        .unwrap()
-        .revision;
-    store
-        .operate(ComposerInputOperation::Save {
+    let discard =
+        |expected_binding_revision, expected_input_revision| ComposerInputOperation::DiscardDraft {
+            context: context.clone(),
             input_id: id.clone(),
-            expected_revision: Some(revision),
-            content: Default::default(),
-        })
-        .unwrap();
-    let failure = store
-        .operate(ComposerInputOperation::Save {
-            input_id: id.clone(),
-            expected_revision: Some(revision),
-            content: ComposerInputContent {
-                text: "STALE X".into(),
-                ..Default::default()
-            },
-        })
-        .unwrap_err();
-    assert!(matches!(
-        failure,
-        Error::Contract(Failure {
-            kind: FailureKind::Conflict,
-            ..
-        })
-    ));
+            expected_binding_revision,
+            expected_input_revision,
+        };
+    let before = store.stored.state.clone();
     assert!(
         store
-            .operate(ComposerInputOperation::Read {
-                since_revision: None
-            })
-            .unwrap()
+            .operate(discard(Some(binding_revision), Some(1)))
+            .is_err()
+    );
+    assert!(
+        store
+            .operate(discard(Some(binding_revision + 1), Some(2)))
+            .is_err()
+    );
+    assert_eq!(store.stored.state, before);
+    let after = store
+        .operate(discard(Some(binding_revision), Some(2)))
+        .unwrap();
+    let fresh = after
+        .bindings
+        .iter()
+        .find(|binding| binding.context == context)
+        .unwrap();
+    assert_ne!(fresh.input_id, id);
+    assert_eq!(
+        after
             .inputs
             .iter()
-            .find(|input| input.id == id)
+            .find(|input| input.id == fresh.input_id)
             .unwrap()
-            .content
-            .text
-            .is_empty()
+            .content,
+        Default::default()
     );
-    assert!(store.upload("../escape.png".into(), vec![0]).is_err());
+    assert_eq!(
+        after
+            .bindings
+            .iter()
+            .find(|binding| binding.context == other),
+        before
+            .bindings
+            .iter()
+            .find(|binding| binding.context == other)
+    );
+    assert_eq!(
+        after.inputs.iter().find(|input| input.id == id),
+        before.inputs.iter().find(|input| input.id == id)
+    );
+    assert_eq!(after.targets, before.targets);
+    assert!(
+        store
+            .operate(discard(Some(binding_revision), Some(2)))
+            .is_err()
+    );
+    let absent_context = store.legacy_context("draft:local-only");
+    let after = store
+        .operate(ComposerInputOperation::DiscardDraft {
+            context: absent_context.clone(),
+            input_id: identity(),
+            expected_binding_revision: None,
+            expected_input_revision: None,
+        })
+        .unwrap();
+    assert!(
+        after
+            .bindings
+            .iter()
+            .any(|binding| binding.context == absent_context)
+    );
     fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
+fn promotion_retires_only_the_matching_local_draft_in_the_same_revision() {
+    let home = velune_test_support::TempRoot::new("atomic-draft-promotion");
+    let mut composer = ComposerInputs::open(home.path()).unwrap();
+    let owner_id = composer.owner_id();
+    let mut drafts = Vec::new();
+    for text in ["first synthetic draft", "other synthetic draft"] {
+        let draft = LocalConversation::draft_id(&identity());
+        let input = identity();
+        let context = ComposerContextKey::Conversation {
+            owner_id: owner_id.clone(),
+            conversation_id: draft.clone(),
+        };
+        composer
+            .operate(ComposerInputOperation::Ensure {
+                context,
+                input_id: input.clone(),
+                seed: ComposerInputContent {
+                    text: text.into(),
+                    attachments: vec![],
+                },
+            })
+            .unwrap();
+        drafts.push((draft, input));
+    }
+    let mut promotion = ComposerPromotion {
+        input_id: drafts[0].1.clone(),
+        owner_id,
+        conversation_id: "native-synthetic".into(),
+        runtime_id: "codex".into(),
+        choices: None,
+        source_draft_id: Some(drafts[0].0.clone()),
+        submission_id: None,
+    };
+    let old_wire = serde_json::to_value(ComposerPromotion {
+        source_draft_id: None,
+        ..promotion.clone()
+    })
+    .unwrap();
+    assert!(old_wire.get("sourceDraftId").is_none());
+    assert!(
+        serde_json::from_value::<ComposerPromotion>(old_wire)
+            .unwrap()
+            .source_draft_id
+            .is_none()
+    );
+    let prior = composer.stored.state.revision;
+    let result = composer
+        .operate(ComposerInputOperation::PromoteWithTarget {
+            promotion: promotion.clone(),
+        })
+        .unwrap();
+    assert_eq!(result.revision, prior + 1);
+    assert!(result.bindings.iter().any(|b| b.context.conversation_id() == "native-synthetic" && b.input_id == drafts[0].1));
+    assert!(
+        result
+            .bindings
+            .iter()
+            .all(|b| b.context.conversation_id() != drafts[0].0)
+    );
+    promotion.source_draft_id = Some(drafts[1].0.clone());
+    let retry = composer
+        .operate(ComposerInputOperation::PromoteWithTarget { promotion })
+        .unwrap();
+    assert_eq!(retry, result);
+    assert!(
+        retry
+            .bindings
+            .iter()
+            .any(|b| b.context.conversation_id() == drafts[1].0 && b.input_id == drafts[1].1)
+    );
 }

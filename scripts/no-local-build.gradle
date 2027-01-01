@@ -1,0 +1,7 @@
+// Blocks agent-started Gradle builds on this Mac while ~/.config/velune/no-local-build exists.
+def ban = new File(System.getProperty("user.home"), ".local/libexec/velune/local-build-ban")
+if (new File(System.getProperty("user.home"), ".config/velune/no-local-build").exists()) {
+    def p = new ProcessBuilder(ban.path, "gradle").redirectErrorStream(true).start()
+    def text = p.inputStream.getText("UTF-8")
+    if (p.waitFor() != 0) throw new GradleException(text.trim())
+}

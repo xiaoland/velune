@@ -1,0 +1,32 @@
+#!/bin/sh
+# Install with build_gate.py as described in docs/deployment/development.md.
+set -eu
+
+usage() {
+    printf '%s\n' 'Usage: agent-build command [args...]' \
+        '按主机资源排队启动构建；agent-build 自己没有任何选项。'
+}
+
+case "${1-}" in
+    '') usage >&2; exit 64 ;;
+    -h|--help) usage; exit 0 ;;
+    -*) printf 'agent-build: 没有选项 %s；直接写要准入运行的命令\n' "$1" >&2; usage >&2; exit 64 ;;
+esac
+command -v -- "$1" >/dev/null 2>&1 || { printf 'agent-build: 找不到命令 %s\n' "$1" >&2; exit 127; }
+
+directory=$(CDPATH= cd "$(dirname "$0")" && pwd -P)
+gate="$directory/build_gate.py"
+if [ "$(/usr/bin/uname -s)" = Darwin ] && [ ! -f "$gate" ]; then
+    case "${1##*/}" in
+        cargo|admit)
+            root=$(git rev-parse --show-toplevel 2>/dev/null) || root=
+            if [ -n "$root" ] && [ -f "$root/scripts/remote_cargo.py" ]; then
+                gate="$root/scripts/build_gate.py"
+            fi
+            ;;
+    esac
+fi
+if [ ! -f "$gate" ]; then
+    gate="$directory/../libexec/velune/build_gate.py"
+fi
+exec python3 -B "$gate" --agent-build "$@"

@@ -1,4 +1,3 @@
-//! Short-lived, private Claude transcripts that can be resumed after the child exits.
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -108,8 +107,6 @@ impl Cache {
             fs::remove_dir_all(&transcript.entry)?;
             private_directory(&transcript.entry)?;
             let mut file = private_file(&transcript.file)?;
-            // A system record gives --resume a local session ID without
-            // introducing a user or assistant message into the model input.
             serde_json::to_writer(
                 &mut file,
                 &json!({
@@ -133,8 +130,6 @@ impl Cache {
             if active.contains(&path) || !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
                 continue;
             }
-            // Incomplete runs have no marker. A checksum or format mismatch
-            // is handled when its owner next tries to resume.
             if !fresh(&path.join("checkpoint.json")) {
                 let _ = fs::remove_dir_all(path);
             }
@@ -185,8 +180,6 @@ impl Transcript {
         history: &[Value],
         assistant: &str,
     ) -> Option<Checkpoint> {
-        // The CLI can emit result before flushing its native transcript.
-        // A dropped or slow flush leaves this optional cache uncommitted.
         for attempt in 0..8 {
             if attempt != 0 {
                 tokio::time::sleep(Duration::from_millis(25)).await;
@@ -254,7 +247,6 @@ fn ends_with_assistant(path: &Path, end: u64, uuid: &str) -> io::Result<bool> {
     if bytes.last() != Some(&b'\n') {
         return Ok(false);
     }
-    // Any leading fragment of the bounded tail is not a complete record.
     if begin != 0 {
         let Some(line_end) = bytes.iter().position(|byte| *byte == b'\n') else {
             return Ok(false);

@@ -2,8 +2,6 @@ import AppKit
 import Combine
 import VeluneBindings
 
-/// One complete visible set per device transport. Window selection and native
-/// visibility use the same predicate as ordinary transcript polling.
 @MainActor final class ConversationObservation {
     private weak var device: DeviceStore?
     private var subscriptions: Set<AnyCancellable> = []
@@ -14,12 +12,17 @@ import VeluneBindings
                      NSWindow.didDeminiaturizeNotification, NSWindow.willCloseNotification,
                      NSApplication.didHideNotification, NSApplication.didUnhideNotification] {
             center.publisher(for: name).receive(on: DispatchQueue.main).sink { [weak self] _ in
-                // willClose also lets the window model commit its closed state.
                 DispatchQueue.main.async { self?.refresh() }
             }.store(in: &subscriptions)
         }
         NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.activeSpaceDidChangeNotification)
             .receive(on: DispatchQueue.main).sink { [weak self] _ in self?.refresh() }.store(in: &subscriptions)
+        Publishers.Merge(center.publisher(for: NSApplication.didBecomeActiveNotification),
+                         center.publisher(for: NSWindow.didBecomeKeyNotification))
+            .receive(on: DispatchQueue.main).sink { [weak self] _ in
+                guard let store = ConversationWindowModel.readForegroundStore, store.device === self?.device else { return }
+                store.noteSeen(refocused: true)
+            }.store(in: &subscriptions)
     }
     func refresh() {
         guard let device, !device.isShuttingDown, let transport = device.transport else { return }
@@ -27,11 +30,11 @@ import VeluneBindings
     }
     static func visibleConversations(transport: Transport) -> [ObservedConversation] {
         var result: [ObservedConversation] = []
-        for model in ConversationWindowModel.openWindows {
+        for model in ConversationWindowModel.liveWindows {
             for tab in model.conversationTabs {
                 let store = tab.store
                 guard store.device.transport === transport, !store.isUnsentConversation,
-                      ConversationWindowModel.isConversationStoreSelectedAndVisible(store),
+                      ConversationWindowModel.isConversationStoreVisible(store),
                       let runtime = store.projectionRuntimeID, let conversation = store.loadedConversationID else { continue }
                 let item = ObservedConversation(runtimeId: runtime, conversationId: conversation)
                 if !result.contains(item) { result.append(item) }

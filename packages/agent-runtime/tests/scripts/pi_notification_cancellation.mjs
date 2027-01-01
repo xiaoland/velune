@@ -1,5 +1,3 @@
-// Opt-in production RPC entry with an installed SDK, a loopback model, and a
-// private synthetic Pi home. Runs with the installed Pi CLI's absolute path.
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
@@ -18,8 +16,7 @@ const resources = fileURLToPath(new URL("../../resources/", import.meta.url));
 let modelRequests = 0;
 const firstModelRequest = Promise.withResolvers();
 const server = createServer(async (request, response) => {
-  for await (const _ of request) { /* Consume the synthetic model request. */ }
-  // The first turn remains active until native abort cancels its request.
+  for await (const _ of request) {   }
   if (++modelRequests === 1) {
     firstModelRequest.resolve();
     return;

@@ -1,5 +1,3 @@
-//! Attempts: each route candidate in turn, until one answers the caller or a
-//! failure forbids trying another.
 use super::{
     TelemetryContext,
     credentials::{
@@ -12,7 +10,7 @@ use super::{
     wire::{WireEvent, retry_seconds, scheduling_failure, send_failure, send_json},
 };
 use crate::{
-    analytics::{AnalyticsOutcome, SharedTracker, Tracker, now_ms},
+    analytics::{AnalyticsContext, AnalyticsOutcome, SharedTracker, Tracker, now_ms},
     config::{ExecutionBackend, Protocol},
     observation::Observation,
     scheduling::{AdmissionReason, SchedulePermit, ScheduleUnavailable},
@@ -31,14 +29,15 @@ use velune_ai::{
 };
 use velune_ai_provider::{
     NativeHttp,
-    antigravity::{Antigravity, AntigravityConfig},
+    acp_cli::{AcpConfig, AcpProvider},
     claude_code::{ClaudeCode, ClaudeCodeConfig},
+    translation::{IncomingRequest, PrepareError, PreparedRequest},
 };
 
-/// One admitted caller request, as each attempt sends it.
 pub(super) struct Exchange {
     pub(super) request_id: String,
     pub(super) started_at_ms: i64,
+    pub(super) analytics_context: AnalyticsContext,
     pub(super) protocol: Protocol,
     pub(super) body: Value,
     pub(super) headers: Vec<Header>,
@@ -53,11 +52,12 @@ pub(super) async fn dispatch(
     telemetry: TelemetryContext,
 ) {
     let mut last_failure = None;
+    let mut dispatched_attempt: u32 = 0;
     let mut unavailable = ScheduleUnavailable {
         reason: AdmissionReason::BindingInvalidated,
         retry_after: None,
     };
-    for (index, target) in candidates.iter().enumerate() {
+    for target in &candidates {
         let permit = match state.health.acquire(
             &state.gateway_id,
             &state.candidate(target),
@@ -66,6 +66,20 @@ pub(super) async fn dispatch(
             Ok(permit) => Arc::new(permit),
             Err(blocked) => {
                 if target.continuation_required {
+                    if dispatched_attempt == 0
+                        && let Some(guard) = state.analytics(
+                            exchange.request_id.clone(),
+                            exchange.request_id.clone(),
+                            1,
+                            exchange.started_at_ms,
+                            target,
+                            &exchange.analytics_context,
+                        )
+                        && let Ok(mut tracker) = guard.tracker.lock()
+                    {
+                        tracker.headers(409);
+                        tracker.finish(AnalyticsOutcome::Failed);
+                    }
                     let headers = blocked
                         .retry_after
                         .into_iter()
@@ -82,7 +96,8 @@ pub(super) async fn dispatch(
                 continue;
             }
         };
-        let attempt = index + 1;
+        dispatched_attempt = dispatched_attempt.saturating_add(1);
+        let attempt = dispatched_attempt;
         let request_id = &exchange.request_id;
         let operation = telemetry.operation("gateway.attempt", velune_telemetry::SpanKind::Client);
         let dispatcher = operation
@@ -106,12 +121,19 @@ pub(super) async fn dispatch(
                 model_slot = target.model_slot
             )
         });
-        let analytics = if attempt == 1 {
-            state.analytics(request_id.clone(), exchange.started_at_ms, target)
+        let (attempt_request_id, started_at_ms) = if attempt == 1 {
+            (request_id.clone(), exchange.started_at_ms)
         } else {
-            state.analytics(format!("{request_id}/{attempt}"), now_ms(), target)
+            (format!("{request_id}/{attempt}"), now_ms())
         };
-        // Health and sticky success have identical semantics with or without a sink.
+        let analytics = state.analytics(
+            attempt_request_id,
+            request_id.clone(),
+            attempt,
+            started_at_ms,
+            target,
+            &exchange.analytics_context,
+        );
         let tracker = analytics
             .as_ref()
             .map(|guard| guard.tracker.clone())
@@ -128,18 +150,42 @@ pub(super) async fn dispatch(
         .instrument(attempt_span.clone())
         .with_subscriber(dispatcher)
         .await;
-        if matches!(&end, AttemptEnd::Completed)
-            || tracker.lock().expect("owned analytics tracker").completed()
+        let (usage, ms) = tracker.lock().expect("owned tracker").sample();
+        let completed = matches!(&end, AttemptEnd::Completed);
+        if let Some(b) = target.budget.as_deref()
+            && b.credits
+                .as_ref()
+                .is_some_and(|c| c.balance_cents.is_some())
+            && (completed || usage.input.is_some() || usage.output.is_some())
         {
-            permit.completed(
-                &target.route_key,
-                &target.model_record_key,
-                if target.sticky {
-                    state.session.as_ref()
-                } else {
-                    None
-                },
-            );
+            state
+                .quotas
+                .record_usage(&target.provider_id, target.model.as_str(), b, usage);
+        }
+        if completed {
+            let reason = if target.continuation_required {
+                "continuation"
+            } else if attempt > 1 {
+                "failover"
+            } else {
+                &target.reason
+            };
+            permit.selected(&state.candidate(target), reason);
+            if permit.refresh_after {
+                state.quotas.refresh_quota(&target.provider_id);
+            }
+            permit.speed(&target.model_record_key, ms);
+            if let Some(session) = &state.session {
+                for (d, r) in target.path.iter().enumerate() {
+                    if r.keeps_session() {
+                        permit.bind_session(
+                            &r.record_key,
+                            state.candidate(target).member(d),
+                            session,
+                        )
+                    }
+                }
+            }
         }
         drop(analytics);
         let failure = match end {
@@ -209,6 +255,21 @@ pub(super) async fn dispatch(
         )
         .await;
     } else {
+        if dispatched_attempt == 0
+            && let Some(first) = candidates.first()
+            && let Some(guard) = state.analytics(
+                exchange.request_id.clone(),
+                exchange.request_id.clone(),
+                1,
+                exchange.started_at_ms,
+                first,
+                &exchange.analytics_context,
+            )
+            && let Ok(mut tracker) = guard.tracker.lock()
+        {
+            tracker.headers(unavailable.status());
+            tracker.finish(AnalyticsOutcome::Failed);
+        }
         tracing::warn!(
             event = "gateway_scheduling_unavailable",
             http_status = unavailable.status(),
@@ -218,7 +279,6 @@ pub(super) async fn dispatch(
     }
 }
 
-/// One attempt against one route target.
 struct Attempt<'a> {
     permit: &'a Arc<SchedulePermit>,
     state: &'a Arc<Ingress>,
@@ -229,8 +289,8 @@ struct Attempt<'a> {
 }
 
 impl Attempt<'_> {
-    fn track(&self, record: impl FnOnce(&mut Tracker)) {
-        record(&mut self.tracker.lock().expect("owned analytics tracker"));
+    fn track<T>(&self, record: impl FnOnce(&mut Tracker) -> T) -> T {
+        record(&mut self.tracker.lock().expect("owned analytics tracker"))
     }
 
     fn cli(&self) -> bool {
@@ -246,7 +306,6 @@ impl Attempt<'_> {
         }
     }
 
-    /// Ends the attempt before anything was sent; another member may serve it.
     fn abandon(&mut self, reason: &'static str, status: u16, message: &'static str) -> AttemptEnd {
         self.track(|tracker| tracker.finish(AnalyticsOutcome::Failed));
         self.observation.finish(reason);
@@ -257,52 +316,51 @@ impl Attempt<'_> {
         ))
     }
 
-    /// Resolve the target's credential and send; a rejected refreshable
-    /// credential is recovered once and the request sent again.
     async fn run(mut self, exchange: &Exchange) -> AttemptEnd {
         self.observation
             .transport(if self.cli() { "cli" } else { "http" });
         tracing::info!(event = "gateway_attempt_started");
         let mut body = exchange.body.clone();
-        // The gateway alone resolves ingress aliases. Gemini's model lives in
-        // the path, but converters still use it to select model-specific rules.
         if self.target.protocol != Protocol::Gemini || exchange.protocol != Protocol::Gemini {
             body["model"] = Value::String(self.target.model.as_str().to_owned());
         }
-        let plan = if exchange.protocol == self.target.protocol {
-            None
-        } else {
-            match velune_ai_provider::translation::prepare(
-                exchange.protocol,
-                self.target.protocol,
-                &body,
-                self.target.max_output_tokens,
-            ) {
-                Ok(plan) => {
-                    tracing::info!(
-                        event = "gateway_translation_prepared",
-                        source_protocol = ?exchange.protocol,
-                        target_protocol = ?self.target.protocol,
-                    );
-                    body = plan.request().clone();
-                    Some(plan)
-                }
-                Err(error) => {
-                    tracing::warn!(event = "gateway_translation_failed", field = error.field);
-                    return self.abandon(
-                        "translation_failed",
-                        400,
-                        if error.field == "max_tokens_required" {
-                            "protocol conversion requires max_tokens or a configured model output limit"
-                        } else {
-                            "protocol conversion failed for the selected provider"
-                        },
-                    );
-                }
+        let input = IncomingRequest {
+            from: exchange.protocol,
+            body,
+            target_output_limit: self.target.max_output_tokens,
+        };
+        let prepared = match self.target.execution_backend {
+            ExecutionBackend::Http => NativeHttp::prepare_request(input, self.target.protocol),
+            ExecutionBackend::ClaudeCli { .. } => ClaudeCode::prepare_request(input),
+            ExecutionBackend::AcpCli => AcpProvider::prepare_request(input),
+        };
+        let PreparedRequest {
+            mut body,
+            translation: plan,
+            notes,
+        } = match prepared {
+            Ok(request) => request,
+            Err(PrepareError::Unsupported { code, message }) => {
+                return self.abandon(code, 422, message);
+            }
+            Err(PrepareError::Translation(error)) => {
+                tracing::warn!(event = "gateway_translation_failed", field = error.field);
+                return self.abandon("translation_failed", 400, error.request_message());
             }
         };
-        // The model record's extra parameters override what translation set;
-        // a field the upstream rejects fails the request with its own error.
+        if plan.is_some() {
+            tracing::info!(
+                event = "gateway_translation_prepared",
+                source_protocol = ?exchange.protocol,
+                target_protocol = ?self.target.protocol,
+            );
+        }
+        for note in notes {
+            tracing::info!(
+                event = "gateway_translation_note", code = note.code,
+                field = note.field, phase = "request", protocol = ?exchange.protocol
+            );
+        }
         if let Some(object) = body.as_object_mut() {
             for (key, value) in &self.target.request_parameters {
                 object.insert(key.clone(), Value::String(value.clone()));
@@ -313,6 +371,9 @@ impl Attempt<'_> {
             } else if exchange.protocol == Protocol::Gemini {
                 object.insert("stream".into(), Value::Bool(exchange.stream));
             }
+        }
+        if self.state.analytics.is_some() {
+            self.track(|tracker| tracker.measure_payload(&body, self.target.context_window));
         }
         let request = NativeRequest {
             model: self.target.model.clone(),
@@ -330,9 +391,6 @@ impl Attempt<'_> {
         let sender = self.sender.clone();
         let model = self.target.model.as_str().to_owned();
         let (upstream, receiver) = mpsc::channel(1);
-        // A failed attempt that emitted no headers has nothing to convert. A
-        // successful one retains its own tool state, model rules and limits.
-        // Both futures stay in the ingress task for cancellation and backpressure.
         let native = async {
             let end = Attempt {
                 sender: &upstream,
@@ -345,7 +403,11 @@ impl Attempt<'_> {
         };
         let conversion =
             crate::translation::deliver(plan, model, exchange.stream, receiver, sender);
-        tokio::join!(native, conversion).0
+        let (end, delivered) = tokio::join!(native, conversion);
+        match end {
+            AttemptEnd::Completed if !delivered => AttemptEnd::Settled,
+            end => end,
+        }
     }
 
     async fn execute(mut self, request: NativeRequest) -> AttemptEnd {
@@ -359,7 +421,6 @@ impl Attempt<'_> {
             Ok(credential) => credential,
             Err(error) => {
                 tracing::warn!(event="gateway_credential_failed",kind=?error);
-                // Resolved on this machine; another member's source may still work.
                 return self.abandon(
                     "credential_failed",
                     503,
@@ -370,9 +431,7 @@ impl Attempt<'_> {
         let recovery = credential.recovery.clone();
         let account = match &credential.material {
             CredentialMaterial::Http { account_id, .. } => account_id.clone(),
-            CredentialMaterial::LocalSession { .. } | CredentialMaterial::AntigravityCli { .. } => {
-                None
-            }
+            CredentialMaterial::LocalSession { .. } | CredentialMaterial::AcpCli { .. } => None,
         };
         let Some(rejected_token) = credential
             .token()
@@ -423,8 +482,6 @@ impl Attempt<'_> {
     }
 
     async fn send(&mut self, request: NativeRequest, credential: ResolvedCredential) -> AttemptEnd {
-        // Resolution can await owner verification; never dispatch newly resolved
-        // material under a Runner whose captured binding was invalidated meanwhile.
         let provider = &self.target.provider_id;
         if self.state.health.epoch(&self.state.gateway_id, provider)
             != self.state.provider_epochs[provider]
@@ -492,15 +549,13 @@ impl Attempt<'_> {
                     },
                 )?)
             }
-            ExecutionBackend::AntigravityCli => {
-                let CredentialMaterial::AntigravityCli { launch } = credential.material else {
-                    return Err(InvalidContract(
-                        "Antigravity CLI requires an execution target",
-                    ));
+            ExecutionBackend::AcpCli => {
+                let CredentialMaterial::AcpCli { launch } = credential.material else {
+                    return Err(InvalidContract("ACP CLI requires an execution target"));
                 };
-                Box::new(Antigravity::new(
-                    self.state.backends.antigravity.clone(),
-                    AntigravityConfig {
+                Box::new(AcpProvider::new(
+                    self.state.backends.acp_cli.clone(),
+                    AcpConfig {
                         launch,
                         session: self.state.backend_session(),
                         binding: self.state.backend_bindings[&self.target.provider_id].clone(),
@@ -536,32 +591,21 @@ impl Attempt<'_> {
             Err(_) => "upstream_failed",
         });
         match completion {
-            Ok(NativeSuccess {
-                output: NativeOutput::Json(body),
-                completed,
-            }) => {
-                self.permit.responded(body.meta.status);
-                tracing::info!(
-                    event = "gateway_upstream_headers",
-                    http_status = body.meta.status
-                );
-                self.track(|tracker| tracker.json(body.meta.status, body.body.get()));
-                let delivered = send_json(self.sender, body).await;
-                if !delivered {
-                    self.track(|tracker| tracker.finish(AnalyticsOutcome::Cancelled));
-                    self.observation.finish("downstream_closed");
+            Ok(NativeSuccess { output, completed }) => {
+                if let NativeOutput::Json(body) = output {
+                    self.permit.responded(body.meta.status);
+                    tracing::info!(
+                        event = "gateway_upstream_headers",
+                        http_status = body.meta.status
+                    );
+                    self.track(|tracker| tracker.json(body.meta.status, body.body.get()));
+                    if !send_json(self.sender, body).await {
+                        self.track(|tracker| tracker.finish(AnalyticsOutcome::Cancelled));
+                        self.observation.finish("downstream_closed");
+                        return AttemptEnd::Settled;
+                    }
                 }
-                if delivered && completed {
-                    AttemptEnd::Completed
-                } else {
-                    AttemptEnd::Settled
-                }
-            }
-            Ok(NativeSuccess {
-                output: NativeOutput::Stream(_),
-                completed,
-            }) => {
-                if completed {
+                if completed || self.track(|tracker| tracker.completed()) {
                     AttemptEnd::Completed
                 } else {
                     AttemptEnd::Settled
@@ -574,6 +618,9 @@ impl Attempt<'_> {
     async fn failed(&mut self, failure: NativeFailure, headers_sent: bool) -> AttemptEnd {
         use NativeErrorKind as Kind;
         let kind = failure.kind;
+        if kind == Kind::Timeout {
+            self.track(Tracker::mark_timeout);
+        }
         let status = failure.response.as_ref().map(|meta| meta.status);
         if kind == Kind::Cancelled {
             tracing::info!(event = "gateway_dispatch_canceled");
@@ -590,6 +637,7 @@ impl Attempt<'_> {
                 kind = ?kind,
                 http_status = status,
                 response_started = headers_sent,
+                submitted = failure.submitted,
             );
         }
         self.track(|tracker| match (&failure.body, status) {
@@ -601,19 +649,21 @@ impl Attempt<'_> {
             tracing::info!(event = "gateway_upstream_headers", http_status = status);
         }
         if kind == Kind::QuotaExhausted {
-            self.state.quotas.quota_exhausted(&self.target.provider_id);
+            self.state.quotas.refresh_quota(&self.target.provider_id);
         }
         if headers_sent {
-            // A broken body after a valid response only failed this exchange.
-            // The committed stream ends without replay or a provider-wide pause.
             let _ = self.sender.send(WireEvent::Failed).await;
             return AttemptEnd::Settled;
         }
         let unreachable = matches!(kind, Kind::Transport | Kind::Timeout);
         let cli = self.cli();
-        // A permission failure allows switching only on an actual upstream
-        // HTTP 403. A locally synthesized 403 keeps the terminal policy.
-        let next = if kind == Kind::Permission && status != Some(403) {
+        let next = if !failure.submitted
+            && (kind == Kind::Unsupported || (cli && kind == Kind::ProviderFailure))
+        {
+            // The member rejected the request shape or failed to prepare its
+            // CLI. No prompt was sent. Auth and input errors remain terminal.
+            NextCandidate::Allowed { cooldown: None }
+        } else if kind == Kind::Permission && status != Some(403) {
             NextCandidate::Stop { cooldown: None }
         } else {
             next_candidate(
@@ -623,7 +673,6 @@ impl Attempt<'_> {
                 ) || (status == Some(402)
                     && structured_quota_error(failure.body.as_ref().map(Payload::get))),
                 kind == Kind::Cancelled,
-                // An HTTP request that got no answer may be generated again.
                 unreachable
                     || (!cli
                         && kind == Kind::ProviderFailure
@@ -633,7 +682,6 @@ impl Attempt<'_> {
                 failure.response.as_ref().map_or(&[], |meta| &meta.headers),
             )
         };
-        // A local execution backend may already have acted on what it received.
         let next = if cli && failure.submitted {
             NextCandidate::Stop {
                 cooldown: next.cooldown(),
@@ -653,7 +701,15 @@ impl Attempt<'_> {
             },
             meta: failure.response,
             body: failure.body,
-            message: "upstream request failed",
+            message: match kind {
+                Kind::Unsupported => "selected provider does not support this request",
+                Kind::InvalidInput => "provider rejected the request format",
+                Kind::Permission => "provider denied permission",
+                Kind::Authentication => "provider authentication failed",
+                Kind::RateLimited => "provider rate limit reached",
+                Kind::Timeout => "provider request timed out",
+                _ => "upstream request failed",
+            },
             next,
             authentication: kind == Kind::Authentication,
         })
@@ -671,8 +727,6 @@ fn allow_auth_failover(mut result: AttemptEnd) -> AttemptEnd {
     result
 }
 
-/// Forward what the provider delivers to the caller, recording it and
-/// whether the response head was sent.
 fn sink(
     sender: mpsc::Sender<WireEvent>,
     tracker: SharedTracker,

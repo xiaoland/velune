@@ -1,8 +1,6 @@
-//! Progress of an interactive provider login, as its source adapter reports it.
 use crate::SettingOption;
 use serde::{Deserialize, Serialize};
 
-/// A login's state and the events since the last poll.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct LoginProgress {
     pub running: bool,
@@ -15,12 +13,9 @@ impl LoginProgress {
     }
 }
 
-/// One step of a login, as the source adapter reports it; the wire form is
-/// `{"type": "prompt" | "notify" | "result", ...}`.
 #[derive(Debug, Clone, Serialize, Deserialize, uniffi::Enum)]
 #[serde(tag = "type")]
 pub enum AuthenticationEvent {
-    /// The login waits for an answer to `prompt`, sent back under `id`.
     #[serde(rename = "prompt")]
     Asked {
         id: String,
@@ -30,7 +25,6 @@ pub enum AuthenticationEvent {
     Notified {
         notification: AuthenticationNotification,
     },
-    /// The login ended; `ok` means its credential was written.
     #[serde(rename = "result")]
     Finished {
         ok: bool,
@@ -59,6 +53,8 @@ pub struct AuthenticationNotification {
     pub instructions: Option<String>,
     pub user_code: Option<String>,
     pub verification_uri: Option<String>,
+    pub poll_interval_seconds: Option<u32>,
+    pub expires_at_unix_ms: Option<i64>,
 }
 
 impl AuthenticationEvent {
@@ -74,7 +70,6 @@ impl AuthenticationEvent {
         Self::Notified { notification }
     }
 
-    /// The login finished and its credential was written.
     pub fn succeeded(&self) -> bool {
         matches!(self, Self::Finished { ok: true, .. })
     }

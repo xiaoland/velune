@@ -1,27 +1,24 @@
 use crate::{RemoteError, Result, identity::random_id};
 use serde::{Deserialize, Serialize};
 use std::{net::SocketAddr, time::Duration};
+pub use velune_application_api::RequestId;
 use velune_application_api::{ApplicationReply, ClientViewId, Command, ExecutionContext, Failure};
 
 pub const PROTOCOL_VERSION: u16 = 3;
-/// Application envelope version. The dialing descriptor, ALPN and pairing
-/// keep their own v3 contract so already authorized devices can connect.
-pub(crate) const APPLICATION_WIRE_VERSION: u16 = 4;
-pub(crate) fn supports_wire_version(version: u16) -> bool {
-    matches!(version, PROTOCOL_VERSION | APPLICATION_WIRE_VERSION)
-}
+pub(crate) const APPLICATION_WIRE_VERSION: u16 = 53;
+pub(crate) const MAX_SUBMIT_WAIT_MS: u16 = 3_000;
+pub(crate) const MAX_QUERY_WAIT_MS: u16 = 10_000;
 pub const MAX_FRAME_BYTES: usize = 32 * 1024 * 1024;
 pub(crate) const ALPN: &[u8] = b"velune/remote/3";
+// Same requests and application version. Large replies may have a DEFLATE envelope.
+pub(crate) const RETAINED_ALPN: &[u8] = b"velune/remote/3+deflate+messages";
+pub(crate) const DEFLATE_ALPN: &[u8] = b"velune/remote/3+deflate";
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, uniffi::Enum)]
-pub enum RelayConfig {
-    #[default]
-    Disabled,
-    /// Explicit opt-in to n0's public development infrastructure, without a production SLA.
-    DevelopmentPublic,
-    Custom {
-        urls: Vec<String>,
-    },
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, uniffi::Record)]
+#[serde(deny_unknown_fields)]
+pub struct RelayConfig {
+    pub built_in: bool,
+    pub urls: Vec<String>,
 }
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, uniffi::Enum)]
 pub enum DiscoveryConfig {
@@ -30,14 +27,12 @@ pub enum DiscoveryConfig {
     CustomPkarr {
         urls: Vec<String>,
     },
-    /// Publish and resolve addresses using n0's public DNS/pkarr services.
     DevelopmentPublic,
 }
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, uniffi::Enum)]
 pub enum PathPolicy {
     #[default]
     Automatic,
-    /// Controlled diagnostics only: disables direct IP transports.
     RelayOnly,
 }
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -47,14 +42,16 @@ pub struct EndpointConfig {
     pub local_discovery: bool,
     pub path_policy: PathPolicy,
     pub discovery: DiscoveryConfig,
-    /// Empty uses iroh's normal interfaces; loopback addresses support isolated checks.
     pub bind_addresses: Vec<SocketAddr>,
     pub request_timeout: Duration,
 }
 impl Default for EndpointConfig {
     fn default() -> Self {
         Self {
-            relay: RelayConfig::DevelopmentPublic,
+            relay: RelayConfig {
+                built_in: true,
+                urls: Vec::new(),
+            },
             relay_credentials: Vec::new(),
             local_discovery: true,
             path_policy: PathPolicy::Automatic,
@@ -65,7 +62,6 @@ impl Default for EndpointConfig {
     }
 }
 
-/// Public dialing information is not a pairing credential.
 #[derive(Debug, Clone, Serialize, Deserialize, uniffi::Record)]
 #[serde(deny_unknown_fields)]
 pub struct EndpointDescriptor {
@@ -96,27 +92,17 @@ impl EndpointDescriptor {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, uniffi::Record)]
-#[serde(deny_unknown_fields)]
-pub struct RequestId {
-    pub incarnation: String,
-    pub client: String,
-    pub sequence: u64,
-}
-impl RequestId {
-    pub(crate) fn validate(&self, incarnation: &str) -> Result<()> {
-        validate_id(&self.incarnation)?;
-        validate_id(&self.client)?;
-        if self.incarnation != incarnation {
-            return Err(RemoteError::ServerRestarted);
-        }
-        if self.sequence == 0 {
-            return Err(RemoteError::InvalidRequestId);
-        }
-        Ok(())
+pub(crate) fn validate_request_id(id: &RequestId, incarnation: &str) -> Result<()> {
+    validate_id(&id.incarnation)?;
+    validate_id(&id.client)?;
+    if id.incarnation != incarnation {
+        return Err(RemoteError::ServerRestarted);
     }
+    if id.sequence == 0 {
+        return Err(RemoteError::InvalidRequestId);
+    }
+    Ok(())
 }
-/// Keeps request numbering stable when an application reconnects to an endpoint.
 #[derive(Clone)]
 pub struct ClientSession {
     pub(crate) id: String,
@@ -135,9 +121,7 @@ impl ClientSession {
 pub enum RequestStatus {
     Running,
     Completed(std::result::Result<Box<ApplicationReply>, Failure>),
-    /// This incarnation never accepted this request.
     Unknown,
-    /// The result is unavailable below the acceptance high-water mark. Reusing the ID never executes it again.
     ResultExpired,
     Failed(RemoteError),
 }
@@ -166,6 +150,8 @@ pub(crate) enum Request {
     },
     PairReady {
         attempt_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        contact: Option<crate::TrustContact>,
     },
     PairStatus {
         attempt_id: String,
@@ -179,12 +165,35 @@ pub(crate) enum Request {
         execution: ExecutionContext,
         command: Box<Command>,
         trace_context: Option<velune_telemetry::TraceCarrier>,
+        // The field started as an observation hint. Older hosts ignore it
+        // on effects and return Running, so the original ID can be queried.
+        #[serde(
+            rename = "observation_wait_ms",
+            default,
+            skip_serializing_if = "Option::is_none"
+        )]
+        completion_wait_ms: Option<u16>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        retained: Option<crate::RetainedMessages>,
     },
     Query {
         id: RequestId,
         trace_context: Option<velune_telemetry::TraceCarrier>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        wait_ms: Option<u16>,
     },
-    ReadTelemetryProfile,
+    /// Originating Velune device invokes its agent's operation on the owning device.
+    AgentMcp {
+        caller: String,
+        #[serde(rename = "call")]
+        operation: serde_json::Value,
+    },
+    ReadTelemetrySettings,
+    UpdateTelemetrySettings {
+        expected_revision: u64,
+        preference: velune_telemetry::TelemetryPreference,
+        profile: Option<velune_telemetry::TelemetryProfile>,
+    },
 }
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "reply", content = "value", rename_all = "camelCase")]
@@ -192,8 +201,61 @@ pub(crate) enum Reply {
     Hello(EndpointDescriptor),
     Pairing(crate::pairing::PairingWireState),
     Status(RequestStatus),
-    TelemetryProfile(Option<velune_telemetry::TelemetryProfile>),
+    AgentMcp(velune_mcp::Envelope),
+    TelemetrySettings(velune_telemetry::TelemetrySettings),
     Error(RemoteError),
+}
+
+impl Reply {
+    pub(crate) fn measured_observation(&self) -> Option<&'static str> {
+        use velune_application_api::Response;
+        let Self::Status(RequestStatus::Completed(Ok(result))) = self else {
+            return None;
+        };
+        match &result.response {
+            Response::ReadConversationHistoryPage(_) => Some("history_page"),
+            Response::ReadConversation(_) => Some("full_history"),
+            Response::ReadComposerTargetBasis(_) => Some("composer_basis"),
+            Response::ResolveAgentUri(_) => Some("agent_uri"),
+            _ => None,
+        }
+    }
+}
+
+pub(crate) fn read_application<T: serde::de::DeserializeOwned>(
+    bytes: &[u8],
+    local: u16,
+) -> Result<T> {
+    let envelope: Envelope<&serde_json::value::RawValue> =
+        serde_json::from_slice(bytes).map_err(|_| RemoteError::Protocol)?;
+    if envelope.version != local {
+        return Err(RemoteError::ApplicationWireMismatch {
+            local,
+            peer: envelope.version,
+        });
+    }
+    serde_json::from_str(envelope.body.get()).map_err(|_| RemoteError::Protocol)
+}
+
+pub(crate) fn read_application_reply(bytes: &[u8], local: u16) -> Result<Reply> {
+    match read_application(bytes, local) {
+        Ok(Reply::Error(error)) => Err(error),
+        // Earlier peers reported only the transport version when rejecting a request.
+        Err(RemoteError::ApplicationWireMismatch {
+            peer: PROTOCOL_VERSION,
+            ..
+        }) if matches!(
+            serde_json::from_slice::<Envelope<Reply>>(bytes),
+            Ok(Envelope {
+                body: Reply::Error(RemoteError::IncompatibleVersion),
+                ..
+            })
+        ) =>
+        {
+            Err(RemoteError::ApplicationWireUnreported { local })
+        }
+        result => result,
+    }
 }
 
 pub(crate) fn validate_id(id: &str) -> Result<()> {
@@ -212,5 +274,35 @@ impl std::fmt::Debug for EndpointConfig {
             .field("local_discovery", &self.local_discovery)
             .field("credential_count", &self.relay_credentials.len())
             .finish_non_exhaustive()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_transport_only_rejection_leaves_the_peer_wire_unknown() {
+        let local = APPLICATION_WIRE_VERSION;
+        let peer = PROTOCOL_VERSION;
+        let receive = |error| {
+            let bytes = serde_json::to_vec(&Envelope {
+                version: peer,
+                body: Reply::Error(error),
+            })
+            .unwrap();
+            read_application_reply(&bytes, local).err().unwrap()
+        };
+        assert_eq!(
+            receive(RemoteError::IncompatibleVersion),
+            RemoteError::ApplicationWireUnreported { local }
+        );
+        assert_eq!(
+            receive(RemoteError::ApplicationWireMismatch {
+                local: peer,
+                peer: local,
+            }),
+            RemoteError::ApplicationWireMismatch { local, peer }
+        );
     }
 }

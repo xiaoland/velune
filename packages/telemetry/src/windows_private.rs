@@ -1,14 +1,15 @@
-//! Protected DACLs keep credentials private even when VELUNE_HOME is on a shared NTFS directory.
 use std::{io, path::Path, ptr, sync::OnceLock};
 use windows_sys::Win32::{
     Foundation::{CloseHandle, HANDLE, LocalFree},
     Security::{
+        ACE_HEADER, ACL,
         Authorization::{
             ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
             SDDL_REVISION_1,
         },
-        DACL_SECURITY_INFORMATION, GetTokenInformation, PROTECTED_DACL_SECURITY_INFORMATION,
-        SetFileSecurityW, TOKEN_QUERY, TOKEN_USER, TokenUser,
+        DACL_SECURITY_INFORMATION, GetAce, GetFileSecurityW, GetSecurityDescriptorControl,
+        GetSecurityDescriptorDacl, GetTokenInformation, PROTECTED_DACL_SECURITY_INFORMATION,
+        SE_DACL_PROTECTED, SetFileSecurityW, TOKEN_QUERY, TOKEN_USER, TokenUser,
     },
     System::Threading::{GetCurrentProcess, OpenProcessToken},
 };
@@ -114,6 +115,74 @@ pub(crate) fn protect(path: &Path, directory: bool) -> io::Result<()> {
     } == 0
     {
         return Err(io::Error::last_os_error());
+    }
+    verify_private_dacl(&name, descriptor)
+}
+
+fn verify_private_dacl(name: &[u16], expected: *mut std::ffi::c_void) -> io::Result<()> {
+    let mut required = 0;
+    unsafe {
+        GetFileSecurityW(
+            name.as_ptr(),
+            DACL_SECURITY_INFORMATION,
+            ptr::null_mut(),
+            0,
+            &mut required,
+        );
+    }
+    if required == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let mut bytes = vec![0usize; (required as usize).div_ceil(std::mem::size_of::<usize>())];
+    let actual = bytes.as_mut_ptr().cast();
+    if unsafe {
+        GetFileSecurityW(
+            name.as_ptr(),
+            DACL_SECURITY_INFORMATION,
+            actual,
+            required,
+            &mut required,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    let mut control = 0;
+    let mut revision = 0;
+    if unsafe { GetSecurityDescriptorControl(actual, &mut control, &mut revision) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let acl_error = || {
+        io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "expected a protected user-only DACL",
+        )
+    };
+    if (control & SE_DACL_PROTECTED) == 0 {
+        return Err(acl_error());
+    }
+
+    let ace = |descriptor| -> io::Result<Vec<u8>> {
+        let mut present = 0;
+        let mut defaulted = 0;
+        let mut acl: *mut ACL = ptr::null_mut();
+        if unsafe { GetSecurityDescriptorDacl(descriptor, &mut present, &mut acl, &mut defaulted) }
+            == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        if present == 0 || acl.is_null() || unsafe { (*acl).AceCount } != 1 {
+            return Err(acl_error());
+        }
+        let mut ace = ptr::null_mut();
+        if unsafe { GetAce(acl, 0, &mut ace) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let size = unsafe { (*ace.cast::<ACE_HEADER>()).AceSize };
+        Ok(unsafe { std::slice::from_raw_parts(ace.cast::<u8>(), usize::from(size)) }.to_vec())
+    };
+    if ace(actual)? != ace(expected)? {
+        return Err(acl_error());
     }
     Ok(())
 }

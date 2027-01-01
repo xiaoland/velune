@@ -1,4 +1,3 @@
-//! Typed edit dependencies distinguish enqueue/Written from validated outcomes.
 use super::*;
 
 fn fixture() -> (PiSession, std::path::PathBuf) {
@@ -72,6 +71,7 @@ for line in sys.stdin:
     let mut client = Client::spawn(config.clone()).unwrap();
     client.state().unwrap();
     let projection = PiProjection::new(ConversationSummary {
+        initiator: None,
         native_read_state: None,
         id: "pi:/synthetic/session.jsonl".into(),
         runtime_id: "pi".into(),
@@ -79,9 +79,11 @@ for line in sys.stdin:
         cwd: None,
         created_at_unix_ms: None,
         updated_at_unix_ms: None,
+        native_activity: None,
         can_rename: false,
         can_delete: false,
         parent_conversation_id: None,
+        fork_parent_id: None,
     });
     let mut session = PiSession::new(config);
     session.start(client, projection);
@@ -246,8 +248,6 @@ fn exact_prompt_outcome_and_eof_in_one_pump_preserve_acceptance_without_echo() {
                 images: vec![],
             })
             .unwrap();
-        // Pump admission once; then withhold all session processing until the
-        // helper has flushed its terminal response and closed stdout.
         let end = Instant::now() + Duration::from_secs(3);
         while !root.join("prompt-admitted").exists() {
             let _ = session.running.as_mut().unwrap().client.poll_pi();
@@ -262,7 +262,6 @@ fn exact_prompt_outcome_and_eof_in_one_pump_preserve_acceptance_without_echo() {
             std::thread::sleep(Duration::from_millis(2));
         }
         assert_eq!(items.iter().any(|item| matches!(item, PiPortItem::Receipt(receipt) if receipt.ticket==ticket && matches!(&receipt.phase, PiReceiptPhase::Outcome(_)))), text=="success-eof");
-        // Apply one owner batch with the connection already failure-closed.
         session.apply_port_items(items);
         let outcome = session
             .take_confirmation(ticket)

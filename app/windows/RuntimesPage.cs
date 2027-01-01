@@ -3,7 +3,6 @@ using Microsoft.UI.Xaml.Controls;
 
 namespace Velune;
 
-// This PC's Agent runtime instances: a list to add, import, edit and delete them.
 sealed partial class RuntimesPage : UserControl
 {
     const string DefaultGateway = "default";
@@ -11,73 +10,109 @@ sealed partial class RuntimesPage : UserControl
     readonly Core core;
     readonly SettingsWindow window;
     readonly ListView list = new() { SelectionMode = ListViewSelectionMode.Single, IsDoubleTapEnabled = true };
-    // Tells a runtime's type is no longer supported; failures go to 问题.
     readonly InfoBar failure = Ui.FailureBar();
-    readonly Button add = Ui.IconButton("\uE710", "添加 Agent 运行时实例");
-    readonly Button remove = Ui.IconButton("\uE738", "删除运行时实例");
-    readonly Button import = new() { Content = "快速导入…" };
-    readonly Button edit = new() { Content = "编辑…" };
-    // Offers the library's resources to a runtime just added.
+    readonly Button add = Ui.IconButton("\uE710", L10n.Text("添加代理实例"));
+    readonly Button remove = Ui.IconButton("\uE738", L10n.Text("删除代理"));
+    readonly Button import = new() { Content = L10n.Text("导入向导…") };
+    readonly Button edit = new() { Content = L10n.Text("编辑…") };
     readonly InfoBar offer = new() { Severity = InfoBarSeverity.Informational, IsClosable = true };
     RuntimeInstance[] instances = [];
     int reads;
     bool listed;
     RuntimeTypeDescriptor[] kinds = [];
     bool busy;
+    bool ready;
+    IReadOnlyDictionary<string, HarnessExecutableHealth>? executableHealth;
+    Device? listedDevice;
+    HarnessCatalog catalog = HarnessCatalog.Empty;
 
     internal RuntimesPage(Core core, SettingsWindow window, Action openLibrary)
     {
         this.core = core;
         this.window = window;
-        var library = new Button { Content = "打开资源库" };
+        var library = new Button { Content = L10n.Text("打开资源库") };
         library.Click += (_, _) =>
         {
             offer.IsOpen = false;
             openLibrary();
         };
         offer.ActionButton = library;
-        add.Click += (_, _) => Edit(null);
+        add.Click += async (_, _) => await Edit(null);
         remove.Click += (_, _) => Delete();
         import.Click += (_, _) => Import();
-        edit.Click += (_, _) => Edit(Chosen());
+        edit.Click += async (_, _) => await Edit(Chosen());
         list.SelectionChanged += (_, _) => ShowActions();
-        list.DoubleTapped += (_, _) => Edit(Chosen());
-        list.KeyDown += (_, e) =>
+        list.DoubleTapped += async (_, _) => await Edit(Chosen());
+        list.KeyDown += async (_, e) =>
         {
             if (e.Key == Windows.System.VirtualKey.Enter && Chosen() != null)
             {
                 e.Handled = true;
-                Edit(Chosen());
+                await Edit(Chosen());
             }
         };
-        Content = Ui.ListPage("Agent 运行时", new StackPanel { Spacing = 8, Children = { failure, offer } }, list, [add, import, remove], [edit]);
+        Content = Ui.ListPage(L10n.Text("代理"), new StackPanel { Spacing = 8, Children = { failure, offer } }, list, new[] { add, import, remove }, new[] { edit });
         ShowActions();
-        Loaded += (_, _) => Reload();
+        Unloaded += (_, _) => reads++;
     }
 
     RuntimeInstance? Chosen() => list.SelectedIndex is var index and >= 0 && index < instances.Length ? instances[index] : null;
 
     void ShowActions()
     {
-        add.IsEnabled = Addable().Any();
-        remove.IsEnabled = Chosen() != null && !busy;
-        import.IsEnabled = !busy;
-        edit.IsEnabled = Chosen() != null;
+        add.IsEnabled = ready && !busy && Addable().Any();
+        remove.IsEnabled = ready && Chosen() != null && !busy;
+        import.IsEnabled = ready && !busy;
+        edit.IsEnabled = ready && Chosen() != null && !busy;
     }
 
-    async void Reload()
+    internal async void Reload()
     {
+        if (window.IsClosed || !IsLoaded) return;
+        var device = window.ConfigurationDevice;
         var read = ++reads;
+        if (listedDevice != device)
+        {
+            executableHealth = null;
+            listedDevice = device;
+            listed = false;
+            ready = false;
+            catalog = HarnessCatalog.Empty;
+            kinds = [];
+            SetInstances([]);
+            listed = false;
+            offer.IsOpen = false;
+            Ui.Show(failure, "");
+        }
+        if (!window.CanConfigure(device))
+        {
+            ready = false;
+            SetInstances([]);
+            Ui.Show(failure, L10n.Text("此执行设备不可用。"));
+            return;
+        }
+        ready = false;
+        ShowActions();
         try
         {
-            var snapshot = await Task.Run(core.Local.List);
-            if (read != reads || !IsLoaded) return;
-            kinds = snapshot.RuntimeTypes;
-            SetInstances(snapshot.RuntimeInstances);
+            var (loadedCatalog, health) = await core.Call(device, NativeOperation.ConfigurationRead, application =>
+            {
+                var loaded = HarnessCatalog.Read(application);
+                return (loaded, application.ReadHarnessExecutableHealth());
+            });
+            if (read != reads || window.IsClosed) return;
+            executableHealth = health;
+            kinds = loadedCatalog.Types;
+            catalog = loadedCatalog;
+            ready = true;
+            SetInstances(catalog.Instances());
+            Ui.Show(failure, "");
         }
         catch (Exception problem)
         {
-            Problems.Report("读取 Agent 运行时", problem);
+            if (read != reads || window.IsClosed) return;
+            Ui.Show(failure, Core.Describe(problem));
+            Problems.Report(L10n.Text("读取代理"), problem, device);
         }
     }
 
@@ -87,7 +122,7 @@ sealed partial class RuntimesPage : UserControl
         var added = listed ? shown.Where(runtime => !instances.Any(known => known.Id == runtime.Id)).ToList() : [];
         listed = true;
         instances = shown;
-        if (added.Count > 0)
+        if (added.Count > 0 && window.ConfigurationDevice.IsLocal)
         {
             Offer(added);
         }
@@ -98,9 +133,9 @@ sealed partial class RuntimesPage : UserControl
             row.Padding = new Thickness(4, 6, 4, 6);
             var item = new ListViewItem { Content = row };
             item.ContextFlyout = Ui.Menu(
-                Ui.MenuItem("编辑…", () => Edit(runtime)),
-                Ui.MenuItem(runtime.Enabled ? "停用" : "启用", () => Upsert(runtime with { Enabled = !runtime.Enabled })),
-                Ui.MenuItem("删除…", () =>
+                Ui.MenuItem(L10n.Text("编辑…"), async () => await Edit(runtime)),
+                Ui.MenuItem(runtime.Enabled ? L10n.Text("停用") : L10n.Text("启用"), () => Upsert(runtime with { Enabled = !runtime.Enabled })),
+                Ui.MenuItem(L10n.Text("删除…"), () =>
                 {
                     list.SelectedItem = item;
                     Delete();
@@ -110,130 +145,154 @@ sealed partial class RuntimesPage : UserControl
         list.SelectedIndex = Array.FindIndex(instances, runtime => runtime.Id == selected) is var index and >= 0
             ? index
             : Math.Min(list.SelectedIndex, instances.Length - 1);
-        Ui.Placeholder(list, "还没有 Agent 运行时。用＋手动添加，或快速导入已安装的。");
+        Ui.Placeholder(list, window.ConfigurationDevice.IsLocal
+            ? L10n.Text("还没有代理。用＋手动添加，或通过导入向导设置。")
+            : L10n.Text("还没有代理。用＋手动添加。"));
         ShowActions();
     }
 
     string Summary(RuntimeInstance runtime)
     {
         var parts = new List<string> { Kind(runtime.TypeId)?.Name ?? runtime.TypeId.ToDisplayString() };
+        var environment = catalog.Environment(runtime.Id);
+        if (environment != null) parts.Add(environment.DisplayName());
+        else parts.Add(L10n.Text("需要选择运行环境"));
         if (!runtime.Enabled)
         {
-            parts.Add("已停用");
+            parts.Add(L10n.Text("已停用"));
         }
+        if (executableHealth?.GetValueOrDefault(runtime.Id) is HarnessExecutableHealth.Unavailable unavailable)
+            parts.Add(L10n.Text(unavailable.Message));
         return string.Join(" · ", parts);
     }
 
-    // Offer tells, after runtimes are added, that the library's resources
-    // can be enabled on them.
     async void Offer(List<RuntimeInstance> added)
     {
         try
         {
             var count = (await Task.Run(core.Local.ListResourceTemplates)).Length;
-            if (count > 0)
+            if (!window.IsClosed && window.ConfigurationDevice.IsLocal && count > 0)
             {
-                offer.Message = $"资源库中有 {count} 份资源，可以启用于“{string.Join("”“", added.Select(runtime => runtime.Name))}”。";
+                offer.Message = L10n.Text("资源库中有 {0} 份资源，可以启用于“{1}”。", count, string.Join(L10n.Text("、"), added.Select(runtime => runtime.Name)));
                 offer.IsOpen = true;
             }
         }
         catch (Exception problem)
         {
-            Problems.Report("读取资源库", problem);
+            Problems.Report(L10n.Text("读取资源库"), problem);
         }
     }
 
     RuntimeTypeDescriptor? Kind(RuntimeKind id) => kinds.FirstOrDefault(kind => kind.Id == id);
 
-    // Addable are the types an instance can be added of.
     IEnumerable<RuntimeTypeDescriptor> Addable() => kinds;
 
-    // Write runs one change against this PC's core, then shows the runtimes
-    // it reports; false keeps a dialog open with what failed.
-    async Task<bool> Write(string source, Func<VeluneApplication, RuntimeUpdate> work, TextBlock? shownIn = null)
+    async Task<bool> Write(Device device, string source, Func<VeluneApplication, RuntimeUpdate> work, TextBlock? shownIn = null)
     {
-        if (busy)
+        if (window.IsClosed || busy) return false;
+        if (!window.CanConfigure(device))
         {
+            var message = L10n.Text("此执行设备不可用。");
+            if (shownIn != null) Ui.Show(shownIn, message);
+            else Ui.Show(failure, message);
             return false;
         }
         busy = true;
         ShowActions();
         try
         {
-            var update = await Task.Run(() => work(core.Local));
-            kinds = update.RuntimeTypes;
-            SetInstances(update.RuntimeInstances);
+            await core.Call(device, NativeOperation.ConfigurationWrite, work);
+            if (window.ConfigurationDevice == device) Reload();
             return true;
         }
         catch (Exception problem)
         {
-            // A dialog covers the title bar's way to 问题, so it says why too.
-            if (shownIn != null)
+            if (!window.IsClosed)
             {
-                Ui.Show(shownIn, Core.Describe(problem));
+                if (shownIn != null) Ui.Show(shownIn, Core.Describe(problem));
+                else if (window.ConfigurationDevice == device) Ui.Show(failure, Core.Describe(problem));
             }
-            Problems.Report(source, problem);
+            Problems.Report(source, problem, device);
             return false;
         }
         finally
         {
             busy = false;
-            ShowActions();
+            if (!window.IsClosed) ShowActions();
         }
     }
 
-    async void Upsert(RuntimeInstance runtime) => await Write("保存运行时「" + runtime.Name + "」", application => application.UpsertRuntime(runtime));
+    static RuntimeUpdate SaveHarness(VeluneApplication application, RuntimeInstance runtime,
+        AgentHarnessBindingSummary.Bound binding, AcpLaunch? launch = null) =>
+        application.UpsertAgentHarness(new AgentHarnessInput(runtime.Id, runtime.Name, runtime.Enabled,
+            runtime.TypeId, runtime.GatewayId, binding.RuntimeId, binding.Home, runtime.Settings, launch));
+
+    async void Upsert(RuntimeInstance runtime)
+    {
+        if (!ready || busy) return;
+        var device = window.ConfigurationDevice;
+        var binding = catalog.Binding(runtime.Id);
+        if (binding == null)
+        {
+            Ui.Show(failure, L10n.Text("请先编辑代理并选择运行环境。"));
+            return;
+        }
+        await Write(device, L10n.Text("保存代理「{value}」", runtime.Name), application => SaveHarness(application, runtime, binding));
+    }
 
     async void Delete()
     {
-        if (Chosen() is not { } runtime || busy)
+        if (!ready || Chosen() is not { } runtime || busy) return;
+        var device = window.ConfigurationDevice;
+        if (await Ui.Confirm(window, L10n.Text("删除代理？"), L10n.Text("原生会话、资源和配置文件仍保存在执行环境中。"), L10n.Text("删除")))
         {
-            return;
-        }
-        if (await Ui.Confirm(window, "删除运行时实例？", "只删除此配置实例；Agent 运行时自己的会话、资源和配置文件不会被删除。", "删除"))
-        {
-            await Write("删除运行时「" + runtime.Name + "」", application => application.DeleteRuntime(runtime.Id));
+            await Write(device, L10n.Text("删除代理「{value}」", runtime.Name), application => application.DeleteAgentHarness(runtime.Id));
         }
     }
 
-    // Edit adds a runtime instance by hand (existing is null), starting from
-    // template's type and settings when given, or edits one: its name,
-    // whether it runs, its type and the type's settings, its HOME, an ACP
-    // Agent's launch, and what its new conversations start with.
-    async void Edit(RuntimeInstance? existing, RuntimeInstance? template = null)
+    async Task Edit(RuntimeInstance? existing, string? environmentId = null, Action<RuntimeInstance>? saved = null)
     {
+        if (!ready || busy) return;
+        var device = window.ConfigurationDevice;
+        var openedCatalog = catalog;
         var addable = Addable().ToList();
         var kind = existing != null ? Kind(existing.TypeId)
-            : addable.FirstOrDefault(candidate => candidate.Id == template?.TypeId) ?? addable.FirstOrDefault();
+            : addable.FirstOrDefault();
         if (kind == null)
         {
-            Ui.Show(failure, existing == null ? "" : "这个运行时的类型已不受支持");
+            Ui.Show(failure, existing == null ? "" : L10n.Text("这个代理的类型已不受支持"));
             return;
         }
-        if (await ReadExtras(existing, kind) is not { } extras)
+        if (await ReadExtras(device, openedCatalog, existing, kind) is not { } extras
+            || window.ConfigurationDevice != device)
         {
             return;
         }
-        var home = new HomeSection(window, extras.Execution, extras.ManagedHome);
+        var home = new HomeSection(window, device, openedCatalog, extras, environmentId);
         var launch = new LaunchSection(extras.Launch);
-        var starts = new StartsSection(core, existing, kind, extras.Start);
+        var starts = new StartsSection(core, device, existing, kind, extras.Start);
         var startsDrafts = new Dictionary<RuntimeKind, StartsSection> { [kind.Id] = starts };
         var settingsDrafts = new Dictionary<RuntimeKind, Dictionary<string, string>>();
         var agent = new StackPanel();
         if (existing != null && kind.AgentInfo)
         {
-            agent.Children.Add(AgentInfo(existing));
+            agent.Children.Add(AgentInfo(device, existing));
         }
         var panel = new StackPanel { Spacing = 16, MinWidth = 440 };
-        var name = new TextBox { Header = "实例名称", Text = existing?.Name ?? (template?.TypeId == kind.Id ? template.Name : kind.Name) };
-        var enabled = new ToggleSwitch { Header = "启用此运行时", IsOn = existing?.Enabled ?? true };
+        var name = new TextBox { Header = L10n.Text("实例名称"), Text = existing?.Name ?? kind.Name };
+        var enabled = new ToggleSwitch { Header = L10n.Text("启用此代理"), IsOn = existing?.Enabled ?? true };
         var fields = new StackPanel { Spacing = 12 };
         var formError = Ui.Error();
         var values = new Dictionary<string, Func<string>>();
         var errors = new Dictionary<string, TextBlock>();
         var views = new Dictionary<string, FrameworkElement>();
+        var browseButtons = new List<Button>();
         void ShowDirectory()
         {
+            foreach (var browse in browseButtons)
+            {
+                browse.Visibility = home.UsesLocalPaths ? Visibility.Visible : Visibility.Collapsed;
+            }
             if (views.TryGetValue(RuntimeDirectoryKey, out var directory))
             {
                 directory.Visibility = home.Managed ? Visibility.Collapsed : Visibility.Visible;
@@ -265,16 +324,16 @@ sealed partial class RuntimesPage : UserControl
             values.Clear();
             errors.Clear();
             views.Clear();
+            browseButtons.Clear();
             launch.Element.Visibility = shown.LaunchOptions ? Visibility.Visible : Visibility.Collapsed;
             if (shown.Fields.Length > 0)
             {
-                fields.Children.Add(Ui.Text("实例配置", "BodyStrongTextBlockStyle"));
+                fields.Children.Add(Ui.Text(L10n.Text("实例配置"), "BodyStrongTextBlockStyle"));
             }
             agent.Visibility = existing?.TypeId == shown.Id && shown.AgentInfo ? Visibility.Visible : Visibility.Collapsed;
-            // Each type owns its fields, even when two fields have the same key.
             if (!settingsDrafts.TryGetValue(shown.Id, out var source))
             {
-                var seed = existing?.TypeId == shown.Id ? existing : template?.TypeId == shown.Id ? template : null;
+                var seed = existing?.TypeId == shown.Id ? existing : null;
                 source = new Dictionary<string, string>(seed?.Settings ?? []);
                 settingsDrafts[shown.Id] = source;
             }
@@ -282,7 +341,8 @@ sealed partial class RuntimesPage : UserControl
             {
                 var value = source.GetValueOrDefault(field.Key) ?? field.Value;
                 errors[field.Key] = Ui.Error();
-                var view = Ui.Field(FieldControl(field, value, values), field.Help ?? "", errors[field.Key]);
+                var view = Ui.Field(FieldControl(field, value, values, browseButtons, device, existing?.TypeId == shown.Id ? existing : null),
+                    L10n.Text(field.Help ?? ""), errors[field.Key]);
                 views[field.Key] = view;
                 fields.Children.Add(view);
             }
@@ -290,8 +350,9 @@ sealed partial class RuntimesPage : UserControl
         }
         home.Changed += ShowDirectory;
         panel.Children.Add(name);
-        panel.Children.Add(Ui.Field(enabled, "停用后不读取其历史，也不创建或执行新任务；原生会话数据保留。"));
-        var type = new ComboBox { Header = "类型", HorizontalAlignment = HorizontalAlignment.Stretch };
+        var enabledField = Ui.Field(enabled, L10n.Text("启用后可读取历史并创建和执行任务。"));
+        if (environmentId == null) panel.Children.Add(enabledField);
+        var type = new ComboBox { Header = L10n.Text("类型"), HorizontalAlignment = HorizontalAlignment.Stretch };
         foreach (var candidate in addable)
         {
             type.Items.Add(candidate.Name);
@@ -309,11 +370,10 @@ sealed partial class RuntimesPage : UserControl
             {
                 name.Text = kind.Name;
             }
-            // Models and permission modes belong to the selected type.
             var at = panel.Children.IndexOf(starts.Element);
             if (!startsDrafts.TryGetValue(kind.Id, out var next))
             {
-                next = new StartsSection(core, null, kind, null);
+                next = new StartsSection(core, device, null, kind, null);
                 startsDrafts[kind.Id] = next;
             }
             starts = next;
@@ -324,37 +384,54 @@ sealed partial class RuntimesPage : UserControl
         };
         panel.Children.Add(type);
         ShowFields(kind);
+        if (environmentId == null) panel.Children.Add(home.Element);
         panel.Children.Add(fields);
-        panel.Children.Add(home.Element);
         panel.Children.Add(launch.Element);
+        if (environmentId != null)
+        {
+            panel.Children.Add(home.Element);
+            panel.Children.Add(enabledField);
+        }
         panel.Children.Add(agent);
         panel.Children.Add(starts.Element);
         panel.Children.Add(formError);
 
         var dialog = new ContentDialog
         {
-            Title = existing == null ? "添加 Agent 运行时" : "编辑 Agent 运行时",
+            Title = environmentId != null ? L10n.Text("手动配置代理") : existing == null ? L10n.Text("添加代理") : L10n.Text("编辑代理"),
             Content = new ScrollViewer { Content = panel, Padding = new Thickness(0, 0, 16, 0), MaxHeight = 480 },
-            PrimaryButtonText = "保存",
-            CloseButtonText = "取消",
+            PrimaryButtonText = L10n.Text("保存"),
+            CloseButtonText = L10n.Text("取消"),
             DefaultButton = ContentDialogButton.Primary,
         };
         dialog.Resources["ContentDialogMaxWidth"] = 560.0;
         dialog.PrimaryButtonClick += async (_, e) =>
         {
             var deferral = e.GetDeferral();
-            // A stopped runtime needs none of its required fields, nor one
-            // with a managed HOME its runtime directory.
-            var missing = enabled.IsOn
-                ? kind.Fields.FirstOrDefault(field => field.Required && values[field.Key]().Trim().Length == 0 && !(field.Key == RuntimeDirectoryKey && home.Managed))
-                : null;
+            var invalidField = false;
             foreach (var field in kind.Fields)
             {
-                Ui.Show(errors[field.Key], field == missing ? "请填写“" + field.Label + "”" : "");
+                var value = values[field.Key]().Trim();
+                var message = "";
+                if (enabled.IsOn && !(field.Key == RuntimeDirectoryKey && home.Managed))
+                {
+                    if (field.Required && value.Length == 0)
+                    {
+                        message = L10n.Text("请填写“{value}”", L10n.Text(field.Label));
+                    }
+                    else if (value.Length > 0 && field.Kind is (SettingKind.FilePath or SettingKind.DirectoryPath)
+                        && !(value == "search" && field.ExecutableDiscovery != null && executableHealth != null)
+                        && !home.IsValidPath(value))
+                    {
+                        message = L10n.Text("请填写执行机器上的绝对路径");
+                    }
+                }
+                Ui.Show(errors[field.Key], message);
+                invalidField |= message.Length > 0;
             }
-            var execution = home.Read();
+            var policy = home.Read();
             var launched = kind.LaunchOptions ? launch.Read() : null;
-            if (missing != null || execution == null || (kind.LaunchOptions && launched == null))
+            if (invalidField || policy == null || (kind.LaunchOptions && launched == null))
             {
                 e.Cancel = true;
                 deferral.Complete();
@@ -369,9 +446,10 @@ sealed partial class RuntimesPage : UserControl
             try
             {
                 runtime = VeluneBindingsMethods.RuntimeWithNewConversationChoice(runtime, started);
-                e.Cancel = !await Write("保存运行时「" + runtime.Name + "」", application => launched != null
-                    ? application.UpsertAcpRuntime(runtime, execution, launched)
-                    : application.UpsertRuntimeWithExecution(runtime, execution), formError);
+                var binding = new AgentHarnessBindingSummary.Bound(home.RuntimeId!, policy);
+                e.Cancel = !await Write(device, L10n.Text("保存代理「{value}」", runtime.Name),
+                    application => SaveHarness(application, runtime, binding, launched), formError);
+                if (!e.Cancel) saved?.Invoke(runtime);
             }
             catch (Exception problem)
             {
@@ -383,137 +461,101 @@ sealed partial class RuntimesPage : UserControl
                 deferral.Complete();
             }
         };
-        await window.ShowDialog(dialog);
+        if (existing is { Enabled: true } && kind.RuntimeAuthentication)
+            dialog.SecondaryButtonText = L10n.Text("账号登录…");
+        if (await window.ShowDialog(dialog) == ContentDialogResult.Secondary && existing != null && !window.IsClosed)
+        {
+            var environment = openedCatalog.Environments.FirstOrDefault(runtime => runtime.Id == extras.Binding?.RuntimeId);
+            await ShowImportSetup(device, environment?.Name ?? "", [(existing.Id, existing.Name, existing.TypeId, existing.Enabled)], existing: true);
+        }
     }
 
-    // FieldControl is a setting's control; values reads what it holds.
-    FrameworkElement FieldControl(SettingField field, string value, Dictionary<string, Func<string>> values)
+    FrameworkElement FieldControl(SettingField field, string value, Dictionary<string, Func<string>> values, List<Button> browseButtons, Device device, RuntimeInstance? existing)
     {
         if (field.Kind == SettingKind.Choice)
         {
-            var choice = new ComboBox { Header = field.Label, HorizontalAlignment = HorizontalAlignment.Stretch, PlaceholderText = "选择" };
+            var choice = new ComboBox { Header = L10n.Text(field.Label), HorizontalAlignment = HorizontalAlignment.Stretch, PlaceholderText = L10n.Text("选择") };
             foreach (var option in field.Options)
             {
-                choice.Items.Add(option.Label);
+                choice.Items.Add(L10n.Text(option.Label));
             }
             choice.SelectedIndex = Array.FindIndex(field.Options, option => option.Id == value);
             values[field.Key] = () => choice.SelectedIndex >= 0 ? field.Options[choice.SelectedIndex].Id : "";
             return choice;
         }
-        var input = new TextBox { Header = field.Label, Text = value };
+        var input = new TextBox { Header = L10n.Text(field.Label), Text = value };
         values[field.Key] = () => input.Text;
-        if (field.Kind == SettingKind.Text)
+        if (field.Kind is not (SettingKind.FilePath or SettingKind.DirectoryPath))
         {
             return input;
         }
         var row = new Grid { ColumnSpacing = 8 };
         row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-        var browse = new Button { Content = "浏览…", VerticalAlignment = VerticalAlignment.Bottom };
+        var browse = new Button { Content = L10n.Text("浏览…"), VerticalAlignment = VerticalAlignment.Bottom };
+        browseButtons.Add(browse);
         browse.Click += async (_, _) =>
         {
-            var path = field.Kind == SettingKind.DirectoryPath ? await Native.PickFolder(window) : await Native.PickFile(window);
-            if (path != null)
+            try
             {
-                input.Text = path;
+                var path = field.Kind == SettingKind.DirectoryPath ? await Native.PickFolder(window) : await Native.PickFile(window);
+                if (path != null) input.Text = path;
+            }
+            catch (Exception problem)
+            {
+                Problems.Report(L10n.Text("选择文件路径"), problem);
             }
         };
         Grid.SetColumn(browse, 1);
         row.Children.Add(input);
         row.Children.Add(browse);
-        return row;
-    }
+        if (field.ExecutableDiscovery == null || executableHealth == null) return row;
 
-    // Import lists the runtimes discovery finds, to add them one by one.
-    async void Import()
-    {
-        var status = Ui.Text("正在发现运行时…");
-        var found = new StackPanel { Spacing = 8 };
-        var panel = new StackPanel { Spacing = 12, MinWidth = 480 };
-        panel.Children.Add(Ui.Muted("在 PATH 和常见安装位置查找已安装的运行时，包括 Antigravity。这里只读取公开版本。"));
-        panel.Children.Add(status);
-        panel.Children.Add(found);
-        var dialog = new ContentDialog
+        var mode = new ComboBox { Header = L10n.Text(field.Label) };
+        mode.Items.Add(L10n.Text("固定路径"));
+        mode.Items.Add(L10n.Text("跟随搜索"));
+        mode.SelectedIndex = value == "search" ? 1 : 0;
+        input.Text = value == "search" ? "" : value;
+        row.Visibility = mode.SelectedIndex == 0 ? Visibility.Visible : Visibility.Collapsed;
+        mode.SelectionChanged += (_, _) => row.Visibility = mode.SelectedIndex == 0 ? Visibility.Visible : Visibility.Collapsed;
+        values[field.Key] = () => mode.SelectedIndex == 1 ? "search" : input.Text;
+        var panel = new StackPanel { Spacing = 4, Children = { mode, row } };
+        if (existing is null) return panel;
+
+        var detect = new Button { Content = L10n.Text("重新检测") };
+        var results = new StackPanel { Spacing = 4 };
+        var error = Ui.Error();
+        panel.Children.Add(detect);
+        panel.Children.Add(results);
+        panel.Children.Add(error);
+        detect.Click += async (_, _) =>
         {
-            Title = "快速导入 Agent 运行时",
-            Content = new ScrollViewer { Content = panel, Padding = new Thickness(0, 0, 16, 0), MaxHeight = 480 },
-            PrimaryButtonText = "完成",
-            SecondaryButtonText = "重新发现",
-            DefaultButton = ContentDialogButton.Primary,
-        };
-        dialog.Resources["ContentDialogMaxWidth"] = 640.0;
-        async void Discover()
-        {
-            status.Text = "正在发现运行时…";
-            found.Children.Clear();
-            dialog.IsSecondaryButtonEnabled = false;
+            detect.IsEnabled = false;
+            results.Children.Clear();
+            Ui.Show(error, "");
             try
             {
-                var candidates = await Task.Run(() => Discovery.Discover(core.Local));
-                status.Text = candidates.Length == 0 ? "未发现运行时，可以手动添加。" : $"发现 {candidates.Length} 个运行时。";
+                var role = field.Key == "binary" ? ExecutableField.Binary : ExecutableField.NodeBinary;
+                var candidates = await core.Call(device, NativeOperation.ConfigurationRead,
+                    application => application.RedetectRuntimeExecutable(existing, role));
+                if (candidates.Length == 0) results.Children.Add(Ui.Muted(L10n.Text("未找到候选程序")));
                 foreach (var candidate in candidates)
                 {
-                    found.Children.Add(CandidateRow(candidate, dialog));
+                    var apply = new Button { Content = L10n.Text("应用此路径"), IsEnabled = candidate.Supported };
+                    apply.Click += (_, _) =>
+                    {
+                        mode.SelectedIndex = 0;
+                        input.Text = candidate.Path;
+                        results.Children.Clear();
+                    };
+                    results.Children.Add(Ui.TwoLines(candidate.Path, candidate.Version ?? ""));
+                    results.Children.Add(apply);
                 }
             }
-            catch (Exception problem)
-            {
-                status.Text = Core.Describe(problem);
-            }
-            dialog.IsSecondaryButtonEnabled = true;
-        }
-        dialog.SecondaryButtonClick += (_, e) =>
-        {
-            e.Cancel = true;
-            Discover();
+            catch (Exception problem) { Ui.Show(error, Core.Describe(problem)); }
+            finally { detect.IsEnabled = true; }
         };
-        dialog.Opened += (_, _) => Discover();
-        await window.ShowDialog(dialog);
+        return panel;
     }
 
-    Border CandidateRow(RuntimeDiscoveryCandidate candidate, ContentDialog importing)
-    {
-        var lines = Ui.TwoLines(candidate.Runtime.Name + (candidate.Version is { } version ? " " + version : ""), candidate.Runtime.Settings.GetValueOrDefault("binary", ""));
-        if (!candidate.Supported)
-        {
-            lines.Children.Add(Ui.Muted(candidate.Detail));
-        }
-        FrameworkElement action;
-        if (candidate.AlreadyConfigured)
-        {
-            action = Ui.Muted("已配置");
-        }
-        else if (!candidate.Supported && candidate.Runtime.TypeId != RuntimeKind.Acp
-            && Addable().Any(kind => kind.Id == candidate.Runtime.TypeId))
-        {
-            // A known version that discovery could not complete, such as a
-            // runtime directory that does not exist yet: finish it by hand.
-            var manual = new Button { Content = "手动添加…" };
-            manual.Click += (_, _) =>
-            {
-                // One dialog at a time: the form opens once this one closes.
-                importing.Hide();
-                Edit(null, candidate.Runtime);
-            };
-            action = manual;
-        }
-        else
-        {
-            var addButton = new Button { Content = "添加", IsEnabled = candidate.Supported };
-            addButton.Click += async (_, _) =>
-            {
-                addButton.IsEnabled = false;
-                if (await Write("导入运行时「" + candidate.Runtime.Name + "」", application => application.UpsertRuntime(candidate.Runtime)))
-                {
-                    addButton.Content = "已添加";
-                }
-                else
-                {
-                    addButton.IsEnabled = true;
-                }
-            };
-            action = addButton;
-        }
-        return Ui.Card(lines, action);
-    }
 }

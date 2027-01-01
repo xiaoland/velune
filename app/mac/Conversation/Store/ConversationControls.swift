@@ -1,0 +1,118 @@
+import Combine
+import Foundation
+import AppKit
+import VeluneBindings
+
+extension ConversationStore {
+    func acceptContextPreparationQueue(_ result: SnapshotResult, conversationID: String, sourceContext: String) {
+        guard loadedConversationID == conversationID, projectionRuntimeID == sourceContext else { return }
+        guard let incoming = result.snapshot.map(BindingMapping.snapshot),
+              let current = snapshot?.cursor, let cursor = incoming.cursor,
+              incoming.contextRuntimeID == sourceContext, current.generation == cursor.generation else { requestProjectionResync(); return }
+        guard cursor.sequence > current.sequence else {
+            if cursor.sequence == current.sequence { requestProjectionResync() }
+            return
+        }
+        installProjection(incoming, scope: projectionScope(), preserveSelection: true)
+    }
+    var canCancelContextPreparation: Bool {
+        guard let context = followUp.contextPreparation else { return false }
+        return (context.isPreparing || context.isDispatching) && !requests.isBusy(.preparation)
+    }
+
+    func cancelContextPreparation() {
+        guard canCancelContextPreparation, let context = followUp.contextPreparation, let transport else { return }
+        requestControl(.cancelSummary, key: .preparation, operation: { _ = try transport.cancelHandoffSummary(workID: context.workId); return nil })
+    }
+    func recoverContinuationAssociation() {
+        guard let pending = continuationRecovery, pending.conversationID == loadedConversationID,
+              let transport, let runtimeID = snapshot?.conversation.runtimeID, !executionStarting else { return }
+        enqueue(.recoverContinuation, {
+            try transport.recoverContinuationAssociation(runtimeID: runtimeID, conversationID: pending.conversationID,
+                                                         recoveryID: pending.recoveryID)
+        }, prepare: { startingControl = true }, consumeReceipt: { [weak self] result in
+            guard let self else { return }
+            startingControl = false
+            if case .success = result, continuationRecovery?.recoveryID == pending.recoveryID {
+                continuationRecovery = nil
+                requestProjectionResync()
+            }
+        }) { _ in }
+    }
+
+    var canStopSubAgents: Bool {
+        followUp.canStopSubAgents && receivesExecutionControl
+    }
+
+    func stopSubAgents() {
+        guard canStopSubAgents, !isPreview else { return }
+        guard let runtimeID = projectionRuntimeID, let conversationID = loadedConversationID else { recordProblem(L10n.text("请选择会话")); return }
+        guard let transport else { recordProblem(L10n.text("本地核心未配置")); return }
+        requestControl(.stopSubAgents, key: .execution, operation: { try transport.stopSubAgents(runtimeID: runtimeID, conversationID: conversationID) })
+    }
+    func changeControl(_ command: ConversationControlCommand) {
+        guard command.enabled, command == controlCommand, let transport else { return }
+        enqueueSnapshot(.handoff, { try transport.changeControl(command) }, scope: projectionScope())
+    }
+    func cancel() {
+        guard canCancel else { return }
+        if let pendingSendCancellation {
+            pendingSendCancellation.cancel()
+            objectWillChange.send()
+            return
+        }
+        if isPreview {
+            snapshot?.runState = .idle; snapshot?.actions.canCancel = false
+            if var value = snapshot {
+                for index in value.messages.indices {
+                    value.messages[index].blocks = value.messages[index].blocks.map { block in
+                        if case let .runtimeFailure(failure, detail, retry) = block, retry != nil {
+                            return .runtimeFailure(failure: failure, detail: detail, retry: .cancelled)
+                        }
+                        return block
+                    }
+                }
+                apply(value)
+            }
+            return
+        }
+        guard let runtimeID = projectionRuntimeID, let conversationID = loadedConversationID else { recordProblem(L10n.text("请选择代理")); return }
+        guard let transport else { recordProblem(L10n.text("本地核心未配置")); return }
+        requestStop(runtimeID: runtimeID, conversationID: conversationID, transport: transport)
+    }
+    func requestStop(runtimeID: String, conversationID: String, transport: Transport) {
+        guard let target = snapshot?.stopTarget else { return }
+        if requestControl(.stop, key: .execution, operation: {
+            try transport.cancelObserved(runtimeID: runtimeID, conversationID: conversationID, stopTarget: target)
+        }, consumeReceipt: { [weak self] _ in self?.stopRequested = false }) {
+            stopRequested = true
+        }
+    }
+    func compactContext(next: NextTurn? = nil) {
+        guard canCompact(next: next ?? nextTurn), let runtimeID = snapshot?.contextRuntimeID, let conversationID = loadedConversationID, let transport else { return }
+        let selection = (next ?? nextTurn)?.model
+        enqueueSnapshot(.compact, { try transport.compactConversation(runtimeID: runtimeID, conversationID: conversationID, selection: selection) },
+                        scope: projectionScope(), prepare: { startingControl = true },
+                        consumeReceipt: { [weak self] _ in self?.startingControl = false })
+    }
+    func continueTurn(next: NextTurn? = nil) {
+        guard canResume(next: next ?? nextTurn) else { return }
+        guard let runtimeID = snapshot?.contextRuntimeID, let conversationID = loadedConversationID, let transport else { return }
+        let selection = (next ?? nextTurn)?.deliveryModel
+        let choice = submissionChoice(for: runtimeID)
+        let effort = choice.effort
+        let mode = choice.permissionMode
+        let scope = projectionScope()
+        let pending = PendingDelivery(.resume)
+        enqueueSnapshot(.resume, { try transport.resumeTurn(runtimeID: runtimeID, conversationID: conversationID, selection: selection, effort: effort, permissionMode: mode) }, scope: scope,
+                prepare: { beginDelivery(pending) },
+                consumeReceipt: { [weak self] result in
+                    guard let self else { return }
+                    finishDelivery(pending)
+                    guard case .accepted = MessageSubmission.Outcome.resolve(result, conversationID: conversationID) else { return }
+                    self.recordAcceptance()
+                    if case .failure = result, self.generation == scope.storeGeneration { self.requestProjectionResync() }
+                })
+    }
+    var canSteer: Bool { canQueue && followUp.canSteer }
+}

@@ -42,12 +42,14 @@ import app.velune.android.AppearancePreferences
 import app.velune.android.AppearanceScreen
 import app.velune.android.ConversationTarget
 import app.velune.android.DeviceListing
+import app.velune.android.DeviceStatus
 import app.velune.android.DeviceSummary
 import app.velune.android.DevicesActions
 import app.velune.android.DevicesContent
 import app.velune.android.LocalAppearance
 import app.velune.android.SessionsActions
 import app.velune.android.SessionsContent
+import app.velune.android.Tone
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
@@ -109,11 +111,12 @@ internal fun PreviewSessions(
                 }
             },
             filter = { gallery.deviceFilter = it },
+            archive = { gallery.open("session-browser-archive") },
+            scheduledTasks = { gallery.open("scheduled-tasks") },
+            library = { gallery.open("library-devices") },
             devices = { gallery.open("devices") },
             add = { gallery.open("devices") },
-            telemetry = {},
-            about = {},
-            appearance = { gallery.open("appearance") },
+            settings = { gallery.open("settings") },
             newSession = { gallery.open("new") },
         ),
     )
@@ -121,8 +124,9 @@ internal fun PreviewSessions(
 
 @Composable
 internal fun PreviewDevices(gallery: PreviewGallery) {
+    var devices by remember { mutableStateOf(PreviewFixtures.devices) }
     DevicesContent(
-        devices = PreviewFixtures.devices,
+        devices = devices,
         failure = null,
         actions = DevicesActions(
             back = gallery::back,
@@ -132,15 +136,25 @@ internal fun PreviewDevices(gallery: PreviewGallery) {
             },
             add = {},
             remove = {},
-            network = { gallery.open("network") },
+            toggle = { device, enabled ->
+                devices = devices.map {
+                    if (it.peerId == device.peerId) {
+                        it.copy(
+                            enabled = enabled,
+                            status = if (enabled) DeviceStatus("未连接", Tone.Neutral) else DeviceStatus("已停用", Tone.Neutral),
+                        )
+                    } else {
+                        it
+                    }
+                }
+            },
         ),
     )
 }
 
 @Composable
 internal fun PreviewNetworkScreen(gallery: PreviewGallery) {
-    var mode by remember { mutableStateOf(1) }
-    var urls by remember { mutableStateOf("https://relay.velune.example/") }
+    var relay by remember { mutableStateOf("") }
     var credentials by remember {
         mutableStateOf(
             listOf(
@@ -148,7 +162,6 @@ internal fun PreviewNetworkScreen(gallery: PreviewGallery) {
             ),
         )
     }
-    var savedMessage by remember { mutableStateOf<String?>(null) }
     val status = remember {
         app.velune.bindings.remote.NetworkState(
             saved = null,
@@ -168,30 +181,46 @@ internal fun PreviewNetworkScreen(gallery: PreviewGallery) {
                     app.velune.bindings.remote.FacilityReachability.REACHABLE,
                 ),
             ),
+            relayCandidates = listOf(
+                app.velune.bindings.remote.RelayCandidateStatus(
+                    "https://use1-1.relay.n0.iroh.link/",
+                    app.velune.bindings.remote.RelayCandidateSource.BUILT_IN,
+                    true,
+                    false,
+                    app.velune.bindings.remote.FacilityReachability.UNKNOWN,
+                ),
+                app.velune.bindings.remote.RelayCandidateStatus(
+                    "https://relay.velune.example/",
+                    app.velune.bindings.remote.RelayCandidateSource.ADDED,
+                    true,
+                    true,
+                    app.velune.bindings.remote.FacilityReachability.REACHABLE,
+                ),
+            ),
         )
     }
     app.velune.android.RemoteNetworkContent(
         status = status,
         loaded = true,
-        mode = mode,
-        urls = urls,
+        relay = relay,
         credentials = credentials,
         busy = false,
         failure = null,
-        savedMessage = savedMessage,
         actions = app.velune.android.RemoteNetworkActions(
             back = gallery::back,
-            selectMode = { mode = it; savedMessage = null },
-            editUrls = { urls = it; savedMessage = null },
+            editRelay = { relay = it },
+            addRelay = { relay = "" },
+            removeRelay = {},
+            setBuiltIn = {},
             addCredential = { credentials = credentials + app.velune.android.RelayAccessDraft() },
             updateCredential = { id, transform ->
                 credentials = credentials.map { if (it.id == id) transform(it) else it }
-                savedMessage = null
             },
             dropCredential = { id -> credentials = credentials.filterNot { it.id == id } },
-            save = { savedMessage = "已保存并应用" },
+            saveCredentials = {},
+            discardCredentials = { credentials = credentials.filter { it.configured }.map { it.copy(token = "", remove = false) } },
             retry = {},
-            reload = { savedMessage = null },
+            reload = {},
         ),
     )
 }
@@ -229,7 +258,6 @@ private class PreviewAppearanceContext(context: Context, private val persist: Bo
     override fun getSharedPreferences(name: String, mode: Int): SharedPreferences {
         val preferences = super.getSharedPreferences("gallery-$name", mode)
         if (persist) return preferences
-        // AppearancePreferences keeps live values in its own StateFlow. Stage nothing on disk until Save.
         return object : SharedPreferences by preferences {
             override fun edit(): SharedPreferences.Editor = object : SharedPreferences.Editor by preferences.edit() {
                 override fun putString(key: String?, value: String?): SharedPreferences.Editor = this

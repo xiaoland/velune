@@ -2,15 +2,13 @@ import Foundation
 import VeluneBindings
 import Darwin
 
-/// Discovers a descriptor-declared executable without reading credentials or
-/// inheriting the app's possibly incomplete PATH.
 enum MacExecutableDiscovery {
     enum Failure: LocalizedError {
         case notFound(minimumVersion: String)
 
         var errorDescription: String? {
             switch self {
-            case .notFound(let version): return "未找到满足 \(version)+ 要求的可执行文件。可手动选择路径。"
+            case .notFound(let version): return L10n.text("未找到满足 {value}+ 要求的可执行文件。可手动选择路径。", version)
             }
         }
     }
@@ -42,8 +40,6 @@ enum MacExecutableDiscovery {
         }
     }
 
-    /// Returns installed executable paths without accepting a runtime version.
-    /// The application adapter checks its exact supported variant afterwards.
     static func candidates(command: String, completion: @escaping ([String]) -> Void) {
         DispatchQueue.global(qos: .userInitiated).async {
             let paths = candidatePaths(command: command).filter(isExecutable)
@@ -53,20 +49,20 @@ enum MacExecutableDiscovery {
 
     private static func candidatePaths(command: String) -> [String] {
         guard command.range(of: #"^[A-Za-z0-9._-]+$"#, options: .regularExpression) != nil else { return [] }
-        var paths = ["/usr/local/bin/\(command)", "/opt/homebrew/bin/\(command)", "/usr/bin/\(command)"]
+        var paths = (ProcessInfo.processInfo.environment["PATH"] ?? "").split(separator: ":")
+            .filter { $0.hasPrefix("/") }.map { "\($0)/\(command)" }
+        paths += ["/usr/local/bin/\(command)", "/opt/homebrew/bin/\(command)", "/usr/bin/\(command)"]
         let shell = Process()
         let output = Pipe()
         shell.executableURL = URL(fileURLWithPath: loginShell())
         shell.arguments = ["-ilc", "command -v \(shellQuote(command))"]
         shell.standardOutput = output
         shell.standardError = FileHandle.nullDevice
-        if (try? shell.run()) != nil {
-            if wait(for: shell, timeout: 2), shell.terminationStatus == 0,
-               let value = String(data: output.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8)?
-                    .split(whereSeparator: { $0 == "\n" || $0 == "\r" }).first,
-               value.first == "/" {
-                paths.insert(String(value), at: 0)
-            }
+        if run(shell, timeout: 2), shell.terminationStatus == 0,
+           let value = String(data: output.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8)?
+                .split(whereSeparator: { $0 == "\n" || $0 == "\r" }).first,
+           value.first == "/" {
+            paths.insert(String(value), at: 0)
         }
         var unique: [String] = []
         for path in paths where !unique.contains(path) { unique.append(path) }
@@ -93,19 +89,18 @@ enum MacExecutableDiscovery {
         process.arguments = ["--version"]
         process.standardOutput = output
         process.standardError = output
-        guard (try? process.run()) != nil else { return false }
-        guard wait(for: process, timeout: 2), process.terminationStatus == 0,
+        guard run(process, timeout: 2), process.terminationStatus == 0,
               let text = String(data: output.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8),
               let actual = version(in: text),
               let minimum = version(in: minimumVersion) else { return false }
         return actual >= minimum
     }
 
-    private static func wait(for process: Process, timeout: TimeInterval) -> Bool {
-        let deadline = Date().addingTimeInterval(timeout)
-        while process.isRunning && Date() < deadline {
-            Thread.sleep(forTimeInterval: 0.05)
-        }
+    private static func run(_ process: Process, timeout: TimeInterval) -> Bool {
+        let exited = DispatchSemaphore(value: 0)
+        process.terminationHandler = { _ in exited.signal() }
+        guard (try? process.run()) != nil else { return false }
+        if exited.wait(timeout: .now() + timeout) == .success { return true }
         if process.isRunning {
             process.terminate()
             return false

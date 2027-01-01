@@ -2,37 +2,43 @@ import Foundation
 
 import VeluneBindings
 
-/// The Mac's own aggregates of generated records: a conversation joins its
-/// summary with the list's organization, a snapshot can also be a local draft
-/// or preview, and quota history is pivoted into series. Everything else uses
-/// the generated contract types directly (see ContractExtensions.swift).
 enum BindingMapping {
     static func conversation(_ value: ConversationSummary) -> Conversation {
-        Conversation(id: value.id, title: value.title.displayText(), updatedAtUnixMs: value.updatedAtUnixMs, createdAtUnixMs: value.createdAtUnixMs,
+        let title = value.title == .untitled ? L10n.text("未命名会话") : value.title.displayText()
+        var mapped = Conversation(id: value.id, title: title, updatedAtUnixMs: value.updatedAtUnixMs, createdAtUnixMs: value.createdAtUnixMs,
                      runtimeID: value.runtimeId, cwd: value.cwd, canRename: value.canRename, canDelete: value.canDelete,
-                     parentConversationID: value.parentConversationId, nativeReadState: value.nativeReadState)
+                     parentConversationID: value.parentConversationId, nativeReadState: value.nativeReadState,
+                     forkParentID: value.forkParentId, initiator: value.initiator)
+        mapped.nativeID = mapped.resolvedNativeID
+        return mapped
     }
 
     static func listed(_ value: ListedConversation) -> Conversation {
         var mapped = conversation(value.conversation)
-        mapped.nativeID = value.nativeId; mapped.pinned = value.pinned; mapped.unread = value.unread
+        if !value.nativeId.isEmpty { mapped.nativeID = value.nativeId }
+        mapped.positions = value.positions
+        mapped.pinned = value.pinned; mapped.unread = value.unread; mapped.status = value.status
+        mapped.worktreeLabel = value.worktreeLabel
+        mapped.worktreeBranch = value.worktreeBranch
         mapped.agentsURI = value.agentsUri
+        mapped.agentURIUnavailable = value.agentUriUnavailable
         mapped.archived = value.archived; mapped.project = value.project; mapped.moved = value.moved; mapped.failed = value.failed; mapped.group = value.group
+        mapped.sourceGroups = value.group.map { [$0] } ?? []
         return mapped
     }
 
-    /// A complete delivery. An incremental one (non-nil `base`) carries only
-    /// changed messages; see `snapshotUpdate`.
     static func snapshot(_ value: DeliveredSnapshot) -> ConversationSnapshot {
         var mapped = snapshotHeader(value)
         mapped.messages = value.messages
         return mapped
     }
 
-    /// Every field except messages, which an incremental update merges by identity.
     static func snapshotHeader(_ value: DeliveredSnapshot) -> ConversationSnapshot {
-        ConversationSnapshot(cursor: value.cursor, revision: value.revision, conversation: conversation(value.conversation), contextRuntimeID: value.contextRuntimeId,
-                             modelRecordKey: value.modelRecordKey, runState: value.runState,
+        var mapped = conversation(value.conversation)
+        mapped.agentsURI = value.agentsUri
+        mapped.agentURIUnavailable = value.agentUriUnavailable
+        return ConversationSnapshot(cursor: value.cursor, olderCursor: value.olderCursor, conversation: mapped, contextRuntimeID: value.contextRuntimeId,
+                             modelRecordKey: value.modelRecordKey, runState: value.runState, stopTarget: value.stopTarget,
                              messages: [], transcriptTurns: value.transcriptTurns, usage: value.usage, transcriptItems: value.transcriptItems, transcriptOutline: value.transcriptOutline,
                              transcriptMessageIdentities: value.transcriptMessageIdentities, messageIdentityConfirmations: value.messageIdentityConfirmations,
                              pendingInteractions: value.pendingInteractions, actions: value.actions, followUp: value.followUp,

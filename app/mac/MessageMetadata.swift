@@ -1,6 +1,5 @@
 import Foundation
 
-/// Time in the message action row. Missing native time stays absent.
 enum MessageMetadata {
     static func time(_ milliseconds: Int64?, now: Date = Date(), calendar: Calendar = .current) -> String? {
         guard let milliseconds else { return nil }

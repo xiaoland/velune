@@ -1,21 +1,20 @@
 #!/usr/bin/env python3
-"""Report and explicitly prune only Velune's bounded, regenerable build caches."""
 from __future__ import annotations
 
 import argparse
 import os
-from pathlib import Path
 import shutil
 import stat
 import sys
+from pathlib import Path
 
+import bindgen_cache
+import macos_native_cache
 from build_lock import FileLock
 
-
 DOMAINS = {
-    "host-rust": Path("target/host-rust"),
-    "cross-rust": Path("target/cross-rust"),
-    "build-tools": Path("target/build-tools"),
+    "cross-rust": Path("build-output/cross-rust"),
+    "build-tools": Path("build-output/build-tools"),
 }
 
 PLATFORMS = ("macos", "ios", "android", "windows")
@@ -42,7 +41,6 @@ def contained_path(repo: Path, relative: Path) -> Path:
 
 
 def usage(path: Path) -> tuple[int, int, int]:
-    """Return allocated bytes, regular-file count, and skipped link count."""
     if not path.exists():
         return 0, 0, 0
     if is_link(path):
@@ -76,22 +74,44 @@ def gib(value: int) -> str:
 
 def report(repo: Path) -> None:
     print("Velune 可再生构建缓存（allocated bytes；不含外部链接目标）")
+    host = repo / "target"
+    if is_link(host):
+        print("  host-rust: target 是链接；由目录所有者报告和回收（mbx: mbx cache stats）")
+    else:
+        size, files, links = usage(host)
+        print(f"  host-rust (Cargo target): {gib(size)}, {files} files, {links} links")
     for name, relative in DOMAINS.items():
         path = contained_path(repo, relative)
         size, files, links = usage(path)
         print(f"  domain {name}: {gib(size)}, {files} files, {links} links")
-    # Generated outputs, apps and task output live beside the domains. This
-    # tool never removes them, but their total must not stay invisible.
+    shared = macos_native_cache.cache_root(dict(os.environ))
+    if shared is not None:
+        native = macos_native_cache.report(shared)
+        valid = sum(1 for entry in native["entries"] if entry["valid"])
+        invalid = len(native["entries"]) - valid
+        budget = macos_native_cache.budget_bytes(dict(os.environ))
+        print(f"  domain macos-native: {gib(native['bytes'])} / 预算 {gib(budget)}, "
+              f"{valid} valid entries, {invalid} invalid, {native['files']} files at {native['path']}")
+    bindgen_root = bindgen_cache.cache_root(dict(os.environ))
+    if bindgen_root is not None:
+        entries = bindgen_root / "entries"
+        size, files, links = usage(entries)
+        count = len([path for path in entries.iterdir() if path.is_dir()]) if entries.is_dir() else 0
+        print(f"  domain bindgen: {gib(size)} / 预算 {gib(bindgen_cache.budget_bytes(dict(os.environ)))}, "
+              f"{count} entries, {files} files, {links} links at {entries}")
     known = {relative.name for relative in DOMAINS.values()}
-    others = [Path(entry.path) for entry in os.scandir(repo / "target")
-              if entry.is_dir(follow_symlinks=False) and entry.name not in known]
+    output = contained_path(repo, Path("build-output"))
+    others = []
+    if output.is_dir():
+        with os.scandir(output) as entries:
+            others = [Path(entry.path) for entry in entries
+                      if entry.is_dir(follow_symlinks=False) and entry.name not in known]
     if others:
         size = sum(usage(path)[0] for path in others)
         print(f"用途域以外：{len(others)} 个目录共 {gib(size)}（生成目录、App 与任务输出；本工具不回收）")
 
 
 def cargo_lock(path: Path):
-    """Acquire all Cargo locks in the bounded target/profile directory layout."""
     locks = []
     paths = [path / ".cargo-lock"]
     try:
@@ -102,10 +122,7 @@ def cargo_lock(path: Path):
                 if entry.is_dir(follow_symlinks=False) and not entry.is_symlink()
             ]
         for directory in first_level:
-            # Cargo's ordinary target-dir lock sits at target-dir/{debug,release}.
             paths.append(directory / ".cargo-lock")
-            # Cross-target outputs use target-dir/<triple>/{debug,release}.
-            # Only inspect known profile leaves; never walk deps/build artifacts.
             if directory.name not in {"debug", "release", "check"}:
                 paths.extend(directory / profile / ".cargo-lock" for profile in ("debug", "release", "check"))
 
@@ -144,20 +161,18 @@ def prune(repo: Path, name: str, budget: int, apply: bool) -> None:
         print(f"预览：apply 将整体移除 {relative}；下次相应平台构建会重新生成该缓存")
         return
 
-    target = contained_path(repo, Path("target"))
+    output = contained_path(repo, Path("build-output"))
     acquired = []
     try:
-        # A cache may feed more than one platform build, so prune only while
-        # every known platform build is idle.
-        for platform in PLATFORMS:
-            lock = FileLock(target / "build-state" / "locks" / f"{platform}.lock", blocking=False)
+        builds = (*PLATFORMS, "bindgen") if name == "build-tools" else PLATFORMS
+        for build in builds:
+            lock = FileLock(output / "build-state" / "locks" / f"{build}.lock", blocking=False)
             try:
                 lock.__enter__()
             except (BlockingIOError, OSError):
-                raise UnsafeCache(f"平台构建仍在运行：{platform}") from None
+                raise UnsafeCache(f"平台构建仍在运行：{build}") from None
             acquired.append(lock)
         acquired.extend(cargo_lock(path))
-        # Recheck identity and size after acquiring the shared build locks.
         if contained_path(repo, relative) != path or is_link(path):
             raise UnsafeCache("锁定后缓存路径身份改变")
         current, files, links = usage(path)
@@ -175,7 +190,7 @@ def prune(repo: Path, name: str, budget: int, apply: bool) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description="Report and explicitly prune only Velune's bounded, regenerable build caches.")
     parser.add_argument("--repo", type=Path, default=Path(__file__).resolve().parents[1])
     sub = parser.add_subparsers(dest="action", required=True)
     sub.add_parser("report", help="报告各用途域的构建缓存")
@@ -186,9 +201,6 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         repo = args.repo.resolve(strict=True)
-        target = contained_path(repo, Path("target"))
-        if not target.is_dir():
-            raise UnsafeCache("仓库 target 目录不存在")
         if args.action == "report":
             report(repo)
             return 0

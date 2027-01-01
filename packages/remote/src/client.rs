@@ -1,15 +1,20 @@
 use crate::{
     endpoint::NetworkGeneration,
     paths::ConnectionSlot,
-    protocol::{Envelope, Reply, Request},
-    wire::{read_frame, write_frame},
+    protocol::{
+        Envelope, MAX_QUERY_WAIT_MS, MAX_SUBMIT_WAIT_MS, Reply, Request, read_application_reply,
+    },
+    wire::{ReplyEncoding, read_frame_bytes, write_frame},
     *,
 };
 use std::{
     sync::{Arc, Weak, atomic::Ordering},
-    time::{Duration, Instant},
+    time::Duration,
 };
-use velune_application_api::{ApplicationReply, ClientViewId, Command, ExecutionContext, Failure};
+use tokio::time::Instant;
+use velune_application_api::{
+    ApplicationReply, ClientViewId, Command, DeliveryClass, ExecutionContext, Failure,
+};
 
 pub(crate) struct RemoteClient {
     pub(crate) connection: Arc<ConnectionSlot>,
@@ -17,7 +22,6 @@ pub(crate) struct RemoteClient {
     pub(crate) store: Arc<DeviceStore>,
     pub(crate) registration: u64,
     pub(crate) descriptor: EndpointDescriptor,
-    pub(crate) wire_version: u16,
     pub(crate) session: ClientSession,
     pub(crate) route: Option<Arc<crate::mesh::RoutedConnection>>,
     pub(crate) authorized: bool,
@@ -30,12 +34,17 @@ impl RemoteClient {
     pub fn peer_id(&self) -> String {
         self.descriptor.endpoint_id.clone()
     }
+    pub(crate) fn is_closed(&self) -> bool {
+        match &self.route {
+            Some(route) => route.is_closed(),
+            None => self.connection.is_closed(),
+        }
+    }
     pub fn connection_status(&self) -> ConnectionStatus {
         let mut status = self.connection.status();
         status.peer_id = self.peer_id();
         if let Some(route) = &self.route {
             status.closed |= route.is_closed();
-            // Native statistics belong to the first hop, not an A-to-C IP path.
             if !route.via_device_ids().is_empty() {
                 for path in &mut status.paths {
                     path.kind = PathKind::Other;
@@ -43,6 +52,9 @@ impl RemoteClient {
             }
         }
         status
+    }
+    pub(crate) fn is_routed(&self) -> bool {
+        self.route.is_some()
     }
     pub(crate) fn via_device_ids(&self) -> Vec<String> {
         self.route
@@ -56,7 +68,6 @@ impl RemoteClient {
             None => observer,
         }
     }
-    /// Allocate before transmitting so a lost reply can be reconciled by ID.
     pub fn next_request_id(&self) -> Result<RequestId> {
         let sequence = self
             .session
@@ -71,19 +82,49 @@ impl RemoteClient {
             sequence,
         })
     }
-    /// A bounded sequence window permits concurrent streams; no operation is retried implicitly.
+    #[cfg(test)]
     pub async fn submit(
         &self,
         id: RequestId,
         view: ClientViewId,
         execution: ExecutionContext,
-        mut command: Command,
+        command: Command,
     ) -> Result<RequestStatus> {
-        id.validate(&self.descriptor.incarnation)?;
-        if let Err(failure) = crate::compatibility::prepare_command(self.wire_version, &mut command)
-        {
-            return Ok(RequestStatus::Completed(Err(failure)));
-        }
+        self.submit_with_wait(id, view, execution, command, None, None)
+            .await
+    }
+
+    // 同步调用本来就要等待完成。快速命令可在提交的流上直接返回结果。
+    pub(crate) async fn submit_for_call(
+        &self,
+        id: RequestId,
+        view: ClientViewId,
+        execution: ExecutionContext,
+        command: Command,
+        retained: Option<RetainedMessages>,
+    ) -> Result<RequestStatus> {
+        let wait_ms = (self.timeout.as_millis() / 3).min(u128::from(MAX_SUBMIT_WAIT_MS)) as u16;
+        self.submit_with_wait(
+            id,
+            view,
+            execution,
+            command,
+            (wait_ms != 0).then_some(wait_ms),
+            retained,
+        )
+        .await
+    }
+
+    async fn submit_with_wait(
+        &self,
+        id: RequestId,
+        view: ClientViewId,
+        execution: ExecutionContext,
+        command: Command,
+        completion_wait_ms: Option<u16>,
+        retained: Option<RetainedMessages>,
+    ) -> Result<RequestStatus> {
+        crate::protocol::validate_request_id(&id, &self.descriptor.incarnation)?;
         match self
             .rpc(Request::Submit {
                 id,
@@ -91,6 +132,8 @@ impl RemoteClient {
                 execution,
                 command: Box::new(command),
                 trace_context: velune_telemetry::TraceCarrier::current(),
+                completion_wait_ms,
+                retained: retained.filter(|_| self.route.is_none()),
             })
             .await?
         {
@@ -99,16 +142,39 @@ impl RemoteClient {
         }
     }
     pub async fn query(&self, id: RequestId) -> Result<RequestStatus> {
+        self.query_with_wait(id, None).await
+    }
+
+    async fn query_with_wait(&self, id: RequestId, wait_ms: Option<u16>) -> Result<RequestStatus> {
         match self
             .rpc(Request::Query {
                 id,
                 trace_context: velune_telemetry::TraceCarrier::current(),
+                wait_ms,
             })
             .await?
         {
             Reply::Status(status) => Ok(status),
             _ => Err(RemoteError::Protocol),
         }
+    }
+
+    pub(crate) async fn query_before(
+        &self,
+        id: RequestId,
+        deadline: Instant,
+    ) -> Result<RequestStatus> {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(RemoteError::Timeout);
+        }
+        let wait_ms = remaining
+            .min(self.timeout / 2)
+            .as_millis()
+            .clamp(1, u128::from(MAX_QUERY_WAIT_MS)) as u16;
+        tokio::time::timeout_at(deadline, self.query_with_wait(id, Some(wait_ms)))
+            .await
+            .map_err(|_| RemoteError::Timeout)?
     }
     pub async fn call(
         &self,
@@ -120,18 +186,17 @@ impl RemoteClient {
             request_id: None,
             failure: CallFailure::Transport(error),
         })?;
+        let completion_timeout = self.timeout + command.background_timeout().unwrap_or_default();
         let result = async {
             let mut status = self
-                .submit(id.clone(), view, execution, command)
+                .submit_for_call(id.clone(), view, execution, command, None)
                 .await
                 .map_err(CallFailure::Transport)?;
-            let deadline = Instant::now() + self.timeout;
+            let deadline = Instant::now() + completion_timeout;
             loop {
                 match status {
                     RequestStatus::Completed(result) => {
-                        return result
-                            .map(|reply| *reply)
-                            .map_err(|failure| CallFailure::Business(Box::new(failure)));
+                        return result.map(|reply| *reply).map_err(CallFailure::Business);
                     }
                     RequestStatus::Failed(error) => return Err(CallFailure::Transport(error)),
                     RequestStatus::Unknown | RequestStatus::ResultExpired => {
@@ -139,12 +204,8 @@ impl RemoteClient {
                     }
                     RequestStatus::Running => {}
                 }
-                if Instant::now() >= deadline {
-                    return Err(CallFailure::Transport(RemoteError::Timeout));
-                }
-                tokio::time::sleep(Duration::from_millis(25)).await;
                 status = self
-                    .query(id.clone())
+                    .query_before(id.clone(), deadline)
                     .await
                     .map_err(CallFailure::Transport)?;
             }
@@ -178,16 +239,19 @@ impl RemoteClient {
         } else {
             "remote.request"
         };
+        let may_have_executed = matches!(&request, Request::Submit { command, .. }
+            if command.delivery_class() == DeliveryClass::Effect);
         let mut observation = match &mut request {
             Request::Submit {
                 id, trace_context, ..
             }
-            | Request::Query { id, trace_context } => telemetry.as_ref().map(|owner| {
+            | Request::Query {
+                id, trace_context, ..
+            } => telemetry.as_ref().map(|owner| {
                 let mut operation = owner.operation_with_kind(
                     operation_name,
                     velune_telemetry::SpanKind::Client,
-                    trace_context.as_ref(),
-                    false,
+                    velune_telemetry::TraceParent::Local(trace_context.as_ref()),
                 );
                 operation.request_identity(&id.incarnation, &id.client, id.sequence);
                 *trace_context = operation.carrier();
@@ -195,7 +259,10 @@ impl RemoteClient {
             }),
             _ => None,
         };
-        let response_limit = if matches!(request, Request::ReadTelemetryProfile) {
+        let response_limit = if matches!(
+            request,
+            Request::ReadTelemetrySettings | Request::UpdateTelemetrySettings { .. }
+        ) {
             32 * 1024
         } else {
             MAX_FRAME_BYTES
@@ -205,7 +272,7 @@ impl RemoteClient {
                 let result = tokio::select! {
                     biased;
                     _ = network.cancelled() => Err(RemoteError::Closed),
-                    result = tokio::time::timeout(self.timeout, route.rpc(&network, self.wire_version, request)) => {
+                    result = tokio::time::timeout(self.timeout, route.rpc(&network, request)) => {
                         result.map_err(|_| RemoteError::Timeout)?
                     }
                 };
@@ -216,19 +283,34 @@ impl RemoteClient {
             }
             let _operation = network.operation().await?;
             let connection = self.connection.native().ok_or(RemoteError::Closed)?;
+            let encoding = match &request {
+                Request::Submit { .. } | Request::Query { .. } => {
+                    ReplyEncoding::negotiated(connection.alpn())
+                }
+                _ => ReplyEncoding::Json,
+            };
+            let mut retained_bytes = Vec::new();
+            if let Request::Submit { retained, .. } = &mut request {
+                if encoding == ReplyEncoding::Retained {
+                    if let Some(offer) = retained {
+                        retained_bytes = offer.take_bytes();
+                    }
+                } else {
+                    *retained = None;
+                }
+            }
             tokio::select! {
                 biased;
                 _=network.cancelled()=>Err(RemoteError::Closed),
                 result=tokio::time::timeout(self.timeout,async {
                     let (mut send,mut recv)=connection.open_bi().await.map_err(|_|RemoteError::Unavailable)?;
-                    write_frame(&mut send,Envelope {version:self.wire_version,body:request}).await?;
-                    let reply:Envelope<Reply>=read_frame(&mut recv,response_limit).await?;
-                    if reply.version!=self.wire_version {
-                        // An older endpoint answers the read-only Hello probe
-                        // in its own envelope with an explicit version error.
-                        return Err(RemoteError::IncompatibleVersion);
-                    }
-                    match reply.body {Reply::Error(error)=>Err(error),reply=>Ok(reply)}
+                    let version = network.application_wire();
+                    write_frame(&mut send, Envelope { version, body: request }).await?;
+                    let bytes = read_frame_bytes(&mut recv, response_limit).await?;
+                    tokio::task::spawn_blocking(move || {
+                        let json = encoding.decode_with_retained(bytes, response_limit, retained_bytes)?;
+                        read_application_reply(&json, version)
+                    }).await.map_err(|_| RemoteError::Protocol)?
                 })=>result.map_err(|_|RemoteError::Timeout)?,
             }
         };
@@ -241,13 +323,7 @@ impl RemoteClient {
             let outcome = match &result {
                 Ok(_) => velune_telemetry::Outcome::Success,
                 Err(error) => {
-                    operation.failure(match error {
-                        RemoteError::Timeout => "timeout",
-                        RemoteError::Closed => "closed",
-                        RemoteError::Unavailable => "unavailable",
-                        RemoteError::Unauthorized => "unauthorized",
-                        _ => "other",
-                    });
+                    operation.failure_class(error.class(may_have_executed));
                     velune_telemetry::Outcome::Failure
                 }
             };
@@ -269,10 +345,9 @@ impl Drop for RemoteClient {
 
 pub enum CallFailure {
     Transport(RemoteError),
-    Business(Box<Failure>),
+    Business(Failure),
     ResultUnavailable,
 }
-/// The request ID is retained on uncertain outcomes; callers query it instead of resending a mutation.
 pub struct CallError {
     pub request_id: Option<RequestId>,
     pub failure: CallFailure,

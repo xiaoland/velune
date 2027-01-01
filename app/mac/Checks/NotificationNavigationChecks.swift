@@ -3,8 +3,6 @@ import AppKit
 import UserNotifications
 import VeluneBindings
 
-/// Uses real notification payloads, store navigation and window models with
-/// synthetic conversations. No system notifications or messages are sent.
 @MainActor func notificationNavigationChecks() -> Never {
     NSApplication.shared.setActivationPolicy(.prohibited)
     MacNativePersistenceGate.close()
@@ -15,8 +13,8 @@ import VeluneBindings
     try! FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
     func note(_ value: String) { FileHandle.standardError.write(Data((value + "\n").utf8)) }
 
-    let local = DeviceStore(preview: true)
-    let peer = DeviceStore(preview: true, peerID: "synthetic-peer")
+    let local = DeviceStore.preview()
+    let peer = DeviceStore.preview(peerID: "synthetic-peer")
     var submitted: [UNNotificationRequest] = []
     let localNotifier = ConversationNotifier(application: local) { submitted.append($0) }
     let router = ConversationNotificationRouter.shared
@@ -41,9 +39,9 @@ import VeluneBindings
     note("PASS notification identity: process delegate survives multiple devices; payload and replacement IDs include device and conversation")
 
     let localWindow = ConversationWindowModel(application: local, kind: .workspace)
-    localWindow.start(restoring: nil, seed: WindowSeed(conversationID: "sample-0"))
-    let peerWindow = ConversationWindowModel(application: peer, kind: .single, device: peer.peerID)
-    peerWindow.start(restoring: nil, seed: WindowSeed(conversationID: "sample-0", device: peer.peerID))
+    localWindow.start(.open(WindowSeed(conversationID: "sample-0")))
+    let peerWindow = ConversationWindowModel(application: peer, kind: .single)
+    peerWindow.start(.open(WindowSeed(conversationID: "sample-0", device: peer.peerID)))
     precondition(router.open(userInfo: localTarget.userInfo))
     precondition(localWindow.focused.store.device === local && localWindow.focused.store.loadedConversationID == "sample-1")
     precondition(peerWindow.focused.store.loadedConversationID == "sample-0",
@@ -71,7 +69,7 @@ import VeluneBindings
     precondition(openings.count == 1 && openings[0].conversationID == peerTarget.conversationID
                  && openings[0].device == peer.peerID,
                  "被 scene 保留的已关闭窗口不能吞掉通知")
-    WindowPresentation.notificationTargets.remove(openings[0].id)
+    precondition(openings[0].focus == .notification(peerTarget.conversationID))
     localWindow.noteWindowClosed()
     note("PASS closed notification windows: retained closed models are excluded from selection")
 
@@ -79,13 +77,15 @@ import VeluneBindings
     stale.runState = .running
     local.keepPreviewSnapshot(stale)
     let activityWindow = ConversationWindowModel(application: local, kind: .workspace)
-    activityWindow.start(restoring: nil, seed: WindowSeed(conversationID: stale.conversation.id))
+    activityWindow.start(.open(WindowSeed(conversationID: stale.conversation.id)))
     let background = activityWindow.focused
-    activityWindow.openInNewTab("sample-0", device: local)
+    activityWindow.openInNewTab(local.address(of: "sample-0"))
     precondition(activityWindow.focused !== background && background.store.isGenerating)
-    let running = ActiveConversation(contextRuntimeId: stale.contextRuntimeID, conversationId: stale.conversation.id,
-        runState: .running, pendingInteractions: 1, parentConversationId: nil, blocksIdleSubmission: true)
-    local.applyConversationActivity(.init(active: [running], finished: [], resumable: [], cursor: 0))
+    let running = ConversationActivityFact(contextRuntimeId: stale.contextRuntimeID, conversationId: stale.conversation.id,
+        runState: .running, parentConversationId: nil, needsAttention: true, attentionCount: 1, nativeOnlyAttentionCount: 0,
+        running: true, ownRunning: true, backgroundRunning: false, blocksIdleSubmission: true,
+        stopTarget: nil, canStopBackground: false, resumable: false)
+    local.applyConversationActivity(.init(sessions: [running], finished: [], cursor: 0))
     precondition(background.store.tabIsRunning && background.store.tabIsWaiting)
     let completed = FinishedTurn(silent: false, sequence: 1, contextRuntimeId: stale.contextRuntimeID,
         conversationId: stale.conversation.id, outcome: .completed)
@@ -93,7 +93,7 @@ import VeluneBindings
         conversationId: "sample-0", outcome: .cancelled)
     let silent = FinishedTurn(silent: true, sequence: 3, contextRuntimeId: stale.contextRuntimeID,
         conversationId: "sample-2", outcome: .completed)
-    let finished = ConversationActivity(active: [], finished: [completed, cancelled, silent], resumable: [], cursor: 3)
+    let finished = ConversationActivity(sessions: [], finished: [completed, cancelled, silent], cursor: 3)
     local.applyConversationActivity(finished)
     localNotifier.observe(finished)
     precondition(activityWindow.focused !== background && background.store.isGenerating,
@@ -106,26 +106,22 @@ import VeluneBindings
     activityWindow.noteWindowClosed()
     note("PASS background completion: unselected tab clears its running and waiting states from device activity, and one completion notification targets that tab")
 
-    // A synthetic hub supplies real peer-store identity without starting its
-    // endpoint. Queued reads cannot reach any device or personal data.
     let transport = Transport(stateDirectory: home.appendingPathComponent("hub"), resourcesDirectory: Bundle.main.resourceURL!)
     let hub = DeviceHub(local: transport)
     hub.localStore = local
     let remote = hub.store(for: "synthetic-notification-peer")
     let aggregate = ConversationWindowModel(application: local, kind: .workspace, hub: hub)
-    aggregate.start(restoring: nil, seed: WindowSeed(conversationID: "sample-1"))
+    aggregate.start(.open(WindowSeed(conversationID: "sample-1")))
     let host = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 520, height: 420), styleMask: [.borderless], backing: .buffered, defer: false)
-    let anchor = NSView(frame: host.contentView!.bounds)
-    host.contentView = anchor
-    aggregate.register(aggregate.focusedPaneID) { anchor }
+    host.contentView = PaneGridView(window: aggregate, previewEmpty: false)
     precondition(local.isShowingConversation("sample-1", keyWindow: host, active: true))
     precondition(!remote.isShowingConversation("sample-1", keyWindow: host, active: true),
                  "可见的本机同编号会话不能抑制远端通知")
-    let oldRemoteWindow = ConversationWindowModel(application: remote, kind: .single, device: remote.peerID, hub: hub)
+    let oldRemoteWindow = ConversationWindowModel(application: remote, kind: .single, hub: hub)
     oldRemoteWindow.noteWindowClosed()
     precondition(ConversationWindowModel.openNotificationConversation("sample-1", application: remote) === aggregate,
                  "旧远端窗口关闭后，通知应选中仍打开的聚合窗口")
-    precondition(aggregate.focused.store.device === remote && aggregate.tab(showing: "sample-1", device: local) != nil,
+    precondition(aggregate.focused.store.device === remote && aggregate.tab(showing: local.address(of: "sample-1")) != nil,
                  "聚合窗口需添加属于远端的目标标签并保留本机同编号标签")
     let aggregateCount = aggregate.tabCount
     precondition(ConversationWindowModel.openNotificationConversation("sample-1", application: remote) === aggregate)
@@ -140,20 +136,22 @@ import VeluneBindings
     precondition(hubOpenings.count == 1 && hubOpenings[0].device == remote.peerID,
                  "无窗口时经 hub 打开聚合窗口的 seed 必须携带远端身份")
     let seed = hubOpenings[0]
-    precondition(WindowPresentation.notificationTargets.contains(seed.id))
+    precondition(seed.focus == .notification("synthetic-notification-target"))
     let restored = ConversationWindowModel(application: local, kind: .workspace, hub: hub)
-    restored.start(restoring: saved, seed: seed)
+    restored.start(.open(seed), scene: saved)
     precondition(restored.focused.store.device === remote
                  && restored.focused.store.reachingConversationID == seed.conversationID,
                  "有效旧布局不能覆盖本次通知的设备和会话目标")
-    precondition(restored.tab(showing: "sample-1", device: local) != nil
-                 && restored.tab(showing: "sample-1", device: remote) != nil,
+    precondition(restored.tab(showing: local.address(of: "sample-1")) != nil
+                 && restored.tab(showing: remote.address(of: "sample-1")) != nil,
                  "通知打开目标时保留恢复布局中的两台设备标签")
-    precondition(!WindowPresentation.notificationTargets.contains(seed.id))
+    let archived = try! JSONDecoder().decode(WindowSeed.self, from: JSONEncoder().encode(seed))
+    precondition(archived.focus == nil && archived.conversationID == seed.conversationID && archived.id == seed.id,
+                 "重开窗口要保留身份，不能重放通知抢走焦点")
     let restoredCount = restored.tabCount
     remote.showConversation("synthetic-notification-target")
     precondition(restored.tabCount == restoredCount && hubOpenings.count == 1)
-    let backgroundLocal = restored.tab(showing: "sample-1", device: local)!.1
+    let backgroundLocal = restored.tab(showing: local.address(of: "sample-1"))!.1
     restored.selectTab(backgroundLocal.id)
     precondition(backgroundLocal.store.loadedConversationID == "sample-1",
                  "预览后台标签激活后加载恢复目标的正文")
@@ -167,9 +165,9 @@ import VeluneBindings
                  && unsentWindow.savedLayout.conversationDevices?[unsentWindow.focused.id] == remote.peerID,
                  "未发送且 selectedConversationID 为空的标签也必须保存设备身份")
     let paneID = UUID(), existingTab = UUID(), draftTab = UUID(), blankTab = UUID()
-    peerWindow.sharedComposer.restore("SYNTHETIC LEGACY REMOTE INPUT", attachments: [])
+    peerWindow.sharedComposer.fillIfEmpty("SYNTHETIC LEGACY REMOTE INPUT", attachments: [])
     let legacyComposer = peerWindow.composerDrafts.saved
-    let draft = Conversation(id: ConversationStore.draftConversationPrefix + "legacy", title: "合成远端草稿", updatedAtUnixMs: nil,
+    let draft = Conversation(id: draftConversationId(tabIdentity: "legacy"), title: "合成远端草稿", updatedAtUnixMs: nil,
                              runtimeID: "synthetic-runtime", cwd: nil, canRename: false, canDelete: false)
     let legacy = SavedWindowLayout(layout: .pane(paneID), panes: [paneID: .init(tabs: [existingTab, draftTab, blankTab], selected: existingTab)],
                                    conversations: [existingTab: "synthetic-existing", draftTab: draft.id], focused: paneID,
@@ -186,13 +184,13 @@ import VeluneBindings
                  && migrated.composerWorkspaceByDevice?[remote.peerID!] == legacyComposer,
                  "旧窗口 composer 的输入身份、关联和未完成文字应整体移入原设备")
     precondition(migrated.migratingToAggregatedWorkspace() == migrated)
-    precondition(try! SavedWindowLayout.decodeKnown(JSONEncoder().encode(migrated)) == migrated,
+    precondition(try! SavedWindowLayout.decodeSaved(JSONEncoder().encode(migrated)) == migrated,
                  "多个 UUID 设备字段经真实编解码往返必须保持可恢复")
     var single = legacy
     single.windowKind = .single
     precondition(single.migratingToAggregatedWorkspace() == single)
     let migratedWindow = ConversationWindowModel(application: local, kind: .workspace, hub: hub)
-    migratedWindow.start(restoring: legacy, seed: nil)
+    migratedWindow.start(.open(WindowSeed()), scene: legacy)
     precondition(migratedWindow.allTabs.compactMap { $0 as? ConversationTab }.allSatisfy { $0.store.device === remote })
     precondition(migratedWindow.drafts(for: remote).shared.id == legacyComposer.shared
                  && migratedWindow.drafts(for: remote).shared.submission == "SYNTHETIC LEGACY REMOTE INPUT"
@@ -204,7 +202,7 @@ import VeluneBindings
     journal.flush()
     let original = home.appendingPathComponent("legacy-journal/mac-window-workspaces/\(legacyID).json")
     let bytes = try! Data(contentsOf: original)
-    precondition(journal.restore(id: legacyID, recoverLatest: false, aggregatingDevices: true) == migrated,
+    precondition(journal.restore(.exact(legacyID), aggregatingDevices: true) == migrated,
                  "没有直接给出布局时，journal 的同窗口旧远端恢复点仍会迁移")
     precondition(try! Data(contentsOf: original.appendingPathExtension("before-aggregation.bak")) == bytes)
     journal.save(migrated, id: legacyID)

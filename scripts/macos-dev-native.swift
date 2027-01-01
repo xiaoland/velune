@@ -2,8 +2,6 @@ import AppKit
 import Darwin
 import Foundation
 
-// This helper only controls the exact development bundle supplied by the
-// launcher. It neither searches by process name nor falls back to force quit.
 struct ControlFailure: LocalizedError {
     let detail: String
     var errorDescription: String? { detail }
@@ -25,6 +23,10 @@ func isWithin(_ url: URL, directory: URL) -> Bool {
 }
 
 struct DevelopmentBundle {
+    private static let bundleIdentifiers: Set<String> = [
+        "local.velune.development.dev1", "local.velune.development.dev2", "local.velune.development.dev3"
+    ]
+
     private struct Context: Decodable {
         let schemaVersion: Int
         let purpose: String
@@ -48,7 +50,7 @@ struct DevelopmentBundle {
               let context = try? JSONDecoder().decode(Context.self, from: contextData),
               context.schemaVersion == 1, context.purpose == "development",
               context.scope.range(of: "^[0-9a-f]{12}$", options: .regularExpression) != nil,
-              context.bundleIdentifier == "local.velune.development.\(context.scope)",
+              Self.bundleIdentifiers.contains(context.bundleIdentifier),
               context.executable == "VeluneDev",
               info["CFBundleIdentifier"] as? String == context.bundleIdentifier,
               info["CFBundleExecutable"] as? String == context.executable,
@@ -108,8 +110,6 @@ struct Inspection: Encodable {
 
 func inspect(_ bundle: DevelopmentBundle) throws -> Inspection {
     var result = Inspection()
-    // Include exact-path apps even if their reported identifier is inconsistent.
-    // Reading this list does not inspect windows, titles, or application content.
     for application in NSWorkspace.shared.runningApplications where !application.isTerminated {
         let exactPath = application.bundleURL.map { canonical($0) == bundle.url } ?? false
         guard exactPath || application.bundleIdentifier == bundle.identifier else { continue }
@@ -126,8 +126,6 @@ func inspect(_ bundle: DevelopmentBundle) throws -> Inspection {
     return result
 }
 
-// The launcher owns the environment allowlist. Only its private prepared map is
-// read here; the helper never merges in its own shell environment.
 func privateData(path: String) throws -> Data {
     guard path.hasPrefix("/"), !path.contains("\u{0}") else { throw refuse("私有 JSON 文件必须使用绝对路径。") }
     let descriptor = Darwin.open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
@@ -197,7 +195,16 @@ final class OpenCompletion: @unchecked Sendable {
 
 struct StartResult: Encodable { let application: ApplicationMetadata; let reused: Bool }
 
-func start(_ bundle: DevelopmentBundle, environmentPath: String, preview: Bool = false) throws -> StartResult {
+func waitForLaunch(_ application: NSRunningApplication, deadline: Date) throws {
+    while !application.isFinishedLaunching {
+        guard !application.isTerminated, Date() < deadline else {
+            throw refuse("开发应用未完成启动或已经退出；未发送强制终止。")
+        }
+        RunLoop.current.run(until: Date().addingTimeInterval(0.05))
+    }
+}
+
+func start(_ bundle: DevelopmentBundle, environmentPath: String, preview: Bool, early: Bool) throws -> StartResult {
     let before = try inspect(bundle)
     guard before.sameIdentityApplications.isEmpty, before.applications.count <= 1 else {
         throw refuse("存在其它路径的同身份应用或多个准确路径实例；拒绝启动，也不会退出它们。")
@@ -210,8 +217,6 @@ func start(_ bundle: DevelopmentBundle, environmentPath: String, preview: Bool =
     configuration.allowsRunningApplicationSubstitution = false
     configuration.addsToRecentItems = false
     configuration.promptsUserIfNeeded = false
-    // AppKit documents that the system may include additional variables. This
-    // map supplies controlled values; it is not a complete OS credential sandbox.
     configuration.environment = environment
     if preview { configuration.arguments = ["--preview"] }
     let completion = OpenCompletion()
@@ -227,10 +232,7 @@ func start(_ bundle: DevelopmentBundle, environmentPath: String, preview: Bool =
     let application: NSRunningApplication
     do { application = try result.get() }
     catch { throw refuse("LaunchServices 未能启动指定开发应用：\(error.localizedDescription)") }
-    while !application.isFinishedLaunching {
-        guard !application.isTerminated, Date() < deadline else { throw refuse("开发应用未完成启动或已经退出；未发送强制终止。") }
-        RunLoop.current.run(until: Date().addingTimeInterval(0.05))
-    }
+    if !early { try waitForLaunch(application, deadline: deadline) }
     let metadata = try ApplicationMetadata(application)
     let after = try inspect(bundle)
     guard metadata.matches(bundle), after.sameIdentityApplications.isEmpty,
@@ -241,10 +243,21 @@ func start(_ bundle: DevelopmentBundle, environmentPath: String, preview: Bool =
     return StartResult(application: metadata, reused: false)
 }
 
+func ready(_ bundle: DevelopmentBundle, pid: pid_t, launchedAt: Double) throws -> ApplicationMetadata {
+    guard let application = NSRunningApplication(processIdentifier: pid) else {
+        throw refuse("验收开发实例已退出。")
+    }
+    let initial = try ApplicationMetadata(application)
+    guard initial.matches(bundle), initial.hasBirth(launchedAt) else {
+        throw refuse("等待启动的进程与验收实例身份不符。")
+    }
+    try waitForLaunch(application, deadline: Date().addingTimeInterval(30))
+    return try ApplicationMetadata(application)
+}
+
 struct StopResult: Encodable { let pid: pid_t; let launchedAt: Double; let alreadyStopped: Bool; let stopped = true }
 
 func processExists(_ pid: pid_t) -> Bool {
-    // Signal zero only probes existence; it sends no signal to the process.
     Darwin.kill(pid, 0) == 0 || errno != ESRCH
 }
 
@@ -258,8 +271,6 @@ func stop(_ bundle: DevelopmentBundle, pid: pid_t, launchedAt: Double) throws ->
           candidates.applications[0].pid == pid, candidates.applications[0].hasBirth(launchedAt) else {
         throw refuse("停止目标不唯一、路径不符或出生时间已改变；拒绝退出。")
     }
-    // Look up the PID again immediately before normal Quit. A stale PID must
-    // never be treated as authority to quit its current owner.
     guard let application = NSRunningApplication(processIdentifier: pid), !application.isTerminated else {
         guard !processExists(pid) else { throw refuse("停止前 PID 身份发生变化；拒绝退出。") }
         return StopResult(pid: pid, launchedAt: launchedAt, alreadyStopped: true)
@@ -286,8 +297,8 @@ func emit<T: Encodable>(_ value: T) throws {
 
 do {
     let arguments = Array(CommandLine.arguments.dropFirst())
-    guard let command = arguments.first, ["inspect", "start", "stop"].contains(command), arguments.count % 2 == 1 else {
-        throw refuse("用法：macos-dev-native inspect|start|stop --bundle <绝对路径>；start 需要 --environment <私有 JSON>；stop 需要 --pid <PID> --launched-at <Unix 秒>。")
+    guard let command = arguments.first, ["inspect", "start", "ready", "stop"].contains(command), arguments.count % 2 == 1 else {
+        throw refuse("用法：macos-dev-native inspect|start|ready|stop --bundle <绝对路径>。")
     }
     var options: [String: String] = [:]
     for index in stride(from: 1, to: arguments.count, by: 2) {
@@ -296,18 +307,23 @@ do {
     }
     let allowed = command == "inspect" ? Set(["--bundle"]) : command == "start" ? Set(["--bundle", "--environment"]) : Set(["--bundle", "--pid", "--launched-at"])
     let preview = command == "start" && options["--preview"] == "true"
-    let supplied = Set(options.keys).subtracting(preview ? ["--preview"] : [])
+    let early = command == "start" && options["--early"] == "true"
+    let supplied = Set(options.keys).subtracting(preview ? ["--preview"] : []).subtracting(early ? ["--early"] : [])
     guard supplied == allowed, let path = options["--bundle"] else { throw refuse("参数缺失或含不支持的参数。") }
     let bundle = try DevelopmentBundle(path: path)
     switch command {
     case "inspect": try emit(inspect(bundle))
-    case "start": try emit(start(bundle, environmentPath: options["--environment"]!, preview: preview))
+    case "start": try emit(start(bundle, environmentPath: options["--environment"]!, preview: preview, early: early))
     default:
         guard let pid = pid_t(options["--pid"]!), pid > 0,
               let birth = Double(options["--launched-at"]!), birth.isFinite, birth > 0 else {
-            throw refuse("停止操作需要正 PID 和有效的 Unix 出生时间。")
+            throw refuse("等待或停止操作需要正 PID 和有效的 Unix 出生时间。")
         }
-        try emit(stop(bundle, pid: pid, launchedAt: birth))
+        if command == "ready" {
+            try emit(ready(bundle, pid: pid, launchedAt: birth))
+        } else {
+            try emit(stop(bundle, pid: pid, launchedAt: birth))
+        }
     }
 } catch {
     FileHandle.standardError.write(Data((error.localizedDescription + "\n").utf8))

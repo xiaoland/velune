@@ -1,7 +1,3 @@
-# Draws Velune's Windows icon from the logo pack: each size from the optical
-# master meant for it (small below 32 px, medium below 96 px, large above),
-# in the theme colorway, which reads on light and dark taskbars alike. Windows
-# icons carry no backplate, so the mark stands alone on a transparent canvas.
 param(
     [Parameter(Mandatory)] [string] $Brand,
     [Parameter(Mandatory)] [string] $Output
@@ -17,7 +13,6 @@ $frames = foreach ($size in $sizes) {
     if ($paths.Count -ne 2) { throw "velune-$master-theme.svg is not a two-path optical master" }
     $visual = [System.Windows.Media.DrawingVisual]::new()
     $context = $visual.RenderOpen()
-    # The masters share a 1024-unit canvas; small sizes keep a pixel of margin.
     $inset = if ($size -le 32) { 0.5 } else { $size * 0.03 }
     $scale = ($size - 2 * $inset) / 1024
     $context.PushTransform([System.Windows.Media.MatrixTransform]::new($scale, 0, 0, $scale, $inset, $inset))
@@ -34,8 +29,6 @@ $frames = foreach ($size in $sizes) {
     $encoder.Save($stream)
     [pscustomobject]@{ Size = $size; Png = $stream.ToArray() }
 }
-
-# An .ico of PNG frames: a header, one directory entry per frame, then the frames.
 $file = [System.IO.MemoryStream]::new()
 $writer = [System.IO.BinaryWriter]::new($file)
 $writer.Write([uint16] 0); $writer.Write([uint16] 1); $writer.Write([uint16] $frames.Count)

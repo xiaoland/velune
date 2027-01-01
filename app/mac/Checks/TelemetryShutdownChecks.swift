@@ -19,23 +19,81 @@ import VeluneBindings
         let windowID = UUID().uuidString
         store.windowWorkspaceJournal.save(layout, id: windowID)
         let telemetry = try transport.telemetryCoordinator()
-        try telemetry.save(revision: telemetry.binding.snapshot().revision, preference: .on,
-                           profile: TelemetryProfile(endpoint: "http://127.0.0.1:1", headers: [:], sampleRatio: 1))
+        let profile = TelemetryProfile(endpoint: "http://127.0.0.1:1", headers: [:], sampleRatio: 1)
+        try telemetry.save(revision: telemetry.binding.snapshot().revision, preference: .on, profile: profile)
+
+        // Simulate writes by the Rust owner with no diagnostics view open.
+        func commit(_ profile: TelemetryProfile?) throws -> UInt64 {
+            let candidate = try telemetry.binding.prepare(expectedRevision: telemetry.binding.snapshot().revision,
+                                                          preference: profile == nil ? .off : .on, profile: profile)
+            return try telemetry.binding.commit(preparationId: candidate.id)
+        }
+        func hasNativeTrace() -> Bool { telemetry.operation(.read) { $0 != nil } }
+        func waitFor(_ reason: String, _ ready: () throws -> Bool) throws {
+            let deadline = ProcessInfo.processInfo.systemUptime + 5
+            while try !ready() {
+                guard ProcessInfo.processInfo.systemUptime < deadline else { fail(reason) }
+                RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+            }
+        }
+        guard hasNativeTrace() else { fail("local save did not start native tracing") }
+        let disabled: UInt64
+        do {
+            let resume = try telemetry.holdNativeTelemetryEventLoopForCheck()
+            defer { resume.signal() }
+            _ = try commit(TelemetryProfile(endpoint: "http://127.0.0.1:2", headers: [:], sampleRatio: 1))
+            try waitFor("external change did not retire the old exporter") { !hasNativeTrace() }
+            // The first activation is waiting for the old channel to close. Supersede it.
+            disabled = try commit(nil)
+        }
+        try waitFor("newer disable did not take effect") {
+            let state = try telemetry.binding.snapshot()
+            return state.revision == disabled && state.status == "disabled" && state.nativeAppliedRevision == disabled
+                && state.nativeActiveRevision == nil && state.rustActiveRevision == nil && !hasNativeTrace()
+        }
+        let enabled = try commit(profile)
+        try waitFor("external enable did not start native and Rust tracing at the saved revision") {
+            let state = try telemetry.binding.snapshot()
+            return state.revision == enabled && state.nativeActiveRevision == enabled
+                && state.rustActiveRevision == enabled && hasNativeTrace()
+        }
+        do {
+            try telemetry.save(revision: disabled, preference: .off, profile: nil)
+            fail("a stale local edit overwrote the external change")
+        } catch BindingError.Diagnostic(_, "telemetry_revision_conflict", "telemetry_config", _, _, .stale, _) {}
+        guard hasNativeTrace(), try telemetry.binding.snapshot().revision == enabled else { fail("stale edit retired the active exporter") }
+        print("PASS external telemetry writes disabled and restarted both exporters despite a superseded activation and stale local edit")
         let release = try telemetry.holdNativeTelemetryEventLoopForCheck()
+        store.recordProblem(TransportError.rejected("synthetic read failure"), source: "shutdown check", activityKey: "test:shutdown")
+        guard let resolvedID = store.problems.last?.id else { fail("failure was not published") }
+        store.clearActivityProblem("test:shutdown")
+        store.recordProblem("synthetic dismissed failure", source: "shutdown check")
+        guard let dismissedID = store.problems.last?.id else { fail("failure was not published") }
+        store.problemLog.clearProblem(dismissedID)
         let started = ProcessInfo.processInfo.systemUptime
         let deadline = started + 7
-        var closed: Bool?
+        transport.telemetryShutdownFailureForCheck = .rejected("synthetic telemetry cleanup timeout")
+        var closed: Result<ShutdownReceipt, Error>?
         store.shutdown { closed = $0 }
         while closed == nil && ProcessInfo.processInfo.systemUptime < deadline {
             RunLoop.main.run(until: Date().addingTimeInterval(0.01))
         }
         release.signal()
-        guard closed == true else { fail("application close did not complete while the native event loop was held") }
+        guard let closed else { fail("application close did not complete while the native event loop was held") }
+        let receipt = try closed.get()
+        guard receipt.telemetryFailure != nil else { fail("cleanup failure must remain visible on a completed shutdown") }
+        guard try transport.shutdownImpact() == nil else { fail("cleanup failure must not retain an active core") }
+        print("PASS telemetry cleanup failure preserves the closed core and allows termination")
         guard try telemetry.binding.snapshot().status == "stopped" else { fail("telemetry owner did not stop") }
         let snapshot = directory.appendingPathComponent("mac-window-workspaces/\(windowID).json")
-        guard try SavedWindowLayout.decodeKnown(Data(contentsOf: snapshot)) == layout else { fail("workspace recovery point did not persist") }
+        guard try SavedWindowLayout.decodeSaved(Data(contentsOf: snapshot)) == layout else { fail("workspace recovery point did not persist") }
+        let problems = try telemetry.binding.problems(scope: directory.path)
+        guard problems.contains(where: { $0.id == resolvedID.uuidString && $0.resolvedAtUnixMs != nil }),
+              !problems.contains(where: { $0.id == dismissedID.uuidString }) else {
+            fail("problem resolution and dismissal did not persist before shutdown completed")
+        }
         let elapsed = String(format: "%.2f", ProcessInfo.processInfo.systemUptime - started)
-        print("PASS application closed and workspace persisted in \(elapsed)s while the native telemetry event loop was held")
+        print("PASS application closed and workspace plus problem changes persisted in \(elapsed)s while the native telemetry event loop was held")
         exit(0)
     } catch { fail(ClientTelemetry.message(error)) }
 }

@@ -1,18 +1,10 @@
-// Small, credential-blind client for Pi's versioned RPC subprocess.
-//
-// The host owns the child process and JSONL transport, and injects a
-// optional loopback Velune gateway configuration. Pi owns session files,
-// message history, tools, and native provider authentication. This Rust client
-// never reads environment variables or Pi auth files.
-
-use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
     io::{BufRead, BufReader},
-    path::{Path, PathBuf},
-    process::Stdio,
+    path::PathBuf,
     sync::{
         Arc, Condvar, Mutex,
         mpsc::{self, Receiver, RecvTimeoutError},
@@ -21,16 +13,14 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod launch;
+
 mod port;
 pub use port::*;
 
 const MAX_STDERR_BYTES: usize = 1024 * 1024;
 const RESPONSE_TIMEOUT: Duration = Duration::from_secs(3);
-// Pi may load an existing session, extensions, and project resources before
-// answering the readiness RPC. Keep startup more patient without extending
-// ordinary prompt, selection, and cancellation commands.
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(15);
-const BACKGROUND_STATUS_KEY: &str = "velune.background-work-v1";
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -48,6 +38,8 @@ pub enum Error {
     Timeout(String),
     #[error("Pi operation not admitted: native scope transition busy")]
     ScopeTransitionBusy,
+    #[error("指定的 Pi 轮次已结束或状态已改变")]
+    StopTargetChanged,
     #[error("Pi RPC response failed: {0}")]
     CommandFailed(String),
     #[error("Pi RPC transport ended without a confirmed result: {0}")]
@@ -66,15 +58,17 @@ pub enum Error {
 
 pub type Result<T> = std::result::Result<T, Error>;
 
-/// Application-owned Pi subprocess paths and session selection.
-/// Upstream authentication is not part of the execution configuration.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
     pub execution: crate::execution::ExecutionTarget,
+    #[serde(skip)]
+    pub environment_settings: crate::execution::RuntimeEnvironmentSettings,
     pub os_home: Option<PathBuf>,
     #[serde(skip)]
     pub mcp_servers: Vec<crate::mcp::Server>,
+    #[serde(skip)]
+    pub session_resources: crate::native::SessionResources,
     pub binary: PathBuf,
     pub node_binary: Option<PathBuf>,
     pub sdk_helper: Option<PathBuf>,
@@ -83,20 +77,15 @@ pub struct Config {
     pub working_dir: Option<PathBuf>,
     pub provider: Option<String>,
     pub model: Option<String>,
-    /// SDK launcher and application-owned catalog/selection, distinct from PI_HOME.
     pub rpc_entry: Option<PathBuf>,
     pub models_path: Option<PathBuf>,
     pub selection_file: Option<PathBuf>,
-    /// Per-selected-model reserve tokens, for this SDK process only.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub model_compaction_reserves: BTreeMap<String, u32>,
-    /// Ephemeral loopback gateway token. It is injected into the child
-    /// environment and never serialized into app configuration or snapshots.
     #[serde(skip_serializing)]
     pub gateway_token: Option<String>,
     pub session_dir: Option<PathBuf>,
     pub session: Option<PathBuf>,
-    /// Run `session` as a side chat: a copy held in memory, never saved.
     #[serde(default)]
     pub side: bool,
     pub name: Option<String>,
@@ -107,7 +96,7 @@ impl Config {
         if self.binary.as_os_str().is_empty() {
             return Err(Error::MissingBinary);
         }
-        if !self.binary.is_absolute() {
+        if self.execution.validate_path(&self.binary).is_err() {
             return Err(Error::RelativeBinary(self.binary.clone()));
         }
         for path in [
@@ -125,7 +114,7 @@ impl Config {
         .into_iter()
         .flatten()
         {
-            if !path.is_absolute() {
+            if self.execution.validate_path(path).is_err() {
                 return Err(Error::RelativeBinary(path.clone()));
             }
         }
@@ -148,168 +137,18 @@ struct StderrCapture {
 
 type SharedStderr = Arc<(Mutex<StderrCapture>, Condvar)>;
 
-fn read_record(reader: &mut impl BufRead) -> std::io::Result<Option<Vec<u8>>> {
-    let mut record = Vec::new();
-    loop {
-        let buffer = reader.fill_buf()?;
-        if buffer.is_empty() {
-            return Ok(if record.is_empty() {
-                None
-            } else {
-                Some(record)
-            });
-        }
-        let newline = buffer.iter().position(|byte| *byte == b'\n');
-        let count = newline.map_or(buffer.len(), |index| index + 1);
-        record.extend_from_slice(&buffer[..count]);
-        reader.consume(count);
-        if newline.is_some() {
-            return Ok(Some(record));
-        }
-    }
+#[derive(Clone)]
+enum ClientStderr {
+    Pipe(SharedStderr),
+    Captured(Arc<Mutex<Vec<u8>>>),
 }
 
-/// Levels Pi 1.0.2 `set_thinking_level` accepts.
-pub const PI_THINKING_LEVELS: [&str; 7] =
-    ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
-
-/// One long-lived Pi RPC subprocess. Records are retained until the host asks
-/// for them, so the UI can poll without losing fast stream events.
-pub struct Client {
-    port: Option<port::Port>,
-    child: crate::process_tree::ProcessTree,
-    stdin: Option<crate::transport::PipeWriter>,
-    incoming: Receiver<Incoming>,
-    pending: crate::transport::DeferredRecords,
-    snapshot_event_barrier: Option<usize>,
-    prepared_snapshot: Option<Value>,
-    next_id: u64,
-    stderr: SharedStderr,
-    terminal_error: Option<String>,
-    terminal_reported: bool,
-    background_bridge_available: Option<bool>,
-    pub config: Config,
-    _mcp: crate::mcp::Prepared,
-}
-
-impl Config {
-    /// Verify that the selected CLI belongs to the supported SDK before starting services.
-    pub fn validate_sdk(&self) -> Result<()> {
-        self.validate()?;
-        let node = self
-            .node_binary
-            .as_ref()
-            .ok_or_else(|| Error::Sdk("请配置所选运行时的 Node 可执行文件".into()))?;
-        let entry = self
-            .rpc_entry
-            .as_ref()
-            .ok_or_else(|| Error::Sdk("SDK 入口不可用".into()))?;
-        let mut output = crate::process_tree::command(node);
-        output
-            .arg(entry)
-            .arg("--cli")
-            .arg(&self.binary)
-            .arg("--runtime-type")
-            .arg(crate::version::RuntimeKind::Pi.id())
-            .arg("--validate");
-        let output = self.execution.output(output, None, self.os_home.as_deref());
-        match output {
-            Ok(_) => Ok(()),
-            Err(error) => Err(Error::Sdk(format!("Pi SDK 入口验证失败：{error}"))),
-        }
-    }
-}
-
-impl Client {
-    /// Resource preparation, process startup and the transport prefix perform IO.
-    /// Call before installing this connection in the nonblocking session owner.
-    pub fn spawn(mut config: Config) -> Result<Self> {
-        config.validate()?;
-        let mcp = crate::mcp::Prepared::new(
-            &config.mcp_servers,
-            &config.execution,
-            config.os_home.as_deref(),
-        )
-        .map_err(|error| Error::Sdk(error.to_string()))?;
-        config.mcp_servers = mcp.servers.clone();
-        let node = config
-            .node_binary
-            .as_ref()
-            .ok_or_else(|| Error::Sdk("请配置所选运行时的 Node 可执行文件".into()))?;
-        let entry = config
-            .rpc_entry
-            .as_ref()
-            .ok_or_else(|| Error::Sdk("SDK 入口不可用".into()))?;
-        let mut command = crate::process_tree::command(node);
-        command
-            .arg(entry)
-            .arg("--cli")
-            .arg(&config.binary)
-            .arg("--runtime-type")
-            .arg(crate::version::RuntimeKind::Pi.id());
-        for (name, path) in [
-            ("--models-path", &config.models_path),
-            ("--selection-file", &config.selection_file),
-            ("--agent-dir", &config.agent_dir),
-        ] {
-            if let Some(path) = path {
-                command.arg(name).arg(path);
-            }
-        }
-        if let Some(value) = &config.provider {
-            command.arg("--provider").arg(value);
-        }
-        if let Some(value) = &config.model {
-            command.arg("--model").arg(value);
-        }
-        if let Some(value) = &config.session_dir {
-            command.arg("--session-dir").arg(value);
-        }
-        if let Some(value) = &config.session {
-            command.arg("--session").arg(value);
-        }
-        if config.side {
-            command.arg("--side");
-        }
-        if let Some(value) = &config.name {
-            command.arg("--name").arg(value);
-        }
-        if let Some(extension) = &config.extension {
-            command.arg("--extension").arg(extension);
-        }
-        if let Some(dir) = &config.working_dir {
-            command.current_dir(dir);
-        }
-        if let Some(agent_dir) = &config.agent_dir {
-            command.env("PI_CODING_AGENT_DIR", agent_dir);
-        }
-        if let Some(token) = &config.gateway_token {
-            command.env("VELUNE_GATEWAY_TOKEN", token);
-        }
-        let mcp_servers: serde_json::Map<String, Value> = config
-            .mcp_servers
-            .iter()
-            .map(|server| (server.name.clone(), server.http()))
-            .collect();
-        command.env("VELUNE_MCP_SERVERS", Value::Object(mcp_servers).to_string());
-        command.env(
-            "VELUNE_PI_COMPACTION_RESERVES",
-            serde_json::to_string(&config.model_compaction_reserves)?,
-        );
-        let prepared = config
-            .execution
-            .prepare(command, config.os_home.as_deref())?;
-        let mut command = prepared.command;
-        command
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        let mut child = crate::process_tree::ProcessTree::spawn(&mut command)?;
-        let stdin =
-            crate::transport::PipeWriter::new(child.take_stdin().ok_or(Error::ChildExited)?)?;
-        stdin.write(prepared.input_prefix, Instant::now() + STARTUP_TIMEOUT)?;
-        let stdout = child.take_stdout().ok_or(Error::ChildExited)?;
-        let stderr_output = child.take_stderr().ok_or(Error::ChildExited)?;
+impl ClientStderr {
+    fn new(stderr: crate::execution::StreamStderr) -> std::io::Result<Self> {
+        let stderr_output = match stderr {
+            crate::execution::StreamStderr::Pipe(pipe) => pipe,
+            crate::execution::StreamStderr::Captured(bytes) => return Ok(Self::Captured(bytes)),
+        };
         let stderr: SharedStderr = Arc::new((
             Mutex::new(StderrCapture {
                 bytes: Vec::new(),
@@ -350,150 +189,100 @@ impl Client {
                     ready.notify_all();
                 }
             })?;
-        let (sender, incoming) = mpsc::sync_channel(64);
-        let dispatcher = tracing::dispatcher::get_default(Clone::clone);
-        // The long-lived reader must not keep the startup operation open.
-        let reader_span = tracing::info_span!(parent: None, "agent_runtime.rpc_reader");
-        let stderr_for_reader = Arc::clone(&stderr);
-        thread::Builder::new()
-            .name("velune-pi-rpc-reader".into())
-            .spawn(move || tracing::dispatcher::with_default(&dispatcher, || {
-                let _entered=reader_span.enter();
-                let mut reader = BufReader::new(stdout);
-                loop {
-                    match read_record(&mut reader) {
-                        Ok(None) => {
-                            let (state, ready) = &*stderr_for_reader;
-                            if let Ok(state) = state.lock() {
-                                let _ = ready.wait_timeout_while(
-                                    state,
-                                    Duration::from_millis(100),
-                                    |state| !state.done,
-                                );
-                            }
-                            tracing::debug!(code="rpc_eof","Pi RPC reader closed");
-                            let _ = sender.send(Incoming::Closed);
-                            break;
-                        }
-                        Ok(Some(mut line)) => {
-                            if line.last() == Some(&b'\n') {
-                                line.pop();
-                            }
-                            if line.last() == Some(&b'\r') {
-                                line.pop();
-                            }
-                            match serde_json::from_slice::<Value>(&line) {
-                                Ok(value) => {
-                                    if sender.send(Incoming::Record(value)).is_err() {
-                                        break;
-                                    }
-                                }
-                                Err(error) => {
-                                    tracing::warn!(code="rpc_invalid_json","Pi RPC reader rejected invalid JSON");
-                                    let _ = sender.send(Incoming::Error(format!("invalid Pi RPC JSON record: {error}")));
-                                    break;
-                                }
-                            }
-                        }
-                        Err(error) => {
-                            tracing::warn!(code="rpc_read_failed",io_kind=?error.kind(),"Pi RPC reader I/O failed");
-                            let _ = sender.send(Incoming::Error(format!("Pi RPC read failed: {error}")));
-                            break;
-                        }
-                    }
-                }
-            }))?;
-        Ok(Self {
-            port: None,
-            child,
-            stdin: Some(stdin),
-            incoming,
-            pending: Default::default(),
-            snapshot_event_barrier: None,
-            prepared_snapshot: None,
-            next_id: 1,
-            stderr,
-            terminal_error: None,
-            terminal_reported: false,
-            background_bridge_available: None,
-            config,
-            _mcp: mcp,
-        })
+        Ok(Self::Pipe(stderr))
     }
 
-    #[cfg(test)]
-    pub(crate) fn test_reader_failure_batch(&mut self, records: Vec<Value>) {
-        let (sender, incoming) = mpsc::sync_channel(64);
-        for record in records {
-            sender.send(Incoming::Record(record)).unwrap();
+    fn wait_for_eof(&self) {
+        if let Self::Pipe(stderr) = self {
+            let (state, ready) = &**stderr;
+            if let Ok(state) = state.lock() {
+                let _ = ready
+                    .wait_timeout_while(state, Duration::from_millis(100), |state| !state.done);
+            }
         }
-        sender
-            .send(Incoming::Error("synthetic reader failure".into()))
-            .unwrap();
-        self.incoming = incoming;
     }
 
-    fn stderr_detail(&self, wait_for_eof: bool) -> String {
-        let (state, ready) = &*self.stderr;
-        let mut state = match state.lock() {
-            Ok(state) => state,
-            Err(_) => return String::new(),
+    fn detail(&self, wait_for_eof: bool) -> String {
+        if wait_for_eof {
+            self.wait_for_eof();
+        }
+        let format = |bytes: &[u8], truncated| {
+            let mut text = String::from_utf8_lossy(bytes).trim().to_owned();
+            if truncated {
+                text.push_str("\n[Pi RPC stderr 已截断：诊断缓存达到上限]");
+            }
+            text
         };
-        if wait_for_eof && !state.done {
-            let (updated, _) = ready
-                .wait_timeout_while(state, Duration::from_millis(100), |state| !state.done)
-                .unwrap_or_else(|error| error.into_inner());
-            state = updated;
+        match self {
+            Self::Pipe(stderr) => stderr
+                .0
+                .lock()
+                .ok()
+                .map(|state| format(&state.bytes, state.truncated)),
+            Self::Captured(stderr) => stderr.lock().ok().map(|bytes| {
+                format(
+                    &bytes[..bytes.len().min(MAX_STDERR_BYTES)],
+                    bytes.len() > MAX_STDERR_BYTES,
+                )
+            }),
         }
-        let mut detail = String::from_utf8_lossy(&state.bytes).trim().to_owned();
-        if state.truncated {
-            detail.push_str("\n[Pi RPC stderr 已截断：诊断缓存达到上限]");
-        }
-        detail
+        .unwrap_or_default()
     }
+}
 
-    fn child_exit_error(&mut self) -> Error {
-        let detail = self.stderr_detail(true);
-        let status = self
-            .child
-            .try_wait()
-            .ok()
-            .flatten()
-            .map(|status| format!("；进程状态：{status}"))
-            .unwrap_or_default();
-        if detail.is_empty() && status.is_empty() {
-            Error::ChildExited
-        } else if detail.is_empty() {
-            Error::Transport(format!("Pi RPC child exited before responding{status}"))
-        } else {
-            Error::Transport(format!(
-                "Pi RPC child exited before responding{status}；原始错误：{detail}"
-            ))
+fn read_record(reader: &mut impl BufRead) -> std::io::Result<Option<Vec<u8>>> {
+    let mut record = Vec::new();
+    loop {
+        let buffer = reader.fill_buf()?;
+        if buffer.is_empty() {
+            return Ok(if record.is_empty() {
+                None
+            } else {
+                Some(record)
+            });
+        }
+        let newline = buffer.iter().position(|byte| *byte == b'\n');
+        let count = newline.map_or(buffer.len(), |index| index + 1);
+        record.extend_from_slice(&buffer[..count]);
+        reader.consume(count);
+        if newline.is_some() {
+            return Ok(Some(record));
         }
     }
+}
 
-    fn terminate(&mut self, cause: Option<String>) -> Error {
-        if let Some(error) = &self.terminal_error {
-            return Error::Transport(error.clone());
-        }
-        self.stdin.take();
-        self.child.stop();
-        let exit = match self.child_exit_error() {
-            Error::Transport(detail) => detail,
-            error => error.to_string(),
-        };
-        let detail = cause.map_or_else(|| exit.clone(), |cause| format!("{cause}；{exit}"));
-        self.terminal_error = Some(detail.clone());
-        Error::Transport(detail)
-    }
+pub const PI_THINKING_LEVELS: [&str; 7] =
+    ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
 
+pub struct Client {
+    port: Option<port::Port>,
+    child: Option<crate::execution::ProcessLifetime>,
+    stdin: Option<crate::transport::PipeWriter>,
+    pub(crate) readiness: crate::transport::Readiness,
+    incoming: Receiver<Incoming>,
+    pending: crate::transport::DeferredRecords,
+    prepared_snapshot: Option<Value>,
+    startup_model: Option<(velune_conversation::ModelSelection, bool)>,
+    next_id: u64,
+    stderr: ClientStderr,
+    terminal_error: Option<String>,
+    terminal_reported: bool,
+    pub config: Config,
+    _mcp: crate::mcp::Prepared,
+}
+
+impl Client {
     fn timeout_error(&mut self, method: &str) -> Error {
-        let status = match self.child.try_wait() {
+        let status = match self
+            .child
+            .as_mut()
+            .map_or(Ok(None), |child| child.try_wait())
+        {
             Ok(Some(status)) => format!("进程状态：{status}"),
             Ok(None) => "Pi RPC 子进程仍在运行".into(),
             Err(error) => format!("进程状态不可用：{error}"),
         };
-        let detail = self.stderr_detail(false);
+        let detail = self.stderr.detail(false);
         if detail.is_empty() {
             Error::Timeout(format!("{method}；{status}"))
         } else {
@@ -501,20 +290,8 @@ impl Client {
         }
     }
 
-    fn write_command(&mut self, command: Value) -> Result<String> {
-        self.write_command_until(command, Instant::now() + RESPONSE_TIMEOUT)
-    }
-
-    fn write_command_until(&mut self, command: Value, deadline: Instant) -> Result<String> {
-        self.write_command_until_class(command, crate::transport::WriteClass::Ordinary, deadline)
-    }
-
-    fn write_command_until_class(
-        &mut self,
-        mut command: Value,
-        class: crate::transport::WriteClass,
-        deadline: Instant,
-    ) -> Result<String> {
+    fn write_command_until(&mut self, mut command: Value, deadline: Instant) -> Result<String> {
+        let class = crate::transport::WriteClass::Ordinary;
         if self.port.is_some() {
             return Err(Error::Transport(
                 "Pi typed port enabled; synchronous mutations disabled".into(),
@@ -545,61 +322,22 @@ impl Client {
             .filter(|id| !id.is_empty())
             .ok_or(Error::InvalidCommand)?
             .to_owned();
-        let frame = self.encode_frame(
+        let input = self.stdin.as_ref().ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::BrokenPipe, "Pi RPC input closed")
+        })?;
+        let frame = input.encode_json(
             &command,
             class,
             crate::transport::writer_policy_limit(),
             deadline,
         )?;
-        let receipt = self
-            .try_enqueue_owned_frame(frame, class, deadline)
+        let receipt = input
+            .try_enqueue(frame, class, deadline)
             .map_err(|rejected| Error::Io(rejected.into_error()))?;
         if let Err(error) = receipt.wait() {
             return Err(self.terminate(Some(format!("Pi RPC command send unconfirmed: {error}"))));
         }
         Ok(format!("{command_type}\0{id}"))
-    }
-
-    /// Finite streaming codec for typed Pi owners; caller-created input/base64
-    /// must be budgeted before this borrowed serialization boundary as well.
-    pub(crate) fn encode_frame(
-        &self,
-        frame: &impl serde::Serialize,
-        class: crate::transport::WriteClass,
-        allocation_limit: usize,
-        deadline: Instant,
-    ) -> std::io::Result<crate::transport::OwnedFrame> {
-        self.write_input()?
-            .encode_json(frame, class, allocation_limit, deadline)
-    }
-
-    /// Kind-neutral bridge for the Pi port. Classification and finite allocation
-    /// policy belong to the caller; a local refusal returns the identical frame.
-    #[allow(clippy::result_large_err)]
-    pub(crate) fn try_enqueue_owned_frame(
-        &self,
-        frame: crate::transport::OwnedFrame,
-        class: crate::transport::WriteClass,
-        deadline: Instant,
-    ) -> std::result::Result<crate::transport::WriteReceipt, crate::transport::NotAdmitted> {
-        match self.write_input() {
-            Ok(input) => input.try_enqueue(frame, class, deadline),
-            Err(error) => Err(crate::transport::NotAdmitted::new(
-                frame, class, deadline, error,
-            )),
-        }
-    }
-
-    fn write_input(&self) -> std::io::Result<&crate::transport::PipeWriter> {
-        if let Some(error) = &self.terminal_error {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::BrokenPipe,
-                error.clone(),
-            ));
-        }
-        self.stdin.as_ref().ok_or_else(|| {
-            std::io::Error::new(std::io::ErrorKind::BrokenPipe, "Pi RPC input closed")
-        })
     }
 
     fn receive(&mut self, method: &str, deadline: Instant) -> Result<Value> {
@@ -629,33 +367,13 @@ impl Client {
         }
     }
 
-    /// Send a command and wait for its matching response. Other records stay
-    /// buffered for `poll`, preserving event order across requests.
     fn request_with_timeout(&mut self, command: Value, timeout: Duration) -> Result<Value> {
-        // Only fixed protocol commands enter diagnostics. Arbitrary caller
-        // fields and unknown command names do not become log labels.
         let method = match command["type"].as_str() {
-            Some(
-                method @ ("abort"
-                | "clear_queue"
-                | "clone"
-                | "fork"
-                | "get_available_models"
-                | "get_commands"
-                | "get_messages"
-                | "get_state"
-                | "new_session"
-                | "prompt"
-                | "set_model"
-                | "set_session_name"
-                | "set_thinking_level"
-                | "steer"
-                | "switch_session"),
-            ) => method.to_owned(),
+            Some(method @ ("get_available_models" | "get_state" | "prompt")) => method.to_owned(),
             _ => "command".to_owned(),
         };
         let started = Instant::now();
-        let outcome = self.request_response(command, &method, timeout, false);
+        let outcome = self.request_response(command, &method, timeout);
         let elapsed_ms = started.elapsed().as_millis();
         if let Err(error) = &outcome {
             let failure_kind = match error {
@@ -677,7 +395,6 @@ impl Client {
         command: Value,
         method: &str,
         timeout: Duration,
-        yield_to_dialog: bool,
     ) -> Result<Value> {
         let projection_sync = command["type"] == "prompt"
             && command["message"]
@@ -685,7 +402,6 @@ impl Client {
                 .is_some_and(|message| message.starts_with("/velune-projection-sync "));
         if projection_sync {
             self.prepared_snapshot = None;
-            self.snapshot_event_barrier = None;
         }
         let deadline = Instant::now() + timeout;
         let key = self.write_command_until(command, deadline)?;
@@ -705,31 +421,21 @@ impl Client {
                     .and_then(|text| serde_json::from_str::<Value>(text).ok())
                 && frame["requestId"].as_str() == Some(id)
             {
-                // This is the current RPC's result body, not an unrelated UI
-                // event. Large native histories must not consume the bounded
-                // queue reserved for deferred events and subsequent appends.
                 if self.prepared_snapshot.is_none() {
                     if let Err(error) = Self::validate_projection_frame(&frame, id) {
                         break Err(error);
                     }
                     let header = json!({"type":"extension_ui_request","method":"setStatus",
                         "statusKey":"velune.session-metadata","statusText":json!({
-                            "snapshotHeaderOnly":true,"snapshotRequestId":id,"sessionFile":frame["sessionFile"],"cwd":frame["cwd"],
+                            "snapshotHeaderOnly":true,"snapshotRequestId":id,"sessionFile":frame["sessionFile"],"sessionId":frame["sessionId"],"cwd":frame["cwd"],
                             "name":frame["name"],"createdUnixMs":frame["createdUnixMs"]
                         }).to_string()});
                     if let Err(error) = deferred.push(header) {
                         break Err(self.terminate(Some(error.to_string())));
                     }
-                    self.snapshot_event_barrier = Some(deferred.iter().count());
                     self.prepared_snapshot = Some(value);
                 }
                 continue;
-            }
-            if yield_to_dialog && crate::pi_dialogs::is_dialog(&value) {
-                if let Err(error) = deferred.push(value) {
-                    break Err(self.terminate(Some(error.to_string())));
-                }
-                break Ok(json!({"data":{"disposition":"awaiting_user","requestId":id}}));
             }
             let matches = value.get("type").and_then(Value::as_str) == Some("response")
                 && value.get("id").and_then(Value::as_str) == Some(id);
@@ -755,9 +461,6 @@ impl Client {
         self.pending = deferred;
         if result.is_err() && projection_sync {
             self.prepared_snapshot = None;
-            self.snapshot_event_barrier = None;
-            // A failed RPC returns no body. Withdraw only its synthetic header,
-            // preserving unrelated native events and real extension diagnostics.
             let mut retained = crate::transport::DeferredRecords::default();
             for event in self.pending.drain() {
                 let own_header = event["type"] == "extension_ui_request"
@@ -785,19 +488,16 @@ impl Client {
         self.request_with_timeout(command, RESPONSE_TIMEOUT)
     }
 
-    /// Extension UI responses are one-way; Pi does not acknowledge them.
-    pub fn respond_extension_ui(&mut self, response: Value) -> Result<()> {
-        self.write_command_until_class(
-            response,
-            crate::transport::WriteClass::ProtocolReplyCancel,
-            Instant::now() + RESPONSE_TIMEOUT,
-        )
-        .map(drop)
+    // Pi does not serve RPC until its SDK and extensions have initialized.
+    // Both the catalog and conversation paths already need this state.
+    fn startup_state(&mut self) -> Result<Value> {
+        self.request_with_timeout(json!({"type":"get_state"}), STARTUP_TIMEOUT)
     }
 
-    /// Pi takes its fixed thinking levels for models marked `reasoning`.
     pub fn models(&mut self) -> Result<Vec<crate::native::ModelOption>> {
+        let state = self.startup_state()?;
         let result = self.request(json!({"type":"get_available_models"}))?;
+        let default = &state["data"]["model"];
         result["data"]["models"]
             .as_array()
             .ok_or_else(|| Error::Sdk("Pi 模型目录格式无效".into()))?
@@ -818,115 +518,15 @@ impl Client {
                     } else {
                         Vec::new()
                     },
+                    is_default: default["id"].as_str() == Some(id)
+                        && default["provider"].as_str() == model["provider"].as_str(),
                 })
             })
             .collect()
     }
-    /// Pi clamps the thinking level to what the selected model supports.
-    pub fn prompt(&mut self, input: &crate::TurnInput) -> Result<Value> {
-        if let Some(level) = &input.effort {
-            if !PI_THINKING_LEVELS.contains(&level.as_str()) {
-                return Err(Error::Sdk("Pi 不接受此推理强度".into()));
-            }
-            self.request(json!({"type":"set_thinking_level","level":level}))?;
-        }
-        let images = input
-            .images
-            .iter()
-            .map(|image| json!({"type":"image","data":image.base64(),"mimeType":image.kind.media_type()}))
-            .collect::<Vec<_>>();
-        self.request_response(
-            json!({"type":"prompt","message":input.text,"images":images}),
-            "prompt",
-            RESPONSE_TIMEOUT,
-            true,
-        )
-    }
-
-    /// Pi delivers a steering message after the running tool calls, before
-    /// the next model request.
-    pub fn steer(&mut self, input: &crate::TurnInput) -> Result<Value> {
-        let images = input
-            .images
-            .iter()
-            .map(|image| json!({"type":"image","data":image.base64(),"mimeType":image.kind.media_type()}))
-            .collect::<Vec<_>>();
-        self.request(json!({"type":"steer","message":input.text,"images":images}))
-    }
-
-    /// Move the session's leaf to just before the user entry `entry_id`, in
-    /// the same session: the next prompt replaces that message. Pi keeps the
-    /// earlier branch in its session tree.
-    pub fn rewind(&mut self, entry_id: &str) -> Result<()> {
-        let response =
-            self.request(json!({"type":"prompt","message":format!("/velune-rewind {entry_id}")}))?;
-        if response["data"]["disposition"] != "handled" {
-            return Err(Error::Sdk("消息回退未被扩展处理".into()));
-        }
-        let outcome = self
-            .pending
-            .iter()
-            .rev()
-            .find(|event| {
-                event["type"] == "extension_ui_request"
-                    && event["method"] == "setStatus"
-                    && event["statusKey"] == "velune.rewind"
-            })
-            .and_then(|event| event["statusText"].as_str())
-            .and_then(|text| serde_json::from_str::<Value>(text).ok())
-            .ok_or_else(|| Error::Sdk("消息回退没有结果".into()))?;
-        if let Some(reason) = outcome["fallback"].as_str() {
-            // The extension explicitly declined before navigating or writing.
-            return Err(Error::CommandFailed(reason.into()));
-        }
-        if outcome["entryId"].as_str() != Some(entry_id) {
-            return Err(Error::Sdk("Pi 未能回到这条消息之前".into()));
-        }
-        Ok(())
-    }
-
-    /// Continue in a new session holding what precedes the user entry
-    /// `entry_id`; this client then runs that session.
-    pub fn fork(&mut self, entry_id: &str) -> Result<()> {
-        let response = self.request(json!({"type":"fork","entryId":entry_id}))?;
-        if response["data"]["cancelled"] == true {
-            return Err(Error::Sdk("Pi 扩展取消了 fork".into()));
-        }
-        Ok(())
-    }
-
-    /// Continue in a new session holding the whole current branch; this
-    /// client then runs that session.
-    pub fn clone(&mut self) -> Result<()> {
-        let response = self.request(json!({"type":"clone"}))?;
-        if response["data"]["cancelled"] == true {
-            return Err(Error::Sdk("Pi 取消了会话复制".into()));
-        }
-        Ok(())
-    }
-
-    pub fn cancel(&mut self) -> Result<Vec<Value>> {
-        // Pi documents clear_queue before abort for interactive cancellation.
-        Ok(vec![
-            self.request(json!({"type":"clear_queue"}))?,
-            self.request(json!({"type":"abort"}))?,
-        ])
-    }
-
-    /// Compaction responds only after summarization; polling must remain available meanwhile.
-    pub fn compact(&mut self) -> Result<String> {
-        let key = self.write_command(json!({"type":"compact"}))?;
-        Ok(key
-            .split_once('\0')
-            .expect("internal command key")
-            .1
-            .to_owned())
-    }
-
     pub fn poll(&mut self) -> Vec<Value> {
-        self.snapshot_event_barrier = None;
         if self.port.is_some() {
-            return vec![]; // typed owner must consume ordered poll_pi evidence
+            return vec![];
         }
         let mut records = self.pending.drain_batch(64);
         if let Some(error) = &self.terminal_error {
@@ -958,20 +558,18 @@ impl Client {
         records
     }
 
-    /// Events covered by the last native snapshot frame. Events between that
-    /// frame and its command receipt stay queued for poll after history install.
-    pub fn take_buffered_events(&mut self) -> Vec<Value> {
-        match self.snapshot_event_barrier.take() {
-            Some(count) => self.pending.drain_batch(count),
-            None => self.pending.drain(),
-        }
-    }
-
-    /// Blocking readiness/history preparation before handing the client to PiSession.
-    /// Disabled once the typed port is enabled.
-    /// The live owner installs the atomic ProjectionSync frame in event order.
     pub fn state(&mut self) -> Result<(Value, Value)> {
-        let mut state = self.request_with_timeout(json!({"type":"get_state"}), STARTUP_TIMEOUT)?;
+        let mut state = self.startup_state()?;
+        let model = &state["data"]["model"];
+        self.startup_model = (|| {
+            Some((
+                velune_conversation::ModelSelection::Native {
+                    provider_id: Some(model["provider"].as_str()?.to_owned()),
+                    model_id: model["id"].as_str()?.to_owned(),
+                },
+                model["reasoning"].as_bool()?,
+            ))
+        })();
         let request_id = format!("velune-snapshot-{}", self.next_id);
         let metadata = self.request_with_timeout(
             json!({"id":request_id,"type":"prompt","message":format!("/velune-projection-sync {request_id}")}),
@@ -985,15 +583,17 @@ impl Client {
             .take()
             .ok_or_else(|| Error::Sdk("原生会话投影缺少同源快照".into()))?;
         let messages = Self::projection_snapshot(&metadata_event, &request_id)?;
-        // Session navigation may occur after get_state. Display identity must
-        // come from the same frame as the returned history, never that old state.
         state["data"]["sessionFile"] = messages["nativeSession"]["sessionFile"].clone();
         state["data"]["sessionName"] = messages["nativeSession"]["name"].clone();
         Ok((state, messages))
     }
 
-    /// Decode one self-contained native projection. No message list obtained
-    /// by another RPC is allowed to borrow these source identities.
+    pub(crate) fn startup_model(&self) -> Option<(&velune_conversation::ModelSelection, bool)> {
+        self.startup_model
+            .as_ref()
+            .map(|(model, reasoning)| (model, *reasoning))
+    }
+
     pub(crate) fn projection_snapshot(metadata_event: &Value, request_id: &str) -> Result<Value> {
         let metadata_text = metadata_event["statusText"]
             .as_str()
@@ -1006,8 +606,10 @@ impl Client {
         Ok(json!({
             "data":{"messages":messages},
             "identityConfirmations":confirmations,
+            "executionRanges":provenance["executionRanges"].take(),
+            "retainedReplyIds":provenance["retainedReplyIds"].take(),
             "nativeSession":{
-                "sessionFile":provenance["sessionFile"],"cwd":provenance["cwd"],
+                "sessionFile":provenance["sessionFile"],"sessionId":provenance["sessionId"],"cwd":provenance["cwd"],
                 "name":provenance["name"],"createdUnixMs":provenance["createdUnixMs"]
             }
         }))
@@ -1031,6 +633,7 @@ impl Client {
         let native_messages = provenance["messages"]
             .as_array()
             .ok_or_else(|| Error::Sdk("原生会话消息格式无效".into()))?;
+        crate::projection::validate_pi_executions(provenance).map_err(|e| Error::Sdk(e.into()))?;
         if identities.len() != native_messages.len() {
             return Err(Error::Sdk(format!(
                 "原生会话快照与来源身份不一致: messages={}, identities={}",
@@ -1054,72 +657,30 @@ impl Client {
         Ok(())
     }
 
-    /// Run Velune's structured Pi background host bridge without starting a
-    /// model turn. The extension calls the plugin's public Host EventBus API;
-    /// RPC stdin remains exclusively owned by Pi's SDK.
-    pub fn background_work_command(&mut self, command: &Value) -> Result<Value> {
-        if self.background_bridge_available.is_none() {
-            let commands = self.request(json!({"type":"get_commands"}))?;
-            self.background_bridge_available = Some(
-                commands["data"]["commands"]
-                    .as_array()
-                    .is_some_and(|commands| {
-                        commands
-                            .iter()
-                            .any(|entry| entry["name"] == "velune-background-work")
-                    }),
-            );
-        }
-        if self.background_bridge_available == Some(false) {
-            return Ok(json!({"version":1,"kind":"unsupported","supported":false,"tasks":[]}));
-        }
-        let encoded = URL_SAFE_NO_PAD.encode(serde_json::to_vec(command)?);
-        let response = self.request_with_timeout(
-            json!({"type":"prompt","message":format!("/velune-background-work {encoded}")}),
-            RESPONSE_TIMEOUT,
-        )?;
-        if response["data"]["disposition"] != "handled" {
-            return Err(Error::Sdk("Pi 后台工作查询未被 Velune 扩展处理".into()));
-        }
-        let mut frame = None;
-        let mut retained = crate::transport::DeferredRecords::default();
-        while let Some(event) = self.pending.pop() {
-            if event["type"] == "extension_ui_request"
-                && event["method"] == "setStatus"
-                && event["statusKey"] == BACKGROUND_STATUS_KEY
-            {
-                if let Some(text) = event["statusText"].as_str()
-                    && let Ok(value) = serde_json::from_str::<Value>(text)
-                {
-                    frame = Some(value);
-                }
-            } else {
-                retained.push(event)?;
-            }
-        }
-        self.pending = retained;
-        frame.ok_or_else(|| Error::Sdk("Pi 后台工作桥接没有返回结构化状态".into()))
-    }
-
-    pub fn switch_session(&mut self, path: &Path) -> Result<Value> {
-        self.request(json!({"type":"switch_session","sessionPath":path}))
-    }
-
     pub fn shutdown(&mut self) -> Result<()> {
         self.cleanup_blocking()
     }
 
-    /// Explicit blocking graceful-exit/process-tree cleanup, never an owner pump.
     pub fn cleanup_blocking(&mut self) -> Result<()> {
-        self.stdin.take();
-        for _ in 0..20 {
-            if self.child.try_wait()?.is_some() {
-                return Ok(());
-            }
-            thread::sleep(Duration::from_millis(50));
+        let stdin = self.stdin.take();
+        let Some(mut child) = self.child.take() else {
+            return Ok(());
+        };
+        let cleanup = move || -> Result<()> {
+            drop(stdin);
+            child.wait_for_exit(Duration::from_secs(1))?;
+            Ok(())
+        };
+        if crate::reaping::collecting() {
+            crate::reaping::defer(move || {
+                if let Err(error) = cleanup() {
+                    tracing::warn!(target: "velune_agent_runtime", event = "pi_reaping_failed", detail = %error);
+                }
+            });
+            Ok(())
+        } else {
+            cleanup()
         }
-        self.child.stop();
-        Ok(())
     }
 }
 
@@ -1128,9 +689,6 @@ impl Drop for Client {
         let _ = self.shutdown();
     }
 }
-
-#[cfg(test)]
-mod admission_tests;
 
 #[cfg(test)]
 mod snapshot_tests;

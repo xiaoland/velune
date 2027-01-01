@@ -23,7 +23,7 @@
     <EnableMsixTooling>true</EnableMsixTooling>
     <WindowsAppSDKSelfContained>true</WindowsAppSDKSelfContained>
     <SelfContained>true</SelfContained>
-    <SatelliteResourceLanguages>en;zh-Hans</SatelliteResourceLanguages>
+    <SatelliteResourceLanguages>en;zh-Hans;zh-Hant;zh-TW</SatelliteResourceLanguages>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <!-- The generated bindings pass buffers by pointer. -->
@@ -32,7 +32,7 @@
     <!-- The generated bindings are not ours to tidy. -->
     <NoWarn>$(NoWarn);CS8618;CS8625;CS8600;CS8601;CS8602;CS8603;CS8604;CS0108;CS0114;CS1591;CS0169;CS0649;CS0219</NoWarn>
     <Repository>$([System.IO.Path]::GetFullPath('$(MSBuildProjectDirectory)\..\..'))</Repository>
-    <Bindings>$(Repository)\target\bindings\cs</Bindings>
+    <Bindings>$(Repository)\build-output\bindings\cs</Bindings>
     <AppIcon>$(BaseIntermediateOutputPath)Velune.ico</AppIcon>
     <ApplicationIcon>$(AppIcon)</ApplicationIcon>
   </PropertyGroup>
@@ -51,6 +51,7 @@
   </ItemGroup>
 
   <ItemGroup>
+    <EmbeddedResource Include="$(Repository)\app\i18n\*.json" LogicalName="%(Filename)%(Extension)" />
     <!-- One generated file and namespace per crate. The namespaces stay outside
          Velune, under a root that declares no types: a generated file resolves
          another crate's types after its enclosing namespaces, where Velune's own

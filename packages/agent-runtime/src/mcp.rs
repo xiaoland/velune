@@ -1,4 +1,3 @@
-//! Session-scoped access to an application-owned MCP service. No source configuration is written.
 use crate::{
     execution::{ExecutionTarget, LoopbackTunnel},
     native::{Error, Result},
@@ -7,7 +6,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{collections::BTreeSet, fmt, path::PathBuf, process::Command};
 
-/// A temporary loopback service authorized by the application for this execution only.
+pub const LOCAL_SERVER_NAME: &str = "velune_local";
+
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Server {
     pub name: String,
@@ -76,10 +76,7 @@ pub(crate) fn token_environment(index: usize) -> String {
     format!("VELUNE_MCP_TOKEN_{index}")
 }
 
-/// Keep reverse forwarding and relay resources alive until after the Agent exits.
-/// The services are optional for the conversation: one that cannot be
-/// reached from the execution machine is left out rather than failing it.
-pub(crate) struct Prepared {
+pub struct Prepared {
     pub servers: Vec<Server>,
     target: ExecutionTarget,
     os_home: Option<PathBuf>,
@@ -117,7 +114,7 @@ impl Prepared {
         Ok(prepared)
     }
 
-    pub fn acp_servers(&mut self, http: bool) -> Result<Vec<Value>> {
+    pub(crate) fn acp_servers(&mut self, http: bool) -> Result<Vec<Value>> {
         if http || self.servers.is_empty() {
             return Ok(self.servers.iter().map(Server::acp_http).collect());
         }
@@ -153,8 +150,10 @@ struct Relay {
 
 impl Relay {
     fn install(target: &ExecutionTarget, os_home: Option<&std::path::Path>) -> Result<Self> {
-        let mut command = target.python();
-        command.args(["-c", "import json,sys,tempfile; print(json.dumps({'python':sys.executable,'directory':tempfile.mkdtemp(prefix='velune-mcp-')}))"]);
+        let command = target.python_helper(
+            "prepare_mcp_relay.py",
+            "import json,sys,tempfile; print(json.dumps({'python':sys.executable,'directory':tempfile.mkdtemp(prefix='velune-mcp-')}))",
+        );
         let bytes = target.output(command, None, os_home).map_err(|_| {
             Error::new("仅支持 stdio MCP 的 ACP Agent 需要目标机器上可用的 Python 3")
         })?;
@@ -164,13 +163,13 @@ impl Relay {
             let path = value[key]
                 .as_str()
                 .map(PathBuf::from)
-                .filter(|path| path.is_absolute())
+                .filter(|path| target.validate_path(path).is_ok())
                 .ok_or_else(|| Error::new("MCP 转接路径不是绝对路径"))?;
             Ok(path)
         };
         let directory = path("directory")?;
         let relay = Self {
-            path: directory.join("relay.py"),
+            path: target.join_path(&directory, "relay.py".as_ref()),
             directory,
             python: path("python")?,
             target: target.clone(),
@@ -185,8 +184,12 @@ impl Relay {
 
 impl Drop for Relay {
     fn drop(&mut self) {
-        if let Err(error) = self.target.remove_dir_all(&self.directory) {
-            tracing::warn!(%error, "MCP relay temporary directory cleanup failed");
-        }
+        let target = self.target.clone();
+        let directory = std::mem::take(&mut self.directory);
+        crate::reaping::defer(move || {
+            if let Err(error) = target.remove_dir_all(&directory) {
+                tracing::warn!(%error, "MCP relay temporary directory cleanup failed");
+            }
+        });
     }
 }

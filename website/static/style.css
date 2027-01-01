@@ -1,0 +1,144 @@
+@font-face {
+  font-family: Manrope;
+  src: url(/manrope.woff2) format('woff2');
+  font-weight: 200 800;
+  font-display: swap;
+}
+* { box-sizing: border-box }
+:root {
+  --ink: #191b31;
+  --text: #40455d;
+  --link: #3542aa;
+  --paper: #f9f9f6;
+  --line: #d9dbea;
+  --dark: #20223e;
+  color: var(--ink);
+  background: var(--paper);
+  font: 16px/1.65 Manrope, system-ui, sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+body, figure, h1, h2, h3 { margin: 0 }
+h1, h2, h3 { text-wrap: balance; font-weight: 750; line-height: 1.15; letter-spacing: -.04em }
+:lang(zh) :is(h1,h2,h3) { letter-spacing: -.025em; line-height: 1.32 }
+p, li { color: var(--text); text-wrap: pretty }
+a, button { color: var(--link); text-decoration: none; font-weight: 700; text-underline-offset: .22em }
+a:hover, button:hover, article a, .faq a { text-decoration: underline }
+:focus-visible { outline: 3px solid #dc6b24; outline-offset: 4px }
+button { padding: 0; border: none; background: none; font: inherit; font-weight: 700; cursor: pointer }
+.wrap { width: min(90%, 1220px); margin-inline: auto }
+.skip { position: absolute; left: 1rem; top: -90px; z-index: 2; background: white; padding: .6rem }
+.skip:focus { top: 1rem }
+nav, footer, .brand, .actions, figcaption, .end { display: flex; align-items: center; gap: 2rem }
+nav, footer { font-weight: 700; font-size: .92rem }
+nav { min-height: 84px }
+nav a, footer a { color: inherit }
+nav [aria-current]:not(.brand), footer [aria-current] { color: #626679 }
+.brand { font-size: 1.45rem; font-weight: 800; letter-spacing: -.05em; gap: .42rem; margin-right: auto }
+footer { flex-wrap: wrap; padding: 2.2rem 0; border-top: 1px solid var(--line) }
+footer > :first-child { margin-right: auto }
+.hero { display: grid; grid-template-columns: 39fr 56fr; gap: 5%; align-items: center; padding: 4.5vw 0 6vw }
+.hero h1 { font-size: clamp(2.8rem, 4.5vw, 4.1rem); line-height: 1.07; letter-spacing: -.057em; text-wrap: balance }
+:lang(zh) .hero h1 { text-wrap: balance; font-size: clamp(2.7rem, 4.6vw, 4.25rem) }
+.hero p { font-size: clamp(1.05rem, 1.42vw, 1.24rem); max-width: 39ch; margin: 1.6rem 0 2rem }
+.actions { gap: 1.45rem; flex-wrap: wrap; row-gap: 1rem }
+.actions a { white-space: nowrap }
+.button { background: var(--dark); color: white; padding: .85rem 1.42rem; border-radius: .65rem }
+.button:hover { text-decoration: none; background: var(--link) }
+small { display: block; margin-top: 1.15rem; color: #5a6077; font-size: .87rem }
+.stage, .guide header { position: relative; overflow: hidden; isolation: isolate; border-radius: 1.6rem; background: #bcc6ff }
+.stage { padding: 17% 6% }
+.stage::before, .guide header::after, .steps > div::before {
+  content: ''; position: absolute; z-index: -1;
+  background: url(/fold.svg) center / contain no-repeat;
+  transform: rotate(-10deg); aspect-ratio: 1;
+}
+.stage::before { width: 175%; top: -47%; left: -30% }
+.stage img { display: block; width: 100%; height: auto; border-radius: 1.25% / 2%; box-shadow: 0 32px 65px -12px #10164b91, 0 2px 9px #10164b40 }
+.stage a { display: block; cursor: zoom-in }
+figcaption { margin-top: .8rem; color: #505771; font-size: .86rem; gap: 1rem; flex-wrap: wrap }
+figcaption span { margin-right: auto }
+.journey { background: var(--dark); color: white; padding: clamp(3rem, 6vw, 6rem) 0 }
+main h2 { font-size: clamp(2rem, 3.5vw, 3.2rem) }
+.steps { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6%; margin-top: 3.9rem }
+.steps > div { position: relative; isolation: isolate; padding-top: 3.1rem; display: flex; flex-direction: column }
+.steps > div::before { width: 4rem; height: 2rem; left: 0; top: 0; background: #aebaff; clip-path: polygon(0 0, 30% 0, 60% 100%, 30% 100%); transform: none }
+.steps > div:nth-child(2)::before { clip-path: polygon(0 0, 30% 0, 60% 100%, 30% 100%, 0 0, 43% 0, 73% 0, 100% 100%, 73% 100%, 43% 0) }
+.steps > div:last-child::before { background: url(/fold.svg) left center / 3rem auto no-repeat; filter: brightness(2.6) }
+.steps h3 { font-size: clamp(1.27rem, 1.9vw, 1.65rem); letter-spacing: -.03em }
+.steps p { color: #d4d6e9; margin: 1rem 0 1.6rem }
+.steps p:last-child { margin: auto 0 0 }
+.steps a { color: #c0caff }
+.steps a::after { content: ' →' }
+.faq, .reading { max-width: 790px; margin: clamp(3.6rem, 8vw, 8rem) auto }
+.faq h3 { border-top: 1px solid var(--line); padding-top: 1.6rem; margin-top: 2rem; font-size: 1.35rem }
+.faq p { font-size: 1.06rem; margin-top: .7rem }
+.guide { max-width: 1060px; margin-block: 2rem 6rem; display: grid; grid-template-columns: minmax(0, 1fr) }
+.guide header { grid-column: 1/-1; padding: clamp(1.55rem, 5vw, 4rem); background: #e3e7ff; font-size: .88rem; color: var(--text) }
+.guide header::after { width: 43%; right: -12%; top: 50%; transform: translateY(-50%) rotate(-10deg) }
+.guide h1 { width: 76%; color: var(--ink); font-size: clamp(2rem, 4.1vw, 3.6rem); letter-spacing: -.052em; margin-top: .8rem }
+.index header { background: #bcc6ff }
+.index h1 { margin: 0 }
+article { min-width: 0; max-width: 740px; margin: 1.9rem auto 0; width: 100%; overflow-wrap: anywhere; font: 1.08rem/1.8 system-ui, sans-serif }
+article h2, article h3 { font-family: Manrope, system-ui, sans-serif; margin: 2.5rem 0 .8rem; scroll-margin-top: 1.5rem }
+article h2 { font-size: clamp(1.5rem, 2.6vw, 2rem); border-top: 1px solid var(--line); padding-top: 1.7rem }
+article h3 { font-size: 1.32rem }
+article ul, article ol { padding-left: 1.45em }
+article li { margin-bottom: .7em }
+article li::marker { color: var(--link); font-weight: 700 }
+article strong { color: var(--ink) }
+article a { font-weight: 600 }
+article blockquote { margin-inline: 0; border-left: 4px solid #6674d9; background: #edefFC; padding: .1rem 1.4rem }
+code { font-size: .91em; padding: .1em .22em; background: #e9eaf2; border-radius: .2em; color: #30365c }
+pre { overflow: auto; border-radius: .8rem; padding: 1.1rem; background: var(--dark); color: #eef0ff; line-height: 1.6 }
+pre code { color: inherit; background: none; padding: 0 }
+.table { overflow-x: auto }
+table { width: 100%; border-collapse: collapse; font-size: .95rem }
+th, td { min-width: 7.2rem; padding: .8rem; text-align: left; border-bottom: 1px solid var(--line); vertical-align: top }
+th { background: #ebeefc }
+.end { margin-top: 3rem; padding-top: 1.8rem; border-top: 1px solid var(--line); font: .93rem Manrope, system-ui, sans-serif; justify-content: space-between }
+.end a, .index a { text-decoration: none }
+.end a:hover, .index a:hover { text-decoration: underline }
+.index article { max-width: 920px }
+.index ul { list-style: none; margin: 1.2rem 0 0; padding: 0 }
+.index li { margin: 0 }
+.index li a { display: flex; justify-content: space-between; align-items: center; gap: 1.1rem; padding: .48rem 0 }
+.index li a::after { content: '→' }
+aside { display: grid; gap: .72rem; margin-top: 3.2rem; align-self: start; font-size: .92rem }
+aside a { font-weight: 600; color: #4e566f }
+@media (min-width: 900px) {
+  .guide:has(aside) { grid-template-columns: minmax(0, 1fr) 22%; column-gap: 6% }
+  aside { grid-area: 2/2; position: sticky; top: 1rem; max-height: 90vh; overflow: auto }
+  .index article { display: grid; grid-template-columns: 1fr 1fr; gap: 0 8% }
+  .index article > :is(p,.end) { grid-column: 1/-1 }
+  .index h2 { font-size: 1.55rem }
+}
+@media (max-width: 899px) {
+  .hero { display: block; max-width: 650px; padding: 2rem 0 3.2rem }
+  .hero h1 { font-size: clamp(2.65rem, 8vw, 4.3rem); text-wrap: balance }
+  figure { margin-top: 2rem }
+  .stage { padding: 11% 5% }
+  .steps { grid-template-columns: 1fr; gap: 2.7rem; margin-top: 2.6rem }
+  .steps p { max-width: 54ch; margin-bottom: .8rem }
+  .steps > div { padding: 0 0 0 3.5rem }
+  .steps > div::before { width: 2.7rem; height: 1.4rem }
+  .steps > div:last-child::before { background-size: 2.4rem auto }
+  .guide { margin-top: 1rem }
+  .guide header { padding-right: 20% }
+  .guide h1 { width: auto }
+  .guide header::after { right: -21% }
+  .guide article { margin-top: 1rem }
+  aside { margin-top: 1.7rem }
+}
+@media (max-width: 560px) {
+  nav { min-height: 68px; gap: 1.15rem; font-size: .875rem }
+  .brand { font-size: 1.2rem; gap: .22rem }
+  .brand img { width: 30px }
+  .git { display: none }
+  .actions { gap: 1rem; font-size: .92rem }
+  .button { padding: .8rem 1rem }
+  figcaption { font-size: .8rem; gap: .55rem 1rem }
+  .guide header, .stage { border-radius: 1rem }
+  .guide header { font-size: .8rem }
+  article { font-size: 1rem }
+  footer { gap: 1rem; font-size: .85rem }
+}

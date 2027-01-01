@@ -1,0 +1,58 @@
+#!/usr/bin/env python3
+"""Exit 0 when a local build may start; 75 when an agent asks while the ban file exists."""
+import os, re, subprocess, sys, time
+FLAG = os.path.expanduser("~/.config/velune/no-local-build")
+# The user may allow Mac development builds until the epoch second in this file; it lapses by itself.
+WINDOW = os.path.expanduser("~/.config/velune/mac-dev-build-until")
+MAC_DEV = re.compile(r"^\S*([Pp]ython[\d.]*|bash)( -B)? (?!.*--profile release)(\S*host_admission\.py run .*)?\S*"
+                     r"(build-macos\.sh .*--profile dev|macos-dev\.py (start|restart) .*--build)")
+AGENT = re.compile(r"/Cage\.app/|/Velune(Dev)?\.app/|/ChatGPT\.app/|/Codex[^/]*\.app/|/Claude\.app/|(^|/)(codex|devin|claude|opencode|pi)( |$)|svc dev daemon")
+IDE = re.compile(r"/Xcode[^/]*\.app/Contents/MacOS/Xcode|/Android Studio[^/]*\.app/|(^|/)rust-analyzer( |$)")
+USER = re.compile(r"^\S*[Pp]ython[\d.]*( -B)? \S*host_admission\.py run --user-priority( |$)")
+
+def window_open():
+    try:
+        with open(WINDOW) as source:
+            return time.time() < int(source.read())
+    except (OSError, ValueError):
+        return False
+
+def main():
+    if not os.path.exists(FLAG):
+        return 0
+    table = {}
+    out = subprocess.run(["/bin/ps", "-axww", "-o", "pid=,ppid=,tty=,command="], capture_output=True, text=True, errors="replace").stdout
+    for line in out.splitlines():
+        part = line.split(None, 3)
+        if len(part) == 4:
+            table[int(part[0])] = (int(part[1]), part[2], part[3])
+
+    def banned(pid):
+        chain, seen = [], set()
+        while pid in table and pid not in seen and pid > 1:
+            seen.add(pid); chain.append(table[pid]); pid = table[pid][0]
+        commands = [c[2] for c in chain]
+        if any(USER.search(c) for c in commands):
+            return False
+        if window_open() and any(MAC_DEV.search(c) for c in commands):
+            return False
+        if any(AGENT.search(c) for c in commands):
+            return True
+        if any(IDE.search(c) for c in commands):
+            return False
+        return not any(c[1] not in ("??", "-") for c in chain)
+
+    label = sys.argv[1] if len(sys.argv) > 1 else "build"
+    start = os.getppid()
+    if label == "gradle" and "GradleDaemon" in table.get(start, (0, "", ""))[2]:
+        clients = [p for p, c in table.items() if "GradleWrapperMain" in c[2] or "org.gradle.launcher.GradleMain" in c[2]]
+        result = any(banned(p) for p in clients)
+    else:
+        result = banned(start)
+    if result:
+        print("已禁止：用户不允许任何代理在这台 Mac 上编译或构建（" + label + "）。"
+              "Rust 与 Android 请用配置好的远端主机，主机忙就排队；Mac、iOS 构建列为待验。"
+              "不要绕过此限制，也不要删除开关文件。", file=sys.stderr)
+        return 75
+    return 0
+sys.exit(main())

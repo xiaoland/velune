@@ -1,0 +1,6 @@
+{
+  "upstream": "https://github.com/magpie-community/plugins/tree/e77dec9f3946e796e54375252aa28f2c1a18c419/packages/agy-cli/test",
+  "license": "MIT",
+  "sources": ["testkit.mjs", "smoke.mjs"],
+  "native_versions": ["1.5.3"]
+}

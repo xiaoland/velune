@@ -1,8 +1,9 @@
-//! Native source resources of a runtime, independent of active conversations and collaboration grants.
-//! Catalogs describe source files, not the Harness's merged effective configuration.
+mod mcp;
+pub use mcp::McpTransport;
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[derive(
     Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, uniffi::Enum,
 )]
@@ -12,6 +13,26 @@ pub enum RuntimeResourceKind {
     McpServers,
     Skills,
     NativeAgentDefinitions,
+    /// 用户自定义的斜杠命令（Claude Code 的 commands、Codex 和 Pi 的 prompts）。
+    Commands,
+    Hooks,
+    PathRules,
+    OutputStyles,
+    CommandPolicies,
+}
+
+impl RuntimeResourceKind {
+    pub const ALL: [Self; 9] = [
+        Self::UserInstructions,
+        Self::Skills,
+        Self::McpServers,
+        Self::NativeAgentDefinitions,
+        Self::Commands,
+        Self::Hooks,
+        Self::PathRules,
+        Self::OutputStyles,
+        Self::CommandPolicies,
+    ];
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, uniffi::Enum)]
@@ -26,7 +47,6 @@ pub enum RuntimeResourceScope {
 pub struct RuntimeResourceKey {
     pub kind: RuntimeResourceKind,
     pub scope: RuntimeResourceScope,
-    /// Relative source path, or an opaque server name for MCP entries.
     pub path: String,
 }
 
@@ -84,7 +104,6 @@ pub struct RuntimeResourceCatalog {
 #[serde(rename_all = "camelCase")]
 pub struct RuntimeResourceDocument {
     pub entry: RuntimeResourceEntry,
-    /// Only the requested file, or one MCP server's native JSON object.
     #[serde(with = "crate::bytes")]
     pub bytes: Vec<u8>,
     pub executable: bool,
@@ -105,4 +124,57 @@ impl fmt::Debug for RuntimeResourceDocument {
 pub enum RuntimeResourceRevision {
     Missing,
     Match(String),
+}
+
+/// Portable command hooks. The agent interprets the matcher and the command.
+/// Importing a definition never invokes a shell.
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq, uniffi::Record)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CommandHook {
+    pub event: String,
+    pub matcher: Option<String>,
+    pub command: String,
+    #[serde(alias = "timeout_seconds")]
+    #[cfg_attr(feature = "schemars", schemars(rename = "timeout_seconds"))]
+    pub timeout_seconds: Option<u32>,
+}
+
+impl CommandHook {
+    pub const EVENTS: [&'static str; 8] = [
+        "PreToolUse",
+        "PostToolUse",
+        "PermissionRequest",
+        "UserPromptSubmit",
+        "Stop",
+        "SessionStart",
+        "SessionEnd",
+        "PreCompact",
+    ];
+    pub fn uses_matcher(event: &str) -> bool {
+        matches!(event, "PreToolUse" | "PostToolUse" | "PermissionRequest")
+    }
+
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if !Self::EVENTS.contains(&self.event.as_str()) {
+            return Err("不支持此 Hook 事件");
+        }
+        if self.command.trim().is_empty() || self.command.contains(char::from(0)) {
+            return Err("请填写有效的 Hook 命令");
+        }
+        if self.matcher.is_some() && !Self::uses_matcher(&self.event) {
+            return Err("仅工具调用和权限请求支持匹配工具名");
+        }
+        if self
+            .matcher
+            .as_ref()
+            .is_some_and(|m| m.trim().is_empty() || m.contains(char::from(0)))
+        {
+            return Err("不匹配特定工具时请省略 matcher");
+        }
+        if self.timeout_seconds == Some(0) {
+            return Err("Hook 超时必须大于零");
+        }
+        Ok(())
+    }
 }

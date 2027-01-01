@@ -1,13 +1,10 @@
-//! Application-owned naming for runtimes that do not provide a title.
-//! Only a completed, observed turn may start a job. A late result never
-//! replaces a native/user title, changes execution state or sends a turn.
+use super::owner_events::Background;
 use super::*;
 use crate::conversation::{ConversationTitle, MessageBlock, MessageRole};
-use std::sync::mpsc;
 use velune_ai::{NativeErrorKind, NativeProvider, ProviderModelId};
 use velune_ai_provider::{
     HttpClient, NativeHttp,
-    antigravity::{Antigravity, AntigravityConfig},
+    acp_cli::{AcpConfig, AcpProvider},
     claude_code::{ClaudeCode, ClaudeCodeConfig},
     config::{CredentialMaterial, HttpEndpoint, HttpTarget},
 };
@@ -19,7 +16,7 @@ pub(super) struct Job {
     conversation_id: String,
     source: Option<runtime_source::RuntimeSourceKey>,
     preference: Option<Preference>,
-    result: mpsc::Receiver<Outcome>,
+    result: Background<Outcome>,
     cancel: Option<tokio::sync::oneshot::Sender<()>>,
 }
 
@@ -56,7 +53,7 @@ enum Outcome {
     Native(String),
     Missing,
     Generated(Result<String, NativeErrorKind>),
-    ReadFailed(history::HistoryError),
+    ReadFailed(RuntimeError),
 }
 
 const DEFAULT_PROMPT: &str = "为以下对话生成简短、具体的会话标题，沿用用户的语言。只输出标题，不加引号或解释，不超过 24 个汉字或 12 个单词。";
@@ -79,23 +76,31 @@ impl Drop for Job {
 }
 
 impl CoreRuntime {
+    pub(super) fn generated_title(&self, summary: &ConversationSummary) -> Option<&str> {
+        if matches!(summary.title, ConversationTitle::Native(_)) {
+            return None;
+        }
+        self.organization
+            .generated_titles
+            .get(&summary.id)
+            .map(String::as_str)
+    }
+
     pub(super) fn apply_generated_title(&self, summary: &mut ConversationSummary) {
-        if !matches!(summary.title, ConversationTitle::Native(_))
-            && let Some(title) = self.organization.generated_titles.get(&summary.id)
-        {
-            summary.title = ConversationTitle::Generated(title.clone());
+        if let Some(title) = self.generated_title(summary) {
+            summary.title = ConversationTitle::Generated(title.to_owned());
         }
     }
 
     pub(super) fn poll_automatic_naming(&mut self, completed: bool) {
         if let Some(job) = &self.session.naming {
-            match job.result.try_recv() {
-                Ok(outcome) => {
+            match job.result.take() {
+                Some(Ok(outcome)) => {
                     let job = self.session.naming.take().expect("naming job");
                     self.accept_title(&job, outcome);
                 }
-                Err(mpsc::TryRecvError::Empty) => return,
-                Err(mpsc::TryRecvError::Disconnected) => {
+                None => return,
+                Some(Err(_)) => {
                     self.session.naming = None;
                 }
             }
@@ -112,11 +117,15 @@ impl CoreRuntime {
             return;
         }
         let conversation_id = snapshot.conversation.id.clone();
-        let Ok(runtime) = self.runtime_instance(&snapshot.context_runtime_id) else {
+        let Ok(runtime) = self
+            .resolve_runtime_address(&snapshot.context_runtime_id)
+            .configured_instance()
+        else {
             return;
         };
-        // Codex's existing native naming lifecycle already owns this work.
-        if !runtime.enabled || runtime.type_id == RuntimeKind::Codex166 {
+        if !self.runtime_execution_enabled(runtime)
+            || velune_agent_runtime::version::variant(runtime.type_id).names_conversations
+        {
             return;
         }
         let runtime_id = runtime.id.clone();
@@ -128,12 +137,14 @@ impl CoreRuntime {
         .then(|| self.naming_operation(runtime, snapshot))
         .flatten();
         let mut source = None;
+        let mut preparation = None;
         if runtime.type_id == RuntimeKind::ClaudeCode
             && (!self.session.claude_title_checked || generation.is_some())
         {
             let Ok(current_source) = self.runtime_source_key(runtime) else {
                 return;
             };
+            preparation = Some(self.history_preparation(runtime, current_source.reader()));
             source = Some(current_source);
         }
         if source.is_none() && generation.is_none() {
@@ -145,56 +156,79 @@ impl CoreRuntime {
         };
         self.session.claude_title_checked |= source.is_some();
         self.session.naming_attempted |= generate.is_some();
-        let (send, receive) = mpsc::channel();
         let (cancel, cancelled) = tokio::sync::oneshot::channel();
-        self.session.naming = Some(Job {
-            runtime_id,
-            conversation_id: conversation_id.clone(),
-            source: source.clone(),
-            preference,
-            result: receive,
-            cancel: Some(cancel),
-        });
-        std::thread::spawn(move || {
-            let native_title = || match &source {
-                Some(source) => match source.reader() {
-                    runtime_source::Reader::Native(config) => {
-                        let native_id = conversation_id
-                            .strip_prefix(source.runtime_id())
-                            .and_then(|id| id.strip_prefix(':'))
-                            .unwrap_or(&conversation_id);
-                        match history::claude_title(config, native_id) {
-                            Err(error)
-                                if error.kind() == history::HistoryFailureKind::SessionNotFound =>
-                            {
-                                Ok(None)
+        let job_conversation_id = conversation_id.clone();
+        let job_source = source.clone();
+        let result = Background::spawn(
+            "velune-automatic-naming",
+            self.owner_waker(OwnerEvent::Sessions),
+            move || {
+                let conversation_id = job_conversation_id;
+                let source = job_source;
+                let result = (|| {
+                    let prepared = preparation
+                        .transpose()?
+                        .map(|work| work.prepare())
+                        .transpose()?
+                        .flatten();
+                    let native_title = || match &source {
+                        Some(source) => match source
+                            .reader()
+                            .with_prepared_resources(prepared.as_ref())
+                            .as_ref()
+                        {
+                            runtime_source::Reader::Native(config) => {
+                                let native_id = conversation_id
+                                    .strip_prefix(source.runtime_id())
+                                    .and_then(|id| id.strip_prefix(':'))
+                                    .unwrap_or(&conversation_id);
+                                match history::claude_title(config, native_id) {
+                                    Err(error)
+                                        if error.kind()
+                                            == history::HistoryFailureKind::SessionNotFound =>
+                                    {
+                                        Ok(None)
+                                    }
+                                    result => result.map_err(RuntimeError::from),
+                                }
                             }
-                            result => result,
-                        }
-                    }
-                    _ => unreachable!("Claude Code native title reader"),
-                },
-                None => Ok(None),
-            };
-            let result = (|| {
-                if let Some(title) = native_title()? {
-                    return Ok(Outcome::Native(title));
-                }
-                if let Some(generate) = generate {
-                    let title = generate(cancelled);
-                    // A native title can arrive while the auxiliary call is active.
-                    if source.is_some()
-                        && title.is_ok()
-                        && let Some(title) = native_title()?
-                    {
+                            _ => unreachable!("Claude Code native title reader"),
+                        },
+                        None => Ok(None),
+                    };
+                    if let Some(title) = native_title()? {
                         return Ok(Outcome::Native(title));
                     }
-                    return Ok(Outcome::Generated(title));
-                }
-                Ok(Outcome::Missing)
-            })();
-            let _ = send.send(result.unwrap_or_else(Outcome::ReadFailed));
-        });
+                    if let Some(generate) = generate {
+                        let title = generate(cancelled);
+                        if source.is_some()
+                            && title.is_ok()
+                            && let Some(title) = native_title()?
+                        {
+                            return Ok(Outcome::Native(title));
+                        }
+                        return Ok(Outcome::Generated(title));
+                    }
+                    Ok(Outcome::Missing)
+                })();
+                result.unwrap_or_else(Outcome::ReadFailed)
+            },
+        );
+        match result {
+            Ok(result) => {
+                self.session.naming = Some(Job {
+                    runtime_id,
+                    conversation_id,
+                    source,
+                    preference,
+                    result,
+                    cancel: Some(cancel),
+                });
+            }
+            Err(error) => {
+                tracing::warn!(target: "velune_application", event = "automatic_naming_worker_start_failed", detail = %error);
+            }
+        }
     }
 
     fn accept_title(&mut self, job: &Job, outcome: Outcome) {
@@ -220,8 +254,10 @@ impl CoreRuntime {
             },
             Outcome::Generated(result) => {
                 let current = self
-                    .runtime_instance(&job.runtime_id)
+                    .resolve_runtime_address(&job.runtime_id)
+                    .configured_instance()
                     .ok()
+                    .filter(|runtime| self.runtime_execution_enabled(runtime))
                     .and_then(Preference::requested);
                 if current != job.preference {
                     return;
@@ -241,7 +277,8 @@ impl CoreRuntime {
                 }
             }
             Outcome::ReadFailed(error) => {
-                tracing::warn!(target: "velune_application", event = "native_title_read_failed", runtime_id = %job.runtime_id, conversation_id = %job.conversation_id, kind = error.code());
+                let failure = crate::Failure::from(error);
+                tracing::warn!(target: "velune_application", event = "native_title_read_failed", runtime_id = %job.runtime_id, conversation_id = %job.conversation_id, kind = %failure.code);
             }
             Outcome::Missing => {}
         }
@@ -333,9 +370,9 @@ impl CoreRuntime {
                                     cache_scope: None,
                                 }).map_err(|_| NativeErrorKind::InvalidInput)?)
                             }
-                            crate::config::ExecutionBackend::AntigravityCli { .. } => {
-                                let CredentialMaterial::AntigravityCli { launch } = credential.material else { return Err(NativeErrorKind::Authentication) };
-                                Box::new(Antigravity::new(backends.antigravity, AntigravityConfig {
+                            crate::config::ExecutionBackend::AntigravityCli { .. } | crate::config::ExecutionBackend::DevinCli { .. } => {
+                                let CredentialMaterial::AcpCli { launch } = credential.material else { return Err(NativeErrorKind::Authentication) };
+                                Box::new(AcpProvider::new(backends.acp_cli, AcpConfig {
                                     launch, session: None,
                                     binding: provider.credential_reference(),
                                 }).map_err(|_| NativeErrorKind::InvalidInput)?)

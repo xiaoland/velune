@@ -1,0 +1,29 @@
+# cargo-nextest 配置。默认测试运行器：scripts/admit cargo nextest run --locked --workspace --no-fail-fast
+# nextest 不运行 doctest，另跑 cargo test --doc。裸 cargo test 保留作回退。
+nextest-version = "0.9.154"
+
+[profile.default]
+# 失败时当场输出该测试的 stdout/stderr，结束时再汇总一次。
+failure-output = "immediate-final"
+success-output = "never"
+status-level = "retry"
+final-status-level = "fail"
+fail-fast = false
+slow-timeout = { period = "60s", terminate-after = 5, grace-period = "10s" }
+
+# 这些测试各自起本机 MCP／中继监听并带请求超时。曾在全量并行时因 reqwest TimedOut、
+# 「设备当前不可达」失败，根因是远端临时目录在慢盘上（已改用 /dev/shm，见 dev-tooling-result.md）。
+# 保留并发上限作为余量；移除前先在慢盘主机上全量验证。
+[test-groups.loopback-listeners]
+max-threads = 2
+
+[[profile.default.overrides]]
+filter = 'test(/collaboration_mcp_reads|mcp_listeners_share|tools_only_relay_client|relay_session_share_limits|long_query_reports_completion/)'
+test-group = 'loopback-listeners'
+
+[profile.ci]
+retries = 0
+failure-output = "immediate-final"
+slow-timeout = { period = "60s", terminate-after = 5 }
+[profile.ci.junit]
+path = "junit.xml"

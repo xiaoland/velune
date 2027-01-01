@@ -1,5 +1,5 @@
 {
-  "originHash" : "9ccba25b8dcb10c614e173e473e78e6721a965cd1ee4b768864ee301fc7d5fdc",
+  "originHash" : "1d42a8f6d65301938bdcbffaf99acfc83e3d56be5869b2e558c3cd3d2b88b381",
   "pins" : [
     {
       "identity" : "grpc-swift",
@@ -152,6 +152,15 @@
       "state" : {
         "revision" : "c9c6bb9d275ec0d95c3ad16391f3f045dc623104",
         "version" : "1.16.2"
+      }
+    },
+    {
+      "identity" : "swift-markdown",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/swiftlang/swift-markdown.git",
+      "state" : {
+        "revision" : "25cb61d3482054b09ae76ca4f281b1bfe7fe5a43",
+        "version" : "0.9.0"
       }
     },
     {

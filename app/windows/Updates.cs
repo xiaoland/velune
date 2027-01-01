@@ -8,8 +8,6 @@ namespace Velune;
 
 enum UpdateState { Unavailable, Idle, Checking, Available, Downloading, Ready, Failed, Applying }
 
-// One update session per application. Network work never closes a window or
-// applies a package. Shell alone decides when the app can exit normally.
 sealed class Updates
 {
     public const string PackageId = "Velune";
@@ -41,8 +39,6 @@ sealed class Updates
     {
         this.dispatcher = dispatcher;
         this.manager = manager;
-        // An isolated run must not change the shared installation. The raw
-        // publish tree and portable packages use the Releases download entry.
         if (!string.IsNullOrEmpty(Environment.GetEnvironmentVariable("VELUNE_HOME"))
             || !manager.IsInstalled || manager.IsPortable || manager.AppId != PackageId)
         {
@@ -52,7 +48,6 @@ sealed class Updates
         State = ready == null ? UpdateState.Idle : UpdateState.Ready;
     }
 
-    // Shortcuts and protocol activation target the install's stable launcher.
     public static string LaunchPath()
     {
         var root = VelopackLocator.Current.RootAppDir;
@@ -111,8 +106,6 @@ sealed class Updates
         }
     }
 
-    // Velopack passes this exact process ID to Update.exe and waits for its
-    // normal exit. Unlike ApplyUpdatesAndRestart, this does not exit the app.
     public bool WaitForExitAndRestart()
     {
         if (stopped || ready == null || State is not (UpdateState.Ready or UpdateState.Failed)) return false;

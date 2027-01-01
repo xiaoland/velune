@@ -1,14 +1,7 @@
-//! Velune-level selection ids for model variants an adapter mints from its
-//! catalog: one upstream model offered at several serving tiers becomes one
-//! entry per tier. The encoding is a Velune convention so the selection
-//! round-trips intact through composer state, turn records and migrations;
-//! the wire parameter it maps to stays adapter-owned.
 use crate::RuntimeKind;
 
-/// Selection id prefix of a Codex speed variant: `<prefix>["<base>","<tier>"]`.
 pub const CODEX_SPEED_PREFIX: &str = "velune:codex-speed:";
 
-/// The selection id of `base` served at `tier`.
 pub fn codex_speed_model(base: &str, tier: &str) -> String {
     let pair = [base, tier];
     format!(
@@ -17,8 +10,6 @@ pub fn codex_speed_model(base: &str, tier: &str) -> String {
     )
 }
 
-/// The base model and tier of a Codex speed variant id; `None` for ordinary
-/// ids, including any that merely contain the prefix as data.
 pub fn split_codex_speed(model_id: &str) -> Option<(String, String)> {
     let encoded = model_id.strip_prefix(CODEX_SPEED_PREFIX)?;
     let (base, tier) = serde_json::from_str::<(String, String)>(encoded).ok()?;
@@ -28,8 +19,6 @@ pub fn split_codex_speed(model_id: &str) -> Option<(String, String)> {
     Some((base, tier))
 }
 
-/// The human-readable name of a native model selection id: a Codex speed
-/// variant reads as its base model and tier, anything else is itself.
 pub fn display_model_name(kind: RuntimeKind, model_id: &str) -> String {
     if kind == RuntimeKind::Codex166
         && let Some((base, tier)) = split_codex_speed(model_id)
@@ -50,7 +39,6 @@ mod tests {
             split_codex_speed(&id),
             Some(("gpt-5.1-codex".to_owned(), "priority".to_owned()))
         );
-        // A base model id that itself looks like data stays intact.
         let nested = codex_speed_model("gpt~fast", "fast");
         assert_eq!(
             split_codex_speed(&nested),

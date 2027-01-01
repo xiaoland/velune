@@ -26,6 +26,7 @@ Android 界面的布局与交互参考了以下同类开源移动客户端。Vel
 | OkHttp、Okio（Square） | Apache-2.0 |
 | Kotlin 标准库、kotlinx.coroutines（JetBrains） | Apache-2.0 |
 | AndroidX：Activity、Compose（UI、Foundation、Material 3、Material Icons）、Lifecycle、CameraX 等（Google） | Apache-2.0 |
+| AndroidAppUpdater core 与 directdownload（Copyright 2018 Pouya Heydari） | Apache-2.0 |
 | ZXing core（ZXing authors） | Apache-2.0 |
 | Guava ListenableFuture、AutoValue 注解（Google）、JetBrains annotations、JSpecify | Apache-2.0 |
 | JNA（Java Native Access） | Apache-2.0 或 LGPL-2.1+ 双许可，Velune 按 Apache-2.0 使用 |

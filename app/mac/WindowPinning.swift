@@ -1,12 +1,8 @@
 import AppKit
-import SwiftUI
+import Combine
 
-/// Keeping a window in front of other apps' windows ("pin to top"). A
-/// conversation window and a tool window keep it with their layout; any
-/// other window for as long as it is open. Floating panels float already.
 @MainActor final class WindowPinning: ObservableObject {
     static let shared = WindowPinning()
-    /// The key window, as the Window menu's item shows it.
     @Published private(set) var keyWindowPinned = false
     @Published private(set) var canPin = false
     private var observers: [NSObjectProtocol] = []
@@ -19,7 +15,6 @@ import SwiftUI
         }
     }
 
-    /// A titled window of its own: not a panel, not a sheet.
     private static func pinnable(_ window: NSWindow?) -> NSWindow? {
         guard let window, !(window is NSPanel), window.sheetParent == nil, window.styleMask.contains(.titled) else { return nil }
         return window
@@ -43,32 +38,5 @@ import SwiftUI
         let level: NSWindow.Level = pinned ? .floating : .normal
         if window.level != level { window.level = level }
         shared.refresh()
-    }
-}
-
-/// Puts the window showing it at the level `pinned` asks for.
-struct WindowLevelSetter: NSViewRepresentable {
-    let pinned: Bool
-
-    func makeNSView(context: Context) -> LevelView { LevelView() }
-
-    func updateNSView(_ view: LevelView, context: Context) {
-        view.pinned = pinned
-        view.apply()
-    }
-
-    final class LevelView: NSView {
-        var pinned = false
-
-        override func viewDidMoveToWindow() {
-            super.viewDidMoveToWindow()
-            apply()
-        }
-
-        func apply() {
-            if let window { WindowPinning.apply(pinned, to: window) }
-        }
-
-        override func hitTest(_ point: NSPoint) -> NSView? { nil }
     }
 }

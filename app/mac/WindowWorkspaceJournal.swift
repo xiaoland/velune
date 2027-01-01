@@ -1,6 +1,5 @@
 import Foundation
 
-/// Stores window contents and draft recovery data under the AppKit window's UUID.
 final class WindowWorkspaceJournal: @unchecked Sendable {
     private let directory: URL?
     private let report: @Sendable (String) -> Void
@@ -8,21 +7,21 @@ final class WindowWorkspaceJournal: @unchecked Sendable {
     private let lock = NSLock()
     private var pending: [String: Data] = [:]
     private var scheduled = false
-    private var blockedIDs: Set<String> = []
-    private var checkedIDs: Set<String> = []
+    private var writePermission: [String: Bool] = [:]
 
     init(directory: URL?, report: @escaping @Sendable (String) -> Void) {
         self.directory = directory?.appendingPathComponent("mac-window-workspaces", isDirectory: true)
         self.report = report
     }
-    func save(_ layout: SavedWindowLayout, id: String) {
+    func save(_ layout: SavedWindowLayout, id: String, named: Bool = false) {
         guard directory != nil, UUID(uuidString: id) != nil else { return }
+        let key = named ? "named-" + id : id
         do {
             var layout = layout
             layout.schemaVersion = 1
             let data = try JSONEncoder().encode(layout)
             let start = lock.withLock {
-                pending[id] = data
+                pending[key] = data
                 if scheduled { return false }
                 scheduled = true
                 return true
@@ -42,84 +41,170 @@ final class WindowWorkspaceJournal: @unchecked Sendable {
             if batch.isEmpty { return }
             do {
                 try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-                for (id, data) in batch {
-                    guard prepareForWrite(id: id) else { continue }
-                    try data.write(to: directory.appendingPathComponent(id + ".json"), options: .atomic)
-                }
-            } catch { report(error.localizedDescription) }
+            } catch {
+                report(error.localizedDescription)
+                continue
+            }
+            for (id, data) in batch {
+                let target = directory.appendingPathComponent(id + ".json")
+                guard prepareForWrite(at: target, id: id) else { continue }
+                do { try data.write(to: target, options: .atomic) }
+                catch { report(L10n.text("无法保存恢复点 {0}：{1}", target.lastPathComponent, error.localizedDescription)) }
+            }
         }
     }
     func flush() { queue.sync {} }
 
-    func restore(id: String, recoverLatest: Bool, kind: ConversationWindowKind = .workspace, device: String? = nil, aggregatingDevices: Bool = false) -> SavedWindowLayout? {
-        guard let directory else { return nil }
-        flush()
-        do {
-            guard FileManager.default.fileExists(atPath: directory.path) else { return nil }
-            let files = try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: [.contentModificationDateKey])
-                .filter { $0.pathExtension == "json" && UUID(uuidString: $0.deletingPathExtension().lastPathComponent) != nil }
-            let snapshots = files.compactMap { url -> (id: String, date: Date, layout: SavedWindowLayout)? in
-                let fileID = url.deletingPathExtension().lastPathComponent
-                do {
-                    let bytes = try Data(contentsOf: url)
-                    var layout = try SavedWindowLayout.decodeKnown(bytes)
-                    try upgrade(&layout, from: bytes, at: url, id: fileID)
-                    if aggregatingDevices, kind == .workspace, device == nil, layout.windowKind != .single,
-                       case .remote(_)? = layout.windowDevice {
-                        try backupLegacy(Data(contentsOf: url), id: fileID, suffix: "before-aggregation")
-                        layout = layout.migratingToAggregatedWorkspace()
-                    }
-                    lock.withLock { _ = checkedIDs.insert(fileID) }
-                    return (fileID, try url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate ?? .distantPast, layout)
-                } catch {
-                    block(url.deletingPathExtension().lastPathComponent)
-                    report("无法读取恢复点 \(url.lastPathComponent)：\(error.localizedDescription)；原文件保留，后续保存已禁用。升级到支持该格式的版本，或在确认后使用对应的 .bak 副本恢复")
-                    return nil
-                }
-            }.sorted { $0.date < $1.date }
-            // Remote transports share this Mac's state directory. A local
-            // arrangement must never resolve remote IDs against another core.
-            let scope = SavedWindowLayout.ExecutionDevice(device)
-            // A window's own entry may be a snapshot from before kinds were
-            // recorded. Unqualified recovery must never borrow another kind.
-            let chosen = snapshots.first { $0.id == id && ($0.layout.windowDevice == nil || $0.layout.windowDevice == scope) && ($0.layout.windowKind == nil || $0.layout.windowKind == kind) }
-                ?? (recoverLatest ? snapshots.last { $0.layout.windowDevice == scope && $0.layout.windowKind == kind } : nil)
-            // Shared content is authoritative. A window snapshot restores its cursor
-            // and any explicitly pending edit; never copy text between input identities.
-            return chosen?.layout
-        } catch { report(error.localizedDescription); return nil }
-    }
+    enum Lookup {
+        case exact(String)
+        case exactOrLatest(String)
 
-    private func block(_ id: String) {
-        lock.withLock { _ = blockedIDs.insert(id) }
-    }
-
-    private func prepareForWrite(id: String) -> Bool {
-        guard let directory else { return false }
-        let state = lock.withLock { (blockedIDs.contains(id), checkedIDs.contains(id)) }
-        if state.0 { return false }
-        if state.1 { return true }
-        let target = directory.appendingPathComponent(id + ".json")
-        guard FileManager.default.fileExists(atPath: target.path) else {
-            lock.withLock { _ = checkedIDs.insert(id) }
-            return true
+        var id: String {
+            switch self {
+            case .exact(let id), .exactOrLatest(let id): id
+            }
         }
+    }
+
+    func restore(_ lookup: Lookup, kind: ConversationWindowKind = .workspace, device: String? = nil,
+                 aggregatingDevices: Bool = false) -> SavedWindowLayout? {
+        self.lookup(lookup, kind: kind, device: device, aggregatingDevices: aggregatingDevices)?.layout
+    }
+
+    struct Recovery {
+        let layout: SavedWindowLayout
+        let layoutOnly: Bool
+    }
+
+    func lookup(_ lookup: Lookup, kind: ConversationWindowKind, device: String?, aggregatingDevices: Bool) -> Recovery? {
+        guard let directory else { return nil }
+        return queue.sync {
+            let id = lookup.id
+            let scope = SavedWindowLayout.ExecutionDevice(device)
+            let aggregate = aggregatingDevices && kind == .workspace && device == nil
+            let exact = directory.appendingPathComponent(id + ".json")
+            if UUID(uuidString: id) != nil, FileManager.default.fileExists(atPath: exact.path),
+               let snapshot = readSnapshot(at: exact, aggregatingDevices: aggregate),
+               snapshot.layout.windowDevice == nil || snapshot.layout.windowDevice == scope,
+               snapshot.layout.windowKind == nil || snapshot.layout.windowKind == kind {
+                return Recovery(layout: snapshot.layout, layoutOnly: false)
+            }
+            guard case .exactOrLatest = lookup, FileManager.default.fileExists(atPath: directory.path) else { return nil }
+            do {
+                let files = try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: [.contentModificationDateKey])
+                let snapshots = files.compactMap { url -> (date: Date, layout: SavedWindowLayout)? in
+                    let fileID = url.deletingPathExtension().lastPathComponent
+                    guard url.pathExtension == "json", fileID != id, UUID(uuidString: fileID) != nil else { return nil }
+                    return readSnapshot(at: url, aggregatingDevices: aggregate)
+                }.sorted { $0.date < $1.date }
+                return snapshots.last { $0.layout.namedWindow == nil
+                    && $0.layout.windowDevice == scope && $0.layout.windowKind == kind }
+                    .map { Recovery(layout: $0.layout, layoutOnly: true) }
+            } catch { report(error.localizedDescription); return nil }
+        }
+    }
+
+    func namedLayout(_ id: String) -> SavedWindowLayout? {
+        guard let directory, UUID(uuidString: id) != nil else { return nil }
+        return queue.sync { readNamedLayout(at: directory.appendingPathComponent("named-" + id + ".json")) }
+    }
+
+    func namedWindows() -> [NamedWorkspaceWindow] {
+        guard let directory else { return [] }
+        return queue.sync {
+            let files = (try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)) ?? []
+            return files.compactMap { readNamedLayout(at: $0)?.namedWindow }
+                .sorted { ($0.name, $0.id) < ($1.name, $1.id) }
+        }
+    }
+
+    func deleteNamedWindow(_ id: String) -> Bool {
+        guard let directory, UUID(uuidString: id) != nil else { return false }
+        let key = "named-" + id
+        return queue.sync {
+            let target = directory.appendingPathComponent(key + ".json")
+            guard readNamedLayout(at: target) != nil else { return false }
+            return removeSnapshot(at: target, key: key)
+        }
+    }
+
+    func discardWindow(_ id: String) {
+        guard let directory, UUID(uuidString: id) != nil else { return }
+        queue.sync {
+            let target = directory.appendingPathComponent(id + ".json")
+            guard FileManager.default.fileExists(atPath: target.path), prepareForWrite(at: target, id: id),
+                  FileManager.default.fileExists(atPath: target.path) else { return }
+            _ = removeSnapshot(at: target, key: id)
+        }
+    }
+
+    private func removeSnapshot(at target: URL, key: String) -> Bool {
         do {
-            let bytes = try Data(contentsOf: target)
-            var layout = try SavedWindowLayout.decodeKnown(bytes)
-            try upgrade(&layout, from: bytes, at: target, id: id)
-            lock.withLock { _ = checkedIDs.insert(id) }
+            try FileManager.default.removeItem(at: target)
+            writePermission[key] = nil
             return true
         } catch {
-            block(id)
-            report("无法保存恢复点 \(id).json：\(error.localizedDescription)；原文件保留，恢复该窗口的写入已禁用")
+            report(error.localizedDescription)
             return false
         }
     }
 
-    /// Known older formats (the pre-beta shape, floating tools) are backed
-    /// up, then rewritten as now encoded, keeping the file's date for
-    /// latest-window selection.
+    private func readNamedLayout(at url: URL) -> SavedWindowLayout? {
+        let key = url.deletingPathExtension().lastPathComponent
+        guard url.pathExtension == "json", key.hasPrefix("named-"),
+              FileManager.default.fileExists(atPath: url.path),
+              let layout = readSnapshot(at: url, aggregatingDevices: false)?.layout,
+              layout.namedWindow?.id == String(key.dropFirst(6)) else { return nil }
+        return layout
+    }
+
+    private func readSnapshot(at url: URL, aggregatingDevices: Bool) -> (date: Date, layout: SavedWindowLayout)? {
+        let id = url.deletingPathExtension().lastPathComponent
+        do {
+            var layout = try readLayout(at: url, id: id)
+            if aggregatingDevices, layout.windowKind != .single, case .remote(_)? = layout.windowDevice {
+                try backupLegacy(Data(contentsOf: url), id: id, suffix: "before-aggregation")
+                layout = layout.migratingToAggregatedWorkspace()
+            }
+            let date = try url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate ?? .distantPast
+            if writePermission[id] == nil { writePermission[id] = true }
+            return (date, layout)
+        } catch {
+            setAside(url, id: id, reason: error)
+            return nil
+        }
+    }
+
+    /// Saving under this id continues once the unreadable original is out of the way.
+    private func setAside(_ url: URL, id: String, reason: Error) {
+        do {
+            let kept = try UnreadableStateFile.setAside(url)
+            writePermission[id] = true
+            report(L10n.text("无法读取窗口恢复点 {0}：{1}。原文件保留为 {2}。", url.lastPathComponent, reason.localizedDescription, kept))
+        } catch {
+            writePermission[id] = false
+            report(L10n.text("无法读取 {0}，也无法另存原文件：{1}。更改不会保存。", url.lastPathComponent, error.localizedDescription))
+        }
+    }
+
+    private func prepareForWrite(at target: URL, id: String) -> Bool {
+        if let allowed = writePermission[id] { return allowed }
+        do {
+            if FileManager.default.fileExists(atPath: target.path) { _ = try readLayout(at: target, id: id) }
+            writePermission[id] = true
+        } catch {
+            setAside(target, id: id, reason: error)
+        }
+        return writePermission[id] == true
+    }
+
+    private func readLayout(at url: URL, id: String) throws -> SavedWindowLayout {
+        let bytes = try Data(contentsOf: url)
+        var layout = try SavedWindowLayout.decodeSaved(bytes)
+        try upgrade(&layout, from: bytes, at: url, id: id)
+        return layout
+    }
+
     private func upgrade(_ layout: inout SavedWindowLayout, from bytes: Data, at url: URL, id: String) throws {
         let unversioned = layout.schemaVersion == 0
         let floating = ToolWindowLayout.migratingFloatingTools(in: bytes) != nil
@@ -137,7 +222,7 @@ final class WindowWorkspaceJournal: @unchecked Sendable {
         let backup = directory.appendingPathComponent(id + ".json.\(suffix).bak")
         if FileManager.default.fileExists(atPath: backup.path) {
             guard try Data(contentsOf: backup) == bytes else {
-                throw NSError(domain: "VelunePersistence", code: 24, userInfo: [NSLocalizedDescriptionKey: "恢复点备份与原文件不一致"])
+                throw NSError(domain: "VelunePersistence", code: 24, userInfo: [NSLocalizedDescriptionKey: L10n.text("恢复点备份与原文件不一致")])
             }
             return
         }

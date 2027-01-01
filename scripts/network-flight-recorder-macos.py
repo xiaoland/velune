@@ -1,19 +1,10 @@
 #!/usr/bin/env python3
-"""Bounded local macOS recorder, independent of Velune's lifetime.
-
-Install explicitly: python3 scripts/network-flight-recorder-macos.py install
-Inspect/stop/remove: use status, stop, uninstall. Uninstall preserves evidence.
-Default: 30s resource samples, 300s process traffic, 128MiB rotating JSONL,
-seven-day observation deadline (not a guarantee of seven days of history).
-No network requests, packet capture, addresses, process arguments or settings.
-"""
 import argparse
 import datetime
 import fcntl
 import importlib.util
 import json
 import os
-from pathlib import Path
 import platform
 import plistlib
 import resource
@@ -24,7 +15,7 @@ import sys
 import tempfile
 import time
 import uuid
-
+from pathlib import Path
 
 LABEL = "app.velune.network-flight-recorder"
 DEFAULT_ROOT = Path.home() / "Library/Application Support/Velune/NetworkDiagnostics"
@@ -155,13 +146,12 @@ def run(args):
         lock = lock_file(args.root / "recorder.lock")
     except BlockingIOError:
         print("Recorder already running", file=sys.stderr)
-        return 0  # A duplicate is not an abnormal exit for launchd to retry.
+        return 0
     log = None
     try:
         log = RotatingLog(args.root / "records")
         now = time.time()
         deadline = args.expires_at or (now + args.days * 86400)
-        # Manual runs also retain their deadline over abnormal restart.
         config_path = args.root / "run.json"
         if config_path.exists() and not args.expires_at:
             deadline = read_json(config_path)["expires_at"]
@@ -245,7 +235,6 @@ def run(args):
                 if include_traffic:
                     traffic_due = now_mono + args.traffic_interval
             except Exception as error:
-                # Record a classified failure, never raw command text or traceback.
                 log.write({"kind": "error", "time": utc_now(), "error": "sample_failed",
                            "exception_type": type(error).__name__})
             sample_count += 1
@@ -290,7 +279,6 @@ def install(args):
     if PLIST.exists():
         raise RuntimeError("already_installed_use_uninstall_first")
     private_directory(args.root)
-    # Do not replace modules beneath an already-running manual recorder.
     descriptor = lock_file(args.root / "recorder.lock")
     try:
         deadline = time.time() + args.days * 86400
@@ -376,7 +364,6 @@ def is_running(root):
 
 
 def stop_service(args):
-    # Disable persists across login, unlike bootout alone. Re-install enables it.
     disable = launchctl("disable", service_target())
     launchctl("bootout", service_target())
     if disable:
@@ -395,7 +382,6 @@ def uninstall(args):
     if PLIST.exists():
         PLIST.unlink()
         fsync_directory(PLIST.parent)
-    # Keep logs/state; make this operation safe to run from the installed copy.
     for name in (RECORDER_NAME, DIAGNOSTIC_NAME):
         path = args.root / name
         if path.exists():
@@ -405,7 +391,7 @@ def uninstall(args):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description="Bounded local macOS recorder, independent of Velune's lifetime.\n\nInstall explicitly: python3 scripts/network-flight-recorder-macos.py install\nInspect/stop/remove: use status, stop, uninstall. Uninstall preserves evidence.\nDefault: 30s resource samples, 300s process traffic, 128MiB rotating JSONL,\nseven-day observation deadline (not a guarantee of seven days of history).\nNo network requests, packet capture, addresses, process arguments or settings.\n")
     subparsers = parser.add_subparsers(dest="action", required=True)
     for action in ("run", "install", "status", "stop", "uninstall"):
         sub = subparsers.add_parser(action)

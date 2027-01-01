@@ -1,10 +1,9 @@
-//! Provider execution: native protocol requests over HTTP, the Claude Code
-//! local backend, protocol translation and response metrics. Configuration and
-//! credentials arrive resolved; no environment, file or configuration reads here.
 #![deny(unsafe_code)]
-pub mod antigravity;
+pub mod acp_cli;
 pub mod claude_code;
+mod cli_tools;
 pub mod config;
+mod executor;
 pub use config::valid_codex_client_version;
 mod gemini;
 mod http_client;

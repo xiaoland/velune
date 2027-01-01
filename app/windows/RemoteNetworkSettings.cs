@@ -3,57 +3,69 @@ using Microsoft.UI.Xaml.Controls;
 
 namespace Velune;
 
-// A local facility editor. The core owns persistence, credentials and network generations.
 sealed class RemoteNetworkSettings : UserControl
 {
     readonly Core core;
-    readonly StackPanel panel = new() { Spacing = 10, MinWidth = 360, MaxWidth = 600 };
-    readonly ComboBox mode = new() { Items = { "公共中继", "自定义中继", "关闭中继" }, SelectedIndex = 0 };
-    readonly TextBox urls = new() { Header = "中继地址，每行一个", PlaceholderText = "https://relay.example.com/", AcceptsReturn = true, TextWrapping = TextWrapping.Wrap, MinHeight = 72 };
+    readonly Hub hub;
+    readonly StackPanel panel = new() { Spacing = 10, MinWidth = 360, MaxWidth = 640 };
+    readonly StackPanel relays = new() { Spacing = 8 };
+    readonly TextBox relay = new() { Header = L10n.Text("添加中继"), PlaceholderText = "https://relay.example.com/" };
     readonly StackPanel credentials = new() { Spacing = 8 };
     readonly List<CredentialRow> entries = [];
     readonly TextBlock status = new() { TextWrapping = TextWrapping.Wrap, IsTextSelectionEnabled = true };
     readonly InfoBar failure = Ui.FailureBar();
-    readonly DispatcherTimer refresh = new() { Interval = TimeSpan.FromSeconds(2) };
-    readonly Button save;
+    readonly Button addRelay;
+    readonly Button toggleBuiltIn;
+    readonly Button saveCredentials;
     readonly Button retry;
-    readonly Button add;
+    readonly Button addCredential;
     NetworkState? loaded;
-    bool refreshing;
     internal bool Busy { get; private set; }
 
-    internal RemoteNetworkSettings(Core core)
+    internal RemoteNetworkSettings(Core core, Hub hub)
     {
         this.core = core;
-        panel.Children.Add(Ui.Muted("用于这台电脑的远程连接。两端均需配置受限中继的访问凭据；地址查找继续使用现有设置。"));
-        panel.Children.Add(mode);
-        panel.Children.Add(urls);
-        mode.SelectionChanged += (_, _) => urls.Visibility = mode.SelectedIndex == 1 ? Visibility.Visible : Visibility.Collapsed;
-        urls.Visibility = Visibility.Collapsed;
-        panel.Children.Add(Ui.Muted("关闭中继后，需要能直连对方设备。"));
-        panel.Children.Add(Ui.Heading("中继访问凭据"));
-        panel.Children.Add(Ui.Muted("凭据只发往指定地址。留空保持已有令牌；移除须勾选后保存。中继候选与访问资格分别设置。"));
-        panel.Children.Add(credentials);
-        add = Button("添加凭据", () => { AddCredential("", false); UpdateButtons(); });
-        panel.Children.Add(add);
-        save = Button("保存并应用", Save);
-        retry = Button("重试已保存设置", () => Run(async () =>
+        this.hub = hub;
+        panel.Children.Add(Ui.Heading(L10n.Text("自动连接")));
+        panel.Children.Add(Ui.Muted(L10n.Text("优先直连，需要时从已启用的中继中自动选择。设备身份和配对不受连接设置影响。")));
+        panel.Children.Add(relays);
+        addRelay = Button(L10n.Text("添加"), AddRelay);
+        relay.TextChanged += (_, _) => UpdateButtons();
+        panel.Children.Add(new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, Children = { relay, addRelay } });
+        toggleBuiltIn = Button(L10n.Text("停用 Velune 内置中继"), ToggleBuiltIn);
+        panel.Children.Add(toggleBuiltIn);
+
+        addCredential = Button(L10n.Text("添加访问资格"), () => { AddCredential("", false); UpdateButtons(); });
+        saveCredentials = Button(L10n.Text("保存访问资格"), SaveCredentials);
+        var advanced = new StackPanel { Spacing = 8 };
+        advanced.Children.Add(Ui.Muted(L10n.Text("访问其它设备公布的受限中继时可能需要。令牌只发往指定地址，不随邀请发送。")));
+        advanced.Children.Add(credentials);
+        advanced.Children.Add(new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, Children = { addCredential, saveCredentials } });
+        panel.Children.Add(new Expander { Header = L10n.Text("诊断与高级设置"), Content = advanced });
+
+        retry = Button(L10n.Text("重试已保存设置"), () => Run(async () =>
         {
             var state = await Task.Run(() => core.Remote().RetryNetwork());
-            if (IsLoaded) Show(state);
+            if (IsLoaded) Fill(state);
         }));
-        panel.Children.Add(new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, Children = { save, retry } });
-        panel.Children.Add(Button("重新载入（丢弃编辑）", Reload));
+        panel.Children.Add(new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, Children = { retry, Button(L10n.Text("重新读取"), Reload) } });
         panel.Children.Add(status);
         Content = new StackPanel { Spacing = 8, Children = { failure, new ScrollViewer { Content = panel, MaxHeight = 560 } } };
-        Loaded += (_, _) => { if (loaded == null) Reload(); refresh.Start(); };
+        Loaded += (_, _) =>
+        {
+            hub.Changed += Receive;
+            if (loaded == null)
+            {
+                if (hub.State?.Network is { } network) Fill(network);
+                else Reload();
+            }
+        };
         Unloaded += (_, args) =>
         {
-            // Child controls can unload while this editor remains mounted.
             if (IsLoaded && !ReferenceEquals(args.OriginalSource, this)) return;
-            refresh.Stop(); foreach (var entry in entries) entry.Token.Password = "";
+            hub.Changed -= Receive;
+            foreach (var entry in entries) entry.Token.Password = "";
         };
-        refresh.Tick += (_, _) => Refresh();
         UpdateButtons();
     }
 
@@ -73,13 +85,69 @@ sealed class RemoteNetworkSettings : UserControl
     void Fill(NetworkState state)
     {
         loaded = state;
-        mode.SelectedIndex = state.Saved?.Relay switch { RelayConfig.Custom => 1, RelayConfig.Disabled => 2, _ => 0 };
-        urls.Text = state.Saved?.Relay is RelayConfig.Custom custom ? string.Join("\n", custom.Urls) : "";
+        RenderRelays(state);
         foreach (var entry in entries) entry.Token.Password = "";
         entries.Clear(); credentials.Children.Clear();
         foreach (var entry in state.Saved?.Credentials ?? []) AddCredential(entry.Url, entry.Configured);
         Show(state); UpdateButtons();
     }
+
+    void RenderRelays(NetworkState state)
+    {
+        relays.Children.Clear();
+        foreach (var candidate in state.RelayCandidates)
+        {
+            var source = candidate.Source == RelayCandidateSource.BuiltIn ? L10n.Text("Velune 内置") : L10n.Text("用户添加");
+            var detail = candidate.CredentialConfigured ? L10n.Text("{value}，令牌已保存", source) : source;
+            var health = !candidate.Enabled ? L10n.Text("未启用") : candidate.Reachability switch
+            {
+                FacilityReachability.Connecting => L10n.Text("正在连接"),
+                FacilityReachability.Reachable => L10n.Text("可达"),
+                FacilityReachability.Unavailable => L10n.Text("无法连接"),
+                FacilityReachability.AuthenticationDenied => L10n.Text("认证被拒绝"),
+                _ => L10n.Text("已启用"),
+            };
+            var row = new StackPanel { Spacing = 2 };
+            row.Children.Add(new TextBlock { Text = candidate.Url, TextTrimming = TextTrimming.CharacterEllipsis, IsTextSelectionEnabled = true });
+            row.Children.Add(Ui.Muted(L10n.Text("{0}，{1}", detail, health)));
+            if (candidate.Source == RelayCandidateSource.Added)
+                row.Children.Add(Button(L10n.Text("移除中继"), () => RemoveRelay(candidate.Url)));
+            relays.Children.Add(row);
+        }
+        toggleBuiltIn.Content = state.Saved?.Relay.BuiltIn == true ? L10n.Text("停用 Velune 内置中继") : L10n.Text("启用 Velune 内置中继");
+    }
+
+    RelayCredentialEdit[] KeepCredentials() => [.. (loaded?.Saved?.Credentials ?? [])
+        .Where(entry => entry.Configured)
+        .Select(entry => new RelayCredentialEdit(entry.Url, new CredentialEdit.Keep()))];
+
+    void AddRelay() => Run(async () =>
+    {
+        var saved = loaded?.Saved ?? throw new InvalidOperationException(L10n.Text("连接设置尚未就绪"));
+        var value = relay.Text.Trim();
+        if (value.Length == 0) throw new InvalidOperationException(L10n.Text("请填写中继地址"));
+        if (loaded!.RelayCandidates.Any(candidate => candidate.Url.TrimEnd('/') == value.TrimEnd('/')))
+            throw new InvalidOperationException(L10n.Text("这台中继已经在列表中"));
+        var next = new RelayConfig(BuiltIn: saved.Relay.BuiltIn, Urls: [.. saved.Relay.Urls, value]);
+        var state = await Task.Run(() => core.Remote().ApplyRelaySettings(saved.Revision, next, KeepCredentials()));
+        if (IsLoaded) { relay.Text = ""; Fill(state); }
+    });
+
+    void RemoveRelay(string url) => Run(async () =>
+    {
+        var saved = loaded?.Saved ?? throw new InvalidOperationException(L10n.Text("连接设置尚未就绪"));
+        var next = new RelayConfig(BuiltIn: saved.Relay.BuiltIn, Urls: [.. saved.Relay.Urls.Where(value => value != url)]);
+        var state = await Task.Run(() => core.Remote().ApplyRelaySettings(saved.Revision, next, KeepCredentials()));
+        if (IsLoaded) Fill(state);
+    });
+
+    void ToggleBuiltIn() => Run(async () =>
+    {
+        var saved = loaded?.Saved ?? throw new InvalidOperationException(L10n.Text("连接设置尚未就绪"));
+        var next = new RelayConfig(BuiltIn: !saved.Relay.BuiltIn, Urls: saved.Relay.Urls);
+        var state = await Task.Run(() => core.Remote().ApplyRelaySettings(saved.Revision, next, KeepCredentials()));
+        if (IsLoaded) Fill(state);
+    });
 
     void AddCredential(string url, bool configured)
     {
@@ -87,12 +155,9 @@ sealed class RemoteNetworkSettings : UserControl
         entries.Add(entry); credentials.Children.Add(entry.Panel);
     }
 
-    void Save() => Run(async () =>
+    void SaveCredentials() => Run(async () =>
     {
-        var selected = mode.SelectedIndex;
-        var addresses = urls.Text.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).ToList();
-        if (selected == 1 && addresses.Count == 0) throw new InvalidOperationException("请填写至少一个中继地址");
-        RelayConfig relay = selected switch { 1 => new RelayConfig.Custom([.. addresses]), 2 => new RelayConfig.Disabled(), _ => new RelayConfig.DevelopmentPublic() };
+        var saved = loaded?.Saved ?? throw new InvalidOperationException(L10n.Text("连接设置尚未就绪"));
         var edits = new List<RelayCredentialEdit>();
         foreach (var entry in entries)
         {
@@ -101,27 +166,21 @@ sealed class RemoteNetworkSettings : UserControl
             CredentialEdit edit = remove ? new CredentialEdit.Remove()
                 : entry.Token.Password.Length > 0 ? new CredentialEdit.Set(entry.Token.Password)
                 : entry.Configured ? new CredentialEdit.Keep()
-                : throw new InvalidOperationException("请填写新凭据的 Bearer 令牌，或移除该条目");
+                : throw new InvalidOperationException(L10n.Text("请填写新凭据的 Bearer 令牌，或移除该条目"));
             edits.Add(new RelayCredentialEdit(entry.Url.Text.Trim(), edit));
         }
-        var expected = loaded?.Saved?.Revision ?? 0;
-        var state = await Task.Run(() => core.Remote().ApplyRelaySettings(expected, relay, [.. edits]));
+        var state = await Task.Run(() => core.Remote().ApplyRelaySettings(saved.Revision, saved.Relay, [.. edits]));
         if (IsLoaded) Fill(state);
     });
 
-    // Neither status refresh nor retry changes the form's revision or discards edits.
-    async void Refresh()
+    void Receive()
     {
-        if (!IsLoaded) { refresh.Stop(); return; }
-        if (Busy || refreshing) return;
-        refreshing = true;
-        try
-        {
-            var state = await Task.Run(() => core.Remote().ReadNetworkState());
-            if (IsLoaded && !Busy) Show(state);
-        }
-        catch (Exception problem) { if (IsLoaded) Ui.Show(failure, Core.Describe(problem)); }
-        finally { refreshing = false; }
+        if (!IsLoaded || Busy || hub.State?.Network is not { } state) return;
+        if (loaded == null) { Fill(state); return; }
+        loaded = state;
+        RenderRelays(state);
+        Show(state);
+        UpdateButtons();
     }
 
     async void Run(Func<Task> body)
@@ -131,7 +190,7 @@ sealed class RemoteNetworkSettings : UserControl
         try { await body(); }
         catch (Exception problem)
         {
-            Problems.Report("本机连接设置", problem);
+            Problems.Report(L10n.Text("本机连接设置"), problem);
             if (IsLoaded) Ui.Show(failure, Core.Describe(problem));
         }
         finally
@@ -143,33 +202,22 @@ sealed class RemoteNetworkSettings : UserControl
 
     void UpdateButtons()
     {
-        save.IsEnabled = loaded != null;
+        addRelay.IsEnabled = loaded != null && relay.Text.Trim().Length > 0;
+        toggleBuiltIn.IsEnabled = loaded != null;
+        saveCredentials.IsEnabled = loaded != null;
         retry.IsEnabled = loaded != null;
-        add.IsEnabled = entries.Count < 64;
+        addCredential.IsEnabled = entries.Count < 64;
     }
 
     void Show(NetworkState state)
     {
-        var phase = state.Phase switch
+        status.Text = state.Phase switch
         {
-            NetworkApplicationPhase.Unapplied => "尚未应用",
-            NetworkApplicationPhase.Applying => "正在应用已保存设置",
-            NetworkApplicationPhase.Applied => "已保存的设置已应用；设施可达状态如下",
-            _ => "设置已保存，应用失败，可重试" + (state.ErrorCode is { } code ? $"（{code}）" : ""),
+            NetworkApplicationPhase.Unapplied => L10n.Text("自动连接，设置尚未应用"),
+            NetworkApplicationPhase.Applying => L10n.Text("自动连接，正在应用设置"),
+            NetworkApplicationPhase.Applied => L10n.Text("自动连接，设置已生效"),
+            _ => L10n.Text("自动连接，设置已保存但应用失败") + (state.ErrorCode is { } code ? L10n.Text("（{value}）", code) : ""),
         };
-        status.Text = string.Join("\n", new[] { phase }.Concat(state.Facilities.Select(facility =>
-        {
-            var kind = facility.Kind == FacilityKind.HomeRelay ? "中继" : "地址查找";
-            var health = facility.Reachability switch
-            {
-                FacilityReachability.Connecting => "连接中",
-                FacilityReachability.Reachable => "可达",
-                FacilityReachability.Unavailable => "不可达",
-                FacilityReachability.AuthenticationDenied => "认证被拒绝",
-                _ => "尚未确认",
-            };
-            return $"{kind} {facility.Url}：{health}";
-        })));
     }
 
     sealed class CredentialRow
@@ -177,13 +225,13 @@ sealed class RemoteNetworkSettings : UserControl
         internal readonly StackPanel Panel = new() { Spacing = 6 };
         internal readonly TextBox Url;
         internal readonly PasswordBox Token;
-        internal readonly CheckBox Remove = new() { Content = "移除此凭据" };
+        internal readonly CheckBox Remove = new() { Content = L10n.Text("移除此凭据") };
         internal readonly bool Configured;
         internal CredentialRow(string url, bool configured)
         {
             Configured = configured;
-            Url = new TextBox { Header = "认证服务地址", Text = url, IsReadOnly = configured, PlaceholderText = "https://relay.example.com/" };
-            Token = new PasswordBox { Header = configured ? "新 Bearer 令牌（留空保持）" : "Bearer 令牌" };
+            Url = new TextBox { Header = L10n.Text("认证服务地址"), Text = url, IsReadOnly = configured, PlaceholderText = "https://relay.example.com/" };
+            Token = new PasswordBox { Header = configured ? L10n.Text("新 Bearer 令牌（留空保持）") : L10n.Text("Bearer 令牌") };
             Remove.Checked += (_, _) => { Token.IsEnabled = false; Url.IsEnabled = false; };
             Remove.Unchecked += (_, _) => { Token.IsEnabled = true; Url.IsEnabled = true; };
             Panel.Children.Add(Url); Panel.Children.Add(Token); Panel.Children.Add(Remove);

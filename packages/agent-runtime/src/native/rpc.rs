@@ -1,7 +1,21 @@
-//! Bounded stdio JSON-RPC transport. Native protocols remain in their adapters.
+#[cfg(test)]
+mod lifecycle_tests;
+mod outbound;
+mod probe;
+mod stderr;
+pub(crate) use probe::{
+    bounded_process, bounded_process_with_budget, process_output_status,
+    process_output_status_tail, process_with_output_limits,
+};
+
+pub(crate) mod dependencies;
+
 use super::{Error, Result};
-use crate::creation::{CreationBudget, ReadAccount, ReadLease, ReadRecord, Retained};
+use crate::creation::{ReadAccount, ReadLease, ReadRecord, Retained};
 use crate::{
+    execution::{
+        InteractiveCommand, InteractiveSpawnError, InteractiveStream, ProcessLifetime, StreamStderr,
+    },
     process_tree::ProcessTree,
     transport::{NotAdmitted, OwnedFrame, WriteClass, WriteReceipt},
 };
@@ -17,7 +31,8 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-const MAX_STDERR_BYTES: usize = 1024 * 1024;
+const PROCESS_EXITED: &str = "运行时进程已退出";
+pub(crate) const MAX_STDERR_BYTES: usize = 1024 * 1024;
 const PENDING_WRITES: usize = 16;
 pub(crate) const CONTROL_TIMEOUT: Duration = Duration::from_secs(15);
 #[derive(serde::Serialize)]
@@ -47,240 +62,112 @@ struct Rejection<'a> {
 }
 
 pub(crate) struct RpcClient {
-    /// None once handed to a thread that lets it end; see `retire`.
-    child: Option<ProcessTree>,
+    pub(crate) readiness: crate::transport::Readiness,
+    child: Option<ProcessLifetime>,
     input: Option<crate::transport::PipeWriter>,
     writes: Vec<(&'static str, crate::transport::WriteReceipt)>,
     records: Receiver<Result<ReadRecord>>,
     read_account: Arc<ReadAccount>,
-    // Permits follow actual queued/deferred/delivered DOMs, not just raw lines.
     deferred_permits: VecDeque<ReadLease>,
     queued: crate::transport::DeferredRecords,
     next: u64,
+    claude_request_prefix: String,
     failed: Option<Error>,
-    /// Live command owners perform process cleanup explicitly, outside poll.
     defer_cleanup: bool,
     stderr: Arc<Mutex<Vec<u8>>>,
-}
-/// Run a short-lived helper. `stderr_limit` only bounds retained diagnostics;
-/// stdout is a business payload and is read to EOF without an adapter limit.
-pub(crate) fn bounded_process(
-    command: Command,
-    input: Option<Vec<u8>>,
-    stderr_limit: usize,
-) -> Result<Vec<u8>> {
-    bounded_process_with_budget(
-        command,
-        input,
-        stderr_limit,
-        &crate::probe::ProbeBudget::new(CONTROL_TIMEOUT),
-    )
-}
-
-pub(crate) fn bounded_process_with_budget(
-    mut command: Command,
-    input: Option<Vec<u8>>,
-    stderr_limit: usize,
-    budget: &crate::probe::ProbeBudget,
-) -> Result<Vec<u8>> {
-    if budget.finished() {
-        return Err(probe_budget_error(budget));
-    }
-    command
-        .stdin(if input.is_some() {
-            Stdio::piped()
-        } else {
-            Stdio::null()
-        })
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let mut child = ProcessTree::spawn(&mut command)
-        .map_err(|error| Error::with_code(format!("运行时辅助进程无法启动：{error}"), "spawn"))?;
-    if let Some(bytes) = input {
-        let mut stdin = child
-            .take_stdin()
-            .ok_or_else(|| Error::with_code("辅助进程输入不可用", "transport"))?;
-        thread::spawn(move || {
-            let _ = stdin.write_all(&bytes);
-        });
-    }
-    let mut stdout = child
-        .take_stdout()
-        .ok_or_else(|| Error::with_code("运行时输出不可用", "transport"))?;
-    let stderr = child
-        .take_stderr()
-        .ok_or_else(|| Error::with_code("运行时错误输出不可用", "transport"))?;
-    let (tx, rx) = mpsc::sync_channel(1);
-    let (stderr_tx, stderr_rx) = mpsc::sync_channel(1);
-    thread::spawn(move || {
-        let mut bytes = Vec::new();
-        let outcome = stdout.read_to_end(&mut bytes).map(|_| bytes);
-        let _ = tx.send(outcome);
-    });
-    thread::spawn(move || {
-        let mut bytes = Vec::new();
-        let mut reader = stderr;
-        let mut chunk = [0_u8; 8192];
-        let outcome = loop {
-            match reader.read(&mut chunk) {
-                Ok(0) => break Ok(bytes),
-                Ok(size) => {
-                    bytes.extend_from_slice(&chunk[..size]);
-                    if bytes.len() > stderr_limit.saturating_add(1) {
-                        bytes.truncate(stderr_limit.saturating_add(1));
-                    }
-                }
-                Err(error) => break Err(error),
-            }
-        };
-        let _ = stderr_tx.send(outcome);
-    });
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) => {}
-            Err(error) => {
-                child.stop();
-                return Err(Error::with_code(
-                    format!("运行时辅助进程状态不可用：{error}"),
-                    "transport",
-                ));
-            }
-        }
-        if budget.finished() {
-            child.stop();
-            if budget.cancelled() {
-                return Err(probe_budget_error(budget));
-            }
-            let detail = stderr_rx
-                .try_recv()
-                .ok()
-                .and_then(|result| result.ok())
-                .map(|bytes| {
-                    let mut text = String::from_utf8_lossy(&bytes[..bytes.len().min(stderr_limit)])
-                        .trim()
-                        .to_owned();
-                    if bytes.len() > stderr_limit {
-                        text.push_str("\n[stderr 已截断：诊断缓存达到上限]");
-                    }
-                    text
-                })
-                .unwrap_or_default();
-            return Err(Error::with_code(
-                if detail.is_empty() {
-                    "运行时辅助进程超时".into()
-                } else {
-                    format!("运行时辅助进程超时：{detail}")
-                },
-                "timeout",
-            ));
-        }
-        thread::sleep(Duration::from_millis(20));
-    };
-    child.stop();
-    let bytes =
-        receive_probe_output(&rx, budget, "运行时辅助进程输出未关闭")?.map_err(|error| {
-            Error::with_code(format!("运行时辅助进程读取失败：{error}"), "transport")
-        })?;
-    let stderr = receive_probe_output(&stderr_rx, budget, "运行时辅助进程错误输出未关闭")?
-        .map_err(|error| {
-            Error::with_code(
-                format!("运行时辅助进程错误输出读取失败：{error}"),
-                "transport",
-            )
-        })?;
-    if !status.success() {
-        let mut detail = String::from_utf8_lossy(&stderr[..stderr.len().min(stderr_limit)])
-            .trim()
-            .to_owned();
-        if stderr.len() > stderr_limit {
-            detail.push_str("\n[stderr 已截断：诊断缓存达到上限]");
-        }
-        return Err(Error::with_code(
-            format!("运行时辅助进程失败（{status}）：{detail}"),
-            "process_exit",
-        ));
-    }
-    Ok(bytes)
-}
-
-fn receive_probe_output<T>(
-    receiver: &Receiver<T>,
-    budget: &crate::probe::ProbeBudget,
-    phase: &str,
-) -> Result<T> {
-    let drain_deadline = Instant::now() + Duration::from_secs(1);
-    loop {
-        if budget.finished() {
-            return Err(probe_budget_error(budget));
-        }
-        match receiver.recv_timeout(Duration::from_millis(20)) {
-            Ok(value) => return Ok(value),
-            Err(mpsc::RecvTimeoutError::Timeout) if Instant::now() < drain_deadline => {}
-            Err(error) => {
-                return Err(Error::with_code(format!("{phase}：{error}"), "transport"));
-            }
-        }
-    }
-}
-
-fn probe_budget_error(budget: &crate::probe::ProbeBudget) -> Error {
-    if budget.cancelled() {
-        Error::with_code("运行时辅助进程已取消", "cancelled")
-    } else {
-        Error::with_code("运行时辅助进程超时", "timeout")
-    }
+    /// Signalled when the stderr reader reached EOF, so a failure report can
+    /// wait for the last lines instead of racing the stdout EOF.
+    stderr_eof: Option<Receiver<()>>,
 }
 
 impl RpcClient {
+    #[cfg(test)]
     pub(crate) fn spawn_at(
         command: Command,
         execution: &crate::execution::ExecutionTarget,
         os_home: Option<&std::path::Path>,
     ) -> Result<Self> {
-        let prepared = execution.prepare(command, os_home)?;
-        let mut command = prepared.command;
-        command
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        let mut child = ProcessTree::spawn(&mut command)
-            .map_err(|error| Error::new(format!("运行时进程无法启动：{error}")))?;
-        let input = crate::transport::PipeWriter::new(
-            child
-                .take_stdin()
-                .ok_or_else(|| Error::new("运行时输入不可用"))?,
+        Self::spawn_with_settings(
+            command,
+            execution,
+            os_home,
+            &crate::execution::RuntimeEnvironmentSettings::default(),
         )
-        .map_err(|error| Error::new(format!("运行时写入服务无法启动：{error}")))?;
-        input
-            .write(prepared.input_prefix, Instant::now() + CONTROL_TIMEOUT)
-            .map_err(|error| Error::new(format!("运行时启动请求发送失败：{error}")))?;
-        let output = child
-            .take_stdout()
-            .ok_or_else(|| Error::new("运行时输出不可用"))?;
-        let stderr_output = child
-            .take_stderr()
-            .ok_or_else(|| Error::new("运行时错误输出不可用"))?;
-        let stderr = Arc::new(Mutex::new(Vec::new()));
-        let stderr_copy = Arc::clone(&stderr);
-        thread::spawn(move || {
-            let mut output = stderr_output;
-            let mut chunk = [0_u8; 8192];
-            loop {
-                match output.read(&mut chunk) {
-                    Ok(0) | Err(_) => break,
-                    Ok(size) => {
-                        if let Ok(mut target) = stderr_copy.lock()
-                            && target.len() <= MAX_STDERR_BYTES
-                        {
-                            let remaining = MAX_STDERR_BYTES + 1 - target.len();
-                            target.extend_from_slice(&chunk[..size.min(remaining)]);
+    }
+
+    pub(crate) fn spawn_with_settings(
+        command: impl Into<crate::execution::PreparedCommand>,
+        execution: &crate::execution::ExecutionTarget,
+        os_home: Option<&std::path::Path>,
+        settings: &crate::execution::RuntimeEnvironmentSettings,
+    ) -> Result<Self> {
+        let prepared = execution.prepare_interactive(command, os_home, settings)?;
+        Self::spawn_prepared(prepared)
+    }
+
+    pub(super) fn spawn_prepared(prepared: InteractiveCommand<'_>) -> Result<Self> {
+        let InteractiveStream {
+            mut child,
+            input,
+            stdout,
+            stderr,
+        } = prepared
+            .spawn(CONTROL_TIMEOUT)
+            .map_err(|error| match error {
+                InteractiveSpawnError::Cloudflare(error) => Error::from(error),
+                InteractiveSpawnError::Process { detail, source } => {
+                    Error::new(format!("{detail}：{source}"))
+                }
+            })?;
+        child.sweep_escaped_on_stop();
+        let mut stderr_eof = None;
+        let stderr = match stderr {
+            StreamStderr::Captured(stderr) => stderr,
+            StreamStderr::Pipe(mut output) => {
+                let stderr = Arc::new(Mutex::new(Vec::new()));
+                let stderr_copy = Arc::clone(&stderr);
+                let (drained, eof) = mpsc::sync_channel(1);
+                stderr_eof = Some(eof);
+                thread::spawn(move || {
+                    let mut chunk = [0_u8; 8192];
+                    while let Ok(size @ 1..) = output.read(&mut chunk) {
+                        if let Ok(mut target) = stderr_copy.lock() {
+                            stderr::append(&mut target, &chunk[..size]);
                         }
                     }
-                }
+                    let _ = drained.send(());
+                });
+                stderr
             }
-        });
+        };
+        let mut client = Self::from_pipes(child, input, stdout, stderr, "velune".into());
+        client.stderr_eof = stderr_eof;
+        Ok(client)
+    }
+
+    pub(super) fn spawn_detached(
+        connection: crate::execution::DetachedConnection,
+        connection_id: &str,
+    ) -> Self {
+        Self::from_pipes(
+            connection.child,
+            connection.input,
+            connection.output,
+            connection.stderr,
+            format!("velune-{connection_id}"),
+        )
+    }
+
+    fn from_pipes(
+        child: ProcessLifetime,
+        input: crate::transport::PipeWriter,
+        output: impl Read + Send + 'static,
+        stderr: Arc<Mutex<Vec<u8>>>,
+        claude_request_prefix: String,
+    ) -> Self {
         let (tx, records) = mpsc::sync_channel(64);
+        let readiness = input.readiness.clone();
+        let reader_readiness = readiness.clone();
         let read_account = ReadAccount::new();
         let reader_account = read_account.clone();
         let dispatcher = tracing::dispatcher::get_default(Clone::clone);
@@ -290,24 +177,27 @@ impl RpcClient {
                 loop {
                     let result = match crate::creation::read_record(&mut reader, &reader_account) {
                         Ok(Some(record)) => Ok(record),
-                        Ok(None) => Err(Error::with_code("运行时进程已退出", "transport")),
+                        Ok(None) => Err(Error::with_code(PROCESS_EXITED, "transport")),
+                        Err(error) if error.kind() == std::io::ErrorKind::InvalidData => {
+                            // A banner, blank line or warning is not a protocol failure.
+                            tracing::warn!(target: "velune_agent_runtime", event = "native_non_json_line",
+                                detail = %crate::creation::detail(&error));
+                            continue;
+                        }
                         Err(error) => Err(Error::with_code(
                             crate::creation::detail(error),
-                            if reader_account.active() {
-                                "creation_read_budget"
-                            } else {
-                                "transport"
-                            },
+                            "transport",
                         )),
                     };
                     let failed = result.is_err();
-                    if tx.send(result).is_err() || failed {
+                    if reader_readiness.publish(&tx, result).is_err() || failed {
                         break;
                     }
                 }
             })
         });
-        Ok(Self {
+        Self {
+            readiness,
             child: Some(child),
             input: Some(input),
             writes: Vec::new(),
@@ -316,520 +206,51 @@ impl RpcClient {
             deferred_permits: VecDeque::new(),
             queued: Default::default(),
             next: 1,
+            claude_request_prefix,
             failed: None,
             defer_cleanup: false,
             stderr,
-        })
-    }
-    pub(crate) fn creation_cleanup_lease(&self) -> Arc<ReadAccount> {
-        self.read_account.clone()
-    }
-    pub(crate) fn arm_creation(&mut self, budget: &CreationBudget) -> Result<()> {
-        self.read_account
-            .arm(budget)
-            .map_err(|error| Error::with_code(error.to_string(), "queue_full"))
-    }
-    pub(crate) fn cancel_creation_admission(&mut self, budget: &CreationBudget) {
-        let _ = self.read_account.finish(budget, true);
-    }
-    pub(crate) fn complete_creation(&mut self, budget: &CreationBudget) -> Result<()> {
-        if !self.read_account.same(budget) || self.queued.iter().next().is_some() {
-            return Err(Error::with_code(
-                "creation has pending interleaved results",
-                "queue_full",
-            ));
+            stderr_eof: None,
         }
-        // Returned values/native fields own their charges, not this poll call.
-        self.read_account
-            .finish(budget, false)
-            .map_err(|error| Error::with_code(error.to_string(), "queue_full"))
     }
     fn deliver(&mut self, record: ReadRecord) -> Retained<Value> {
         Retained::from_record(record.value, record.lease)
     }
-    fn with_stderr(&self, error: Error) -> Error {
+    fn with_stderr(&self, mut error: Error) -> Error {
         let detail = self
             .stderr
             .lock()
             .ok()
-            .map(|bytes| {
-                // Creation keeps diagnostics in its finite retained policy too;
-                // legacy callers retain their existing diagnostic display limit.
-                let limit = if self.read_account.active() {
-                    1024
-                } else {
-                    MAX_STDERR_BYTES
-                };
-                let mut text = String::from_utf8_lossy(&bytes[..bytes.len().min(limit)])
-                    .trim()
-                    .to_owned();
-                if bytes.len() > limit {
-                    text.push_str("\n[stderr 已截断：诊断缓存达到上限]");
-                }
-                text
-            })
+            .map(|bytes| String::from_utf8_lossy(&bytes).trim().to_owned())
             .unwrap_or_default();
         if detail.is_empty() {
             return error;
         }
-        let code = error.code();
-        Error::with_code(format!("{}；原始错误：{}", error, detail), code)
-    }
-    pub(crate) fn write(&mut self, value: &Value) -> Result<()> {
-        self.write_until(value, Instant::now() + CONTROL_TIMEOUT)
-    }
-    pub(crate) fn write_with_class(&mut self, value: &Value, class: WriteClass) -> Result<()> {
-        self.write_until_class(value, class, Instant::now() + CONTROL_TIMEOUT)
-    }
-    fn write_until(&mut self, value: &impl serde::Serialize, deadline: Instant) -> Result<()> {
-        self.write_until_class(value, WriteClass::Ordinary, deadline)
-    }
-    fn write_until_class(
-        &mut self,
-        value: &impl serde::Serialize,
-        class: WriteClass,
-        deadline: Instant,
-    ) -> Result<()> {
-        // Local rejection is provably not dispatched; do not retire a healthy
-        // connection or misreport it as an unknown execution outcome.
-        let receipt = self.enqueue_owned_frame(value, class, deadline)?;
-        if let Err(error) = receipt.wait() {
-            self.transport_failed();
-            return Err(self.with_stderr(Error::with_code(
-                format!("运行时请求发送未确认：{error}"),
-                if error.kind() == std::io::ErrorKind::TimedOut {
-                    "timeout"
-                } else {
-                    "transport"
-                },
-            )));
+        if let Some(code) = crate::execution::cage_failure_code(&detail) {
+            error.code = code;
         }
-        Ok(())
+        error.detail = format!("{}；原始错误：{}", error, detail);
+        error
     }
-    fn defer(&mut self, record: Retained<Value>) -> Result<()> {
-        let (record, ownership) = record.into_parts();
-        let mut permit = ownership
-            .into_record()
-            .map_err(|error| Error::with_code(error.to_string(), "transport"))?;
-        permit
-            .transfer_to_queue()
-            .map_err(|error| Error::with_code(error.to_string(), "transport"))?;
-        if let Err(error) = self.queued.push(record) {
-            self.shutdown();
-            return Err(Error::with_code(
-                format!("运行时通知缓冲已满；连接已停止，未自动重发：{error}"),
-                "transport",
-            ));
-        }
-        self.deferred_permits.push_back(permit);
-        Ok(())
-    }
-    pub(crate) fn claude_control(&mut self, request: Value) -> Result<Retained<Value>> {
-        self.claude_control_with_class(request, WriteClass::Ordinary)
-    }
-    pub(crate) fn claude_control_with_class(
-        &mut self,
-        request: Value,
-        class: WriteClass,
-    ) -> Result<Retained<Value>> {
-        let method = request["subtype"].as_str().unwrap_or("control_request");
-        observe_request(method, || {
-            let deadline = Instant::now() + CONTROL_TIMEOUT;
-            let id = self.begin_claude_control(&request, class, deadline)?;
-            loop {
-                let record = self.wait_for_record(method, deadline)?;
-                if record["type"] == "control_response" && record["response"]["request_id"] == id {
-                    if record["response"]["subtype"] != "success" {
-                        return Err(Error::new("Claude 拒绝控制请求"));
-                    }
-                    return Ok(record.map(|mut value| value["response"]["response"].take()));
-                }
-                self.defer(record)?;
+
+    /// For errors taken from the reader channel: name the exit code or signal.
+    fn with_exit(&mut self, mut error: Error) -> Error {
+        if error.detail == PROCESS_EXITED {
+            // Stdout EOF can beat both the stderr reader and the exit status: let
+            // them settle (bounded) so the failure names the exit code or signal.
+            if let Some(eof) = self.stderr_eof.take() {
+                let _ = eof.recv_timeout(Duration::from_millis(500));
             }
-        })
-    }
-    /// Issue the control frame. The live session owner can process native
-    /// output in order while it waits for the matching response.
-    pub(crate) fn begin_claude_control(
-        &mut self,
-        request: &Value,
-        class: WriteClass,
-        deadline: Instant,
-    ) -> Result<String> {
-        let id = format!("velune-{}", self.next);
-        self.next = self
-            .next
-            .checked_add(1)
-            .ok_or_else(|| Error::new("运行时请求序号耗尽"))?;
-        self.write_until_class(
-            &json!({"type":"control_request","request_id":id,"request":request}),
-            class,
-            deadline,
-        )?;
-        Ok(id)
-    }
-    /// Admit a request without waiting for stdin or its protocol response.
-    /// The caller owns response correlation and the same absolute deadline;
-    /// poll reports terminal write failures, never replays the request.
-    pub(crate) fn enqueue_request(
-        &mut self,
-        method: &'static str,
-        params: &Value,
-        deadline: Instant,
-    ) -> Result<u64> {
-        self.enqueue_request_with_class(method, params, WriteClass::Ordinary, deadline)
-    }
-
-    pub(crate) fn enqueue_request_with_class(
-        &mut self,
-        method: &'static str,
-        params: &Value,
-        class: WriteClass,
-        deadline: Instant,
-    ) -> Result<u64> {
-        let id = self.next;
-        self.next = self
-            .next
-            .checked_add(1)
-            .ok_or_else(|| Error::new("运行时请求序号耗尽"))?;
-        self.enqueue_frame(
-            method,
-            &RequestFrame {
-                jsonrpc: "2.0",
-                id: Some(id),
-                method,
-                params,
-            },
-            class,
-            deadline,
-        )?;
-        Ok(id)
-    }
-
-    /// Typed command owners retain both request correlation and flush evidence.
-    pub(crate) fn enqueue_request_receipt(
-        &mut self,
-        method: &'static str,
-        params: &Value,
-        deadline: Instant,
-    ) -> Result<(u64, crate::transport::WriteReceipt)> {
-        self.enqueue_request_receipt_with_class(method, params, WriteClass::Ordinary, deadline)
-    }
-
-    pub(crate) fn enqueue_request_receipt_with_class(
-        &mut self,
-        method: &'static str,
-        params: &Value,
-        class: WriteClass,
-        deadline: Instant,
-    ) -> Result<(u64, crate::transport::WriteReceipt)> {
-        let id = self.next;
-        let next = id
-            .checked_add(1)
-            .ok_or_else(|| Error::new("运行时请求序号耗尽"))?;
-        let receipt = self.enqueue_owned_frame(
-            &RequestFrame {
-                jsonrpc: "2.0",
-                id: Some(id),
-                method,
-                params,
-            },
-            class,
-            deadline,
-        )?;
-        self.next = next;
-        Ok((id, receipt))
-    }
-
-    /// Claude stream-json has its own envelope, not JSON-RPC. The port
-    /// reserves the actual encoded allocation until the writer completes.
-    pub(crate) fn enqueue_claude_frame_receipt(
-        &self,
-        frame: &Value,
-        class: WriteClass,
-        deadline: Instant,
-        available_bytes: usize,
-    ) -> Result<(crate::transport::WriteReceipt, usize)> {
-        let frame = self
-            .encode_frame(
-                frame,
-                class,
-                available_bytes.min(crate::transport::writer_policy_limit()),
-                deadline,
-            )
-            .map_err(admission_error)?;
-        let retained = frame.bytes.capacity();
-        let receipt = self
-            .try_enqueue_owned_frame(frame, class, deadline)
-            .map_err(|rejected| admission_error(rejected.into_error()))?;
-        Ok((receipt, retained))
-    }
-
-    pub(crate) fn enqueue_claude_automatic_reply(&mut self, frame: &Value) -> Result<()> {
-        self.enqueue_automatic_reply(frame)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn enqueue_notification_receipt(
-        &mut self,
-        method: &'static str,
-        params: &Value,
-        deadline: Instant,
-    ) -> Result<crate::transport::WriteReceipt> {
-        self.enqueue_notification_receipt_with_class(method, params, WriteClass::Ordinary, deadline)
-    }
-
-    pub(crate) fn enqueue_notification_receipt_with_class(
-        &mut self,
-        method: &'static str,
-        params: &Value,
-        class: WriteClass,
-        deadline: Instant,
-    ) -> Result<crate::transport::WriteReceipt> {
-        self.enqueue_owned_frame(
-            &RequestFrame {
-                jsonrpc: "2.0",
-                id: None,
-                method,
-                params,
-            },
-            class,
-            deadline,
-        )
-    }
-
-    pub(crate) fn enqueue_rejection_receipt(
-        &mut self,
-        id: &Value,
-        message: &str,
-        deadline: Instant,
-    ) -> Result<crate::transport::WriteReceipt> {
-        self.enqueue_owned_frame(
-            &RejectionFrame {
-                jsonrpc: "2.0",
-                id,
-                error: Rejection {
-                    code: -32601,
-                    message,
-                },
-            },
-            WriteClass::ProtocolReplyCancel,
-            deadline,
-        )
-    }
-
-    /// Legacy receipt pressure hint only; physical count/byte admission is authoritative.
-    pub(crate) fn command_write_available(&self) -> bool {
-        self.writes.len() < PENDING_WRITES - 4
-    }
-
-    pub(crate) fn enqueue_notification_with_class(
-        &mut self,
-        method: &'static str,
-        params: &Value,
-        class: WriteClass,
-        deadline: Instant,
-    ) -> Result<()> {
-        self.enqueue_frame(
-            method,
-            &RequestFrame {
-                jsonrpc: "2.0",
-                id: None,
-                method,
-                params,
-            },
-            class,
-            deadline,
-        )
-    }
-
-    /// Automatic protocol replies do not wait for stdin.
-    pub(crate) fn enqueue_rejection(&mut self, id: &Value, message: &str) -> Result<()> {
-        self.enqueue_automatic_reply(&RejectionFrame {
-            jsonrpc: "2.0",
-            id,
-            error: Rejection {
-                code: -32601,
-                message,
-            },
-        })
-    }
-
-    pub(crate) fn enqueue_response(&mut self, id: &Value, result: &Value) -> Result<()> {
-        self.enqueue_automatic_reply(&ResponseFrame {
-            jsonrpc: "2.0",
-            id,
-            result,
-        })
-    }
-
-    fn enqueue_automatic_reply(&mut self, frame: &impl serde::Serialize) -> Result<()> {
-        self.enqueue_frame(
-            "protocol/reply",
-            frame,
-            WriteClass::ProtocolReplyCancel,
-            Instant::now() + CONTROL_TIMEOUT,
-        )
-    }
-
-    pub(crate) fn defer_cleanup(&mut self) {
-        self.defer_cleanup = true;
-    }
-
-    fn transport_failed(&mut self) {
-        if !self.defer_cleanup {
-            self.shutdown();
-        }
-    }
-
-    /// The command owner retains this receipt; flush is the only delivery
-    /// boundary a one-way JSON-RPC response can prove.
-    pub(crate) fn enqueue_reply_receipt(
-        &mut self,
-        id: &Value,
-        result: &Value,
-        deadline: Instant,
-    ) -> Result<crate::transport::WriteReceipt> {
-        self.enqueue_owned_frame(
-            &ResponseFrame {
-                jsonrpc: "2.0",
-                id,
-                result,
-            },
-            WriteClass::ProtocolReplyCancel,
-            deadline,
-        )
-    }
-
-    pub(crate) fn has_pending_writes(&self) -> bool {
-        !self.writes.is_empty()
-    }
-
-    fn enqueue_frame(
-        &mut self,
-        method: &'static str,
-        frame: &impl serde::Serialize,
-        class: WriteClass,
-        deadline: Instant,
-    ) -> Result<()> {
-        // Legacy synchronous facades retain eager harvesting. The command
-        // port harvests only from poll, so admission cannot trigger cleanup.
-        if !self.defer_cleanup {
-            self.reap_writes()?;
-        }
-        if self.writes.len() >= PENDING_WRITES {
-            return Err(Error::with_code(
-                "运行时写入回执队列已满；请求尚未派发",
-                "queue_full",
-            ));
-        }
-        let receipt = self.enqueue_owned_frame(frame, class, deadline)?;
-        self.writes.push((method, receipt));
-        Ok(())
-    }
-
-    fn enqueue_owned_frame(
-        &self,
-        frame: &impl serde::Serialize,
-        class: WriteClass,
-        deadline: Instant,
-    ) -> Result<crate::transport::WriteReceipt> {
-        let frame = self
-            .encode_frame(
-                frame,
-                class,
-                crate::transport::writer_policy_limit(),
-                deadline,
-            )
-            .map_err(admission_error)?;
-        self.try_enqueue_owned_frame(frame, class, deadline)
-            .map_err(|rejected| admission_error(rejected.into_error()))
-    }
-
-    /// Budget-aware codec bridge for typed owners. The borrowed source is not
-    /// copied into an intermediate Value; failure/slot checks precede encoding.
-    pub(crate) fn encode_frame(
-        &self,
-        frame: &impl serde::Serialize,
-        class: WriteClass,
-        allocation_limit: usize,
-        deadline: Instant,
-    ) -> std::io::Result<OwnedFrame> {
-        self.write_input()?
-            .encode_json(frame, class, allocation_limit, deadline)
-    }
-
-    /// Retry this owned frame unchanged after local rejection. Every class
-    /// crosses the same recorded terminal barrier before physical admission.
-    #[allow(clippy::result_large_err)]
-    pub(crate) fn try_enqueue_owned_frame(
-        &self,
-        frame: OwnedFrame,
-        class: WriteClass,
-        deadline: Instant,
-    ) -> std::result::Result<WriteReceipt, NotAdmitted> {
-        let mut frame = frame;
-        frame.retain_lifetime(self.read_account.clone());
-        match self.write_input() {
-            Ok(input) => input.try_enqueue(frame, class, deadline),
-            Err(error) => Err(NotAdmitted::new(frame, class, deadline, error)),
-        }
-    }
-
-    fn write_input(&self) -> std::io::Result<&crate::transport::PipeWriter> {
-        // The barrier precedes even bounded encoding for every class/facade.
-        if let Some(error) = &self.failed {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::BrokenPipe,
-                error.to_string(),
-            ));
-        }
-        self.input
-            .as_ref()
-            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::BrokenPipe, "运行时输入已关闭"))
-    }
-
-    fn reap_writes(&mut self) -> Result<()> {
-        use crate::transport::WriteOutcome;
-        let mut index = 0;
-        while index < self.writes.len() {
-            let Some(outcome) = self.writes[index].1.try_outcome() else {
-                index += 1;
-                continue;
-            };
-            if matches!(outcome, WriteOutcome::Written(c) if c.met_deadline()) {
-                self.writes.remove(index);
-                continue;
-            }
-            let method = self.writes[index].0;
-            let (detail, code) = match outcome {
-                WriteOutcome::Written(c) => (format!("physically Written late: {c:?}"), "timeout"),
-                WriteOutcome::NotWritten(error) => {
-                    (format!("known not written: {error}"), "transport")
+            if let Some(child) = &mut self.child {
+                let _ = child.wait_for_exit(Duration::from_millis(500));
+                if let Ok(Some(status)) = child.try_wait() {
+                    error.detail = format!("{PROCESS_EXITED}（{status}）");
                 }
-                WriteOutcome::Indeterminate(error) => (
-                    format!("physical write indeterminate: {error}"),
-                    "transport",
-                ),
-                WriteOutcome::ObservationTimeout { .. } => (
-                    "outcome not yet observed; receipt retained".into(),
-                    "timeout",
-                ),
-            };
-            // A nonterminal observation never consumes the physical receipt. A
-            // failed terminal fact is retained too, until explicit owner cleanup.
-            self.transport_failed();
-            return Err(self.with_stderr(Error::with_code(
-                format!("Runtime {method}: {detail}; not replayed"),
-                code,
-            )));
+            }
         }
-        Ok(())
+        self.with_stderr(error)
     }
 
-    pub(crate) fn begin(&mut self, method: &str, params: &Value) -> Result<u64> {
-        self.begin_until(method, params, Instant::now() + CONTROL_TIMEOUT)
-    }
     pub(crate) fn begin_until(
         &mut self,
         method: &str,
@@ -838,6 +259,14 @@ impl RpcClient {
     ) -> Result<u64> {
         self.begin_until_with_class(method, params, WriteClass::Ordinary, deadline)
     }
+    fn reserve_request_id(&mut self) -> Result<u64> {
+        let id = self.next;
+        self.next = self
+            .next
+            .checked_add(1)
+            .ok_or_else(|| Error::new("运行时请求序号耗尽"))?;
+        Ok(id)
+    }
     fn begin_until_with_class(
         &mut self,
         method: &str,
@@ -845,11 +274,7 @@ impl RpcClient {
         class: WriteClass,
         deadline: Instant,
     ) -> Result<u64> {
-        let id = self.next;
-        self.next = self
-            .next
-            .checked_add(1)
-            .ok_or_else(|| Error::new("运行时请求序号耗尽"))?;
+        let id = self.reserve_request_id()?;
         self.write_until_class(
             &RequestFrame {
                 jsonrpc: "2.0",
@@ -881,6 +306,14 @@ impl RpcClient {
     ) -> Result<Retained<Value>> {
         self.request_with_classified(method, params, class, |_| None)
     }
+    pub(crate) fn read_within(
+        &mut self,
+        method: &str,
+        params: &Value,
+        timeout: Duration,
+    ) -> Result<Retained<Value>> {
+        self.request_until(method, params, WriteClass::Ordinary, timeout, |_| None)
+    }
     fn request_with_classified(
         &mut self,
         method: &str,
@@ -888,29 +321,112 @@ impl RpcClient {
         class: WriteClass,
         classify: impl Fn(&Value) -> Option<&'static str>,
     ) -> Result<Retained<Value>> {
+        self.request_until(method, params, class, CONTROL_TIMEOUT, classify)
+    }
+    fn request_until(
+        &mut self,
+        method: &str,
+        params: &Value,
+        class: WriteClass,
+        timeout: Duration,
+        classify: impl Fn(&Value) -> Option<&'static str>,
+    ) -> Result<Retained<Value>> {
         observe_request(method, || {
-            let deadline = Instant::now() + CONTROL_TIMEOUT;
+            let deadline = Instant::now() + timeout;
             let id = self.begin_until_with_class(method, params, class, deadline)?;
-            loop {
-                let record = self.wait_for_record(method, deadline)?;
-                if record["id"].as_u64() == Some(id) && record.get("method").is_none() {
-                    if let Some(error) = record.get("error") {
-                        return Err(self.with_stderr(Error::with_code(
-                            format!("运行时拒绝控制请求，请检查适配器版本与配置：{error}"),
-                            classify(error).unwrap_or("internal"),
-                        )));
-                    }
-                    return record.try_map(|mut value| {
-                        value
-                            .as_object_mut()
-                            .and_then(|object| object.remove("result"))
-                            .ok_or_else(|| Error::with_code("运行时响应缺少结果", "transport"))
-                    });
+            self.await_response(id, method, deadline, classify)
+        })
+    }
+    fn await_response(
+        &mut self,
+        id: u64,
+        method: &str,
+        deadline: Instant,
+        classify: impl Fn(&Value) -> Option<&'static str>,
+    ) -> Result<Retained<Value>> {
+        loop {
+            let record = self.wait_for_record(method, deadline)?;
+            if record["id"].as_u64() == Some(id) && record.get("method").is_none() {
+                return self.response_result(record, classify);
+            }
+            self.defer(record)?;
+        }
+    }
+
+    pub(super) fn wait_for_poll(&mut self, deadline: Instant) -> Result<()> {
+        if self.deferred_permits.is_empty() && Instant::now() < deadline {
+            match self
+                .records
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            {
+                Ok(Ok(record)) => {
+                    let record = self.deliver(record);
+                    self.defer(record)?;
                 }
-                self.defer(record)?;
+                Ok(Err(error)) => self.failed = Some(self.with_exit(error)),
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    self.failed = Some(Error::with_code("运行时协议连接已关闭", "transport"));
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+            }
+        }
+        Ok(())
+    }
+    pub(super) fn request_pair(
+        &mut self,
+        first: (&str, &Value),
+        second: (&str, &Value),
+    ) -> Result<(Retained<Value>, Retained<Value>)> {
+        observe_request(first.0, || {
+            let deadline = Instant::now() + CONTROL_TIMEOUT;
+            let first_id = self.begin_until(first.0, first.1, deadline)?;
+            let second_id = self.begin_until(second.0, second.1, deadline)?;
+            let mut replies = [None, None];
+            loop {
+                let method = if replies[0].is_some() {
+                    second.0
+                } else {
+                    first.0
+                };
+                let record = self.wait_for_record(method, deadline)?;
+                match record["id"]
+                    .as_u64()
+                    .filter(|_| record.get("method").is_none())
+                {
+                    Some(id) if id == first_id => {
+                        replies[0] = Some(self.response_result(record, |_| None)?)
+                    }
+                    Some(id) if id == second_id => {
+                        replies[1] = Some(self.response_result(record, |_| None)?)
+                    }
+                    _ => self.defer(record)?,
+                }
+                if let [Some(first), Some(second)] = replies {
+                    return Ok((first, second));
+                }
             }
         })
     }
+
+    pub(super) fn response_result(
+        &self,
+        record: Retained<Value>,
+        classify: impl Fn(&Value) -> Option<&'static str>,
+    ) -> Result<Retained<Value>> {
+        if let Some(error) = record.get("error") {
+            return Err(self.with_stderr(Error::with_code(
+                format!("运行时拒绝控制请求，请检查适配器版本与配置：{error}"),
+                classify(error).unwrap_or("internal"),
+            )));
+        }
+        record.try_map(|mut value| {
+            value
+                .as_object_mut()
+                .and_then(|object| object.remove("result"))
+                .ok_or_else(|| Error::with_code("运行时响应缺少结果", "transport"))
+        })
+    }
+
     fn wait_for_record(&mut self, method: &str, deadline: Instant) -> Result<Retained<Value>> {
         let result = if Instant::now() >= deadline {
             Err(mpsc::RecvTimeoutError::Timeout)
@@ -920,10 +436,8 @@ impl RpcClient {
         };
         match result {
             Ok(Ok(record)) => Ok(self.deliver(record)),
-            Ok(Err(error)) => Err(self.with_stderr(error)),
+            Ok(Err(error)) => Err(self.with_exit(error)),
             Err(error) => {
-                // A late reply cannot be attributed safely to a retried command.
-                // Retire this connection rather than continuing on an ambiguous stream.
                 self.shutdown();
                 Err(self.with_stderr(match error {
                     mpsc::RecvTimeoutError::Timeout => Error::with_code(
@@ -938,7 +452,6 @@ impl RpcClient {
             }
         }
     }
-    /// Read one record while a protocol adapter services interleaved agent requests.
     pub(crate) fn receive(&mut self, method: &str, deadline: Instant) -> Result<Retained<Value>> {
         if let Some(record) = self.queued.pop() {
             let permit = self
@@ -994,10 +507,6 @@ impl RpcClient {
             Instant::now() + CONTROL_TIMEOUT,
         )
     }
-    /// `poll` preserves valid records before a terminal error in the same
-    /// batch. After consuming that evidence, adapters must cross this barrier
-    /// before dispatching more mutations. Reaping writes is nonblocking; live
-    /// command owners still perform process cleanup explicitly.
     pub(crate) fn check_failure(&mut self) -> Result<()> {
         if let Some(error) = self.failed.take() {
             return Err(error);
@@ -1035,11 +544,10 @@ impl RpcClient {
                 }
             };
             if let Some(error) = error {
-                let error = self.with_stderr(error);
+                let error = self.with_exit(error);
                 if values.is_empty() {
                     return Err(error);
                 }
-                // Commit already received output before reporting terminal transport failure.
                 self.failed = Some(error);
             }
             break;
@@ -1050,49 +558,36 @@ impl RpcClient {
             }
             self.failed = Some(error);
         }
+        if values.len() == 64 || self.failed.is_some() {
+            self.readiness.notify();
+        }
         Ok(values)
     }
 
     pub(crate) fn finish(&mut self) {
-        self.input.take();
-        for _ in 0..50 {
-            if self
-                .child
-                .as_mut()
-                .is_none_or(|child| child.try_wait().is_ok_and(|status| status.is_some()))
-            {
-                return;
-            }
-            thread::sleep(Duration::from_millis(20));
-        }
-        self.shutdown();
+        self.finish_after_eof(Duration::from_secs(1));
     }
-    /// Let the process end on its own without waiting here: its input
-    /// closes, and a thread stops it if it has not ended within seconds.
-    /// A Claude Code process ended this way removes its own registration.
+
     pub(crate) fn retire(&mut self) {
-        self.input.take();
+        self.finish_after_eof(Duration::from_secs(5));
+    }
+
+    fn finish_after_eof(&mut self, grace: Duration) {
+        let input = self.input.take();
         let Some(mut child) = self.child.take() else {
             return;
         };
         let read_owner = self.read_account.clone();
-        thread::spawn(move || {
+        crate::reaping::defer(move || {
             let _read_owner = read_owner;
-            for _ in 0..250 {
-                if child.try_wait().is_ok_and(|status| status.is_some()) {
-                    return;
-                }
-                thread::sleep(Duration::from_millis(20));
-            }
-            child.stop();
+            drop(input);
+            let _ = child.wait_for_exit(grace);
         });
     }
     pub(crate) fn shutdown(&mut self) {
         if let Some(child) = &mut self.child {
             child.stop();
         }
-        // Explicit cleanup has reaped the process. Dropping receipt handles
-        // now cannot release a live process or move writes to a new stream.
         self.input.take();
         self.writes.clear();
     }
@@ -1135,3 +630,6 @@ mod admission_tests;
 
 #[cfg(test)]
 mod probe_tests;
+
+#[cfg(test)]
+use probe::receive_probe_output;

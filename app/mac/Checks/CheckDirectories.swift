@@ -1,9 +1,14 @@
 #if VELUNE_DEV_CHECKS
 import Foundation
 
+extension DevelopmentCheck {
+    static var temporaryDirectory: URL {
+        ProcessInfo.processInfo.environment["TMPDIR"].map { URL(fileURLWithPath: $0, isDirectory: true) }
+            ?? FileManager.default.temporaryDirectory
+    }
+}
+
 extension MacExecutionContext {
-    /// Older hidden checks deliberately reopen nonempty synthetic fixtures.
-    /// They keep their explicit Transport initializers, within a temporary tree.
     func validateCheckDirectories(environment: [String: String]) throws {
         let temporaryRoots = [URL(fileURLWithPath: "/tmp", isDirectory: true), FileManager.default.temporaryDirectory]
             .map { $0.standardizedFileURL.resolvingSymlinksInPath() }

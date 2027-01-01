@@ -1,4 +1,3 @@
-//! A user's decision to give up execution outlives the current view and handle.
 use super::*;
 use crate::ModelSelection;
 use crate::conversation::{ControlHandoff, ConversationSnapshot, InputAccess};
@@ -21,6 +20,12 @@ enum Location {
     Ssh {
         destination: String,
         port: Option<u16>,
+    },
+    CloudflareSandbox {
+        key: String,
+    },
+    ClaudeCage {
+        key: String,
     },
 }
 
@@ -48,7 +53,6 @@ struct Disk {
 
 pub(super) struct Handoffs {
     path: PathBuf,
-    // Keep a damaged or unknown file intact and fail closed for dispatch.
     holds: Result<Vec<Hold>, String>,
 }
 
@@ -99,10 +103,9 @@ impl Handoffs {
     }
 
     fn set(&mut self, identity: &Identity, phase: Option<Phase>) -> Result<(), RuntimeError> {
-        let old = self
-            .holds
-            .as_ref()
-            .map_err(|detail| RuntimeError::Invalid(format!("无法读取会话交接记录：{detail}")))?;
+        let old = self.holds.as_ref().map_err(|detail| {
+            RuntimeError::invalid_message(format!("无法读取会话交接记录：{detail}"))
+        })?;
         if self.get(identity) == phase {
             return Ok(());
         }
@@ -130,34 +133,65 @@ impl CoreRuntime {
         runtime: &RuntimeInstance,
         conversation_id: &str,
     ) -> Result<Identity, RuntimeError> {
-        let (execution, os_home) = self.runtime_location(runtime)?;
+        let resolved = self.resolve_runtime_execution(runtime)?;
+        self.handoff_identity_from(runtime, conversation_id, &resolved)
+    }
+
+    fn handoff_identity_from(
+        &self,
+        runtime: &RuntimeInstance,
+        conversation_id: &str,
+        resolved: &runtime_execution::ResolvedExecution,
+    ) -> Result<Identity, RuntimeError> {
+        let (execution, os_home) = self.runtime_location_from(runtime, resolved)?;
         let local = execution.is_local();
-        let location = match execution {
+        let location = match &execution {
             ExecutionTarget::Local => Location::Local,
             ExecutionTarget::Ssh(ssh) => Location::Ssh {
-                destination: ssh.destination,
+                destination: ssh.destination.clone(),
                 port: ssh.port,
             },
+            ExecutionTarget::CloudflareSandbox(_) => Location::CloudflareSandbox {
+                key: execution.target_identity_key(),
+            },
+            ExecutionTarget::ClaudeCage(_) | ExecutionTarget::ClaudeCageLocal(_) => {
+                Location::ClaudeCage {
+                    key: execution.target_identity_key(),
+                }
+            }
         };
         let mut native_id = conversation_id
             .strip_prefix(&format!("{}:", runtime.id))
             .unwrap_or(conversation_id)
             .to_owned();
-        let source = if runtime.type_id == RuntimeKind::Pi && Path::new(&native_id).is_absolute() {
-            // Pi names the actual session file even when instances share a sessions directory.
+        let source = if runtime.type_id == RuntimeKind::Pi
+            && execution.validate_path(Path::new(&native_id)).is_ok()
+        {
             if local && let Ok(path) = std::fs::canonicalize(&native_id) {
                 native_id = path.to_string_lossy().into_owned();
             }
             PathBuf::from(&native_id)
-        } else if let Some(path) = self.native_agent_directory(runtime, os_home.as_deref())? {
+        } else {
+            let session_root = if runtime.type_id == RuntimeKind::Pi {
+                setting_path_optional(runtime, "sessionDir")
+            } else {
+                None
+            };
+            let path = match session_root {
+                Some(path) => path,
+                None => Self::native_agent_directory_from(
+                    runtime,
+                    &execution,
+                    &resolved.home,
+                    os_home.as_deref(),
+                )?
+                .unwrap_or_else(|| PathBuf::from(&runtime.id)),
+            };
             if local {
                 std::fs::canonicalize(&path).unwrap_or(path)
             } else {
                 path
             }
-        } else {
-            // ACP does not expose a filesystem identity to compare across instances.
-            PathBuf::from(&runtime.id)
         };
         Ok(Identity {
             location,
@@ -172,16 +206,38 @@ impl CoreRuntime {
         snapshot: &ConversationSnapshot,
         session: &session::Session,
     ) -> Result<Identity, RuntimeError> {
-        let (runtime_id, native_id) = self
-            .linked_handoff_source(&snapshot.conversation.id)
-            .unwrap_or((&snapshot.context_runtime_id, &snapshot.conversation.id));
-        let runtime = session
-            .execution_configuration
-            .as_ref()
+        self.handoff_identity_for_address(
+            &snapshot.context_runtime_id,
+            &snapshot.conversation.id,
+            session,
+        )
+    }
+
+    fn handoff_identity_for_address(
+        &self,
+        runtime_id: &str,
+        id: &str,
+        session: &session::Session,
+    ) -> Result<Identity, RuntimeError> {
+        let (runtime_id, native_id) = self.linked_handoff_source(id).unwrap_or((runtime_id, id));
+        if let Some(execution) = session
+            .execution()
             .filter(|configuration| configuration.runtime.id == runtime_id)
-            .map(|configuration| &configuration.runtime)
-            .map_or_else(|| self.runtime_instance(runtime_id), Ok)?;
-        self.handoff_identity(runtime, native_id)
+        {
+            if let Some(captured) = &execution.captured {
+                return self.handoff_identity_from(
+                    &execution.runtime,
+                    native_id,
+                    &captured.execution,
+                );
+            }
+            return self.handoff_identity(&execution.runtime, native_id);
+        }
+        self.handoff_identity(
+            self.resolve_runtime_address(runtime_id)
+                .configured_instance()?,
+            native_id,
+        )
     }
 
     fn linked_handoff_source(&self, id: &str) -> Option<(&str, &str)> {
@@ -197,10 +253,27 @@ impl CoreRuntime {
         ))
     }
 
+    fn is_cohub_handoff_runtime(&self, runtime_id: &str) -> bool {
+        self.resolve_runtime_address(runtime_id)
+            .configured_instance()
+            .is_ok_and(|runtime| runtime.type_id == RuntimeKind::Cohub)
+    }
+
+    fn is_cohub_handoff(&self, snapshot: &ConversationSnapshot) -> bool {
+        self.address_is_cohub(&snapshot.conversation.id, &snapshot.context_runtime_id)
+    }
+
+    fn address_is_cohub(&self, id: &str, context_runtime_id: &str) -> bool {
+        let runtime_id = self
+            .linked_handoff_source(id)
+            .map_or(context_runtime_id, |(runtime, _)| runtime);
+        self.is_cohub_handoff_runtime(runtime_id)
+    }
+
     fn can_release_conversation(&self, identity: &Identity) -> bool {
         if self.handoffs.holds.is_err()
             || !self.session.can_reopen_execution()
-            || self.session.gateway_runner.is_some()
+            || self.session.gateway().is_some()
             || matches!(
                 self.session.model_selection,
                 Some(Some(ModelSelection::Managed { .. }))
@@ -213,7 +286,10 @@ impl CoreRuntime {
                 .control_target()
                 .is_ok_and(|target| native.can_handoff_control(target.as_ref())),
             ActiveState::Pi(_) | ActiveState::Acp(_) => true,
-            ActiveState::Empty | ActiveState::History(_) | ActiveState::Pending(_) => false,
+            ActiveState::Empty
+            | ActiveState::History(_)
+            | ActiveState::Pending(_)
+            | ActiveState::Cohub(_) => false,
         };
         supported && !self.other_handle_owns(identity)
     }
@@ -232,7 +308,16 @@ impl CoreRuntime {
         &self,
         snapshot: &ConversationSnapshot,
     ) -> Option<ControlHandoff> {
-        if snapshot.conversation.parent_conversation_id.is_some()
+        self.handoff_for_address(&snapshot.conversation, &snapshot.context_runtime_id)
+    }
+
+    pub(super) fn handoff_for_address(
+        &self,
+        conversation: &ConversationSummary,
+        context_runtime_id: &str,
+    ) -> Option<ControlHandoff> {
+        if self.address_is_cohub(&conversation.id, context_runtime_id)
+            || conversation.parent_conversation_id.is_some()
             || self.session.side.is_some()
             || self.session.unsubmitted_draft.is_some()
         {
@@ -244,7 +329,7 @@ impl CoreRuntime {
             return None;
         }
         let identity = self
-            .handoff_identity_for_snapshot(snapshot, &self.session)
+            .handoff_identity_for_address(context_runtime_id, &conversation.id, &self.session)
             .ok()?;
         match self.handoffs.get(&identity) {
             Some(Phase::Requested | Phase::HandleClosed) => Some(ControlHandoff::Releasing),
@@ -260,11 +345,35 @@ impl CoreRuntime {
         &self,
         snapshot: &ConversationSnapshot,
     ) -> Result<(), RuntimeError> {
+        self.check_handoff_address(
+            &snapshot.conversation.id,
+            &snapshot.context_runtime_id,
+            snapshot.follow_up.control_handoff,
+        )
+    }
+
+    pub(super) fn check_head_handoff(&self, head: &ConversationHead) -> Result<(), RuntimeError> {
+        self.check_handoff_address(
+            &head.conversation.id,
+            &head.context_runtime_id,
+            head.control_handoff,
+        )
+    }
+
+    fn check_handoff_address(
+        &self,
+        id: &str,
+        context_runtime_id: &str,
+        handoff: Option<ControlHandoff>,
+    ) -> Result<(), RuntimeError> {
+        if self.address_is_cohub(id, context_runtime_id) {
+            return Ok(());
+        }
         if self.handoffs.holds.is_err() {
             return Err(RuntimeError::invalid("会话交接记录不可用，暂不能提交输入"));
         }
         if matches!(
-            snapshot.follow_up.control_handoff,
+            handoff,
             Some(ControlHandoff::Releasing | ControlHandoff::Released)
         ) {
             return Err(RuntimeError::invalid(
@@ -275,6 +384,13 @@ impl CoreRuntime {
     }
 
     pub(super) fn current_handoff_blocks_dispatch(&self) -> bool {
+        if self
+            .session
+            .projected()
+            .is_some_and(|snapshot| self.is_cohub_handoff(snapshot))
+        {
+            return false;
+        }
         self.handoffs.holds.is_err() || self.current_handoff_phase().is_some()
     }
 
@@ -288,6 +404,9 @@ impl CoreRuntime {
             return None;
         }
         let snapshot = self.session.projected()?;
+        if self.is_cohub_handoff(snapshot) {
+            return None;
+        }
         let identity = self
             .handoff_identity_for_snapshot(snapshot, &self.session)
             .ok()?;
@@ -295,10 +414,7 @@ impl CoreRuntime {
     }
 
     pub(super) fn scheduled_handoff_blocks_dispatch(&self, id: &str) -> bool {
-        let Ok(holds) = &self.handoffs.holds else {
-            return true;
-        };
-        if holds.is_empty() {
+        if self.handoffs.holds.as_ref().is_ok_and(Vec::is_empty) {
             return false;
         }
         let source = self.linked_handoff_source(id).or_else(|| {
@@ -311,8 +427,15 @@ impl CoreRuntime {
                 .max_by_key(|runtime| runtime.id.len())
                 .map(|runtime| (runtime.id.as_str(), id))
         });
+        if source.is_some_and(|(runtime_id, _)| self.is_cohub_handoff_runtime(runtime_id)) {
+            return false;
+        }
+        if self.handoffs.holds.is_err() {
+            return true;
+        }
         source.is_some_and(|(runtime_id, native_id)| {
-            self.runtime_instance(runtime_id)
+            self.resolve_runtime_address(runtime_id)
+                .configured_instance()
                 .and_then(|runtime| self.handoff_identity(runtime, native_id))
                 .is_ok_and(|identity| self.handoffs.get(&identity).is_some())
         })
@@ -324,11 +447,15 @@ impl CoreRuntime {
         conversation_id: &str,
         release: bool,
     ) -> Result<crate::SnapshotResult, RuntimeError> {
-        // Accept and persist the handoff before the owner drains runnable queues.
         self.focus_conversation(conversation_id);
         let snapshot = self
             .queried_snapshot(runtime_id, conversation_id)?
             .ok_or_else(|| RuntimeError::invalid("要交接的会话已变化，请刷新后重试"))?;
+        if self.is_cohub_handoff(&snapshot) {
+            return Err(RuntimeError::invalid(
+                "Cohub 云端会话支持多端同时使用，无需交还控制权",
+            ));
+        }
         if snapshot.conversation.parent_conversation_id.is_some()
             || self.session.side.is_some()
             || self.session.unsubmitted_draft.is_some()
@@ -363,10 +490,11 @@ impl CoreRuntime {
         let Some(snapshot) = self.session.projected() else {
             return Ok(());
         };
-        if snapshot
-            .pending_interactions
-            .iter()
-            .any(|interaction| interaction.blocks_turn())
+        if self.is_cohub_handoff(snapshot)
+            || snapshot
+                .pending_interactions
+                .iter()
+                .any(|interaction| interaction.blocks_turn())
             || self.session.compacting
         {
             return Ok(());
@@ -379,6 +507,8 @@ impl CoreRuntime {
         if self.other_handle_owns(&identity) {
             return Ok(());
         }
+        let runtime = snapshot.context_runtime_id.clone();
+        let id = snapshot.conversation.id.clone();
         let target = self.control_target()?;
         let had_handle = self.session.active_state.live().is_some();
         if had_handle {
@@ -388,10 +518,8 @@ impl CoreRuntime {
             }
             self.handoffs.set(&identity, Some(Phase::HandleClosed))?;
         }
-        // With a native lock protocol, success requires a fresh observation.
-        // Otherwise successful close confirms that Velune's handle is gone.
         let released = match target {
-            Some(target) => match self.observe_control_target(Ok(Some(target))) {
+            Some(target) => match self.observe_control_target(&runtime, &id, Ok(Some(target))) {
                 InputAccess::Editable => true,
                 InputAccess::ExternalController => had_handle || phase == Phase::HandleClosed,
                 _ => false,

@@ -1,6 +1,7 @@
-//! The targets each gateway model name may reach.
 use super::GatewayError;
-use crate::config::{ExecutionBackend, GatewayConfig, Protocol, QuotaLimit, RoutingStrategy};
+use crate::config::{
+    ExecutionBackend, GatewayConfig, ModelRoute, Protocol, ProviderBudget, QuotaLimit,
+};
 use std::{collections::BTreeMap, sync::Arc};
 use velune_ai::ProviderModelId;
 use velune_ai_provider::config::{HttpEndpoint, HttpTarget, RequestProfile};
@@ -8,11 +9,12 @@ use velune_ai_provider::config::{HttpEndpoint, HttpTarget, RequestProfile};
 #[derive(Clone)]
 pub(super) struct RouteTarget {
     pub(super) aggregate: bool,
+    pub(super) reason: String,
     pub(super) route_key: String,
-    pub(super) strategy: RoutingStrategy,
-    pub(super) sticky: bool,
-    pub(super) weight: u32,
+    pub(super) path: Vec<Arc<ModelRoute>>,
+    pub(super) budget: Option<Arc<ProviderBudget>>,
     pub(super) quota_limits: Vec<QuotaLimit>,
+    pub(super) context_window: Option<u32>,
     pub(super) max_output_tokens: Option<u32>,
     pub(super) request_parameters: std::collections::BTreeMap<String, String>,
     pub(super) provider_slot: usize,
@@ -29,16 +31,18 @@ pub(super) struct RouteTarget {
     pub(super) provider_name: String,
     pub(super) model_record_key: String,
 }
-/// The targets one request may use, in priority order: a provider model's own
-/// target, or a model route's members.
 pub(super) type Route = Arc<[RouteTarget]>;
 
-pub(super) fn build_routes(
+fn direct_targets(
     config: &GatewayConfig,
-    aliases: &BTreeMap<String, String>,
-) -> Result<BTreeMap<String, Route>, Box<dyn std::error::Error>> {
+) -> Result<BTreeMap<String, RouteTarget>, Box<dyn std::error::Error>> {
     let mut routes = BTreeMap::new();
-    for (provider_slot, configured_provider) in config.providers.iter().enumerate() {
+    for (provider_slot, configured_provider) in config
+        .providers
+        .iter()
+        .enumerate()
+        .filter(|(_, provider)| provider.enabled)
+    {
         for (model_slot, entry) in configured_provider.models.iter().enumerate() {
             let provider = configured_provider;
             let provider_config = match provider.execution_backend {
@@ -48,18 +52,19 @@ pub(super) fn build_routes(
                     provider.request_profile,
                     provider.codex_client_version.as_deref(),
                 )?),
-                ExecutionBackend::ClaudeCli { .. } | ExecutionBackend::AntigravityCli => None,
+                ExecutionBackend::ClaudeCli { .. } | ExecutionBackend::AcpCli => None,
             };
             let model = ProviderModelId::new(entry.provider_model_id.clone())?;
             routes.insert(
                 entry.record_key.clone(),
                 RouteTarget {
                     aggregate: false,
+                    reason: String::new(),
                     route_key: entry.record_key.clone(),
-                    strategy: RoutingStrategy::Order,
-                    sticky: false,
-                    weight: 1,
+                    path: Vec::new(),
+                    budget: provider.budget.clone().map(Arc::new),
                     quota_limits: provider.quota_limits.clone(),
+                    context_window: entry.context_window,
                     max_output_tokens: entry.max_output_tokens,
                     request_parameters: entry.request_parameters.clone(),
                     provider_slot: provider_slot + 1,
@@ -82,41 +87,109 @@ pub(super) fn build_routes(
             );
         }
     }
-    let targets = routes;
+    Ok(routes)
+}
+
+fn logical_routes(
+    config: &GatewayConfig,
+    targets: &BTreeMap<String, RouteTarget>,
+) -> BTreeMap<String, Route> {
     let mut logical = targets
         .iter()
         .map(|(key, target)| (key.clone(), Route::from([target.clone()])))
         .collect::<BTreeMap<_, _>>();
+    let groups: BTreeMap<_, _> = config
+        .routes
+        .iter()
+        .map(|r| (&r.record_key, Arc::new(r.clone())))
+        .collect();
     for route in &config.routes {
-        let members = route
-            .members
-            .iter()
-            .map(|key| {
-                let mut target = targets.get(key).cloned().expect("validated route member");
+        if !route.enabled {
+            continue;
+        }
+        let mut members = Vec::new();
+        let mut pending = vec![(&route.record_key, Vec::new())];
+        while let Some((key, mut path)) = pending.pop() {
+            if let Some(child) = groups.get(key).filter(|child| child.enabled) {
+                path.push(child.clone());
+                pending.extend(
+                    child
+                        .members
+                        .iter()
+                        .rev()
+                        .map(|member| (member, path.clone())),
+                );
+            } else if let Some(existing) = targets.get(key) {
+                let mut target = existing.clone();
                 target.aggregate = true;
                 target.route_key = route.record_key.clone();
-                target.strategy = route.strategy;
-                target.sticky = route.sticky;
-                target.weight = route.weights.get(key).copied().unwrap_or(1);
-                target
-            })
-            .collect::<Route>();
-        logical.insert(route.record_key.clone(), members);
+                target.quota_limits = ModelRoute::effective_limits(
+                    path.iter().map(Arc::as_ref),
+                    &target.provider_id,
+                    &target.quota_limits,
+                );
+                target.path = path;
+                members.push(target);
+            }
+        }
+        if !members.is_empty() {
+            logical.insert(route.record_key.clone(), members.into());
+        }
     }
+    logical
+}
+
+pub(super) fn build_routes(
+    config: &GatewayConfig,
+    aliases: &BTreeMap<String, String>,
+) -> Result<BTreeMap<String, Route>, Box<dyn std::error::Error>> {
+    let available_targets = direct_targets(config)?;
+    let logical = logical_routes(config, &available_targets);
     let mut routes = BTreeMap::new();
     for (key, route) in &logical {
         routes.insert(format!("velune/model/{key}"), route.clone());
     }
     for (alias, logical_key) in aliases {
-        let target = logical
-            .get(logical_key)
-            .cloned()
-            .ok_or(GatewayError("gateway route target"))?;
+        let Some(target) = logical.get(logical_key).cloned() else {
+            continue;
+        };
         if routes.insert(alias.clone(), target).is_some() {
             return Err(Box::new(GatewayError("gateway binding identity collision")));
         }
     }
     Ok(routes)
+}
+
+pub fn preview_route(
+    config: &GatewayConfig,
+    key: &str,
+    health: &crate::SchedulingState,
+    source: &dyn crate::QuotaSource,
+) -> Result<Vec<crate::scheduling::Decision>, &'static str> {
+    config.validate()?;
+    let routes = build_routes(config, &BTreeMap::new()).map_err(|_| "无法解析模型地址")?;
+    let route = routes
+        .get(&format!("velune/model/{key}"))
+        .ok_or("找不到所选模型路由")?;
+    let candidates: Vec<_> = route
+        .iter()
+        .map(|t| crate::scheduling::Candidate {
+            provider: &t.provider_id,
+            model: &t.model_record_key,
+            model_id: t.model.as_str(),
+            epoch: health.epoch(&config.id, &t.provider_id),
+            limits: &t.quota_limits,
+            path: &t.path,
+            budget: t.budget.as_deref(),
+        })
+        .collect();
+    let plan = health.plan(&config.id, None, &candidates, source, false);
+    let mut result = plan.decisions;
+    for (pos, i) in plan.order.iter().enumerate() {
+        result[*i].rank = Some((pos + 1) as u32)
+    }
+    result.sort_by_key(|d| d.rank.unwrap_or(u32::MAX));
+    Ok(result)
 }
 
 #[cfg(test)]

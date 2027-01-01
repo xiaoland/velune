@@ -8,9 +8,6 @@ using Windows.Graphics;
 
 namespace Velune;
 
-// A workspace window: one device's conversations in an editor of split tab
-// groups, with the tool windows docked around it (see TDD.md). Its state
-// changes on the UI thread only.
 public sealed partial class WorkspaceWindow : Window
 {
     internal Shell Shell { get; }
@@ -20,13 +17,10 @@ public sealed partial class WorkspaceWindow : Window
     internal ConversationList List { get; }
     readonly OutlineTool outline = new();
     readonly LinkedAgentsTool linked;
-    // The docked composer shows the focused tab's composer.
     readonly Border composerHost = new();
-    // A closed window throws on any further use; its last state stays.
     bool closed;
     WindowState? closedState;
     bool foreground = true;
-    // Where the window was last when neither maximized nor minimized.
     Bounds? bounds;
     readonly SemaphoreSlim dialogs = new(1, 1);
 
@@ -74,9 +68,8 @@ public sealed partial class WorkspaceWindow : Window
         AppTitleBar.BackRequested += (_, _) => Back(Editor.Focused.Selected, true);
         InstallCommands();
         Commands.Changed += InstallCommands;
-        NewButton.Click += (_, _) => Open(new Target("", "", ""), Opening.CurrentTab);
+        NewButton.Click += (_, _) => Run(Command.NewConversation);
         SettingsButton.Click += (_, _) => Shell.OpenSettings(SettingsPage.Keep);
-        // Failures go to 问题; its button shows while there are some.
         RightButtons.Children.Insert(0, new ProblemsButton(Shell.OpenProblems));
         DeviceMenu.Opening += (_, _) => FillDeviceMenu();
         MoreMenu.Opening += (_, _) => FillMoreMenu();
@@ -98,7 +91,6 @@ public sealed partial class WorkspaceWindow : Window
                 Tools.OwnerMoved();
             }
         };
-        // Closing stops everything that would update the window.
         Closed += (_, _) =>
         {
             closedState = Save();
@@ -125,18 +117,14 @@ public sealed partial class WorkspaceWindow : Window
         FocusChanged();
     }
 
-    // InstallCommands puts the commands' shortcuts on the window, and in
-    // the tips that name them.
     void InstallCommands()
     {
         Commands.Install(Root, Run);
-        string Tip(string name, Command command) => Commands.Shortcut(command) is { Length: > 0 } keys ? $"{name}（{keys}）" : name;
-        ToolTipService.SetToolTip(NewButton, Tip("新会话", Command.NewConversation));
-        ToolTipService.SetToolTip(SettingsButton, Tip("设置", Command.Settings));
+        string Tip(string name, Command command) => Commands.Shortcut(command) is { Length: > 0 } keys ? L10n.Text("{0}（{1}）", name, keys) : name;
+        ToolTipService.SetToolTip(NewButton, Tip(L10n.Text("新会话"), Command.NewConversation));
+        ToolTipService.SetToolTip(SettingsButton, Tip(L10n.Text("设置"), Command.Settings));
     }
 
-    // Size sizes a window in effective pixels and keeps it from shrinking past
-    // its minimum.
     internal static void Size(Window window, int width, int height, int minWidth, int minHeight)
     {
         var scale = Native.Scale(window);
@@ -148,7 +136,6 @@ public sealed partial class WorkspaceWindow : Window
         }
     }
 
-    // Place puts the window where it was, if that is still on a display.
     void PlaceWindow(WindowState state)
     {
         Size(this, 1180, 780, 720, 480);
@@ -188,7 +175,6 @@ public sealed partial class WorkspaceWindow : Window
         Conversation = IsConversationWindow,
     };
 
-    // Pinned keeps the window above other windows.
     internal bool Pinned
     {
         get => AppWindow.Presenter is OverlappedPresenter { IsAlwaysOnTop: true };
@@ -210,14 +196,12 @@ public sealed partial class WorkspaceWindow : Window
         }
     }
 
-    // ToolsChanged keeps the tool layout as the latest for new windows.
     internal void ToolsChanged()
     {
         if (closed)
         {
             return;
         }
-        // A conversation window's tools are its own.
         if (!IsConversationWindow)
         {
             Shell.Remember(Tools.Layout);
@@ -248,7 +232,6 @@ public sealed partial class WorkspaceWindow : Window
         {
             return;
         }
-        // The device was removed or its pairing undone: return to this PC.
         if (!Device.IsLocal && Hub.State != null && !Hub.Devices().Any(contact => contact.PeerId == Device.PeerId))
         {
             SwitchTo(Device.Local);
@@ -277,7 +260,6 @@ public sealed partial class WorkspaceWindow : Window
         Render();
     }
 
-    // ShowDialog shows one dialog at a time over the window.
     internal async Task<ContentDialogResult> ShowDialog(ContentDialog dialog)
     {
         await dialogs.WaitAsync();
@@ -294,24 +276,23 @@ public sealed partial class WorkspaceWindow : Window
 
     internal Task<string?> PickFolder() => Native.PickFolder(this);
 
-    internal void OpenSettings(SettingsPage page) => Shell.OpenSettings(page);
+    internal void EditProject(string path) => List.EditProject(path);
 
-    // Foreground tells the window is the one in front.
+    internal void OpenSettings(SettingsPage page) => Shell.OpenSettings(page, Device);
+
     internal bool Foreground => foreground && !closed;
 
-    // ShownID is the conversation the focused tab shows.
     internal string? ShownID => Editor.Focused.Selected?.Target is { Unsent: false } target ? target.ConversationID : null;
 
     ConversationView? FocusedView => Editor.Focused.Selected?.View;
 
-    // Show makes a tab's view, the first time the tab shows.
     internal void Show(Tab tab)
     {
         if (tab.View == null)
         {
-            var view = new ConversationView(new Conversation(Shell.Core, Device, tab.Target, Listing.Configuration), this);
+            var view = new ConversationView(new Conversation(Shell.Core, Device, tab.Target, Listing.Configuration,
+                Listing.Active.GetValueOrDefault(tab.Target.ConversationID)), this);
             tab.View = view;
-            view.Model.ObserveActivity(Listing.Active.GetValueOrDefault(tab.Target.ConversationID));
             tab.Host.Child = view;
             Follow(tab);
             PlaceComposers();
@@ -319,7 +300,6 @@ public sealed partial class WorkspaceWindow : Window
         TabChanged(tab);
     }
 
-    // Follow shows the changes of a tab's view on the tab.
     void Follow(Tab tab)
     {
         if (tab.View is not { } view)
@@ -331,18 +311,17 @@ public sealed partial class WorkspaceWindow : Window
         tab.Unfollow = () => view.Model.Changed -= Changed;
     }
 
-    // TabChanged shows a tab's title and state on its tab, and in the window
-    // when it is the focused one.
     void TabChanged(Tab tab)
     {
         if (closed)
         {
             return;
         }
-        if (tab.View is { } view && !view.Model.Target.Unsent)
+        if (tab.View is { } view)
         {
-            // A conversation sent for the first time is the tab's from now on.
             tab.Target = view.Model.Target;
+            if (!tab.Target.Unsent && view.Model.HasHandedOffDraftCache && view.Model.FlushComposerCache() && Shell.CheckpointLayout())
+                view.Model.RetireHandedOffDraftCache();
         }
         var title = tab.Title;
         tab.Item.Header = title;
@@ -368,7 +347,7 @@ public sealed partial class WorkspaceWindow : Window
         {
             return;
         }
-        var deviceName = Hub.DeviceName(Device) + (Device.IsLocal ? "（本机）" : "");
+        var deviceName = Hub.DeviceName(Device);
         DeviceButton.Content = deviceName;
         var title = Editor.Focused.Selected?.Title;
         Title = title == null ? $"Velune — {deviceName}" : $"{title} — {deviceName} — Velune";
@@ -376,7 +355,6 @@ public sealed partial class WorkspaceWindow : Window
         NewButton.IsEnabled = Listing.Configuration.Runtimes.Count > 0;
     }
 
-    // FocusChanged follows the focused pane: the docked tools show its tab.
     internal void FocusChanged()
     {
         if (closed)
@@ -392,8 +370,6 @@ public sealed partial class WorkspaceWindow : Window
         Render();
     }
 
-    // ShowOutlineButtons shows the outline's button on each pane while the
-    // outline is one, checked while its tab's list is folded to it.
     internal void ShowOutlineButtons()
     {
         var button = Tools.Layout.Tools[Tool.Outline].Place == Place.Button;
@@ -408,8 +384,6 @@ public sealed partial class WorkspaceWindow : Window
         }
     }
 
-    // PlaceComposers puts each tab's composer in its pane, or the focused
-    // tab's in the composer's tool window when it has one.
     internal void PlaceComposers()
     {
         var inPane = Tools.Layout.Tools[Tool.Composer].Place == Place.InPane;
@@ -424,21 +398,46 @@ public sealed partial class WorkspaceWindow : Window
         }
     }
 
-    // NoteSeen marks the focused tab's conversation read once it shows in the
-    // active window.
-    void NoteSeen()
+    internal void NoteSeen()
     {
-        if (foreground && ShownID is { } id && !Shell.Listings.MarkingRead(Device, id)
+        if (!closed && foreground && ShownID is { } id && !Shell.Listings.MarkingRead(Device, id)
             && Listing.Conversations.FirstOrDefault(listed => listed.Conversation.Id == id) is { Unread: true } listed)
         {
             if (FocusedView?.Model.Snapshot?.Conversation is { NativeReadState: { } receipt } shown && shown.Id == id) {
-                if (receipt.Unread) Shell.Listings.MarkRead(Device, listed with { Conversation = shown });
-            } else if (listed.Conversation.NativeReadState is null) Shell.Listings.MarkRead(Device, listed);
+                if (receipt.Unread) Shell.Listings.MarkRead(Device, ConversationRead.Reference(shown, markingRead: true));
+            }
+            else if (listed.Conversation.NativeReadState is null && FocusedView?.DisplayedRead is { } observed
+                && observed.ConversationId == id && FocusedView?.Model.Snapshot?.Conversation is { } body
+                && observed == ConversationRead.Reference(body, markingRead: true))
+            {
+                Shell.Listings.MarkRead(Device, observed);
+            }
         }
     }
 
-    // Open shows a conversation. A tab of this window that shows it already
-    // is chosen instead, so one conversation has one tab here.
+    internal void OpenDraftOnDevice(Device device, string text)
+    {
+        var destination = Shell.NewWindow(device);
+        if (text.Length > 0)
+        {
+            var draft = destination.FocusedView ?? throw new InvalidOperationException(L10n.Text("新窗口没有打开草稿"));
+            draft.SetInput(text);
+        }
+    }
+
+    internal void NewConversationInGroup(string? project, string? runtime)
+    {
+        if (FocusedView?.Model is { Target.Unsent: true } draft)
+        {
+            draft.SelectProject(project);
+            if (runtime != null) draft.ChooseRuntime(runtime);
+            Shell.Changed();
+            FocusedView?.FocusInput();
+            return;
+        }
+        Open(Target.Draft() with { Project = project, RuntimeID = runtime ?? "" }, Opening.NewTab);
+    }
+
     internal void Open(Target target, Opening how)
     {
         if (!target.Unsent && Editor.Find(target.ConversationID) is { } shown)
@@ -467,7 +466,6 @@ public sealed partial class WorkspaceWindow : Window
         }
     }
 
-    // Navigate shows another conversation in a tab; back returns to this one.
     void Navigate(Tab tab, Target target, bool remember)
     {
         if (remember && !tab.Target.Unsent)
@@ -500,9 +498,6 @@ public sealed partial class WorkspaceWindow : Window
         Navigate(tab, target, false);
     }
 
-    // OpenLinked opens a conversation a transcript links to: a collaborator,
-    // a native sub-agent or its parent, which the list may not show.
-    // ShowLinked shows 关联 Agent at a pane's button, for its tab.
     internal void ShowLinked(Pane pane)
     {
         if (pane.Selected?.View is not { } view || !LinkedAgentsTool.Has(view))
@@ -526,7 +521,7 @@ public sealed partial class WorkspaceWindow : Window
         }
         catch (Exception failure)
         {
-            Problems.Report("打开关联会话", failure, target);
+            Problems.Report(L10n.Text("打开关联会话"), failure, target);
             return;
         }
         if (closed || target != Device)
@@ -535,10 +530,10 @@ public sealed partial class WorkspaceWindow : Window
         }
         if (found == null)
         {
-            Problems.Report("打开关联会话", "这台设备上找不到该会话。", target);
+            Problems.Report(L10n.Text("打开关联会话"), L10n.Text("这台设备上找不到该会话。"), target);
             return;
         }
-        var linked = new Target(found.Conversation.RuntimeId, found.Conversation.Id, found.Conversation.Title.DisplayText());
+        var linked = new Target(found.Conversation.RuntimeId, found.Conversation.Id, found.Conversation.Title.DisplayTitle());
         switch (how ?? Listing.Configuration.LinkedOpening)
         {
             case LinkedConversationOpening.CurrentTab:
@@ -556,11 +551,10 @@ public sealed partial class WorkspaceWindow : Window
         }
     }
 
-    // ShowSheet opens a linked conversation over the window, as a tab with
-    // its own composer; it can move on, as it is, to a tab or a window.
     async void ShowSheet(Target target)
     {
-        var view = new ConversationView(new Conversation(Shell.Core, Device, target, Listing.Configuration), this)
+        var view = new ConversationView(new Conversation(Shell.Core, Device, target, Listing.Configuration,
+            Listing.Active.GetValueOrDefault(target.ConversationID)), this)
         {
             Width = Math.Max(Root.ActualWidth * 0.8, 480),
             Height = Math.Max(Root.ActualHeight * 0.75, 360),
@@ -569,9 +563,9 @@ public sealed partial class WorkspaceWindow : Window
         {
             Title = target.Title,
             Content = view,
-            PrimaryButtonText = "转到标签页",
-            SecondaryButtonText = "在新窗口中打开",
-            CloseButtonText = "关闭",
+            PrimaryButtonText = L10n.Text("转到标签页"),
+            SecondaryButtonText = L10n.Text("在新窗口中打开"),
+            CloseButtonText = L10n.Text("关闭"),
             DefaultButton = ContentDialogButton.None,
         };
         dialog.Resources["ContentDialogMaxWidth"] = 4000.0;
@@ -597,19 +591,21 @@ public sealed partial class WorkspaceWindow : Window
         Editor.Insert(pane, tab, pane.Selected is { } selected ? pane.View.TabItems.IndexOf(selected.Item) + 1 : pane.Count);
     }
 
-    // SaveTitle renames a conversation in its runtime, showing the title at once.
     internal void SaveTitle(ListedConversation listed, string title)
     {
-        var conversations = Listing.Conversations;
-        if (conversations.IndexOf(listed) is var at and >= 0)
+        Shell.Listings.Manage(Device, L10n.Text("重命名会话"), application => ConversationManagementFeedback.From(
+            application.RenameConversation(listed.Conversation.RuntimeId, listed.Conversation.Id, title)), () =>
         {
-            conversations[at] = listed with { Conversation = listed.Conversation with { Title = new ConversationTitle.Native(title) } };
-        }
-        Shell.Listings.Notify(Device);
-        Shell.Listings.Write(Device, "重命名会话", NativeOperation.ConversationWrite, application => application.RenameConversation(listed.Conversation.RuntimeId, listed.Conversation.Id, title));
+            var conversations = Listing.Conversations;
+            var at = conversations.FindIndex(row => row.Conversation.Id == listed.Conversation.Id);
+            if (at >= 0)
+            {
+                var row = conversations[at];
+                conversations[at] = row with { Conversation = row.Conversation with { Title = new ConversationTitle.Native(title) } };
+            }
+        });
     }
 
-    // Reread reads the list and the open conversations again.
     internal void Reread()
     {
         Shell.Listings.Reread(Device);
@@ -619,7 +615,6 @@ public sealed partial class WorkspaceWindow : Window
         }
     }
 
-    // Deleted closes the tabs that show a deleted conversation.
     internal void Deleted(string conversationID)
     {
         if (Editor.Find(conversationID) is { } tab)
@@ -628,7 +623,6 @@ public sealed partial class WorkspaceWindow : Window
         }
     }
 
-    // SwitchTo shows another device in this window, from one new tab.
     internal void SwitchTo(Device next)
     {
         if (next == Device || closed)
@@ -653,263 +647,6 @@ public sealed partial class WorkspaceWindow : Window
         LayoutChanged();
     }
 
-    void FillDeviceMenu()
-    {
-        DeviceMenu.Items.Clear();
-        void Add(string name, Device target)
-        {
-            var item = new RadioMenuFlyoutItem { Text = name, GroupName = "device", IsChecked = target == Device };
-            item.Click += (_, _) => SwitchTo(target);
-            DeviceMenu.Items.Add(item);
-        }
-        Add(Hub.DeviceName(Device.Local) + "（本机）", Device.Local);
-        foreach (var contact in Hub.Devices())
-        {
-            Add(contact.Name, new Device(contact.PeerId));
-        }
-        DeviceMenu.Items.Add(new MenuFlyoutSeparator());
-        DeviceMenu.Items.Add(Ui.MenuItem("添加设备…", () => Shell.OpenSettings(SettingsPage.Devices)));
-    }
-
-    // FillTabMenu offers what may be done with a tab and the window's layout.
-    internal void FillTabMenu(MenuFlyout menu, Tab tab)
-    {
-        menu.Items.Clear();
-        var pane = Editor.PaneOf(tab);
-        if (pane == null)
-        {
-            return;
-        }
-        if (Listing.Conversations.FirstOrDefault(listed => !tab.Target.Unsent && listed.Conversation.Id == tab.Target.ConversationID) is { } listed)
-        {
-            var rename = Ui.MenuItem("重命名…", () => RenameTab(listed));
-            rename.IsEnabled = listed.Conversation.CanRename;
-            menu.Items.Add(rename);
-        }
-        menu.Items.Add(Ui.MenuItem("关闭", () => Editor.Close(tab, false)));
-        var others = Ui.MenuItem("关闭其他", () => Editor.CloseOthers(tab));
-        others.IsEnabled = Editor.Tabs().Skip(1).Any();
-        menu.Items.Add(others);
-        menu.Items.Add(new MenuFlyoutSeparator());
-        if (pane.Count > 1)
-        {
-            menu.Items.Add(Ui.MenuItem("移到右侧拆分", () => Editor.MoveToSplit(tab, false)));
-            menu.Items.Add(Ui.MenuItem("移到下方拆分", () => Editor.MoveToSplit(tab, true)));
-        }
-        else
-        {
-            menu.Items.Add(Ui.MenuItem("向右拆分", () => Editor.SplitWith(pane, false, new Tab(new Target("", "", "")))));
-            menu.Items.Add(Ui.MenuItem("向下拆分", () => Editor.SplitWith(pane, true, new Tab(new Target("", "", "")))));
-        }
-        menu.Items.Add(Ui.MenuItem("移到新窗口", () => MoveToNewWindow(tab, null)));
-        menu.Items.Add(new MenuFlyoutSeparator());
-        var layout = new MenuFlyoutSubItem { Text = "布局" };
-        foreach (var item in Tools.LayoutItems())
-        {
-            layout.Items.Add(item);
-        }
-        menu.Items.Add(layout);
-    }
-
-    // RenameTab asks for a conversation's new title.
-    async void RenameTab(ListedConversation listed)
-    {
-        var input = new TextBox { Text = listed.Conversation.Title.DisplayText() };
-        var dialog = new ContentDialog
-        {
-            Title = "重命名会话",
-            Content = input,
-            PrimaryButtonText = "重命名",
-            CloseButtonText = "取消",
-            DefaultButton = ContentDialogButton.Primary,
-        };
-        input.Loaded += (_, _) => input.SelectAll();
-        if (await ShowDialog(dialog) == ContentDialogResult.Primary && input.Text.Trim() is { Length: > 0 } title && title != listed.Conversation.Title.DisplayText())
-        {
-            SaveTitle(listed, title);
-        }
-    }
-
-    void Run(Command command)
-    {
-        var tab = Editor.Focused.Selected;
-        switch (command)
-        {
-            case Command.NewConversation:
-                // A new conversation opens its own tab; an unsent one is kept.
-                if (tab is not { Target.Unsent: true })
-                {
-                    Editor.NewTab(Editor.Focused, null);
-                }
-                break;
-            case Command.NewTab:
-                Editor.NewTab(Editor.Focused, null);
-                break;
-            case Command.ReopenClosedTab:
-                Editor.ReopenClosed();
-                break;
-            case Command.NewWindow:
-                Shell.NewWindow(Device);
-                break;
-            case Command.CloseWindow:
-                Shell.RequestClose(this);
-                break;
-            case Command.CloseTab:
-                if (tab != null)
-                {
-                    Editor.Close(tab, true);
-                }
-                break;
-            case Command.SplitRight or Command.SplitDown:
-                var vertical = command == Command.SplitDown;
-                if (tab != null && Editor.Focused.Count > 1)
-                {
-                    Editor.MoveToSplit(tab, vertical);
-                }
-                else
-                {
-                    Editor.SplitWith(Editor.Focused, vertical, new Tab(new Target("", "", "")));
-                }
-                break;
-            case Command.PreviousPane:
-                Editor.StepPane(-1);
-                break;
-            case Command.NextPane:
-                Editor.StepPane(1);
-                break;
-            case Command.PreviousTab:
-                Editor.StepTab(-1);
-                break;
-            case Command.NextTab:
-                Editor.StepTab(1);
-                break;
-            case Command.Back:
-                Back(tab, true);
-                break;
-            case Command.Forward:
-                Back(tab, false);
-                break;
-            case Command.ToggleLeft:
-                Tools.ToggleArea(Area.Left);
-                break;
-            case Command.ToggleRight:
-                Tools.ToggleArea(Area.Right);
-                break;
-            case Command.ToggleBottom:
-                Tools.ToggleArea(Area.Bottom);
-                break;
-            case Command.EditorOnly:
-                Tools.ToggleEditorOnly();
-                break;
-            case Command.ShowList:
-                Tools.ToggleTool(Tool.List);
-                break;
-            case Command.ShowOutline:
-                Tools.ToggleTool(Tool.Outline);
-                break;
-            case Command.Problems:
-                Shell.OpenProblems();
-                break;
-            case Command.ArchivedConversations:
-                Shell.OpenArchivedConversations(Device);
-                break;
-            case Command.Analytics:
-                Shell.OpenAnalytics();
-                break;
-            case Command.Library:
-                Shell.OpenLibrary();
-                break;
-            case Command.ShowLinked:
-                Tools.ToggleTool(Tool.Linked);
-                break;
-            case Command.FocusComposer:
-                FocusComposer();
-                break;
-            case Command.FindConversation:
-                if (!Tools.Layout.Visible(Tool.List))
-                {
-                    Tools.SetShown(Tool.List, true);
-                }
-                List.FocusSearch();
-                break;
-            case Command.Rename:
-                List.RenameShown();
-                break;
-            case Command.CompactContext:
-                if (FocusedView?.Model is { CanCompact: true } conversation)
-                {
-                    _ = conversation.Compact();
-                }
-                break;
-            case Command.Settings:
-                Shell.OpenSettings(SettingsPage.Keep);
-                break;
-            case Command.CommandPalette:
-                ShowPalette(PaletteMode.Commands);
-                break;
-            case Command.OpenConversation:
-                ShowPalette(PaletteMode.Conversations);
-                break;
-            case Command.ChooseRuntime or Command.ChooseModel or Command.ChooseEffort or Command.ChoosePermission when CanRun(command):
-                ShowPalette(command switch
-                {
-                    Command.ChooseRuntime => PaletteMode.Runtime,
-                    Command.ChooseModel => PaletteMode.Model,
-                    Command.ChooseEffort => PaletteMode.Effort,
-                    _ => PaletteMode.Permission,
-                });
-                break;
-            case Command.NextAttention:
-                GoToNextAttention();
-                break;
-            case Command.FocusTranscript:
-                FocusedView?.FocusTranscript();
-                break;
-            case Command.ShortcutHelp:
-                ShowShortcutHelp();
-                break;
-            case Command.Attach when CanRun(command):
-                FocusedView?.Attach();
-                break;
-            case Command.Continue when CanRun(command):
-                FocusedView?.ContinueTurn();
-                break;
-            case Command.Stop when CanRun(command):
-                FocusedView?.Model.Stop();
-                break;
-        }
-    }
-
-    // Window actions and maintenance of the focused conversation.
-    void FillMoreMenu()
-    {
-        MoreMenu.Items.Clear();
-        if (FocusedView?.Model is { } conversation && conversation.FollowUp?.ControlHandoff is { } handoff)
-        {
-            var item = handoff switch
-            {
-                ControlHandoff.CanRelease => Ui.MenuItem("释放会话控制权", () => conversation.SetConversationHandoff(true)),
-                ControlHandoff.Released => Ui.MenuItem("恢复 Velune 执行", () => conversation.SetConversationHandoff(false)),
-                _ => Ui.MenuItem("取消交接", () => conversation.SetConversationHandoff(false)),
-            };
-            item.IsEnabled = !conversation.Busy;
-            MoreMenu.Items.Add(item);
-            MoreMenu.Items.Add(new MenuFlyoutSeparator());
-        }
-        foreach (var (command, name) in new[] { (Command.CompactContext, "压缩上下文"), (Command.Library, "资源库…"), (Command.Analytics, "分析…"), (Command.ArchivedConversations, "已归档会话…"), (Command.Problems, "问题…") })
-        {
-            var item = Ui.MenuItem(name, () => Run(command));
-            item.IsEnabled = command != Command.CompactContext || FocusedView?.Model.CanCompact == true;
-            if (Commands.Bound(command) is { } keys)
-            {
-                item.KeyboardAcceleratorTextOverride = keys.ToString();
-            }
-            MoreMenu.Items.Add(item);
-        }
-    }
-
-    // FocusComposer goes to the focused tab's composer, opening the area it
-    // is docked in.
     void FocusComposer()
     {
         var state = Tools.Layout.Tools[Tool.Composer];

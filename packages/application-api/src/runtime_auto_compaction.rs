@@ -1,4 +1,3 @@
-//! Model overrides live with the runtime instance that interprets them.
 use crate::{AutoCompactionSetting, Failure, ModelAutoCompaction, RuntimeInstance, RuntimeKind};
 use std::collections::BTreeSet;
 use velune_conversation::ModelSelection;
@@ -49,19 +48,17 @@ fn validate(runtime: RuntimeKind, entries: &[ModelAutoCompaction]) -> Result<(),
     for entry in entries {
         let valid_model = match &entry.model {
             ModelSelection::Managed { model_record_key } => {
-                runtime != RuntimeKind::Acp && valid_id(model_record_key)
+                !runtime.uses_acp_client() && valid_id(model_record_key)
             }
             ModelSelection::Native {
                 provider_id,
                 model_id,
             } => {
-                let requires_provider = matches!(runtime, RuntimeKind::Pi | RuntimeKind::DeepSeek);
-                let allows_provider =
-                    !matches!(runtime, RuntimeKind::Acp | RuntimeKind::ClaudeCode);
                 valid_id(model_id)
-                    && provider_id
-                        .as_deref()
-                        .map_or(!requires_provider, |id| allows_provider && valid_id(id))
+                    && runtime
+                        .native_model_provider()
+                        .accepts(provider_id.as_deref())
+                    && provider_id.as_deref().is_none_or(valid_id)
             }
         };
         if !valid_model || !models.insert(&entry.model) {
@@ -76,15 +73,20 @@ fn validate(runtime: RuntimeKind, entries: &[ModelAutoCompaction]) -> Result<(),
                 if *reserve_tokens > 0 => {}
             (RuntimeKind::DeepSeek, AutoCompactionSetting::DeepSeek { threshold_percent })
                 if (1..=100).contains(threshold_percent) => {}
-            (RuntimeKind::Acp, AutoCompactionSetting::Acp { option_id, .. })
-                if valid_id(option_id) => {}
+            (
+                RuntimeKind::Acp | RuntimeKind::Devin,
+                AutoCompactionSetting::Acp { option_id, .. },
+            ) if valid_id(option_id) => {}
             _ => {
                 return Err(Failure::invalid(match runtime {
                     RuntimeKind::Codex166 => "Codex 自动压缩阈值必须是正整数",
                     RuntimeKind::ClaudeCode => "Claude Code 自动压缩窗口须为 100K 到 1M token",
                     RuntimeKind::Pi => "Pi 自动压缩预留量必须是正整数",
                     RuntimeKind::DeepSeek => "DeepSeek 自动压缩比例须为 1 到 100 的整数百分比",
-                    RuntimeKind::Acp => "ACP 自动压缩设置必须引用 Agent 提供的配置选项",
+                    RuntimeKind::Acp | RuntimeKind::Devin => {
+                        "ACP 自动压缩设置必须引用 Agent 提供的配置选项"
+                    }
+                    RuntimeKind::Cohub => "Cohub 不支持模型自动压缩阈值设置",
                 }));
             }
         }
