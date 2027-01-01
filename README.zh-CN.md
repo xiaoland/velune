@@ -12,9 +12,9 @@
 <p align="center"><a href="README.md">English</a> · 简体中文</p>
 
 <p align="center">
-  <a href="https://velune-run.pages.dev/zh/">官网</a> ·
-  <a href="https://velune-run.pages.dev/zh/get-started/">开始使用</a> ·
-  <a href="https://velune-run.pages.dev/zh/mobile/">移动端配对</a> ·
+  <a href="https://velune.run/zh/">官网</a> ·
+  <a href="https://velune.run/zh/get-started/">开始使用</a> ·
+  <a href="https://velune.run/zh/mobile/">移动端配对</a> ·
   <a href="https://github.com/xiaoland/velune/releases">预览版下载</a> ·
   <a href="docs/index.md">文档</a> ·
   <a href="https://github.com/xiaoland/velune/discussions">讨论</a> ·

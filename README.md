@@ -12,9 +12,9 @@
 <p align="center">English · <a href="README.zh-CN.md">简体中文</a></p>
 
 <p align="center">
-  <a href="https://velune-run.pages.dev/">Website</a> ·
-  <a href="https://velune-run.pages.dev/get-started/">Get started</a> ·
-  <a href="https://velune-run.pages.dev/mobile/">Mobile pairing</a> ·
+  <a href="https://velune.run/">Website</a> ·
+  <a href="https://velune.run/get-started/">Get started</a> ·
+  <a href="https://velune.run/mobile/">Mobile pairing</a> ·
   <a href="https://github.com/xiaoland/velune/releases">Preview downloads</a> ·
   <a href="docs/index.md">Documentation</a> ·
   <a href="https://github.com/xiaoland/velune/discussions">Discussions</a> ·
@@ -45,7 +45,7 @@ Your computer runs the agents and keeps their native session history. Install yo
 - **Manage shared resources.** Organize instructions, skills, MCP services and sub-agent definitions through each runtime's supported capabilities.
 - **Take control from your phone.** Connect a mobile client to a desktop host. That host keeps running the agents and holding their native histories.
 
-See the [setup guide](https://velune-run.pages.dev/get-started/) or [pair a mobile device](https://velune-run.pages.dev/mobile/). The detailed [user manual](docs/usage.md) is in Chinese.
+See the [setup guide](https://velune.run/get-started/) or [pair a mobile device](https://velune.run/mobile/). The detailed [user manual](docs/usage.md) is in Chinese.
 
 ## Platforms
 
