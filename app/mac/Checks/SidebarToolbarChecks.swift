@@ -77,7 +77,8 @@ import ObjectiveC
     }
     let preferences = UserDefaults.standard.volatileDomain(forName: UserDefaults.argumentDomain)
     var synthetic = preferences
-    synthetic["toolbarButtonsHidden"] = [String]()
+    synthetic.removeValue(forKey: "toolbarButtonsHidden")
+    let journey = CommandLine.arguments.contains("--workspace-screenshots")
     synthetic["toolbarButtonOrder"] = [String]()
     UserDefaults.standard.setVolatileDomain(synthetic, forName: UserDefaults.argumentDomain)
     var evidence: [[String: Any]] = []
@@ -139,6 +140,13 @@ import ObjectiveC
             guard let drawing = nativeFrame.bitmapImageRepForCachingDisplay(in: nativeFrame.bounds) else { fail("native window capture unavailable") }
             nativeFrame.cacheDisplay(in: nativeFrame.bounds, to: drawing)
             try! drawing.representation(using: .png, properties: [:])!.write(to: directory.appendingPathComponent(name + ".png"))
+            if journey {
+                require(!toolbar.items.contains { $0.itemIdentifier == ConversationToolbar.Item.split.identifier && !$0.isHidden },
+                        "默认工具栏不应展示拆分")
+                require(host.inspectorItem.isCollapsed == !model.tools.isOpen(.outline), "大纲开关与面板状态不符：\(name)")
+                safe()
+                return
+            }
             let hierarchy = descendants(nativeFrame).map { view in
                 "\(String(describing: type(of: view))) id=\(view.identifier?.rawValue ?? "") frame=\(NSStringFromRect(view.convert(view.bounds, to: nativeFrame)))"
             }.joined(separator: "\n")
@@ -292,6 +300,23 @@ import ObjectiveC
         }
         let tone = dark ? "dark" : "light"
         capture("sidebar-solo-\(tone)-1060", width: 1060, mode: "solo")
+        if journey {
+            model.tools.collapse(.left)
+            capture("sidebar-hidden-\(tone)", width: 1060, mode: "hidden")
+            model.tools.showArea(.left)
+            capture("sidebar-shown-\(tone)", width: 1060, mode: "solo")
+            var layout = ToolWindowLayout()
+            layout[.outline] = ToolWindowState(place: .docked(.right))
+            model.tools = layout
+            capture("sidebar-with-inspector-\(tone)", width: 1060, mode: "solo")
+            model.split(.horizontal, opening: device.address(of: "sample-1"))
+            capture("sidebar-with-inspector-and-split-\(tone)", width: 1200, mode: "solo")
+            require(model.panes.count == 2, "拆分后应同时保留两个面板")
+            window.contentViewController = nil
+            for tab in model.allTabs { tab.close() }
+            model.list.close()
+            continue
+        }
         if !dark { checkSearch(in: host.sidebarItem.viewController.view) }
         capture("sidebar-solo-\(tone)-720", width: 720, mode: "solo")
         capture("sidebar-solo-\(tone)-1440", width: 1440, mode: "solo")
@@ -404,6 +429,12 @@ import ObjectiveC
         window.contentViewController = nil
         for tab in model.allTabs { tab.close() }
         model.list.close()
+    }
+    if journey {
+        UserDefaults.standard.setVolatileDomain(preferences, forName: UserDefaults.argumentDomain)
+        safe()
+        print("PASS workspace screenshots: five states in both appearances")
+        exit(0)
     }
     do {
         let device = DeviceStore.preview()

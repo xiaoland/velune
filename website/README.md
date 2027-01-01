@@ -29,7 +29,7 @@ npm test
 
 ## 更新演示素材
 
-[原生 CI](../.github/workflows/pr-native-consumers.yml)在涉及 Mac 的 PR 上运行隔离会话、重启恢复和侧栏行程，把浅色、深色 PNG 和 APNG 放在 mac-native-acceptance 产物的 sidebar-toolbar 下。只选用已核对内容、尺寸和脱敏情况的示例窗口。CI 不会自动对外发布图片。
+[原生 CI](../.github/workflows/pr-native-consumers.yml)在涉及 Mac 的 PR 上运行隔离会话、重启恢复和侧栏行程，把浅色、深色 PNG 和 APNG 放在 mac-native-acceptance 产物的 workspace-screenshots 下。只选用已核对内容、尺寸和脱敏情况的示例窗口。CI 不会自动对外发布图片。
 
 首页和 README 共用 [workspace.apng](../assets/screenshots/workspace.apng)。用 Pillow 12.3.0 从仓库根目录运行以下命令。保留单会话和分屏的静态图，检查第一帧以及减少动态效果下的显示。
 

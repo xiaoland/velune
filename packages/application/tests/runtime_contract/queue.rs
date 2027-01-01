@@ -137,7 +137,7 @@ pub(super) fn c04_disconnect_leaves_delivery_unknown(runtime: &Runtime) {
     let pending = peer.snapshot().unwrap();
     let attempt = pending.follow_up.queue[0].operation_id.as_ref().unwrap();
     peer.disconnect();
-    let settled = peer.snapshot_when("disconnect settled the attempt", |snapshot| {
+    let settled = peer.after_disconnect("disconnect settled the attempt", |snapshot| {
         snapshot.follow_up.paused == Some(QueuePause::DeliveryUnknown)
     });
     assert_eq!(queue_ids(&settled), [head.as_str()]);

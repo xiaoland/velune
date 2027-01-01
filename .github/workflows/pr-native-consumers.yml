@@ -97,7 +97,7 @@ jobs:
           mkdir -p "$out"
           python3 scripts/build-support.py verify-macos-build > "$out/build.json"
           app=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["app"])' "$out/build.json")
-          python3 scripts/check-macos-composer.py sidebar-toolbar --app "$app" --output "$out/sidebar-toolbar"
+          python3 scripts/check-macos-composer.py workspace-screenshots --app "$app" --output "$out/workspace-screenshots"
       - name: Prove isolated Mac acceptance against the built artifact
         if: ${{ !cancelled() && matrix.platform == 'macos' && steps.workspace.outcome != 'skipped' }}
         env:
@@ -118,7 +118,7 @@ jobs:
           grep -F 'PASS offscreen native editor' "$out/editor/native.log"
           grep -F 'PASS actual window lifecycle' "$out/experience/native.log"
           grep -F 'PASS new process' "$out/experience/reopen.log"
-          python3 - "$out" sidebar-toolbar "${checks[@]}" <<'PY'
+          python3 - "$out" workspace-screenshots "${checks[@]}" <<'PY'
           import json, sys
           from pathlib import Path
           root = Path(sys.argv[1])
@@ -136,7 +136,7 @@ jobs:
         if: ${{ !cancelled() && steps.workspace.outcome == 'success' }}
         run: |
           set -euo pipefail
-          out="$RUNNER_TEMP/velune-native-acceptance/sidebar-toolbar"
+          out="$RUNNER_TEMP/velune-native-acceptance/workspace-screenshots"
           python3 -m venv "$RUNNER_TEMP/apng"
           py="$RUNNER_TEMP/apng/bin/python"
           "$py" -m pip install Pillow==12.3.0

@@ -433,9 +433,11 @@ exec /usr/bin/python3 -S "${{0%/*}}/peer.py" "$@"
                 let result = self.execute(command.clone());
                 // The first drain can report EOF while committing the disconnected snapshot.
                 if matches!(command, Command::ReadSnapshot { .. })
-                    && result
-                        .as_ref()
-                        .is_err_and(|error| error.message == "运行时事件读取失败：运行时进程已退出")
+                    && result.as_ref().is_err_and(|error| {
+                        error
+                            .message
+                            .starts_with("运行时事件读取失败：运行时进程已退出")
+                    })
                     && !consumed_exit.replace(true)
                 {
                     return self.execute(command);

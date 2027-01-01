@@ -128,7 +128,7 @@ sealed partial class Conversation
 
     public event Action? Changed;
 
-    public Conversation(Core core, Device device, Target target, Configuration configuration, ActiveConversation? activity)
+    public Conversation(Core core, Device device, Target target, Configuration configuration, ConversationActivityFact? activity)
     {
         this.core = core;
         Device = device;

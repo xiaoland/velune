@@ -72,7 +72,15 @@ import VeluneBindings
     require(NSApp.windowsMenu === named(L10n.text("窗口")).submenu && NSApp.servicesMenu === named(L10n.text("服务")).submenu
             && NSApp.helpMenu === named(L10n.text("帮助")).submenu, "AppKit menu registration")
     let keys = allItems().filter { !$0.keyEquivalent.isEmpty }
-    let collisions = Dictionary(grouping: keys, by: { "\($0.keyEquivalent):\($0.keyEquivalentModifierMask.rawValue)" }).values.filter { $0.count > 1 }
+    let collisions = Dictionary(grouping: keys, by: { "\($0.keyEquivalent):\($0.keyEquivalentModifierMask.rawValue)" }).values.filter { items in
+        guard items.count > 1 else { return false }
+        // AppKit can insert the same system command (e.g. Dictation) in multiple menus.
+        // Always report duplicates involving our own commands or different responder actions.
+        let first = items[0]
+        return items.contains { item in
+            item.target is ApplicationMenus || item.action != first.action || item.title != first.title
+        }
+    }
     require(collisions.isEmpty, "duplicate shortcuts \(collisions.map { $0.map(\.title) })")
     let windowMenu = NSApp.windowsMenu!
     for navigation in [ShortcutCommand.nextPane, .previousPane, .nextTab, .previousTab] {

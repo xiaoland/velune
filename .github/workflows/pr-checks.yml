@@ -172,6 +172,8 @@ jobs:
         timeout-minutes: 30
         run: |
           set -euo pipefail
+          bash scripts/install-runtime-support.sh
+          export VELUNE_TEST_RUNTIME_MODULES="$PWD/build-output/runtime-support/node_modules"
           cargo nextest run --locked --workspace --no-fail-fast --profile ci
           cargo test --locked --workspace --doc
       - name: Check Pi session edits, reload and handoff through Rust

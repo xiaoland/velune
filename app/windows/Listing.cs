@@ -44,7 +44,7 @@ sealed class Listing
     public ConversationProject[] Projects { get; private init; } = [];
     public bool ShowsArchived { get; private init; }
     public Configuration Configuration { get; private init; } = Configuration.Empty;
-    public Dictionary<string, ActiveConversation> Active { get; private init; } = [];
+    public Dictionary<string, ConversationActivityFact> Active { get; private init; } = [];
     public bool Loaded { get; private init; } = true;
     public bool ReadFailed { get; private init; }
     public HistoryFailure[] HistoryFailures { get; private init; } = [];
@@ -65,7 +65,7 @@ sealed class Listing
         }
     }
 
-    public static Listing From(ConfigurationSnapshot list, ActiveConversation[] active, HarnessCatalog catalog)
+    public static Listing From(ConfigurationSnapshot list, ConversationActivityFact[] active, HarnessCatalog catalog)
     {
         return new Listing
         {

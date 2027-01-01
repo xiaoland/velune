@@ -59,16 +59,16 @@ sealed class Notifier(Shell shell, DispatcherQueue dispatcher)
         foreach (var active in listing.Active.Values)
         {
             var key = (device, active.ConversationId);
-            if (active.PendingInteractions > 0)
+            if (active.NeedsAttention)
             {
                 waiting.Add(active.ConversationId);
             }
             pending.TryGetValue(key, out var before);
-            if (active.PendingInteractions > before)
+            if (active.AttentionCount > before)
             {
                 Notify(device, listing, active.ContextRuntimeId, active.ConversationId, L10n.Text("等待你的确认"));
             }
-            pending[key] = active.PendingInteractions;
+            pending[key] = active.AttentionCount;
         }
         foreach (var key in pending.Keys.Where(key => key.Item1 == device && !waiting.Contains(key.Item2)).ToList())
         {

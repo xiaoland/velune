@@ -80,8 +80,9 @@ public sealed partial class WorkspaceWindow
                 return [.. listing.Conversations.Where(listed => !listed.Archived).Select(listed =>
                 {
                     var summary = listed.Conversation;
-                    var state = listing.Active.TryGetValue(summary.Id, out var active)
-                        ? active.PendingInteractions > 0 ? L10n.Text("等待回应") : L10n.Text("运行中")
+                    var active = listing.Active.GetValueOrDefault(summary.Id);
+                    var state = active?.NeedsAttention == true ? L10n.Text("等待回应")
+                        : active?.Running == true ? L10n.Text("运行中")
                         : listed.Unread ? listed.Failed ? L10n.Text("失败") : L10n.Text("未读") : null;
                     var where = listed.Project ?? summary.Cwd;
                     var detail = string.Join(" · ", new[] { where is { Length: > 0 } ? Listing.LastPart(where) : null, state }.OfType<string>());
@@ -106,7 +107,7 @@ public sealed partial class WorkspaceWindow
         }
         var listing = Listing;
         var shown = ShownID;
-        var waiting = listing.Active.Values.Where(active => active.PendingInteractions > 0 && active.ConversationId != shown).ToList();
+        var waiting = listing.Active.Values.Where(active => active.NeedsAttention && active.ConversationId != shown).ToList();
         var candidates = listing.Conversations.Where(listed => listed.Conversation.Id != shown && listed.Conversation.ParentConversationId == null).ToList();
         static long Updated(ListedConversation conversation) => conversation.Conversation.UpdatedAtUnixMs ?? 0;
         Target? next = null;

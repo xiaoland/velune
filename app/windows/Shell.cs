@@ -348,7 +348,7 @@ sealed class Shell
         }
         window.Open(target, Opening.NewTab);
         window.Activate();
-        window.FocusAttention(Listings.Of(device).Active.TryGetValue(target.ConversationID, out var active) && active.PendingInteractions > 0);
+        window.FocusAttention(Listings.Of(device).Active.TryGetValue(target.ConversationID, out var active) && active.NeedsAttention);
     }
 
     public void OpenProblems()

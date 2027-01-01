@@ -361,6 +361,7 @@ WORKSPACE_CHECKS = {
     'sidebar-shortcut-custom': ['--check-sidebar-shortcut', '--sidebar-shortcut-custom'],
     'restart-shutdown': ['--check-restart-shutdown'],
     'quit-refusal': ['--check-quit-refusal'],
+    'workspace-screenshots': ['--check-sidebar-toolbar', '--workspace-screenshots'],
     'workspace': ['--check-message-experience', '--experience-window-lifecycle-only'],
     'list-keys-capture': ['--capture-list-keyboard'],
     'list-reveal': ['--check-list-reveal'],

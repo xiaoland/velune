@@ -60,8 +60,8 @@ sealed class LinkedAgentsTool : UserControl
         var listing = window.Shell.Listings.Of(model.Device);
         var active = listing.Active;
         string State(string id, bool failed) =>
-            active.TryGetValue(id, out var running) && running.PendingInteractions > 0 ? L10n.Text("等待处理")
-            : running?.RunState == RunState.Running ? L10n.Text("运行中")
+            active.TryGetValue(id, out var running) && running.NeedsAttention ? L10n.Text("等待处理")
+            : running?.Running == true ? L10n.Text("运行中")
             : failed ? L10n.Text("失败")
             : L10n.Text("已结束");
         if (model.ParentID is { } parent)
@@ -76,8 +76,8 @@ sealed class LinkedAgentsTool : UserControl
             foreach (var agent in withSubAgents.SubAgents)
             {
                 var activity = active.GetValueOrDefault(agent.ConversationId);
-                var waiting = activity is { PendingInteractions: > 0 };
-                var working = activity?.RunState is RunState.Running or RunState.Stopping or RunState.Elsewhere;
+                var waiting = activity?.NeedsAttention == true;
+                var working = activity?.Running == true;
                 var detail = waiting ? L10n.Text("等待处理") : activity?.RunState == RunState.Stopping ? L10n.Text("正在停止")
                     : working ? L10n.Text("运行中") : agent.Failed ? L10n.Text("失败") : L10n.Text("已结束");
                 var row = new Linked(agent.ConversationId, agent.Title.Length > 0 ? agent.Title : L10n.Text("子代理"), detail);

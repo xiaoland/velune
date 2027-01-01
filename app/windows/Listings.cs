@@ -120,7 +120,7 @@ sealed class Listings(Core core)
                         continue;
                     }
                     feed.Cursor = activity.Cursor;
-                    feed.Listing = Listing.From(list, activity.Active, devices);
+                    feed.Listing = Listing.From(list, activity.Sessions, devices);
                     Problems.ReconcileList(device, feed.Listing);
                     Problems.Recovered(Problems.Key("list", device));
                     var first = !feed.Read;

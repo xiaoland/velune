@@ -219,8 +219,9 @@ extension ConversationStore {
                 precondition(session.next?.chosenModelUnavailable == false, "目录加载不能被判成模型不可用")
                 precondition(session.next?.canStart == true, "目录加载期间允许提交")
                 store.checkAccess.seedModelCatalog(.ready([.init(selection: selection, name: recordedModel, reasoningEfforts: [])]), runtimeID: value.contextRuntimeID)
-                precondition(session.next?.model == selection && session.next?.chosenModelUnavailable == false,
-                             "历史显示名应恢复为目录中的可靠选择，而非伪造原生ID")
+                precondition(session.next?.model == nil && session.next?.chosenModelUnavailable == false
+                             && session.target.recordedModelName == recordedModel,
+                             "历史显示名仅供展示，不能据此选中同名的托管模型")
                 if state == "legacy-model-loading" {
                     store.checkAccess.seedModelCatalog(.loading, runtimeID: value.contextRuntimeID)
                     let context = ComposerContext(tab: session.tab, model: session.editor, editingTarget: session.target)

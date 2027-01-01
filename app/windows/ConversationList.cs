@@ -213,15 +213,14 @@ sealed partial class ConversationList : UserControl
             return row;
         }
         Listing.Active.TryGetValue(id, out var active);
-        var children = Listing.Active.Values.Where(child => child.ParentConversationId == id).ToList();
-        var running = active?.RunState == RunState.Running || children.Any(child => child.RunState == RunState.Running);
+        var running = active?.Running == true;
         var unread = listed.Unread && !running;
         var line = new Grid { ColumnSpacing = 8 };
         line.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         line.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         line.Children.Add(new TextBlock { Text = listed.Conversation.Title.DisplayTitle(), TextTrimming = TextTrimming.CharacterEllipsis, VerticalAlignment = VerticalAlignment.Center });
         FrameworkElement? state = null;
-        if (active is { PendingInteractions: > 0 } || children.Any(child => child.PendingInteractions > 0))
+        if (active?.NeedsAttention == true)
         {
             state = StateIcon("\uE7BA", "CautionIconStyle", L10n.Text("等待你处理"));
         }

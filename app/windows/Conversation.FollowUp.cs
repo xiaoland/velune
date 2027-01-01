@@ -185,9 +185,9 @@ sealed partial class Conversation
     bool activityRunning;
     ComposerSubmission.Phase? composerRequest;
 
-    public void ObserveActivity(ActiveConversation? activity)
+    public void ObserveActivity(ConversationActivityFact? activity)
     {
-        var running = activity?.RunState is RunState.Running or RunState.Stopping or RunState.Elsewhere;
+        var running = activity?.BlocksIdleSubmission == true;
         if (activityRunning == running) return;
         activityRunning = running;
         Notify();

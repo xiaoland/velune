@@ -128,7 +128,7 @@ sealed class ArchivedConversationsWindow : Window
                 var snapshot = change != null ? change(source) : source.ShowArchivedConversations(true);
                 var activity = source.ConversationActivity(0);
                 var matches = text.Length > 0 ? source.SearchConversations(text) : null;
-                return (Listing: Listing.From(snapshot, activity.Active, Listing.ReadCatalog(source, device)), Search: matches);
+                return (Listing: Listing.From(snapshot, activity.Sessions, Listing.ReadCatalog(source, device)), Search: matches);
             });
             if (closed || asked != revision) return;
             listing = result.Listing;
@@ -158,9 +158,7 @@ sealed class ArchivedConversationsWindow : Window
     IReadOnlyList<ListedConversation> Conversations => found?.Conversations ?? (IReadOnlyList<ListedConversation>)listing.Conversations;
     IReadOnlyList<ConversationGroup> Groups => found?.Groups ?? listing.Groups;
     List<ListedConversation> Chosen() => [.. list.SelectedItems.OfType<ListViewItem>().Select(row => row.Tag).OfType<ListedConversation>()];
-    bool Running(ListedConversation item) => listing.Active.Values.Any(active =>
-        (active.ConversationId == item.Conversation.Id || active.ParentConversationId == item.Conversation.Id)
-        && active.RunState == RunState.Running);
+    bool Running(ListedConversation item) => listing.Active.GetValueOrDefault(item.Conversation.Id)?.Running == true;
     bool CanDelete(ListedConversation item) => item.Conversation.CanDelete && !Running(item);
 
     void Render()
@@ -271,8 +269,8 @@ sealed class ArchivedConversationsWindow : Window
                     {
                         if (work.Delete)
                         {
-                            var active = source.ConversationActivity(0).Active;
-                            if (!item.Conversation.CanDelete || active.Any(state => (state.ConversationId == item.Conversation.Id || state.ParentConversationId == item.Conversation.Id) && state.RunState == RunState.Running))
+                            var active = source.ConversationActivity(0).Sessions;
+                            if (!item.Conversation.CanDelete || active.Any(state => state.ConversationId == item.Conversation.Id && state.Running))
                                 throw new InvalidOperationException(L10n.Text("正在运行的会话不能删除"));
                             return ConversationManagementFeedback.From(source.DeleteConversation(item.Conversation.RuntimeId, item.Conversation.Id));
                         }
