@@ -1,0 +1,12 @@
+{
+  "name": "velune-website",
+  "private": true,
+  "scripts": {
+    "build": "node build.mjs && python3 -B check.py \"${SITE_ORIGIN:-https://velune.run}\"",
+    "test": "playwright test"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.66.1",
+    "marked": "18.4.5"
+  }
+}

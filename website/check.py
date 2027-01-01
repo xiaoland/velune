@@ -4,6 +4,7 @@ import json
 import sys
 from html.parser import HTMLParser
 from pathlib import Path
+from urllib.parse import unquote, urldefrag
 from xml.etree import ElementTree
 
 ROOT = Path(__file__).parent / "dist"
@@ -33,8 +34,8 @@ def check(origin):
     urls = {node.text for node in ElementTree.parse(ROOT / "sitemap.xml").findall(".//{*}loc")}
     assert paths and urls == {origin + path for path in paths}, urls
     assert f"Sitemap: {origin}/sitemap.xml" in (ROOT / "robots.txt").read_text()
-    for path in sorted(paths):
-        page = Page(ROOT / path[1:] / "index.html")
+    pages = {path: Page(ROOT / path[1:] / "index.html") for path in paths}
+    for path, page in pages.items():
         url = origin + path
         assert len(page.select("h1")) == 1, path
         assert page.select("link", rel="canonical")[0]["href"] == url, path
@@ -55,8 +56,14 @@ def check(origin):
         for _, attrs in page.tags:
             for attr in ("href", "src"):
                 link = attrs.get(attr, "")
-                if link.startswith("/"):
-                    assert link in paths or (ROOT / link[1:]).is_file(), (path, link)
+                if link.startswith(("/", "#")):
+                    target, fragment = urldefrag(link)
+                    target = target or path
+                    assert target in paths or (ROOT / target[1:]).is_file(), (path, link)
+                    if attrs.get("href") and target == path:
+                        assert fragment and (fragment == "main" or len(page.select("h2") + page.select("h3")) >= 6), (path, link)
+                    if fragment:
+                        assert any(a.get("id") == unquote(fragment) for _, a in pages[target].tags), (path, link)
         print(url)
 
 

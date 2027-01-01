@@ -1,6 +1,6 @@
 # Velune 文档
 
-[下载预览版与查看安装说明](https://github.com/xiaoland/velune/releases) · [参与贡献](../CONTRIBUTING.md)
+[English user guide](manual/en/index.md) · [下载预览版与查看安装说明](https://github.com/xiaoland/velune/releases) · [参与贡献](../CONTRIBUTING.md)
 
 | 要做什么 | 从哪里开始 | 常用入口 |
 | --- | --- | --- |
