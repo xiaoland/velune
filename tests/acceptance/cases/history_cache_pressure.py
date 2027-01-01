@@ -175,7 +175,9 @@ def run(ctx: Context) -> None:
 
         first_native, first_id, _ = byte_rows[0]
         first = open_ready(first_id)
-        assert access(first) == "checkingcontrol", f"first watch did not start pending: {access(first)}"
+        # A pending ownership probe must not block composition. Only positive
+        # evidence of another writer may restrict this otherwise idle thread.
+        assert access(first) == "editable", f"unlocked history blocked input: {access(first)}"
         for native, conversation_id, _ in byte_rows:
             snapshot = first if conversation_id == first_id else open_ready(conversation_id)
             assert f"user-{native}" in [m.id for m in snapshot.messages], "large message missing"
@@ -201,13 +203,14 @@ def run(ctx: Context) -> None:
         for _, conversation_id, _ in byte_rows[1:]:
             open_ready(conversation_id)
         refreshed = open_ready(first_id)
-        assert access(refreshed) in {"checkingcontrol", "externalcontroller"}, \
-            "refresh reused the retired editable observation"
-        poll_access(first_id, refreshed, "externalcontroller", 10.0)
+        locked, seen = poll_access(first_id, refreshed, "externalcontroller", 10.0)
+        ctx.facts["control_while_locked"] = seen
         lock_holder.terminate()
         lock_holder.wait(timeout=5)
         lock_holder = None
-        ctx.passed("refresh_drops_a_retired_control_observation")
+        _, restored = poll_access(first_id, locked, "editable", 10.0)
+        ctx.facts["control_after_unlock"] = restored
+        ctx.passed("reloaded_history_tracks_writer_lock_and_release")
 
         (_, a_id, _), (_, b_id, _) = pane_rows
         assert sum(path.stat().st_size for *_, path in pane_rows) > BUDGET

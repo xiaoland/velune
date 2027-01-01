@@ -348,8 +348,13 @@ import VeluneBindings
         }
         if kind == .scheduledTasks {
             let before = auxiliary.unsavedChangesOnQuit
-            let add = window.toolbar?.items.first { $0.itemIdentifier.rawValue == "new" }?.view as? NSButton
-            add?.performClick(nil)
+            guard let add = window.toolbar?.items.first(where: { $0.itemIdentifier.rawValue == "new" })?.view as? NSPopUpButton,
+                  let create = add.menu?.item(withTitle: L10n.text("新建任务") + "…") else {
+                require(false, "missing scheduled task creation command")
+                return
+            }
+            // Clicking the pull-down itself enters a tracking loop in a headless process.
+            invoke(create)
             guard let tasks = window.contentViewController?.children.compactMap({ $0 as? ScheduledTasksWindowController }).first,
                   let draft = tasks.children.compactMap({ $0 as? ScheduledTaskEditor }).first else {
                 require(false, "new task did not open the editor")
