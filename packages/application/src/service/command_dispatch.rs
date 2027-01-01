@@ -564,7 +564,14 @@ impl Owner {
                 .iter()
                 .any(|item| self.application.runtime.is_cohub_runtime(&item.runtime_id))))
         {
-            self.start_organization(view, context, &command, conversations, change, reply, false);
+            self.start_organization(
+                view,
+                context,
+                &command,
+                (conversations, change),
+                reply,
+                false,
+            );
             return;
         }
         if let Command::RenameConversation {
@@ -578,9 +585,7 @@ impl Owner {
                 view,
                 context,
                 &command,
-                runtime_id,
-                conversation_id,
-                title,
+                (runtime_id, conversation_id, title),
                 reply,
                 false,
             );

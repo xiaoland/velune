@@ -213,23 +213,25 @@ pub(super) enum TranslationAction {
     Fork {
         selection: Option<crate::ModelSelection>,
     },
-    Edit {
-        options: TurnOptions,
-        turn: crate::ComposedTurn,
-        staged: Option<super::attachments::StagedAttachments>,
-    },
+    Edit(Box<TranslatedEdit>),
+}
+
+pub(super) struct TranslatedEdit {
+    pub(super) options: TurnOptions,
+    pub(super) turn: crate::ComposedTurn,
+    pub(super) staged: Option<super::attachments::StagedAttachments>,
 }
 
 impl TranslationAction {
     fn selection(&self) -> Option<&crate::ModelSelection> {
         match self {
             Self::Fork { selection } => selection.as_ref(),
-            Self::Edit { options, .. } => options.selection(),
+            Self::Edit(edit) => edit.options.selection(),
         }
     }
 
     fn is_edit(&self) -> bool {
-        matches!(self, Self::Edit { .. })
+        matches!(self, Self::Edit(_))
     }
 }
 
@@ -576,12 +578,12 @@ impl CoreRuntime {
                 )?;
             }
             self.name_fork(&current)?;
-            if let TranslationAction::Edit {
-                options,
-                mut turn,
-                staged,
-            } = action
-            {
+            if let TranslationAction::Edit(edit) = action {
+                let TranslatedEdit {
+                    options,
+                    mut turn,
+                    staged,
+                } = *edit;
                 if let Some(reference) = &reference {
                     turn.text = self.install_quoted_fork(reference, &turn.text)?;
                 }

@@ -8,12 +8,11 @@ impl Owner {
         view: ClientViewId,
         context: Option<ExecutionContext>,
         command: &Command,
-        runtime_id: &str,
-        conversation_id: &str,
-        title: &str,
+        rename: (&str, &str, &str),
         reply: CommandReply,
         resuming: bool,
     ) {
+        let (runtime_id, conversation_id, title) = rename;
         let traits = command.traits();
         if context.is_some()
             && traits.requires_revision()
@@ -128,11 +127,11 @@ impl Owner {
         view: ClientViewId,
         context: Option<ExecutionContext>,
         command: &Command,
-        references: &[ConversationReference],
-        change: &ConversationOrganizationChange,
+        organization: (&[ConversationReference], &ConversationOrganizationChange),
         reply: CommandReply,
         resuming: bool,
     ) {
+        let (references, change) = organization;
         let traits = command.traits();
         if context.is_some()
             && traits.requires_revision()

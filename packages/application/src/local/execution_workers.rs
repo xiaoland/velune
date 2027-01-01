@@ -148,7 +148,7 @@ pub(super) enum OperationCompletion {
     Edit(Box<editing::EditCompletion>),
     Delete(editing::DeletionCompletion),
     Handoff(Box<continuation_io::HandoffIoResult>),
-    Claude(claude_submission::ClaudeSubmission),
+    Claude(Box<claude_submission::ClaudeSubmission>),
     PiEdit(editing::PiEditIoValue),
 }
 
@@ -394,6 +394,10 @@ impl ExecutionWorkers {
         self.reaper.take();
     }
 
+    #[allow(
+        clippy::result_large_err,
+        reason = "Failed enqueue returns ownership of the original live state for recovery"
+    )]
     pub(super) fn submit(
         &self,
         state: ActiveState,

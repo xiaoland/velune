@@ -554,10 +554,8 @@ impl ProviderAccountService {
         let providers = state
             .bindings
             .iter()
-            .filter_map(|(provider, binding)| {
-                matches!(binding, Binding::ChatGpt(capture) if capture.cache_key == key.0)
-                    .then(|| provider.clone())
-            })
+            .filter(|(_, binding)| matches!(binding, Binding::ChatGpt(capture) if capture.cache_key == key.0))
+            .map(|(provider, _)| provider.clone())
             .collect();
         drop(state);
         self.same_accounts.refresh_remote_providers(&providers);

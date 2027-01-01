@@ -63,7 +63,7 @@ impl CoreRuntime {
                 let target = agent.require_available()?;
                 let account = target.account.instance();
                 let native_id = if let Some(link) = link {
-                    let segments = link
+                    let mut segments = link
                         .segments
                         .iter()
                         .filter(|segment| segment.runtime_instance_id == account.id);
@@ -79,7 +79,7 @@ impl CoreRuntime {
                                 .first()
                                 .filter(|segment| segment.runtime_instance_id == account.id)
                         })
-                        .or_else(|| (!source_only).then(|| segments.last()).flatten())
+                        .or_else(|| (!source_only).then(|| segments.next_back()).flatten())
                         .map(|segment| segment.native_conversation_id.as_str())
                 } else {
                     Some(id)

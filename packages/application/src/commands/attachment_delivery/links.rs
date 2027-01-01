@@ -61,12 +61,9 @@ fn destination(text: &str, href: &str, decoded: &str) -> Option<String> {
             }
             Event::Start(Tag::CodeBlock(_)) => nested += 1,
             Event::End(TagEnd::Link | TagEnd::Image | TagEnd::CodeBlock) => nested -= 1,
-            Event::Text(body) | Event::Code(body) if nested == 0 => {
-                // AppKit also detects absolute path:line[:column] in prose
-                // and inline code. Do not treat link labels or fences as links.
-                if bare_location(&body, href) {
-                    return Some(href.to_owned());
-                }
+            // AppKit also detects bare paths outside link labels and fences.
+            Event::Text(body) | Event::Code(body) if nested == 0 && bare_location(&body, href) => {
+                return Some(href.to_owned());
             }
             _ => {}
         }

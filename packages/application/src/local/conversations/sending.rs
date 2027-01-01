@@ -20,7 +20,7 @@ pub(in crate::local) struct TurnSendPlan {
 enum SendTarget {
     Selected,
     Current,
-    EditedFork(TurnOptions),
+    EditedFork(Box<TurnOptions>),
     Question,
     Mcp(Option<velune_agent_runtime::native::CodexCollaborationMode>),
 }
@@ -85,7 +85,7 @@ impl CoreRuntime {
         options: TurnOptions,
         files: Option<&StagedAttachments>,
     ) -> Result<SnapshotResult, RuntimeError> {
-        self.send_owned_turn(request, SendTarget::EditedFork(options), files)
+        self.send_owned_turn(request, SendTarget::EditedFork(Box::new(options)), files)
     }
 
     pub(in crate::local) fn send_question_turn(
@@ -425,7 +425,7 @@ impl CoreRuntime {
             wait
         };
         let options = match target {
-            SendTarget::EditedFork(options) => options,
+            SendTarget::EditedFork(options) => *options,
             _ => self.resolve_sending_options(
                 runtime,
                 agent,

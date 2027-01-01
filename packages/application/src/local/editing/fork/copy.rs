@@ -1,6 +1,10 @@
 use super::*;
 
 impl ForkCopyWork {
+    #[allow(
+        clippy::result_large_err,
+        reason = "The fork result is already boxed for transport and carries both the original error and copy progress"
+    )]
     pub(in crate::local::editing) fn load(self) -> Result<LoadedForkCopy, NativeForkFailure> {
         let copy = match self.copy {
             ForkCopy::Pi {

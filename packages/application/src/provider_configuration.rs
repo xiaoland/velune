@@ -2,6 +2,10 @@ use crate::{
     Error, GatewaySummary, ProviderDraft, ProviderSummary, config::*, provider_authentication::*,
 };
 
+#[allow(
+    clippy::large_enum_variant,
+    reason = "Single short-lived settings mutation, passed by reference during validation"
+)]
 pub(crate) enum ProviderEdit {
     Save {
         provider: ProviderDraft,

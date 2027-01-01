@@ -553,7 +553,7 @@ impl CoreRuntime {
             } => self.finish_native_creation(prepared_resources, resolved_runtime)?,
             OperationCompletion::Edit(edit) => return self.finish_checked_edit(ticket, *edit),
             OperationCompletion::Claude(submission) => {
-                self.session.claude_submission = Some(submission);
+                self.session.claude_submission = Some(*submission);
                 return Ok(None);
             }
             OperationCompletion::Handoff(handoff) => {

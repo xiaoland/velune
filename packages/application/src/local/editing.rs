@@ -518,11 +518,11 @@ impl CoreRuntime {
                 current.clone(),
                 message_id,
                 target_runtime_id,
-                translation::TranslationAction::Edit {
+                translation::TranslationAction::Edit(Box::new(translation::TranslatedEdit {
                     options,
                     turn,
                     staged,
-                },
+                })),
             )?;
             return self.translated_edit(work, revision);
         }
@@ -590,11 +590,13 @@ impl CoreRuntime {
                         current.clone(),
                         message_id,
                         target_runtime_id,
-                        translation::TranslationAction::Edit {
-                            options: options.clone(),
-                            turn: turn.clone(),
-                            staged: staged.clone(),
-                        },
+                        translation::TranslationAction::Edit(Box::new(
+                            translation::TranslatedEdit {
+                                options: options.clone(),
+                                turn: turn.clone(),
+                                staged: staged.clone(),
+                            },
+                        )),
                     )?)
                 } else {
                     None
@@ -622,11 +624,13 @@ impl CoreRuntime {
                         current.clone(),
                         message_id,
                         target_runtime_id,
-                        translation::TranslationAction::Edit {
-                            options,
-                            turn,
-                            staged,
-                        },
+                        translation::TranslationAction::Edit(Box::new(
+                            translation::TranslatedEdit {
+                                options,
+                                turn,
+                                staged,
+                            },
+                        )),
                     )?;
                     return self.translated_edit(work, revision);
                 }

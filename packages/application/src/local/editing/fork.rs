@@ -470,6 +470,10 @@ impl CoreRuntime {
         Ok(ForkRead(ForkInput::Translation(Box::new(work))))
     }
 
+    #[allow(
+        clippy::result_large_err,
+        reason = "The fork result is already boxed for transport and carries both the original error and copy progress"
+    )]
     fn native_fork_message(
         &mut self,
         current: &ConversationSnapshot,

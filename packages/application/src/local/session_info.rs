@@ -100,7 +100,7 @@ impl CoreRuntime {
 }
 
 fn host_name() -> Option<String> {
-    let output = std::process::Command::new("hostname").output().ok()?;
+    let output = velune_process::command("hostname").output().ok()?;
     let name = String::from_utf8(output.stdout).ok()?;
     let name = name.trim();
     (!name.is_empty()).then(|| name.to_owned())

@@ -48,13 +48,13 @@ impl CoreRuntime {
                         };
                         match native.send_claude_composed_planned(&input, plan) {
                             Ok(message_id) => execution_workers::OperationOutcome::completed(Ok(
-                                OperationCompletion::Claude(ClaudeSubmission {
+                                OperationCompletion::Claude(Box::new(ClaudeSubmission {
                                     origin,
                                     application,
                                     message_id,
                                     selection,
                                     archive,
-                                }),
+                                })),
                             )),
                             Err(error) => {
                                 Err(RuntimeError::context("Claude Code 重连后发送", error)).into()

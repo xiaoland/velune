@@ -656,10 +656,8 @@ impl Owner {
             })?;
             return self.response_for(waiter.remote, response);
         }
-        let (login, read): (
-            _,
-            fn(&mut CoreRuntime, &ListReply) -> Result<Response, crate::Error>,
-        ) = match waiter.kind {
+        type ReadList = fn(&mut CoreRuntime, &ListReply) -> Result<Response, crate::Error>;
+        let (login, read): (_, ReadList) = match waiter.kind {
             ListReply::Configuration | ListReply::ChangedSources(_) => {
                 (Login::Allows, |core, _| {
                     Ok(Response::ReadConfiguration(core.list_refreshed()))

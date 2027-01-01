@@ -65,13 +65,12 @@ impl CoreRuntime {
         let mut connected = false;
         if let Some(session) =
             Self::observed_session(&mut self.session, &mut self.parked, &runtime, conversation)?
+            && let Some(live) = session.active_state.live_mut()
         {
-            if let Some(live) = session.active_state.live_mut() {
-                connected = true;
-                live.refresh_background_tasks(manual)
-                    .map_err(|error| RuntimeError::context("刷新后台任务", error))?;
-                observed = Self::read_background_observation(live)?;
-            }
+            connected = true;
+            live.refresh_background_tasks(manual)
+                .map_err(|error| RuntimeError::context("刷新后台任务", error))?;
+            observed = Self::read_background_observation(live)?;
         }
         if !self.is_claude_background_runtime(&runtime) {
             return Ok(observed);

@@ -73,15 +73,15 @@ impl AccountCapture {
         };
         self.subscriptions
             .iter()
-            .filter_map(|subscription| {
+            .filter(|subscription| {
                 crate::subscription_auth::matches_codex_login(
                     home,
                     &subscription.credential_id,
                     subscription.generation,
                     &login,
                 )
-                .then(|| subscription.provider_id.clone())
             })
+            .map(|subscription| subscription.provider_id.clone())
             .collect()
     }
 

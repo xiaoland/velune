@@ -148,7 +148,7 @@ impl CoreRuntime {
             settings
                 .model_provider
                 .as_deref()
-                .or_else(|| match &settings.model_selection {
+                .or(match &settings.model_selection {
                     Some(ModelSelection::Native { provider_id, .. }) => provider_id.as_deref(),
                     Some(ModelSelection::Managed { .. }) => Some("velune"),
                     None => None,

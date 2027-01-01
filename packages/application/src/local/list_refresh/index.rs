@@ -204,15 +204,15 @@ impl LoadedHistoryIndex {
     }
 }
 
+type ScannedParts = (
+    RuntimeSourceKey,
+    Vec<IndexedConversation>,
+    Option<Arc<ClaudeStamp>>,
+    Option<HashMap<String, usize>>,
+);
+
 impl ScannedHistoryIndex {
-    pub(in crate::local) fn into_parts(
-        self,
-    ) -> (
-        RuntimeSourceKey,
-        Vec<IndexedConversation>,
-        Option<Arc<ClaudeStamp>>,
-        Option<HashMap<String, usize>>,
-    ) {
+    pub(in crate::local) fn into_parts(self) -> ScannedParts {
         (self.source, self.entries, self.claude_stamp, self.positions)
     }
 }

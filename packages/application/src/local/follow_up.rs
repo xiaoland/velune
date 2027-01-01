@@ -358,15 +358,13 @@ impl SendQueue {
         expected_revision: Option<u64>,
     ) -> Result<usize, RuntimeError> {
         let index = self.position(id)?;
-        if let Some(expected) = expected_revision {
-            if self.turns[index].edit_revision != expected {
-                let failure = crate::Failure::new(
-                    crate::FailureClass::Stale,
-                    "此排队消息已变化，请刷新后重试",
-                )
-                .with_code("queued_message_changed");
-                return Err(RuntimeError::from(failure));
-            }
+        if let Some(expected) = expected_revision
+            && self.turns[index].edit_revision != expected
+        {
+            let failure =
+                crate::Failure::new(crate::FailureClass::Stale, "此排队消息已变化，请刷新后重试")
+                    .with_code("queued_message_changed");
+            return Err(RuntimeError::from(failure));
         }
         Ok(index)
     }
