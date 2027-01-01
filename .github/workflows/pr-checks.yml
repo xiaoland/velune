@@ -13,7 +13,24 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  mac-fixtures:
+    name: Mac process and admission fixtures
+    runs-on: macos-15
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Exercise system-volume, kqueue and build admission behavior
+        run: |
+          set -euo pipefail
+          for check in macos-composer-runner macos-dev host-admission; do
+            python3 -B "scripts/check-$check.py"
+          done
+
   validate:
+    needs: mac-fixtures
     name: validate
     runs-on: ubuntu-latest
     steps:
@@ -95,8 +112,8 @@ jobs:
       - name: Run the synthetic script checks
         run: |
           set -euo pipefail
-          for check in ci-inputs macos-composer-runner build-cache build-support claude-history composer-migration runtime-start-policy \
-                       service-tier-migration macos-dev macos-signing ios-acceptance dev-loop-metrics host-admission; do
+          for check in ci-inputs build-cache build-support claude-history composer-migration runtime-start-policy \
+                       service-tier-migration macos-signing ios-acceptance dev-loop-metrics; do
             python3 "scripts/check-$check.py"
           done
           for check in pi-background-work pi-subagent-metadata runtime-background-tasks; do
