@@ -23,18 +23,11 @@
 
 **Velune is an open-source desktop workspace for coding agents.** Follow multiple projects in tabs or split views, see which sessions need a reply, and continue the same conversations from your phone or iPad.
 
-Your computer runs the agents and keeps their native session history. Install your preferred agents separately and use your own accounts or API providers. The public alpha includes **macOS and Android** downloads. [Check platform support](#platforms)
+Your computer runs the agents and keeps their native session history. Install your preferred agents separately and use your own accounts or API providers. The public alpha includes **macOS and Android** downloads.
 
-![Velune on macOS with two conversations and a shared composer](assets/screenshots/macos-split-workspace.png)
+![Velune on Mac switching between a single session and split view](assets/screenshots/workspace.apng)
 
-*Velune on macOS with sample conversations in Chinese.*
-
-<details>
-<summary>Single-session view</summary>
-
-![Velune single-session workspace](assets/screenshots/macos-workspace.png)
-
-</details>
+*Sample sessions on macOS · Still images [Single session](assets/screenshots/macos-workspace.png) / [Split view](assets/screenshots/macos-split-workspace.png)*
 
 ## What you can do in Velune
 
@@ -45,7 +38,19 @@ Your computer runs the agents and keeps their native session history. Install yo
 - **Manage shared resources.** Organize instructions, skills, MCP services and sub-agent definitions through each runtime's supported capabilities.
 - **Take control from your phone.** Connect a mobile client to a desktop host. That host keeps running the agents and holding their native histories.
 
-See the [setup guide](https://velune.run/get-started/) or [pair a mobile device](https://velune.run/mobile/). The detailed [user manual](docs/manual/index.md) is in Chinese.
+See the [setup guide](https://velune.run/get-started/) or [pair a mobile device](https://velune.run/mobile/). Explore the [user guide](https://velune.run/guides/) in English or [简体中文](https://velune.run/zh/guides/).
+
+## How Velune compares
+
+These are workflows documented by each project. Follow a project name for its source. Velune describes the current source tree. Check [release notes](https://github.com/xiaoland/velune/releases) for the downloadable preview.
+
+| Project | Parallel work | Away from your desk | Agent and model controls |
+| --- | --- | --- | --- |
+| [Velune](docs/manual/en/index.md) | Native sessions, tabs, split views and side questions | Pair a phone or iPad to read files, reply and preview local sites | Continue across agents, route models, set usage limits and dispatch via MCP |
+| [T3 Code](https://github.com/pingdotgg/t3code/blob/main/README.md) | Project threads on a computer or server | Desktop, browser and mobile clients connect to the server | Configure each provider CLI and its environment, including WSL |
+| [HAPI](https://github.com/tiann/hapi) | CLI sessions managed through a hub | Web, PWA, Telegram Mini App, iOS and Android | Hand a running session between the terminal and a remote client |
+| [Lody](https://github.com/LodyAI/Lody) | Separate Git worktrees with optional team sharing | Sync across desktop, web and mobile | Hand off a thread and uncommitted files, delegate to reusable roles |
+| [Orca](https://github.com/stablyai/orca) | Chat or terminal in separate worktrees | Mobile access to remote runtimes, SSH hosts and cloud VMs | Run different CLIs in terminals and choose a runtime per worktree |
 
 ## Platforms
 
@@ -79,13 +84,13 @@ For iPad, the Mac app's **Settings → Devices → Install on iPad…** builds, 
 
 ## Build and contribute
 
-Development targets `develop`. Pull requests promote release source to `main`, where version PRs and releases are managed. Start with the development and contribution guides. [Development](docs/deployment/development.md) · [Contributing](CONTRIBUTING.md)
+Development targets `develop`. Reviewed snapshots reach `main` through pull requests. Version PRs and releases are separate. Start with the development and contribution guides. [Development](docs/deployment/development.md) · [Contributing](CONTRIBUTING.md)
 
 For bugs, include the app version, operating system, runtime version and a small reproduction when possible. Remove credentials and private conversation data from diagnostics. Use private vulnerability reporting for security issues. [Report a bug](https://github.com/xiaoland/velune/issues/new/choose) · [Report a vulnerability](https://github.com/xiaoland/velune/security/advisories/new)
 
 ## Documentation
 
-- [User guide](docs/manual/index.md)
+- [User guide](docs/manual/en/index.md)
 - [Developer guide](docs/deployment/development.md)
 - [Product requirements](docs/prd/index.md)
 - [Development and testing](docs/development/index.md)

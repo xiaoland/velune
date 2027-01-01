@@ -23,18 +23,11 @@
 
 **Velune 是一款开源的编程 Agent 桌面工作区。** 用标签页或分屏同时跟进多个项目，找出等待你答复的会话。离开电脑后，可以用手机或 iPad 继续同一段对话。
 
-电脑负责运行 Agent 并保存原生会话历史。请单独安装需要的 Agent，使用自己的账户或 API 提供商。公开 Alpha 提供 **macOS 和 Android** 安装包。[查看各平台的获取方式](#平台)
+电脑负责运行 Agent 并保存原生会话历史。请单独安装需要的 Agent，使用自己的账户或 API 提供商。公开 Alpha 提供 **macOS 和 Android** 安装包。
 
-![Velune macOS 分屏会话与共享输入区](assets/screenshots/macos-split-workspace.png)
+![Mac 上从单会话切换到分屏的 Velune 动图](assets/screenshots/workspace.apng)
 
-*Velune 的 macOS 工作区，使用合成会话和模型信息。*
-
-<details>
-<summary>单会话界面</summary>
-
-![Velune 单会话工作区](assets/screenshots/macos-workspace.png)
-
-</details>
+*Mac 示例会话 · 静态原图 [单会话](assets/screenshots/macos-workspace.png) / [分屏](assets/screenshots/macos-split-workspace.png)*
 
 ## 在 Velune 里可以做什么
 
@@ -45,7 +38,19 @@
 - **按来源管理资源。** 整理指令、技能、MCP 服务与子 Agent 定义，按各运行时的能力管理和同步。
 - **从手机控制工作区。** 从手机控制桌面上的会话，桌面继续持有运行任务和原生历史。
 
-参阅[安装指南](https://velune.run/zh/get-started/)、[移动设备配对](https://velune.run/zh/mobile/)或[用户手册](docs/manual/index.md)。
+参阅[安装指南](https://velune.run/zh/get-started/)、[移动设备配对](https://velune.run/zh/mobile/)或[用户手册](https://velune.run/zh/guides/)。
+
+## 和其他编程 Agent 工具怎么选
+
+比较各项目公开文档里能走通的工作流。项目名链接到对应说明。Velune 一行按当前源码描述，预览版的功能以[发行说明](https://github.com/xiaoland/velune/releases)为准。
+
+| 项目 | 如何组织并行工作 | 离开电脑后 | 代理和模型怎么配合 |
+| --- | --- | --- | --- |
+| [Velune](docs/manual/index.md) | 原生会话、标签页、分屏与侧聊 | 配对手机或 iPad，读文件、答复和转发本地网页 | 跨代理接续、模型路由与用量限制、MCP 派工 |
+| [T3 Code](https://github.com/pingdotgg/t3code/blob/main/README.md) | 按项目和对话线程组织，在电脑或服务器运行 | 桌面、网页和移动客户端连接服务器 | 为各代理配置 CLI 和执行环境，可在 WSL 运行 |
+| [HAPI](https://github.com/tiann/hapi) | 用 CLI 启动代理，通过 Hub 管理会话 | Web、PWA、Telegram Mini App、iOS 和 Android | 在终端与远程客户端之间交接同一会话 |
+| [Lody](https://github.com/LodyAI/Lody) | 用 Git 工作树隔离并行任务，按需共享会话 | 桌面、网页和移动端同步 | 交接线程和未提交文件，按角色分派子任务 |
+| [Orca](https://github.com/stablyai/orca) | 在工作树里使用聊天或终端 | 手机连接远端运行环境，可用 SSH 主机或云虚拟机 | 在终端使用不同 CLI，按工作树选择运行位置 |
 
 ## 平台
 
@@ -77,7 +82,7 @@ iPad 可以在 Mac 应用的“设置 → 设备 → 安装到 iPad…”中，�
 
 ## 构建与贡献
 
-开发默认使用 `develop`，`main` 通过 PR 接收发布相关变更。构建入口与各平台工具链见[开发说明](docs/deployment/development.md)和[贡献指南](CONTRIBUTING.md)。
+开发默认使用 `develop`，经评审的源码快照通过 PR 进入 `main`，版本发布另行处理。构建入口与各平台工具链见[开发说明](docs/deployment/development.md)和[贡献指南](CONTRIBUTING.md)。
 
 报告问题时，提供应用版本、平台、相关运行时版本和尽可能小的复现。偶发问题也欢迎反馈。不公开原始会话、凭据或未经脱敏的诊断。安全漏洞通过[私下报告](https://github.com/xiaoland/velune/security/advisories/new)提交。
 
