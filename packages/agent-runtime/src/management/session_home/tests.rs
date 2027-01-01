@@ -37,11 +37,8 @@ fn every_supported_native_resource_can_be_conditional() {
 
 #[cfg(unix)]
 fn start(resources: &SessionResources, home: &Path, script: &str) -> std::process::Child {
-    use std::{
-        io::Write,
-        process::{Command, Stdio},
-    };
-    let mut agent = Command::new("python3");
+    use std::{io::Write, process::Stdio};
+    let mut agent = velune_process::command("python3");
     agent
         .args(["-I", "-c", script])
         .env("HOME", home)

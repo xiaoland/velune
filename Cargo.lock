@@ -1265,13 +1265,13 @@ dependencies = [
 ]
 
 [[package]]
-name = "eventsource-stream"
-version = "0.2.3"
+name = "eventsource-stream2"
+version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "74fef4569247a5f429d9156b9d0a2599914385dd189c539334c625d8099d90ab"
+checksum = "19c3a8f583b8c642fc093f90ace35d72169d0802bc96d54702f17c40e7a7a0db"
 dependencies = [
  "futures-core",
- "nom",
+ "memchr",
  "pin-project-lite",
 ]
 
@@ -5669,7 +5669,7 @@ name = "velune-ai-provider"
 version = "0.1.0"
 dependencies = [
  "axum",
- "eventsource-stream",
+ "eventsource-stream2",
  "futures-util",
  "getrandom 0.4.3",
  "reqwest",
@@ -5793,7 +5793,7 @@ name = "velune-gateway"
 version = "0.1.0"
 dependencies = [
  "axum",
- "eventsource-stream",
+ "eventsource-stream2",
  "futures-util",
  "getrandom 0.4.3",
  "httpdate",
@@ -5834,6 +5834,7 @@ dependencies = [
  "tokio",
  "velune-ai",
  "velune-application-api",
+ "velune-process",
  "velune-telemetry",
 ]
 

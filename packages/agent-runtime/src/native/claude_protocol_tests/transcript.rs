@@ -8,7 +8,7 @@ fn claude_parallel_tools_keep_work_in_tool_phase_until_the_final_result() {
     fixture.poll_until(|session| session.has_pending_requests());
     let mut projection = TranscriptProjection::default();
     projection.apply(TranscriptEvent::ReplaceSnapshot(
-        &fixture.session.snapshot().unwrap(),
+        fixture.session.snapshot().unwrap(),
     ));
     projection.apply(TranscriptEvent::ExecutionState(
         crate::conversation::RunState::Running,
@@ -35,7 +35,7 @@ fn claude_parallel_tools_keep_work_in_tool_phase_until_the_final_result() {
     );
     fixture.fence();
     let snapshot = fixture.session.snapshot().unwrap();
-    projection.apply(TranscriptEvent::ReplaceSnapshot(&snapshot));
+    projection.apply(TranscriptEvent::ReplaceSnapshot(snapshot));
     projection.apply(TranscriptEvent::ExecutionState(
         crate::conversation::RunState::Running,
     ));
@@ -60,7 +60,7 @@ fn claude_parallel_tools_keep_work_in_tool_phase_until_the_final_result() {
     );
     fixture.fence();
     projection.apply(TranscriptEvent::ReplaceSnapshot(
-        &fixture.session.snapshot().unwrap(),
+        fixture.session.snapshot().unwrap(),
     ));
     assert_ne!(
         projection.turns().pop().unwrap().segments[0].live.clone(),

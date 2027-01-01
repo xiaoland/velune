@@ -468,7 +468,7 @@ fn assembly_rules_are_stored_with_the_library_and_follow_template_deletion() {
     ];
     expected.sort_by(|a, b| a.0.cmp(&b.0));
     assert_eq!(preview("p1"), expected);
-    assert_eq!(preview("p2")[0].1, false);
+    assert!(!preview("p2")[0].1);
 
     try_execute(Command::DeleteResourceTemplate {
         template_id: drop.clone(),

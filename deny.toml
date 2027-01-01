@@ -55,6 +55,12 @@ allow = [
     "CDLA-Permissive-2.0",
 ]
 
+# finl_unicode 1.5.1 在清单中声明 Unicode-DFS-2016，随包附有 LICENSE-UNICODE。
+[[licenses.exceptions]]
+name = "finl_unicode"
+version = "=1.5.1"
+allow = ["Unicode-DFS-2016"]
+
 [licenses.private]
 # 工作区自有 crate 没有许可证字段。
 ignore = true

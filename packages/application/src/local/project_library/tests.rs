@@ -130,7 +130,7 @@ fn deleted_checkout_retains_session_observation_when_reopened() {
         observations
             .install([(address.clone(), facts.clone())])
             .unwrap(),
-        [address.clone()],
+        std::slice::from_ref(&address),
     );
     assert!(
         observations

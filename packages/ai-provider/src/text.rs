@@ -1,5 +1,5 @@
 use crate::gemini;
-use eventsource_stream::Eventsource;
+use eventsource_stream2::Eventsource;
 use futures_util::StreamExt;
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};

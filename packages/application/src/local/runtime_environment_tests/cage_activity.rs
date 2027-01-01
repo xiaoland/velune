@@ -643,7 +643,7 @@ fn guest_reports_unfinished_async_subagents_of_a_live_parent() {
         include_str!("cage_activity_subagents.py"),
     );
     assert!(
-        std::process::Command::new("python3")
+        velune_process::command("python3")
             .args(["-c", script])
             .status()
             .unwrap()
@@ -661,7 +661,7 @@ fn guest_wakes_for_account_events_and_process_exit() {
         include_str!("cage_activity_events.py"),
     );
     assert!(
-        std::process::Command::new("python3")
+        velune_process::command("python3")
             .args(["-c", script])
             .status()
             .unwrap()

@@ -16,7 +16,7 @@ pub(super) fn start(network: &Arc<NetworkGeneration>) {
         return;
     };
     let owner = network.clone();
-    network.track(tokio::spawn(async move {
+    network.spawn_cooperative(async move {
         loop {
             let Ok(endpoint) = owner.endpoint() else {
                 return;
@@ -67,7 +67,7 @@ pub(super) fn start(network: &Arc<NetworkGeneration>) {
                 _ = tokio::time::sleep(Duration::from_secs(5)) => {}
             }
         }
-    }));
+    });
 }
 
 fn connections(network: &NetworkGeneration) -> Vec<Value> {

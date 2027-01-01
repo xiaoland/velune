@@ -505,7 +505,7 @@ fn devin_and_antigravity_windows_drive_smart_and_protect_caps_at_gateway_ingress
         assert!(attempts.0.lock().unwrap().is_empty());
         request("smart-fixture").await.unwrap();
         let next = std::mem::take(&mut *attempts.0.lock().unwrap());
-        assert_eq!(next, [primary_ref.clone()]);
+        assert_eq!(next, std::slice::from_ref(&primary_ref));
 
         let key = (gateway.id.clone(), "agy".into());
         service

@@ -497,7 +497,7 @@ fn cohub_rename_does_not_read_history_before_renaming() {
 fn cohub_write_with_owner_probe(operation: &str, command: Command) -> Response {
     let root = TempRoot::new("cohub-write-owner");
     root.write("cohub_history.mjs", ACTIVITY_HELPER.as_bytes());
-    root.touch(&format!("gate-{operation}"));
+    root.touch(format!("gate-{operation}"));
     let app = open_cohub_agent_fixture(&root);
     let view = ClientViewId("cohub-write-owner".into());
     import_cohub_fixture_agent(&root, &app, &view);
@@ -517,7 +517,7 @@ fn cohub_write_with_owner_probe(operation: &str, command: Command) -> Response {
             ));
         });
         let while_waiting = received.recv_timeout(Duration::from_secs(2));
-        root.touch(&format!("{operation}-release"));
+        root.touch(format!("{operation}-release"));
         assert!(
             matches!(while_waiting, Ok(Ok(Response::ReadComposerChoices(_)))),
             "另一个视图未能在 Cohub 写入回执之前读到 owner"

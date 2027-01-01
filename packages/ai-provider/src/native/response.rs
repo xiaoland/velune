@@ -5,7 +5,7 @@ use crate::{
     responses,
     service_error::{self, ServiceError},
 };
-use eventsource_stream::{EventStreamError, Eventsource};
+use eventsource_stream2::Eventsource;
 use futures_util::StreamExt;
 use reqwest::Response;
 use serde_json::Value;
@@ -203,11 +203,10 @@ pub(crate) async fn observe_sse<T: AsRef<[u8]>>(
     let events = chunks.eventsource();
     futures_util::pin_mut!(events);
     while let Some(event) = events.next().await {
-        let event = event.map_err(|error| match error {
-            EventStreamError::Transport(error) => transport_kind(&error),
-            EventStreamError::Utf8(_) | EventStreamError::Parser(_) => {
-                NativeErrorKind::ProviderFailure
-            }
+        let event = event.map_err(|error| {
+            error
+                .as_transport()
+                .map_or(NativeErrorKind::ProviderFailure, transport_kind)
         })?;
         if event.data.is_empty() || event.data == "[DONE]" {
             continue;

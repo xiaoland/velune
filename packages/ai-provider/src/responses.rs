@@ -141,6 +141,15 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    #[tokio::test]
+    async fn responses_accept_utf8_bom_before_the_first_event() {
+        let chunks = futures_util::stream::iter([
+            Ok("\u{feff}event: response.completed\r\n"),
+            Ok("data: {}\r\n\r\n"),
+        ]);
+        assert!(stream_terminal(chunks).await.unwrap());
+    }
+
     #[test]
     fn codex_request_summarizes_omissions_once_and_preserves_inline_history() {
         let mut input =

@@ -160,10 +160,10 @@ where
 
 fn remove_guards(root: Node<'_>, marker: char) {
     for node in root.descendants() {
-        if let NodeValue::Text(text) = &mut node.data_mut().value {
-            if text.contains(marker) {
-                *text = text.replace(marker, "").into();
-            }
+        if let NodeValue::Text(text) = &mut node.data_mut().value
+            && text.contains(marker)
+        {
+            *text = text.replace(marker, "").into();
         }
     }
 }

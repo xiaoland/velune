@@ -15,8 +15,12 @@ fn listen(path: &Path) -> (Socket, UnixListener) {
     (socket, UnixListener::from_std(listener).unwrap())
 }
 
+fn velune_command() -> Command {
+    Command::from(velune_process::command(env!("CARGO_BIN_EXE_velune")))
+}
+
 fn bridge(path: &Path) -> Child {
-    Command::new(env!("CARGO_BIN_EXE_velune"))
+    velune_command()
         .arg("mcp")
         .arg("--socket")
         .arg(path)
@@ -182,7 +186,7 @@ async fn inline_metadata_reconnects_without_synthetic_initialize() {
 async fn a_new_client_waits_for_the_starting_host_and_delivers_initialize_once() {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("mcp/ipc.sock");
-    let mut child = Command::new(env!("CARGO_BIN_EXE_velune"))
+    let mut child = velune_command()
         .arg("mcp")
         .arg("--socket")
         .arg(&path)
@@ -227,7 +231,7 @@ async fn readiness_waits_for_a_real_handshake() {
     let path = root.path().join("mcp/check.sock");
     let (_socket, listener) = listen(&path);
     for (handshake, ok) in [(false, false), (true, false), (true, true)] {
-        let child = Command::new(env!("CARGO_BIN_EXE_velune"))
+        let child = velune_command()
             .arg("mcp")
             .arg("--socket")
             .arg(&path)

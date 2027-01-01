@@ -1,5 +1,5 @@
 use crate::runtime::{WireEvent, send_json};
-use eventsource_stream::Eventsource;
+use eventsource_stream2::Eventsource;
 use futures_util::{StreamExt, stream};
 use serde_json::json;
 use tokio::sync::mpsc;
