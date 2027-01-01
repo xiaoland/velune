@@ -155,7 +155,7 @@ class HostAdmissionTest(unittest.TestCase):
         self.hold(dead.pid, 50)
         with patch.object(admission, "memory", return_value=host(1, pressure=2)), patch.object(admission, "process_tree_memory", return_value={}):
             lease, *_ = admission.admit("after-crash", 8, self.state)
-        self.assertEqual([p.resolve() for p in self.state.glob("lease-*.json")], [lease])
+        self.assertEqual([p.resolve() for p in self.state.glob("lease-*.json")], [lease.resolve()])
 
     def test_run_logs_wait_and_exit_and_nested_runs_skip_admission(self):
         # Keep the test runner outside the Mac gate and its signal handlers.
