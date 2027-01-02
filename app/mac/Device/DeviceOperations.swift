@@ -76,7 +76,7 @@ extension DeviceStore {
         if let name { beginOperation(name) }
         performOnQueue { [self] in
             let result = Result { try operation(transport) }
-            DispatchQueue.main.async { [self] in
+            ProblemWork.complete { [self] in
                 if let name { endOperation(name) }
                 completion(result)
             }

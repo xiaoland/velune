@@ -41,12 +41,8 @@ def remote_admission_command(command, root=ROOT):
     if not command:
         return None
     tool, *args = command
-    python_args = args[1:] if args[:1] == ["-B"] else args
-    reinstall = (Path(tool).name in ("python", "python3") and len(python_args) == 2
-                 and Path(python_args[0]).resolve() == root / "scripts/reinstall-mobile.py"
-                 and python_args[1] == "rt3")
     gradle = Path(tool).resolve() == root / ANDROID / "gradlew" and any(gradle_task(arg) in GRADLE_TASKS for arg in args)
-    if (reinstall or gradle or android_script(command, root) is not None) and reachable_host(root):
+    if (gradle or android_script(command, root) is not None) and reachable_host(root):
         return command
     return None
 

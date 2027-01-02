@@ -101,10 +101,10 @@ extension SettingsFormView {
         warning(problem.localizedDetail)
         if let id = problem.operationID { note(L10n.text("操作编号：{value}", id)).isSelectable = true }
         let open = environmentButton(L10n.text("查看问题详情"), id: "agent-runtime-problem-detail") {
-            store.presentProblem(problem)
+            store.presentProblem(store.problems.first(where: problem.references) ?? problem)
         }
         let observation = store.problemLog.$problems
-            .map { records in records.contains { $0.id == problem.id } }
+            .map { records in problem.attempt == nil || records.contains(where: problem.references) }
             .removeDuplicates()
             .sink { [weak open] exists in
                 if let open { ToolUI.availability(open, blocked: exists ? nil : L10n.text("这条问题记录已清除。")) }

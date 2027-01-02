@@ -40,10 +40,10 @@ extension ConversationStore {
     }
     /// Submission dismisses the editor. Only an applied receipt publishes the new title.
     func renameConversation(_ conversation: Conversation, title: String, onSubmitted: () -> Void = {}) {
-        guard canManageConversations else { recordProblem(L10n.text("请等待正在进行的操作结束，再修改会话")); return }
-        guard canRenameConversation(conversation) else { recordProblem(L10n.text("此会话的原生标题当前无法修改")); return }
+        guard canManageConversations else { presentOperationNotice(L10n.text("请等待正在进行的操作结束，再修改会话")); return }
+        guard canRenameConversation(conversation) else { presentOperationNotice(L10n.text("此会话的原生标题当前无法修改")); return }
         let name = title.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !name.isEmpty else { recordProblem(L10n.text("会话名称不能为空")); return }
+        guard !name.isEmpty else { presentOperationNotice(L10n.text("会话名称不能为空")); return }
         if isPreview {
             device.renameInPreview(conversation.id, title: name)
             if snapshot?.conversation.id == conversation.id { snapshot?.conversation.title = name }
@@ -63,14 +63,16 @@ extension ConversationStore {
         let listing: ConfigurationSnapshot?
         let deleted: Set<String>
         let failures: [AppProblem]
+        let listRead: Result<ConfigurationSnapshot, Error>?
+        let listWork: ProblemWork?
         let refreshed: SnapshotResult?
         let lostContext: Bool
     }
 
     func deleteConversation(_ conversation: Conversation) { deleteConversations([conversation]) }
     func deleteConversations(_ targets: [Conversation]) {
-        guard canManageConversations else { recordProblem(L10n.text("请等待正在进行的操作结束，再修改会话")); return }
-        guard !targets.isEmpty, targets.allSatisfy(canDeleteConversation) else { recordProblem(L10n.text("所选会话中有原生会话当前无法删除")); return }
+        guard canManageConversations else { presentOperationNotice(L10n.text("请等待正在进行的操作结束，再修改会话")); return }
+        guard !targets.isEmpty, targets.allSatisfy(canDeleteConversation) else { presentOperationNotice(L10n.text("所选会话中有原生会话当前无法删除")); return }
         if isPreview {
             let ids = Set(targets.map(\.id))
             presentSelection(selectedConversationIDs.subtracting(ids))
@@ -86,6 +88,8 @@ extension ConversationStore {
             var latest: ConfigurationSnapshot?
             var deleted: Set<String> = []
             var failures: [AppProblem] = []
+            var listRead: Result<ConfigurationSnapshot, Error>?
+            var listWork: ProblemWork?
             var refreshed: SnapshotResult?
             var lostContext = false
             for target in targets {
@@ -98,19 +102,32 @@ extension ConversationStore {
                 catch { failures.append(AppProblem.failure(error, source: L10n.text("删除会话「{value}」", target.title))) }
             }
             if !failures.isEmpty {
-                do { latest = try transport.list() }
-                catch { failures.append(AppProblem.failure(error, source: L10n.text("刷新会话列表"))) }
+                listWork = ProblemWork.begin(transport: transport)
+                let read = Result { try transport.list() }
+                listRead = read
+                if case .success(let snapshot) = read { latest = snapshot }
                 if let contextID, !deleted.contains(loadedID ?? "") {
                     do { refreshed = try transport.snapshot(runtimeID: contextID, conversationID: loadedID ?? "") }
                     catch { lostContext = true; failures.append(AppProblem.failure(error, source: L10n.text("读取当前会话"))) }
                 }
             }
             return DeletionReceipt(listing: latest, deleted: deleted, failures: failures,
-                                   refreshed: refreshed, lostContext: lostContext)
+                                   listRead: listRead, listWork: listWork, refreshed: refreshed, lostContext: lostContext)
         }, completedIDs: { $0.deleted }) { [weak self, weak device] result in
             device?.noteDeleted(result.deleted)
             if let data = result.listing { device?.applyList(data) }
             device?.appendProblems(result.failures)
+            if let read = result.listRead {
+                ProblemWork.$current.withValue(result.listWork) {
+                    switch read {
+                    case .success(let snapshot):
+                        device?.problemLog.reconcileListProblems(snapshot)
+                        device?.clearActivityProblem("configuration-list")
+                    case .failure(let error):
+                        device?.recordProblem(error, source: L10n.text("刷新会话列表"), activityKey: "configuration-list")
+                    }
+                }
+            }
             guard let self else { return }
             presentSelection(selectedConversationIDs.subtracting(result.deleted))
             if let loadedConversationID, result.deleted.contains(loadedConversationID) { resetProjection() }

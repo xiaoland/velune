@@ -101,6 +101,7 @@ impl CoreRuntime {
                 options,
                 cohub_source: velune_agent_runtime::cohub::CohubPromptSource::Human,
                 codex_mode: None,
+                submission_id: None,
             },
             restart,
         )

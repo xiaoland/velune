@@ -162,25 +162,23 @@ final class ConversationBrowserModel: ObservableObject {
 
     struct Activity: Equatable {
         var waiting = false
-        var own = false
         var subagent = false
         var running = false
+        var indicator: ConversationRunIndicator = .none
+        var unread = false
     }
-    func activity(_ id: String) -> Activity {
+    func activity(_ id: String, status: ConversationActivityStatus = .read) -> Activity {
         let fact = active.first { $0.conversationId == id }
+        let indicator = conversationListIndicator(activity: fact, status: status)
         return Activity(waiting: fact?.needsAttention == true,
-                        own: fact?.ownRunning == true,
-                        subagent: fact?.backgroundRunning == true,
-                        running: fact?.running == true)
+                        subagent: fact?.subagentsRunning == true,
+                        running: fact?.running == true, indicator: indicator.activity, unread: indicator.unread)
     }
     func isWaiting(_ id: String) -> Bool { activity(id).waiting }
     func isRunning(_ id: String) -> Bool { activity(id).running }
     func canArchive(_ conversation: ConversationSummary) -> Bool {
         conversationCanArchive(cohub: runtimes.first { $0.id == conversation.runtimeId }?.typeId == .cohub,
                                running: isRunning(conversation.id), waiting: isWaiting(conversation.id))
-    }
-    func ownTurnRunning(_ id: String) -> Bool {
-        active.first { $0.conversationId == id }?.ownRunning == true
     }
     func canStopFromList(_ id: String) -> Bool {
         stoppableActivity(id) != nil

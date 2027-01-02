@@ -67,6 +67,7 @@ struct ComposerControlInput: Equatable {
     var canStop = false
     var canSteer = false
     var connected = true
+    var canDefer = false
     var canSubmit = false
 }
 
@@ -87,8 +88,8 @@ enum ComposerControlPresentation {
         ComposerControlVisibility(attachments: input.connected && input.canAttach,
                                   more: input.canUseMore && (input.hasComposerContent || input.hasRetainedDrafts),
                                   sessionStatus: input.showsSessionUsage,
-                                  stop: input.connected && input.canStop,
+                                  stop: (input.connected || input.canDefer) && input.canStop,
                                   sendMenu: input.connected && input.canSubmit && input.canSteer,
-                                  sendEnabled: input.connected && input.canSubmit)
+                                  sendEnabled: (input.connected || input.canDefer) && input.canSubmit)
     }
 }

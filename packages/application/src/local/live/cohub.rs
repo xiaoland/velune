@@ -320,7 +320,7 @@ impl CoreRuntime {
                 let now = Instant::now();
                 let watch = SourceWatch::for_session(session, &id, now);
                 watch.cohub_live_at = Some(now);
-                watch.refresh_generation = watch.refresh_generation.wrapping_add(1);
+                watch.refresh_generation = SourceWatch::next_generation();
                 watch.refresh_requested = false;
                 watch.next_check = now + COHUB_LIVENESS_INTERVAL;
             }

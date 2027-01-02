@@ -11,6 +11,8 @@ use std::{collections::BTreeMap, sync::Arc};
 pub struct LoadedConversationGroup {
     pub group: ConversationGroup,
     pub indices: Vec<u32>,
+    /// Present when signals only describe the loaded rows, without a host summary.
+    pub signals_loaded_only: Option<u32>,
 }
 
 #[derive(Debug, uniffi::Enum)]
@@ -105,9 +107,9 @@ impl LoadedConversationWindow {
                 .map(Into::into)
                 .collect();
             if !keys.is_empty() {
-                let retains_read_review = keys.contains(&ConversationGroupKey::Status {
-                    status: ConversationStatusGroup::Idle,
-                });
+                let retains_read_review =
+                    super::conversation_activity_status(row.activity, row.unread)
+                        == crate::ConversationActivityStatus::Read;
                 for host in &self.rows[source(index)].source_groups {
                     let retained_read_group = retains_read_review
                         && *host
@@ -131,12 +133,17 @@ impl LoadedConversationWindow {
                     && (device_in_scope
                         || page.key == ConversationGroupKey::Pinned && page.total != 0)
             })
-            .map(|group| {
+            .map(|mut group| {
+                let signals_loaded_only = (!archived && group.signals.is_none()).then_some(0);
+                if signals_loaded_only.is_some() {
+                    group.signals = Some(ConversationGroupSignals::default());
+                }
                 (
                     group.key.clone(),
                     LoadedConversationGroup {
                         group,
                         indices: vec![],
+                        signals_loaded_only,
                     },
                 )
             })
@@ -172,8 +179,13 @@ impl LoadedConversationWindow {
                         signals: (!archived).then_some(signals),
                     },
                     indices: vec![],
+                    signals_loaded_only: (!archived).then_some(indices.len() as u32),
                 });
             group.group.loaded = indices.len() as u32;
+            if group.signals_loaded_only.is_some() {
+                group.group.signals = Some(signals);
+                group.signals_loaded_only = Some(group.group.loaded);
+            }
             group.group.latest_activity_unix_ms = group.group.latest_activity_unix_ms.max(latest);
             group.indices = indices
                 .into_iter()

@@ -40,10 +40,14 @@ fn omitted_effort_leaves_the_native_default_even_with_a_composer_last_choice() {
     let mut input = core
         .conversation_next_turn_input(&runtime, None, None, None)
         .unwrap();
-    input.known_efforts = Some(ModelEfforts {
-        model: Some(selection.clone()),
-        levels: vec!["medium".into(), "high".into()],
-    });
+    input.known_efforts = Some(
+        ModelEfforts::new(
+            input.runtime_id.clone(),
+            Some(selection.clone()),
+            velune_application_api::EffortSource::NativeCatalog,
+        )
+        .known(Some(vec!["medium".into(), "high".into()]), 1),
+    );
     let next = velune_application_api::resolve_next_turn(input);
     assert_eq!(next.effective_effort.as_deref(), Some("high"));
     assert_eq!(
@@ -251,6 +255,7 @@ fn turn_model_pair_agrees_in_history_and_next_turn() {
             id: user_id.into(),
             role: MessageRole::User,
             timestamp_unix_ms: None,
+            timestamp_is_observed: false,
             blocks: vec![MessageBlock::Text {
                 text: "persisted prompt".into(),
             }],
@@ -301,18 +306,18 @@ fn turn_model_pair_agrees_in_history_and_next_turn() {
                 provider
                     .models
                     .iter()
-                    .map(|model| RuntimeModel::managed(&provider.name, model, Vec::new()))
+                    .map(|model| RuntimeModel::managed(&provider.name, model, None))
             })
             .collect();
         catalog.push(RuntimeModel {
             name: physical.into(),
             selection: native.clone(),
-            reasoning_efforts: Vec::new(),
+            reasoning_efforts: Some(Vec::new()),
             provider_model_id: None,
             is_default: true,
             managed_unavailable: None,
         });
-        basis.catalog = Some(catalog);
+        basis.catalog = Some(RuntimeModelCatalog::from_models(catalog));
         let next = velune_application_api::resolve_next_turn(basis);
         let matches = settings.model.as_deref() == Some(expected_name)
             && settings.model_selection.as_ref() == Some(expected_model)
@@ -681,6 +686,7 @@ for line in sys.stdin:
             text: "Synthetic prior turn".into(),
         }],
         timestamp_unix_ms: None,
+        timestamp_is_observed: false,
         turn_usage: None,
         branch_point: None,
         agent_source: None,
@@ -693,7 +699,7 @@ for line in sys.stdin:
         models
             .iter()
             .find(|row| &row.selection == selection)
-            .map(|row| row.reasoning_efforts.clone())
+            .and_then(|row| row.reasoning_efforts.clone())
     };
     let new_turn = core
         .runtime_models_for(&runtime.id, None, None, Some("claude-new-model"))
@@ -735,28 +741,38 @@ for line in sys.stdin:
         "claude-new-model\nclaude-other-model\n",
         "a model's capabilities are shared across drafts and existing conversations"
     );
-    assert_eq!(
-        core.resolve_target_effort(
-            &runtime,
-            None,
-            conversation,
-            Some(&replacement),
-            Some("medium")
-        )
-        .unwrap()
-        .as_deref(),
-        Some("medium")
-    );
-    assert_eq!(
-        core.resolve_target_effort(&runtime, None, conversation, Some(&model), Some("xhigh"))
-            .unwrap()
-            .as_deref(),
-        Some("xhigh")
-    );
-    assert!(
-        core.resolve_target_effort(&runtime, None, conversation, Some(&model), Some("high"))
-            .is_err()
-    );
+    for (selected, level, accepted) in [
+        (&replacement, "medium", true),
+        (&replacement, "xhigh", false),
+        (&model, "xhigh", true),
+        (&model, "high", false),
+    ] {
+        let head = core.conversation_head().unwrap();
+        let mut input = core
+            .next_turn_defaults(&runtime, None, Some(&head))
+            .unwrap();
+        input.kept = Some(velune_application_api::TurnChoice {
+            model: Some(selected.clone()),
+            effort: Some(level.into()),
+            ..Default::default()
+        });
+        input.known_efforts =
+            Some(core.effort_observation(&runtime, None, Some(conversation), Some(selected)));
+        let next = velune_application_api::resolve_next_turn(input);
+        assert_eq!(next.can_start, accepted);
+        assert_eq!(
+            next.effort_observation.unwrap().catalog_model.as_deref(),
+            match selected {
+                ModelSelection::Native { model_id, .. } => Some(model_id.as_str()),
+                _ => None,
+            }
+        );
+        assert_eq!(
+            core.resolve_target_effort(&runtime, None, conversation, Some(selected), Some(level))
+                .is_ok(),
+            accepted
+        );
+    }
     assert!(
         core.runtime_models(runtime.id)
             .unwrap()

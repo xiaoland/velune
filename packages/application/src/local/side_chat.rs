@@ -20,7 +20,7 @@ impl SideChat {
             unread: false,
             expires_at: None,
             id,
-            title: velune_conversation::ConversationTitle::Native(format!("侧聊：{parent_title}")),
+            title: velune_conversation::ConversationTitle::Native(parent_title.to_string()),
             reference,
             prior: Vec::new(),
             prior_executions: Default::default(),

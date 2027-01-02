@@ -97,14 +97,16 @@ fn cohub_address_value_bindings_keep_choices_and_transcript_deltas_address_scope
             runtime_id: address.into(),
             runtime_type: None,
             providers: vec![],
-            catalog: Some(vec![RuntimeModel {
-                name: "Fixture model".into(),
-                selection: model.clone(),
-                provider_model_id: None,
-                reasoning_efforts: vec![],
-                is_default: false,
-                managed_unavailable: None,
-            }]),
+            catalog: Some(velune_application_api::RuntimeModelCatalog::from_models(
+                vec![RuntimeModel {
+                    name: "Fixture model".into(),
+                    selection: model.clone(),
+                    provider_model_id: None,
+                    reasoning_efforts: Some(vec![]),
+                    is_default: false,
+                    managed_unavailable: None,
+                }],
+            )),
             known_efforts: None,
             permission_options: None,
             turn_settings: vec![],
@@ -141,7 +143,6 @@ fn cohub_address_value_bindings_keep_choices_and_transcript_deltas_address_scope
             owner_id: owner.into(),
             default_runtime_id: address.into(),
             input: input.clone(),
-            validated_managed_effort: None,
             history_input: None,
         };
         assert_eq!(

@@ -90,11 +90,11 @@ extension ConversationWindowModel {
 
     func resumeFromList(_ address: ConversationAddress) {
         if let shown = Self.liveWindows.lazy.filter({ $0.canShow(address.device) }).compactMap({ $0.tab(showing: address)?.1 }).first {
-            guard shown.store.canResume else { return list.recordProblem(L10n.text("此会话当前不能继续"), source: L10n.text("继续会话")) }
+            guard shown.store.canResume else { return list.presentOperationNotice(L10n.text("此会话当前不能继续"), source: L10n.text("继续会话")) }
             return shown.store.continueTurn()
         }
         backgroundConversations.resume(makeTab(opening: address)) { [weak self] problem in
-            self?.list.recordProblem(problem, source: L10n.text("继续会话"))
+            self?.list.presentOperationNotice(problem, source: L10n.text("继续会话"))
         }
     }
 

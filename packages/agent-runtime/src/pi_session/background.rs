@@ -2,7 +2,7 @@ use super::{PendingAction, PiSession};
 use crate::conversation::{
     BackgroundTaskInfo, BackgroundTaskList, BackgroundTaskOutput, BackgroundTaskStatus,
 };
-use crate::work::{BackgroundState, BackgroundTask};
+use crate::work::{BackgroundState, BackgroundTask, BackgroundWorkKind};
 use crate::{Error, PiOperation, Result};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashSet};
@@ -43,6 +43,16 @@ impl PiSession {
                     .get(id)
                     .and_then(|task| task.conversation_id.clone()),
                 state: *state,
+                kind: match self
+                    .background
+                    .task_items
+                    .get(id)
+                    .map(|task| task.kind.as_str())
+                {
+                    Some("shell" | "delegate") => BackgroundWorkKind::Task,
+                    Some("subagent") => BackgroundWorkKind::Subagent,
+                    _ => BackgroundWorkKind::Unknown,
+                },
             })
             .chain(self.background.children.iter().map(|(path, (state, _))| {
                 BackgroundTask {
@@ -51,6 +61,7 @@ impl PiSession {
                         .snapshot()
                         .map(|snapshot| format!("{}:{path}", snapshot.conversation.runtime_id)),
                     state: *state,
+                    kind: BackgroundWorkKind::Subagent,
                 }
             }))
             .collect()

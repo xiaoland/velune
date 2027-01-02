@@ -72,6 +72,7 @@ extension Notification.Name {
         }
     }
     private var file: URL?
+    private var problemTransport: Transport?
     private var report: (String) -> Void = { _ in }
 
     private func zoomAfterAdjusting(by step: Int) -> Int {
@@ -84,30 +85,33 @@ extension Notification.Name {
     func adjustZoom(by step: Int) { values.zoomPercent = zoomAfterAdjusting(by: step) }
     func resetZoom() { values.zoomPercent = 100 }
 
-    func load(home: URL?, report: @escaping (String) -> Void) {
+    func load(home: URL?, problemTransport: Transport? = nil, report: @escaping (String) -> Void) {
         self.report = report
+        self.problemTransport = problemTransport
         file = nil
         values = AppearanceValues()
         guard let home else { values = AppearanceValues(); return }
         let target = home.appendingPathComponent("mac-appearance.json")
         if FileManager.default.fileExists(atPath: target.path) {
+            let attempt = ProblemWork.beforeSynchronousOperation(transport: problemTransport)
+            let deliver: (String) -> Void = { detail in ProblemWork.$current.withValue(attempt) { report(detail) } }
             switch Result(catching: {
                 try Self.migrateLegacyWidthIfNeeded(at: target)
                 return try JSONDecoder().decode(AppearanceValues.self, from: Data(contentsOf: target))
             }) {
             case .success(var saved):
                 guard saved.composerWidthRatio.isFinite, (0.5...1).contains(saved.composerWidthRatio) else {
-                    report(L10n.text("外观配置中的输入区宽度无效；保留原文件，外观更改不会写入"))
+                    deliver(L10n.text("外观配置中的输入区宽度无效；保留原文件，外观更改不会写入"))
                     return
                 }
                 guard AppearanceValues.zoomSteps.contains(saved.zoomPercent) else {
-                    report(L10n.text("外观配置中的缩放比例无效；保留原文件，外观更改不会写入"))
+                    deliver(L10n.text("外观配置中的缩放比例无效；保留原文件，外观更改不会写入"))
                     return
                 }
                 if saved.zoomPercent == 100 { saved.zoomPercent = 100 }
                 values = saved
                 file = target
-            case .failure(let error): report(L10n.text("{value}；保留原文件，外观更改不会写入", error.localizedDescription))
+            case .failure(let error): deliver(L10n.text("{value}；保留原文件，外观更改不会写入", error.localizedDescription))
             }
         } else {
             file = target
@@ -148,10 +152,11 @@ extension Notification.Name {
         return number.doubleValue
     }
     private func persist(_ target: URL) {
+        let attempt = ProblemWork.beforeSynchronousOperation(transport: problemTransport)
         let result = Result {
             try FileManager.default.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
             try JSONEncoder().encode(values).write(to: target, options: .atomic)
         }
-        if case .failure(let error) = result { report(error.localizedDescription) }
+        if case .failure(let error) = result { ProblemWork.$current.withValue(attempt) { report(error.localizedDescription) } }
     }
 }

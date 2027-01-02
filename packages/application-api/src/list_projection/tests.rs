@@ -149,6 +149,31 @@ fn host_match_total_survives_partial_loading_and_impossible_totals_are_rebuilt()
     assert_eq!(groups[0].indices, [0]);
     assert_eq!(groups[0].group.total, 3);
     assert!(!groups[0].group.collapsed);
+    assert_eq!(groups[0].signals_loaded_only, Some(1));
+    let complete_signals = crate::ConversationGroupSignals {
+        unread: 2,
+        ..Default::default()
+    };
+    let complete = window.project(
+        vec![ConversationGroup {
+            signals: Some(complete_signals),
+            ..page.clone()
+        }],
+        preferences.clone(),
+        false,
+        LoadedConversationSearch::None,
+        true,
+    );
+    assert_eq!(complete[0].group.signals, Some(complete_signals));
+    assert_eq!(complete[0].signals_loaded_only, None);
+    let unloaded = LoadedConversationWindow::new(vec![]).project(
+        vec![page.clone()],
+        preferences.clone(),
+        false,
+        LoadedConversationSearch::None,
+        true,
+    );
+    assert_eq!(unloaded[0].signals_loaded_only, Some(0));
     let local = window.project(
         vec![page.clone()],
         preferences.clone(),
@@ -174,6 +199,7 @@ fn host_match_total_survives_partial_loading_and_impossible_totals_are_rebuilt()
     assert_eq!(rebuilt[0].indices, [0]);
     assert_eq!(rebuilt[0].group.total, 1);
     assert!(rebuilt[0].group.signals.is_some());
+    assert_eq!(rebuilt[0].signals_loaded_only, Some(1));
 }
 
 #[test]
@@ -190,6 +216,9 @@ fn status_attention_membership_is_additive_even_when_attention_is_first() {
         running: true,
         own_running: true,
         background_running: false,
+        background_tasks_running: false,
+        subagents_running: false,
+        background_kind_unknown: false,
         blocks_idle_submission: true,
         stop_target: None,
         can_stop_background: false,
@@ -468,4 +497,151 @@ fn the_host_group_retains_an_open_read_row_in_client_projection() {
                 status: ConversationStatusGroup::Attention,
             }
     }));
+}
+
+#[test]
+fn main_and_background_activity_have_independent_read_and_group_states() {
+    use crate::{
+        ConversationActivityFact, ConversationActivityStatus as Status, ConversationGroupSignals,
+        ConversationMenuAction as Action, ConversationMenuTarget, conversation_menu_operations,
+    };
+    use ConversationStatusGroup as Group;
+    for own in [false, true] {
+        for background in [false, true] {
+            for waiting in [false, true] {
+                for unread in [false, true] {
+                    let mut input = row("session", "Conversation", None, &[]);
+                    let mut fact =
+                        ConversationActivityFact::inactive("runtime".into(), input.id.clone());
+                    fact.own_running = own;
+                    fact.background_running = background;
+                    fact.background_tasks_running = background;
+                    fact.running = own || background;
+                    fact.needs_attention = waiting;
+                    fact.attention_count = u32::from(waiting);
+                    fact.can_stop_background = background;
+                    input.activity = Some(fact.clone());
+                    input.unread = unread;
+                    let row = ListRow::from(&input);
+                    let expected_status = if own {
+                        Status::Active
+                    } else if unread {
+                        Status::Unread
+                    } else {
+                        Status::Read
+                    };
+                    let status = conversation_activity_status(row.activity, row.unread);
+                    assert_eq!(
+                        status, expected_status,
+                        "{own}/{background}/{waiting}/{unread}"
+                    );
+                    let groups: Vec<ConversationGroupKey> = row
+                        .groups(
+                            &ConversationBrowserPreferences {
+                                grouping: ConversationBrowserGrouping::Status,
+                                ..Default::default()
+                            },
+                            false,
+                            true,
+                            || true,
+                        )
+                        .into_iter()
+                        .map(Into::into)
+                        .collect();
+                    for (group, expected) in [
+                        (Group::Attention, waiting),
+                        (Group::Running, own || background),
+                        (Group::Review, unread && !own),
+                        (Group::Idle, !own && !background && !unread),
+                    ] {
+                        assert_eq!(
+                            groups.contains(&ConversationGroupKey::Status { status: group }),
+                            expected,
+                            "{own}/{background}/{waiting}/{unread}: {group:?}"
+                        );
+                    }
+                    let mut signals = ConversationGroupSignals::default();
+                    row.add_signals(&mut signals);
+                    assert_eq!(signals.waiting, u32::from(waiting));
+                    assert_eq!(signals.running, u32::from(own));
+                    assert_eq!(signals.background_running, u32::from(background && !own));
+                    assert_eq!(signals.unread, u32::from(unread && !own));
+                    let group_run = conversation_group_run_indicator(signals);
+                    assert_eq!(
+                        group_run,
+                        if own {
+                            ConversationRunIndicator::Running
+                        } else if background {
+                            ConversationRunIndicator::Background
+                        } else {
+                            ConversationRunIndicator::None
+                        }
+                    );
+                    let indicator = conversation_list_indicator(Some(fact.clone()), status);
+                    assert_eq!(
+                        indicator.activity,
+                        if waiting {
+                            ConversationRunIndicator::Waiting
+                        } else if own {
+                            ConversationRunIndicator::Running
+                        } else if background {
+                            ConversationRunIndicator::BackgroundTasks
+                        } else {
+                            ConversationRunIndicator::None
+                        }
+                    );
+                    assert_eq!(indicator.unread, unread && !own);
+                    assert_eq!(
+                        conversation_list_indicator(Some(fact.clone()), Status::Unread).unread,
+                        !own,
+                        "stale unread status must still respect ownership even when waiting"
+                    );
+                    let operations = conversation_menu_operations(
+                        vec![ConversationMenuTarget {
+                            manageable: true,
+                            status,
+                            activity: Some(fact),
+                            ..Default::default()
+                        }],
+                        None,
+                    );
+                    let has = |action| {
+                        operations
+                            .iter()
+                            .any(|op| op.action == action && op.blocked.is_none())
+                    };
+                    assert_eq!(has(Action::MarkRead), unread && !own);
+                    assert_eq!(has(Action::MarkUnread), !unread && !own);
+                    assert_eq!(has(Action::StopBackground), background);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn background_indicators_describe_known_work_and_mixed_or_unknown_work() {
+    use crate::{ConversationActivityFact, ConversationActivityStatus};
+    let mut fact = ConversationActivityFact::inactive("runtime".into(), "parent".into());
+    fact.running = true;
+    fact.background_running = true;
+    for (tasks, agents, expected) in [
+        (true, false, ConversationRunIndicator::BackgroundTasks),
+        (false, true, ConversationRunIndicator::Subagents),
+        (true, true, ConversationRunIndicator::Background),
+        (false, false, ConversationRunIndicator::Background),
+    ] {
+        fact.background_tasks_running = tasks;
+        fact.subagents_running = agents;
+        let indicator =
+            conversation_list_indicator(Some(fact.clone()), ConversationActivityStatus::Unread);
+        assert_eq!(indicator.activity, expected);
+        assert!(indicator.unread);
+    }
+    fact.background_tasks_running = true;
+    fact.background_kind_unknown = true;
+    assert_eq!(
+        conversation_list_indicator(Some(fact), ConversationActivityStatus::Unread).activity,
+        ConversationRunIndicator::Background
+    );
 }

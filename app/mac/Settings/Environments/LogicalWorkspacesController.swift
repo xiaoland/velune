@@ -195,11 +195,12 @@ final class LogicalWorkspacesController: EnvironmentSheetController {
         rebuild()
         Task { [weak self] in
             guard let self else { return }
+            let problemWork = await ProblemWork.beginAsync(transport: store.transport)
             do {
                 try await operation()
                 feedback?.finish(succeeded: true)
             } catch {
-                self.error = store.recordProblem(error, source: source)?.localizedDetail ?? L10n.diagnostic(error.localizedDescription)
+                self.error = store.recordProblem(error, source: source, work: problemWork)?.localizedDetail ?? L10n.diagnostic(error.localizedDescription)
                 feedback?.finish(succeeded: false)
             }
             pending = false

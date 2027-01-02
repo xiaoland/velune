@@ -1,8 +1,9 @@
 use crate::BindingError;
 use std::{path::Path, sync::Arc};
 use velune_application_api::{
-    ComposerCatalog, ComposerPlan, ComposerRuntimeChoice, ComposerTargetBasis,
-    ComposerTargetChoices, Failure, FailureClass, PreparedComposerTarget, RuntimeComposerChoices,
+    ComposerPlan, ComposerRuntimeChoice, ComposerTargetBasis, ComposerTargetChoices,
+    ConfigurationSnapshot, Failure, FailureClass, PreparedComposerTarget, RuntimeComposerChoices,
+    RuntimeModelCatalog,
 };
 use velune_telemetry::{
     TelemetryExportHealth, TelemetryPreference, TelemetryPreparation, TelemetryProfile,
@@ -11,6 +12,8 @@ use velune_telemetry::{
 
 #[cfg(test)]
 mod composer_tests;
+#[cfg(test)]
+mod problem_tests;
 
 #[derive(Clone, uniffi::Record)]
 pub struct BindingTelemetryOptions {
@@ -63,7 +66,7 @@ impl VeluneTelemetry {
         &self,
         prepared: PreparedComposerTarget,
         choices: Option<ComposerTargetChoices>,
-        catalog: ComposerCatalog,
+        catalog: Option<RuntimeModelCatalog>,
         reuse_preference: bool,
     ) -> Option<ComposerPlan> {
         tracing::dispatcher::with_default(&self.owner.dispatch(), || {
@@ -80,7 +83,7 @@ impl VeluneTelemetry {
         &self,
         prepared: PreparedComposerTarget,
         choices: Option<ComposerTargetChoices>,
-        catalog: ComposerCatalog,
+        catalog: Option<RuntimeModelCatalog>,
         window: Option<ComposerRuntimeChoice>,
         application: Option<RuntimeComposerChoices>,
         reuse_preference: bool,
@@ -101,7 +104,7 @@ impl VeluneTelemetry {
         &self,
         basis: ComposerTargetBasis,
         choices: ComposerTargetChoices,
-        catalog: ComposerCatalog,
+        catalog: Option<RuntimeModelCatalog>,
         reuse_preference: bool,
     ) -> Option<ComposerPlan> {
         tracing::dispatcher::with_default(&self.owner.dispatch(), || {
@@ -109,6 +112,45 @@ impl VeluneTelemetry {
         })
     }
 
+    pub fn begin_problem_attempt(&self, scope: String) -> Result<u64, BindingError> {
+        Ok(self.owner.begin_problem_attempt(&scope)?)
+    }
+
+    pub fn reconcile_configuration_problems(
+        &self,
+        scope: String,
+        peer_id: String,
+        device_name: String,
+        attempt: u64,
+        snapshot: ConfigurationSnapshot,
+        occurred_at_unix_ms: i64,
+    ) -> Result<velune_telemetry::ProblemSnapshot, BindingError> {
+        Ok(self.owner.reconcile_configuration_problems(
+            &scope,
+            peer_id,
+            device_name,
+            attempt,
+            snapshot,
+            occurred_at_unix_ms,
+        )?)
+    }
+
+    pub fn apply_problem_event(
+        &self,
+        scope: String,
+        event: velune_telemetry::ProblemEvent,
+    ) -> Result<velune_telemetry::ProblemSnapshot, BindingError> {
+        Ok(self.owner.apply_problem_event(&scope, event)?)
+    }
+
+    pub fn problem_records(
+        &self,
+        scope: String,
+    ) -> Result<velune_telemetry::ProblemSnapshot, BindingError> {
+        Ok(self.owner.problem_records(&scope)?)
+    }
+
+    // Transitional projections; remove after the 7b client migration.
     pub fn problems(
         &self,
         scope: String,

@@ -150,7 +150,7 @@ while True:
         .iter()
         .find(|item| item.conversation_id == child_id)
         .expect("child work activity");
-    assert!(child_activity.running);
+    assert!(child_activity.running && child_activity.own_running);
     assert!(
         !child_activity.blocks_idle_submission,
         "background work is running but must not block the parent's composer"
@@ -161,6 +161,7 @@ while True:
         .find(|item| item.conversation_id == parent_id)
         .expect("parent aggregate activity");
     assert!(parent_activity.running && parent_activity.background_running);
+    assert!(!parent_activity.own_running && parent_activity.subagents_running);
     let first = core.snapshot_result().unwrap().snapshot.unwrap();
     assert_child_view(&first, RunState::Elsewhere);
 
@@ -196,6 +197,7 @@ while True:
         .find(|item| item.conversation_id == parent_id)
         .expect("sibling work keeps the parent active");
     assert!(parent_activity.running && parent_activity.background_running);
+    assert!(!parent_activity.own_running && parent_activity.subagents_running);
     assert!(!root.join("child.jsonl").exists());
 
     core.parked[0].pi().unwrap().shutdown().unwrap();

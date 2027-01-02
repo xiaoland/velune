@@ -1,6 +1,8 @@
 package app.velune.android
 
-import app.velune.bindings.application.FailureClass
+import kotlinx.coroutines.flow.map
+import app.velune.bindings.application.ComposerSubmissionStatus
+import app.velune.bindings.application.FirstTurnOutcome
 import app.velune.bindings.conversation.EditPlacement
 import app.velune.bindings.conversation.InputAccess
 import app.velune.bindings.conversation.MessageRole
@@ -63,9 +65,10 @@ private suspend fun ConversationModel.historyEditOptions(runtime: String, settin
 internal fun ConversationModel.historyEditActions(open: (ConversationTarget.Existing) -> Unit) = HistoryEditActions(
     review = ::reviewHistoryEdit,
     executionOptions = ::historyEditOptions,
-    refreshCatalog = { options ->
-        historyEditor.refreshCatalog(checkNotNull(snapshot), options)
+    refreshCatalog = { options, mode ->
+        historyEditor.refreshCatalog(checkNotNull(snapshot), options, mode)
     },
+    catalogChanges = hub.requests.dataChanges(peer, app.velune.bindings.application.DataTopic.RUNTIME_MODELS).map { Unit },
     readAttachment = { review, index ->
         val current = checkNotNull(snapshot) { L10n.text("原会话尚未就绪，请重试") }
         historyEditor.readAttachment(current, review, index)
@@ -86,28 +89,45 @@ private fun ConversationModel.editMessage(
         done(HistoryEditResult.HistoryChanged)
         return@act
     }
+    val submissionId = newComposerSubmissionId()
+    val problem = hub.problems.begin("history_edit_target", "同步执行配置", ProblemLocation(peer, current.conversation.id), submissionId)
     val (edited, target) = try {
-        historyEditor.edit(current, submission)
+        composer.beginHistoryDelivery(submissionId)
+        historyEditor.edit(current, submission, submissionId)
     } catch (error: CancellationException) {
         throw error
     } catch (error: Exception) {
+        val receipt = try {
+            composer.querySubmission(submissionId)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            null
+        }
         when {
             error.historyEditFailureCode() == "edit_history_changed" -> done(HistoryEditResult.HistoryChanged)
-            (error as? BindingException.Diagnostic)?.failureClass == FailureClass.OUTCOME_UNKNOWN -> done(HistoryEditResult.Unconfirmed)
+            receipt?.status == ComposerSubmissionStatus.ACCEPTED -> done(HistoryEditResult.Applied())
+            receipt?.status != ComposerSubmissionStatus.NOT_SENT -> done(HistoryEditResult.Unconfirmed)
             else -> throw error
         }
         return@act
+    } finally {
+        composer.completeSubmissionAttempt(submissionId)
     }
     val result = edited.result
     onListChanged()
-    this.submission.continuationFailure(result)?.let { detail ->
-        if (result.snapshot != null && placement != EditPlacement.FORK) apply(result, current)
-        if (result.continuation?.dispatch is app.velune.bindings.application.ContinuationDispatch.Unknown) {
+    when (val outcome = edited.outcome) {
+        is FirstTurnOutcome.Unknown -> {
+            if (result.snapshot != null && placement != EditPlacement.FORK) apply(result, current)
             done(HistoryEditResult.Unconfirmed)
-        } else {
-            done(HistoryEditResult.Failed(detail))
+            return@act
         }
-        return@act
+        is FirstTurnOutcome.NotSent -> {
+            if (result.snapshot != null && placement != EditPlacement.FORK) apply(result, current)
+            done(HistoryEditResult.Failed(L10n.diagnostic(outcome.failure.message)))
+            return@act
+        }
+        is FirstTurnOutcome.Sent, is FirstTurnOutcome.Accepted -> Unit
     }
     val sync = edited.target
     when (val outcome = sync?.outcome) {
@@ -115,9 +135,9 @@ private fun ConversationModel.editMessage(
             outcome.update.state?.let { composer.acceptEditedTarget(it) }
         }
         is EditedTargetOutcome.Pending -> {
-            hub.pendingEditedTargets[peer to sync.conversationId] = target
-            val message = L10n.text("编辑已发送，执行配置暂未同步")
-            hub.problems.record("history_edit_target", ProblemLocation(peer, sync.conversationId), IllegalStateException(L10n.text("{0}：{1}", message, outcome.detail)))
+            val attempt = problem?.withConversation(sync.conversationId)
+            hub.pendingEditedTargets[peer to sync.conversationId] = PendingEditedTarget(target, attempt)
+            hub.problems.fail(attempt, IllegalStateException(L10n.text("编辑已发送，执行配置暂未同步：{value}", outcome.detail)))
         }
         null -> Unit
     }

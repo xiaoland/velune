@@ -42,6 +42,10 @@ fn history_prefers_recorded_model_then_current_but_rejects_deleted_managed_model
         .catalog
         .as_mut()
         .unwrap()
+        .last_good
+        .as_mut()
+        .unwrap()
+        .models
         .push(model(native("retired"), "Original", &["high"]));
     assert_eq!(
         resolve_history_turn(target.clone(), Some(original.clone())).delivery_model,

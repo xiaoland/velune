@@ -58,7 +58,7 @@ import VeluneBindings
         table.selectionChanged = { [weak self] in
             guard let self else { return }
             selectedRowID = table.selection.first
-            selection.id = selectedRowID.flatMap(UUID.init(uuidString:))
+            selection.id = selectedRowID.flatMap { self.entry($0)?.id }
             refreshDetail()
         }
         table.returnActivates = true
@@ -76,7 +76,7 @@ import VeluneBindings
                     pasteboard.setString(value(), forType: .string)
                 }
             }
-            copy(L10n.text("复制问题编号")) { entry.id.uuidString }
+            copy(L10n.text("复制问题编号")) { entry.id }
             if let operation = entry.problem.operationID, !operation.isEmpty {
                 copy(L10n.text("复制操作编号")) { operation }
             }
@@ -91,9 +91,9 @@ import VeluneBindings
         refresh()
     }
 
-    private var selected: MergedProblem? { model.entries.first { $0.id == selection.id } }
+    private var selected: MergedProblem? { (model.entries + model.storageFailures + model.notices).first { $0.id == selection.id } }
 
-    private func entry(_ id: String) -> MergedProblem? { model.entries.first { $0.id.uuidString == id } }
+    private func entry(_ id: String) -> MergedProblem? { (model.entries + model.storageFailures + model.notices).first { $0.id == id } }
 
     private func refresh() {
         var rows: [ToolTable.Row] = []
@@ -121,18 +121,18 @@ import VeluneBindings
                                   symbol: "exclamationmark.triangle", help: L10n.diagnostic(item.detail)))
             }
         }
-        for entry in model.entries.reversed() {
+        for entry in (model.entries + model.storageFailures + model.notices).reversed() {
             let problem = entry.problem
             let date = problem.occurredAt.formatted(.dateTime.month().day().hour().minute().second())
             let metadata = entry.device.isEmpty ? date : L10n.text("{0}，{1}", date, entry.device)
-            let state = problem.resolvedAt == nil ? L10n.text("未恢复") : L10n.text("已恢复")
+            let state = problem.stateText
             let detail = problem.explanation ?? problem.localizedDetail
-            rows.append(.init(id: entry.id.uuidString, title: problem.headline, detail: detail, footnote: metadata,
-                              symbol: problem.resolvedAt == nil ? "exclamationmark.triangle" : "checkmark.circle",
+            rows.append(.init(id: entry.id, title: problem.headline, detail: detail, footnote: metadata,
+                              symbol: problem.isOpen ? "exclamationmark.triangle" : "checkmark.circle",
                               help: [state, metadata, detail, problem.explanation.map { _ in problem.localizedDetail }].compactMap { $0 }.joined(separator: "\n")))
         }
         let validIDs = Set(rows.map(\.id))
-        let activeRowID = selection.id?.uuidString ?? (selectedRowID.flatMap { validIDs.contains($0) ? $0 : nil })
+        let activeRowID = selection.id ?? (selectedRowID.flatMap { validIDs.contains($0) ? $0 : nil })
         selectedRowID = activeRowID
         table.apply(rows, selection: activeRowID.map { [$0] } ?? [])
 

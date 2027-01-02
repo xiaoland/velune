@@ -62,6 +62,7 @@ import VeluneBindings
               hub.controller(peerID)?.phase == .connected else { return false }
         let peer = hub.store(for: peerID)
         let activity = "project-library-sync-\(peerID)"
+        let work = await ProblemWork.beginAsync(transport: local.transport)
         do {
             let outgoing = try await local.projectChanges().state
             let exchanged = try await peer.projectChanges(merging: outgoing).state
@@ -71,11 +72,11 @@ import VeluneBindings
                 // A local edit can arrive while the exchange is in flight.
                 if merged.state != exchanged { pending.insert(peerID) }
             }
-            local.clearActivityProblem(activity)
+            local.clearActivityProblem(activity, work: work)
             return true
         } catch {
             if hub.controller(peerID)?.phase == .connected {
-                local.recordProblem(error, source: L10n.text("同步项目资料库"), activityKey: activity, presentWindow: false)
+                local.recordProblem(error, source: L10n.text("同步项目资料库"), activityKey: activity, presentWindow: false, work: work)
             }
             return false
         }

@@ -415,6 +415,15 @@ impl Owner {
     }
 
     fn dispatch(&self, work: api::Result<Background>, reply: Reply) -> DispatchResult {
+        self.dispatch_probe(work, reply, false)
+    }
+
+    fn dispatch_probe(
+        &self,
+        work: api::Result<Background>,
+        reply: Reply,
+        settle: bool,
+    ) -> DispatchResult {
         let work = match work {
             Ok(work) => work,
             Err(error) => return Err((reply, error)),
@@ -423,7 +432,7 @@ impl Owner {
         let accepted = queued.clone();
         if let Err(error) = self.configuration_worker.schedule(Box::new(move || {
             if let Some(reply) = accepted.lock().expect("configuration reply").take()
-                && !reply.is_closed()
+                && (settle || !reply.is_closed())
             {
                 work(reply);
             }

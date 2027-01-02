@@ -113,7 +113,11 @@ import VeluneBindings
         let window = ConversationWindowModel(application: device, kind: .workspace)
         let store = window.focused.store
         store.start(.open(conversationID))
-        wait("Codex 首页应直接可发送") { store.canSend && store.nextTurn?.effortReady == true }
+        wait("Codex 首页应直接可发送", detail: {
+            "canSend=\(store.canSend) opening=\(store.isOpeningConversation) runState=\(String(describing: store.snapshot?.runState)) "
+                + "actions=\(String(describing: store.snapshot?.actions)) next=\(String(describing: store.nextTurn)) "
+                + "problems=\(device.problems.map(\.detail))"
+        }) { store.canSend && store.nextTurn?.canStart == true }
         return window
     }
     let initial = Transport(stateDirectory: home, resourcesDirectory: fixture)
@@ -144,8 +148,13 @@ import VeluneBindings
     let window = show(reopened)
     let tab = window.focused
     let store = tab.store
-    wait("重新打开窗口应回填原生模型和 effort") {
-        store.nextTurn?.model == selection && store.nextTurn?.effectiveEffort == "high"
+    wait("重新打开窗口应回填原生模型和 effort", detail: {
+        "next=\(String(describing: store.nextTurn)) catalog=\(String(describing: store.nextTurnAgentID.flatMap { store.modelCatalog(for: $0) })) "
+            + "settings=\(store.snapshot?.transcriptTurns.compactMap(\.settings) ?? [])"
+    }) {
+        // Once the catalog is read, a saved choice without a provider takes the matching entry's provider.
+        guard case .native(_, "model-b")? = store.nextTurn?.model, store.nextTurn?.effortReady == true else { return false }
+        return store.nextTurn?.effectiveEffort == "high"
     }
     precondition(!FileManager.default.fileExists(atPath: fixture.appendingPathComponent("history-calls").path))
     let coldUsage = store.conversationStatus.usage
@@ -190,7 +199,10 @@ import VeluneBindings
     edit.target.chooseModel(selection)
     edit.target.chooseEffort("high")
     edit.editor.restoreSavedDraft(.init(text: "edit the older page", attachments: [attachment]))
-    wait("旧页编辑器可提交") { edit.canSubmit || edit.failure != nil }
+    wait("旧页编辑器可提交", detail: {
+        "editability=\(String(describing: store.editability(of: old))) submitting=\(store.submissionInProgress) "
+            + "next=\(String(describing: edit.next)) notice=\(edit.noticeText ?? "-") generating=\(store.isGenerating)"
+    }) { edit.canSubmit || edit.failure != nil }
     precondition(edit.canSubmit, edit.noticeText ?? "旧页编辑不可用")
     edit.send(in: window)
     wait("等待原地替换回执") { tab.editing == nil || edit.failure != nil || edit.confirmationRevision != nil }

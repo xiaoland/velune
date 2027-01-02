@@ -2,6 +2,7 @@ use super::{
     ExecutionBackends, TelemetryContext,
     attempts::{Exchange, dispatch},
     credentials::CredentialResolver,
+    failure::{FailureOrigin, GatewayFailure},
     routes::{Route, RouteTarget},
     wire::{
         DispatchGuard, WireEvent, error_response, forward_headers, rejected, response,
@@ -105,12 +106,22 @@ async fn gemini(
     request: Request<Body>,
 ) -> Response<Body> {
     let Some((model, method)) = operation.rsplit_once(':') else {
-        return error_response(StatusCode::NOT_FOUND, "unknown Gemini operation");
+        return error_response(
+            Protocol::Gemini,
+            StatusCode::NOT_FOUND,
+            "unknown Gemini operation",
+        );
     };
     let stream = match method {
         "generateContent" => false,
         "streamGenerateContent" => true,
-        _ => return error_response(StatusCode::NOT_FOUND, "unknown Gemini operation"),
+        _ => {
+            return error_response(
+                Protocol::Gemini,
+                StatusCode::NOT_FOUND,
+                "unknown Gemini operation",
+            );
+        }
     };
     let mut formats = request
         .uri()
@@ -121,6 +132,7 @@ async fn gemini(
     let expected = if stream { "sse" } else { "json" };
     if formats.next().is_some_and(|format| format != expected) || formats.next().is_some() {
         return error_response(
+            Protocol::Gemini,
             StatusCode::BAD_REQUEST,
             "unsupported Gemini response format",
         );
@@ -136,11 +148,30 @@ async fn gemini(
     .await
 }
 
+fn authorized(state: &Ingress, request: &Request<Body>, protocol: Protocol) -> bool {
+    let bearer_valid = request
+        .headers()
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        == Some(format!("Bearer {}", state.token).as_str());
+    let key_header = match protocol {
+        Protocol::Messages => Some("x-api-key"),
+        Protocol::Gemini => Some("x-goog-api-key"),
+        _ => None,
+    };
+    let key_valid = key_header
+        .and_then(|name| request.headers().get(name))
+        .and_then(|v| v.to_str().ok())
+        == Some(state.token.as_str());
+    bearer_valid || key_valid
+}
+
 async fn ingress(
     state: Arc<Ingress>,
     request: Request<Body>,
     operation: Operation,
 ) -> Response<Body> {
+    let authorized = authorized(&state, &request, operation.protocol());
     let request_id = format!(
         "{:x}-{:x}",
         state.request_epoch,
@@ -159,17 +190,28 @@ async fn ingress(
         .clone();
     // Capture at ingress, before awaiting the body. A slow request cannot
     // acquire the next turn's exception or lose its own during failover.
-    let ignore_daily_for = state
-        .availability
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .ignore_daily_for
-        .clone();
+    let (ignore_daily_for, generation) = {
+        let availability = state.availability.lock().unwrap_or_else(|e| e.into_inner());
+        (
+            availability.ignore_daily_for.clone(),
+            if availability.active_turns == 1 && authorized {
+                availability.failure.generation
+            } else {
+                0
+            },
+        )
+    };
     let analytics_context = state
         .analytics_context
         .read()
         .unwrap_or_else(|e| e.into_inner())
         .clone();
+    // Requests from background work share the endpoint without a turn identity.
+    let generation = if analytics_context.correlation_gap.is_some() {
+        0
+    } else {
+        generation
+    };
     let telemetry_operation =
         telemetry.operation("gateway.request", velune_telemetry::SpanKind::Server);
     let dispatcher = telemetry_operation
@@ -189,8 +231,8 @@ async fn ingress(
     )
     .with_telemetry(telemetry_operation, telemetry.owner.clone());
     let started_at_ms = now_ms();
-    ingress_observed(
-        state,
+    let mut response = ingress_observed(
+        state.clone(),
         request_id,
         started_at_ms,
         request,
@@ -199,10 +241,22 @@ async fn ingress(
         telemetry,
         analytics_context,
         ignore_daily_for,
+        generation,
+        authorized,
     )
-    .instrument(span)
-    .with_subscriber(dispatcher)
-    .await
+    .instrument(span.clone())
+    .with_subscriber(dispatcher.clone())
+    .await;
+    if let Some(cause) = response.extensions_mut().remove::<GatewayFailure>() {
+        tracing::dispatcher::with_default(&dispatcher, || span.in_scope(|| cause.log()));
+        state
+            .availability
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .failure
+            .record(generation, cause);
+    }
+    response
 }
 
 struct Admission<'a> {
@@ -221,7 +275,13 @@ impl Admission<'_> {
         target: Option<&RouteTarget>,
     ) -> Response<Body> {
         self.record(status, target);
-        rejected(observation, status, message)
+        rejected(
+            observation,
+            self.protocol,
+            status,
+            message,
+            FailureOrigin::Gateway,
+        )
     }
     fn reject_scheduling(
         &self,
@@ -229,7 +289,7 @@ impl Admission<'_> {
         unavailable: ScheduleUnavailable,
         target: Option<&RouteTarget>,
     ) -> Response<Body> {
-        let response = scheduling_rejected(observation, unavailable);
+        let response = scheduling_rejected(observation, self.protocol, unavailable);
         self.record(response.status(), target);
         response
     }
@@ -294,28 +354,18 @@ async fn ingress_observed(
     telemetry: TelemetryContext,
     analytics_context: AnalyticsContext,
     ignore_daily_for: Option<String>,
+    generation: u64,
+    authorized: bool,
 ) -> Response<Body> {
     tracing::info!(event = "gateway_request_received");
     let protocol = operation.protocol();
-    let bearer_valid = request
-        .headers()
-        .get("authorization")
-        .and_then(|v| v.to_str().ok())
-        == Some(format!("Bearer {}", state.token).as_str());
-    let key_header = match protocol {
-        Protocol::Messages => Some("x-api-key"),
-        Protocol::Gemini => Some("x-goog-api-key"),
-        _ => None,
-    };
-    let key_valid = key_header
-        .and_then(|name| request.headers().get(name))
-        .and_then(|v| v.to_str().ok())
-        == Some(state.token.as_str());
-    if !bearer_valid && !key_valid {
+    if !authorized {
         return rejected(
             observation,
+            protocol,
             StatusCode::UNAUTHORIZED,
             "gateway authentication failed",
+            FailureOrigin::Gateway,
         );
     }
     let admission = Admission {
@@ -440,7 +490,14 @@ async fn ingress_observed(
     let mut route = match state.continuation_route(&route, protocol, &body) {
         Ok(restricted) => restricted.unwrap_or(route),
         Err(message) => {
-            return admission.reject(observation, StatusCode::CONFLICT, message, Some(&route[0]));
+            admission.record(StatusCode::CONFLICT, Some(&route[0]));
+            return rejected(
+                observation,
+                protocol,
+                StatusCode::CONFLICT,
+                message,
+                FailureOrigin::Consequence,
+            );
         }
     };
     if ignore_daily_for.as_deref() == Some(route[0].route_key.as_str()) {
@@ -485,29 +542,40 @@ async fn ingress_observed(
     let (sender, mut receiver) = mpsc::channel(1);
     let request_span = tracing::Span::current();
     let dispatcher = tracing::dispatcher::get_default(Clone::clone);
+    let dispatch_state = state.clone();
     let task = tokio::spawn(async move {
         let exchange = Exchange {
             request_id,
             started_at_ms,
             analytics_context,
+            generation,
             protocol,
             body,
             headers,
             stream,
         };
-        dispatch(state, exchange, candidates, sender, telemetry)
+        dispatch(dispatch_state, exchange, candidates, sender, telemetry)
             .instrument(request_span)
             .with_subscriber(dispatcher)
             .await;
     });
     let mut guard = DispatchGuard { task, observation };
-    let Some(WireEvent::Headers(meta)) = receiver.recv().await else {
-        guard.observation.http_response(502);
-        guard.observation.finish("upstream_unavailable");
-        return error_response(
-            StatusCode::BAD_GATEWAY,
-            "upstream ended before response headers",
-        );
+    let meta = match receiver.recv().await {
+        Some(WireEvent::Headers(meta)) => meta,
+        Some(WireEvent::Failure(failure)) => {
+            guard.observation.http_response(failure.wire.meta.status);
+            guard.observation.finish("transport_completed");
+            return failure.into_response();
+        }
+        _ => {
+            guard.observation.http_response(502);
+            guard.observation.finish("upstream_unavailable");
+            return error_response(
+                protocol,
+                StatusCode::BAD_GATEWAY,
+                "upstream ended before response headers",
+            );
+        }
     };
     guard.observation.http_response(meta.status);
     tracing::info!(event = "gateway_response_ready", http_status = meta.status);
@@ -518,7 +586,7 @@ async fn ingress_observed(
         };
         let item = match next {
             WireEvent::Body(bytes) => Ok(Bytes::from(bytes)),
-            WireEvent::Failed | WireEvent::Headers(_) => {
+            WireEvent::Failed | WireEvent::Headers(_) | WireEvent::Failure(_) => {
                 guard.observation.finish("upstream_failed");
                 Err(std::io::Error::other("upstream response interrupted"))
             }

@@ -15,6 +15,7 @@ struct ComposerEditingTarget {
     let chooseModel: (ModelSelection?) -> Void
     let chooseEffort: (String?) -> Void
     let choosePermissionMode: (String?) -> Void
+    var presentedNotice: String? = nil
     var editable = true
     var cancel: (() -> Void)? = nil
     var canCancel = true
@@ -33,6 +34,11 @@ struct ComposerEditingTarget {
     var store: ConversationStore { tab.store }
     let nextTurn: NextTurn?
     private var targetID: String? { store.selectedConversationID ?? store.loadedConversationID }
+    var draftAlternatives: [ComposerDraftEntry] {
+        let inputs = store.device.composerInputs
+        guard let state = inputs.state, let context = inputs.context(targetID ?? ConversationStore.legacyNewConversationID) else { return [] }
+        return composerDraftsForContext(drafts: state.drafts, context: context, activeInputId: model.id.uuidString.lowercased())
+    }
     private var targetChoices: ComposerTargetChoices? { store.composerTargetChoices }
     private var targetReady: Bool { store.loadedConversationID != nil && (store.selectedConversationID == nil || store.selectedConversationID == store.loadedConversationID) && !store.historyReadPending }
     init(tab: ConversationTab, model: ComposerModel, editingTarget: ComposerEditingTarget? = nil) {
@@ -43,16 +49,18 @@ struct ComposerEditingTarget {
     var nextTurnAgentID: String? { nextTurn?.runtimeId }
     var nextTurnModel: ModelSelection? { nextTurn?.model }
     var chosenModel: ModelSelection? { nextTurn?.choice.model }
-    var chosenModelUnavailable: Bool { nextTurn?.chosenModelUnavailable ?? false }
+    var usesOwnerSettings: Bool { editingTarget == nil && store.followUp.externalController?.usesOwnerSettings == true }
+    var chosenModelUnavailable: Bool { !usesOwnerSettings && nextTurn?.chosenModelUnavailable == true }
     enum AttachmentCheck { case cached, verify }
 
     var inputIssue: String? { inputIssue(attachments: .verify) }
     func inputIssue(attachments check: AttachmentCheck) -> String? {
         if let editingTarget { return editingTarget.issue ?? attachmentIssue(check) }
         if store.loadedParentConversationID != nil { return nil }
+        if usesOwnerSettings { return attachmentIssue(check) }
         if let issue = executionTargetIssue { return issue }
         if let issue = store.effortPreparationIssue(for: nextTurn) { return issue }
-        if !store.isSideChat, let issue = store.device.composerInputs.issue(for: model.id, in: targetID) { return issue }
+        if !store.isSideChat, let issue = store.device.composerInputs.issue(for: model.id, in: targetID, allowOffline: store.deferredPeer != nil) { return issue }
         return attachmentIssue(check)
     }
     private var executionTargetIssue: String? {
@@ -83,7 +91,7 @@ struct ComposerEditingTarget {
         }
         if let issue = store.composerTargetIssue { return issue }
         if !store.isSideChat, let key = targetID,
-           let issue = store.device.composerInputs.targetIssue(for: key) { return issue }
+           let issue = store.device.composerInputs.targetIssue(for: key, allowOffline: store.deferredPeer != nil) { return issue }
         return nil
     }
     var attachmentDeliveryIssue: String? {
@@ -131,6 +139,7 @@ struct ComposerEditingTarget {
         }
     }
     var availabilityIssue: String? {
+        if usesOwnerSettings { return nil }
         if let environment = store.device.disabledEnvironment(for: nextTurnAgentID) {
             return L10n.text("运行环境「{value}」已停用，不能用于新轮次", environment.localizedName)
         }
@@ -157,7 +166,7 @@ struct ComposerEditingTarget {
     var modelChoices: [RuntimeModel] { nextTurn?.models ?? [] }
     var modelCatalog: RuntimeModelCatalog? { nextTurnAgentID.flatMap { store.modelCatalog(for: $0) } }
     var executionChoicesEditable: Bool {
-        !store.isShuttingDown && editingTarget?.editable != false
+        !usesOwnerSettings && !store.isShuttingDown && editingTarget?.editable != false
             && editingTarget?.allowsExecutionChanges != false
             && (editingTarget != nil || store.loadedParentConversationID == nil)
     }
@@ -176,13 +185,16 @@ struct ComposerEditingTarget {
             return (nil, saved.filter { $0 != live }.compactMap { ModelAutoCompactionTarget.native($0, title: nil, runtime: runtime) })
         }
         let selected: ModelAutoCompactionTarget?
-        if let current, !chosenModelUnavailable || saved.contains(current) {
-            selected = ModelAutoCompactionTarget.native(current, title: modelChoices.first { $0.selection == current }?.name, runtime: runtime)
+        if let current, !chosenModelUnavailable || saved.contains(where: { identifyRuntimeModel(selection: $0, models: modelChoices) == current }) {
+            selected = ModelAutoCompactionTarget.native(current, title: runtimeModelEntry(selection: current, models: modelChoices)?.name, runtime: runtime)
         } else {
             selected = nil
         }
         let listed = Set(modelChoices.map(\.selection))
-        let retained = saved.filter { $0 != selected?.model && !listed.contains($0) }
+        let retained = saved.filter { value in
+            let identified = identifyRuntimeModel(selection: value, models: modelChoices) ?? value
+            return identified != selected?.model && !listed.contains(identified)
+        }
             .compactMap { ModelAutoCompactionTarget.native($0, title: nil, runtime: runtime) }
         return (selected, retained)
     }
@@ -210,7 +222,7 @@ struct ComposerEditingTarget {
         if let editingTarget { editingTarget.chooseModel(selected) }
         else { store.changeComposerChoice(.model(selection: selected)) }
     }
-    func selectEffort(_ effort: String) {
+    func selectEffort(_ effort: String?) {
         guard executionChoicesEditable else { return }
         if let editingTarget { editingTarget.chooseEffort(effort) }
         else { store.changeComposerChoice(.effort(level: effort)) }

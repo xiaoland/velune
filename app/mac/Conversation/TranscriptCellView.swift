@@ -255,17 +255,12 @@ import VeluneBindings
         for view in disclosures { view.highlight(query) }
     }
 
-    private var hoverTrackingArea: NSTrackingArea?
+    private(set) lazy var hover = HoverTracking(self) { [weak self] in self?.reveal($0) }
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
-        if let hoverTrackingArea { removeTrackingArea(hoverTrackingArea) }
-        let area = NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .mouseMoved, .activeInActiveApp, .inVisibleRect], owner: self)
-        hoverTrackingArea = area
-        addTrackingArea(area)
+        hover.update()
     }
-    override func mouseEntered(with event: NSEvent) { reveal(true) }
-    override func mouseMoved(with event: NSEvent) { reveal(true) }
-    override func mouseExited(with event: NSEvent) { reveal(false) }
+
     private func reveal(_ shown: Bool) {
         guard hovered != shown else { return }
         hovered = shown

@@ -14,6 +14,7 @@ import AppKit
         var disclosed: Bool? = nil
         var tint: NSColor? = nil
         var alignsUnderDisclosure = false
+        var height: CGFloat? = nil
     }
 
     private(set) var rows: [Row] = []
@@ -131,6 +132,7 @@ import AppKit
     func numberOfRows(in tableView: NSTableView) -> Int { rows.count }
 
     func tableView(_ tableView: NSTableView, isGroupRow row: Int) -> Bool { rows[row].group }
+    func tableView(_ tableView: NSTableView, heightOfRow row: Int) -> CGFloat { rows[row].height ?? rowHeight }
     func tableView(_ tableView: NSTableView, shouldSelectRow row: Int) -> Bool { !rows[row].group }
     func tableViewSelectionDidChange(_ notification: Notification) { if !applying { selectionChanged?() } }
 

@@ -9,7 +9,7 @@ import app.velune.android.DeviceListing
 import app.velune.android.SessionManagementAction
 import app.velune.android.SessionPageCommands
 import app.velune.android.SessionRow
-import app.velune.bindings.application.LocalizedText
+import app.velune.bindings.conversation.LocalizedText
 import app.velune.bindings.application.SessionInfo
 import app.velune.bindings.application.SessionInfoRow
 import app.velune.bindings.application.SessionInfoSection

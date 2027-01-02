@@ -13,11 +13,13 @@ mod projection;
 pub(crate) use projection::SearchProjection;
 mod projection_cache;
 mod search;
+mod unread_hold;
 mod window;
 
 pub(in crate::local) use mutations::ArchiveBasis;
 pub(super) use projection_cache::{MarksIndex, ProjectionCache};
 pub(in crate::local) use search::archives_natively;
+pub(super) use unread_hold::UnreadHolds;
 pub(super) use window::BrowserWindow;
 
 #[derive(Default)]

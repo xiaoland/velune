@@ -16,6 +16,7 @@ fn history_session(id: &str, weight: usize) -> Session {
         id: "synthetic-message".into(),
         role: crate::conversation::MessageRole::Assistant,
         timestamp_unix_ms: None,
+        timestamp_is_observed: false,
         blocks: vec![crate::conversation::MessageBlock::Text {
             text: "x".repeat(weight),
         }],

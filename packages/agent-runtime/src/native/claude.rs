@@ -1,6 +1,8 @@
 use super::*;
 
+mod blocks;
 mod branching;
+pub use branching::ClaudeEditPoints;
 mod foreground;
 mod input;
 mod interactions;
@@ -8,14 +10,17 @@ mod launch;
 mod membership;
 mod messages;
 mod recovery;
+mod retry;
 mod side;
 mod sub_agents;
 
+pub(crate) use blocks::claude_failure_evidence;
+use blocks::{claude_blocks, claude_error_blocks};
 pub(super) use input::claude_uuid;
-use messages::{claude_blocks, claude_error_blocks, claude_refusal_blocks, claude_usage};
-pub use recovery::ClaudeReturnedInput;
+use messages::{claude_refusal_blocks, claude_usage};
+pub use recovery::{ClaudeLaterFact, ClaudeLaterState, ClaudeReturnedInput};
 
-pub const CLAUDE_EFFORT_LEVELS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
+pub use velune_conversation::CLAUDE_EFFORT_LEVELS;
 
 #[derive(Default)]
 pub(super) struct State {
@@ -41,6 +46,8 @@ pub(super) struct State {
     steers: std::collections::BTreeSet<String>,
     api_failed: bool,
     failure_message_id: Option<String>,
+    /// The one failure card that tracks Claude Code's own request retries.
+    retry_message_id: Option<String>,
     stream_can_prove_progress: bool,
     pub(super) task_infos: BTreeMap<String, BackgroundTaskInfo>,
     pub(super) task_order: std::collections::VecDeque<String>,
@@ -60,6 +67,7 @@ pub(super) struct State {
     pub(super) session_state: SessionState,
     pub(super) idle_since_input: bool,
     pub(super) stream_id: Option<String>,
+    pub(super) stream_timestamp: Option<i64>,
     response_phases: BTreeMap<String, messages::ResponsePhase>,
     pub(super) bound_session_id: Option<String>,
     pub(super) confirmed_session_id: Option<String>,
@@ -248,6 +256,7 @@ impl NativeSession {
             completed,
             role: MessageRole::System,
             timestamp_unix_ms: None,
+            timestamp_is_observed: false,
             blocks: vec![MessageBlock::ContextCompaction { text }],
             turn_settings: None,
             turn_usage: None,
@@ -296,6 +305,13 @@ impl NativeSession {
             if record["type"] == "assistant" {
                 self.claude_observe_child_message(tool, &record);
             }
+            return Ok(());
+        }
+        if record["type"] == "user"
+            && record["uuid"]
+                .as_str()
+                .is_some_and(|id| self.claude_later_holds(Some(id)))
+        {
             return Ok(());
         }
         self.claude_observe_record(&record);
@@ -384,6 +400,7 @@ impl NativeSession {
                             id: record["uuid"].as_str().unwrap_or(id).into(),
                             role: MessageRole::Tool,
                             timestamp_unix_ms: None,
+                            timestamp_is_observed: false,
                             blocks: vec![MessageBlock::Tool {
                                 interrupted: false,
                                 activity: None,
@@ -428,7 +445,7 @@ impl NativeSession {
             .iter()
             .find(|message| Some(&message.id) == self.compaction_message_id.as_ref())
         {
-            self.message(message.clone());
+            self.historical_message(message.clone());
         }
         if let Some(usage) = history
             .messages

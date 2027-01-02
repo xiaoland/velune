@@ -169,6 +169,7 @@ enum ComposerInputPolicy { case draft, messageEdit }
 
     func attachPastedImage(_ data: Data) {
         guard let store, allowsAttachments else { return }
+        let work = ProblemWork.beforeSynchronousOperation(transport: store.transport)
         do {
             let directory = store.attachmentsDirectory
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -176,7 +177,7 @@ enum ComposerInputPolicy { case draft, messageEdit }
             try data.write(to: url, options: .withoutOverwriting)
             addAttachments([url])
         } catch {
-            store.recordProblem(error, source: L10n.text("粘贴图片"))
+            store.recordProblem(error, source: L10n.text("粘贴图片"), work: work)
         }
     }
 

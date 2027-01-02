@@ -48,6 +48,7 @@ impl CoreRuntime {
                 self.record_head_message(&mut head, message, &message.id);
             }
             let merged = self
+                .session
                 .resume_history_for(snapshot)
                 .is_some()
                 .then(|| self.native_snapshot())

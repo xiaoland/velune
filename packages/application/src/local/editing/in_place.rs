@@ -5,7 +5,7 @@ pub(super) type RebuildRead =
 
 struct NativeEditPoint {
     source: browsing::HistorySnapshot,
-    expected: Message,
+    point: NativeHistoryPoint,
 }
 
 pub(in crate::local) struct RebuiltEdit {
@@ -104,10 +104,10 @@ impl CoreRuntime {
         prepared: Option<LoadedEditRead>,
     ) -> Result<Option<NativeEditPoint>, RuntimeError> {
         let current = &edit.current;
-        let message_id = edit.message_id.as_str();
         let prompt = &edit.prompt;
-        let use_worker =
-            self.submission_scope(super::execution_workers::ExecutionCommandKind::Edit);
+        if matches!(edit.plan, HistoryOperationPlan::Rebuild(_)) {
+            return Ok(None);
+        }
         let (link, mut sources, _) = match prepared {
             Some(LoadedEditRead::Native(loaded)) => {
                 let loaded = self.verify_native_edit_read(current, loaded.0, None)?;
@@ -121,64 +121,25 @@ impl CoreRuntime {
             Some(LoadedEditRead::Sources(loaded)) => {
                 self.finish_edit_sources(current, loaded, None)?
             }
-            None if use_worker => return Ok(None),
             None => self.read_edit_sources(current, None)?,
         };
-        let tail_index = link.segments.len() - 1;
-        let tail = &link.segments[tail_index];
-        let id = if self.link_of(&current.conversation.id).is_some() {
-            match message_id.strip_prefix(&format!("segment-{tail_index}:")) {
-                Some(id) => id,
-                None => return Ok(None),
-            }
-        } else {
-            message_id
-        };
-        if tail.runtime_instance_id != prompt.runtime_id || tail.handoff.is_some() {
-            return Ok(None);
-        }
-        let branching = match Branching::of(tail.runtime_type_id) {
-            Some(branching) => branching,
-            None => return Ok(None),
-        };
+        let tail = link.segments.last().expect("source tail");
         let source = sources.pop().expect("source tail");
-        let Some(position) = source
-            .messages
-            .iter()
-            .position(|message| message.id == id && message.role == MessageRole::User)
-        else {
-            return Err(RuntimeError::invalid("会话中没有这条用户消息"));
-        };
-        let expected = source.messages[position].clone();
-        let native = match branching {
-            Branching::Codex => CodexForkPoints::new(&source).can_rewind(&expected.id),
-            Branching::Claude => expected.branch_point.is_some(),
-            Branching::Pi => pi_entry(&expected.id).is_some(),
-        };
-        if !native {
+        let plan = self.resolve_read_edit_plan(
+            &edit.plan,
+            &source,
+            tail.runtime_type_id,
+            edit.prompt.options.selection(),
+        )?;
+        let HistoryOperationPlan::Native(point) = plan else {
             return Ok(None);
+        };
+        if point.source().0 + 1 != link.segments.len()
+            || tail.runtime_instance_id != prompt.runtime_id
+        {
+            return Err(edit_history_changed("source_read"));
         }
-        if branching == Branching::Codex {
-            let runtime = self
-                .resolve_runtime_address(&prompt.runtime_id)
-                .require_configured()?
-                .instance();
-            let native_id = tail
-                .native_conversation_id
-                .strip_prefix(&format!("{}:", runtime.id))
-                .ok_or_else(|| RuntimeError::invalid("Codex 会话身份无效"))?;
-            if !velune_agent_runtime::native::resume_provider_matches(
-                &self.history_config(runtime)?,
-                native_id,
-                edit.prompt.options.selection(),
-                source.conversation.cwd.as_deref(),
-            )
-            .map_err(|error| RuntimeError::context("检查 Codex 提供商", error))?
-            {
-                return Ok(None);
-            }
-        }
-        Ok(Some(NativeEditPoint { source, expected }))
+        Ok(Some(NativeEditPoint { source, point }))
     }
 
     pub(super) fn apply_in_place_edit(
@@ -191,8 +152,7 @@ impl CoreRuntime {
             return Err(edit_history_changed("edit_conversation"));
         }
         self.ensure_work_ended()?;
-        let Some(NativeEditPoint { source, expected }) = self.native_edit_point(&edit, read)?
-        else {
+        let Some(NativeEditPoint { source, point }) = self.native_edit_point(&edit, read)? else {
             return self.rebuild_edited_conversation(edit);
         };
         self.prepare_with_selection(source.try_clone()?, edit.prompt.options.selection(), false)?;
@@ -205,7 +165,7 @@ impl CoreRuntime {
         self.require_input_access()?;
         if self.submission_scope(execution_workers::ExecutionCommandKind::Edit) {
             let fallback = self.prepare_rebuilt_edit(&edit);
-            self.start_checked_native_rewind(source, expected, edit, fallback)?;
+            self.start_checked_native_rewind(source, point, edit, fallback)?;
             return self.snapshot_result();
         }
         let (_, prepared, _) = self.read_edit_sources(&edit.current, None)?;
@@ -220,38 +180,38 @@ impl CoreRuntime {
             tracing::warn!(target: "velune_application", event = "conversation_edit_conflict", phase = "prepared_source", source_messages = source.messages.len(), prepared_messages = fresh.messages.len());
             return Err(edit_history_changed("prepared_source"));
         }
+        if !point.revalidate(prepared.last().expect("verified source")) {
+            return self.rebuild_edited_conversation(edit);
+        }
         let branch = match &mut self.session.active_state {
             ActiveState::Native(session) => {
                 session
                     .install_mutation_history(source.try_clone()?.into_retained())
                     .map_err(|error| RuntimeError::context("原生编辑版本", error))?;
-                session
-                    .branch(&expected.id, EditPlacement::InPlace)
-                    .map_err(|error| {
-                        (
-                            matches!(error.code(), "timeout" | "transport"),
-                            RuntimeError::context("消息编辑", error),
-                        )
-                    })
-            }
-            ActiveState::Pi(session) => session
-                .branch_for_edit(pi_entry(&expected.id).expect("Pi boundary"))
-                .map_err(|error| {
+                point.rewind_native(session).map_err(|error| {
                     (
-                        !matches!(error, pi::Error::CommandFailed(_) | pi::Error::NotStarted),
+                        !error.rewind_safe_to_rebuild(),
                         RuntimeError::context("消息编辑", error),
                     )
-                }),
-            _ => return self.rebuild_edited_conversation(edit),
+                })
+            }
+            ActiveState::Pi(session) => point.rewind_pi(session).map_err(|error| {
+                (
+                    !error.rewind_safe_to_rebuild(),
+                    RuntimeError::context("消息编辑", error),
+                )
+            }),
+            _ => return Err(edit_history_changed("prepared_source")),
         };
         if let Err((unknown, error)) = branch {
             let _ = self.invalidate_execution();
             if unknown {
-                return Err(error);
+                return Err(RuntimeError::operation_indeterminate(error.to_string()));
             }
             tracing::warn!(target:"velune_application", event="conversation_edit_storage_fallback", detail=%error);
             return self.rebuild_edited_conversation(edit);
         }
+        self.advance_history_source(&edit.current.conversation.id);
         self.adopt_native_mutation_transcript();
         let refreshed = (|| {
             if let ActiveState::Pi(session) = &mut self.session.active_state {
@@ -290,17 +250,25 @@ impl CoreRuntime {
 
     fn prepare_rebuilt_edit(&self, edit: &InPlaceEdit) -> Result<RebuildRead, RuntimeError> {
         let current = &edit.current;
-        let message_id = edit.message_id.as_str();
         let target_runtime_id = edit.prompt.runtime_id.as_str();
         let reads = self.prepare_edit_sources(current)?;
         let linked = self.link_of(&current.conversation.id).is_some();
-        let (segment_index, native_message_id) = if linked {
-            segment_message_id(message_id, reads.link.segments.len())
-                .ok_or_else(|| RuntimeError::invalid("消息不属于当前会话"))?
-        } else {
-            (0, message_id)
-        };
-        let segment = &reads.link.segments[segment_index];
+        let (segment_index, ids) = edit.plan.target()?.source();
+        let native_message_id = ids
+            .first()
+            .ok_or_else(|| RuntimeError::invalid("消息不属于当前会话"))?;
+        let segment = reads
+            .link
+            .segments
+            .get(segment_index)
+            .ok_or_else(|| edit_history_changed("source_read"))?;
+        let boundaries = reads
+            .link
+            .segments
+            .iter()
+            .enumerate()
+            .map(|(index, segment)| self.boundary_message(segment, index))
+            .collect();
         let source = self.runtime_source_key(
             self.resolve_runtime_address(&segment.runtime_instance_id)
                 .configured_instance()?,
@@ -337,6 +305,16 @@ impl CoreRuntime {
             let sources = reads.load()?;
             sources.verify_segments()?;
             let baseline = sources.native_sources();
+            let selected = baseline
+                .get(segment_index)
+                .ok_or_else(|| edit_history_changed("source_read"))?;
+            if !edit.plan.target()?.matches_source(selected) {
+                return Err(edit_history_changed("source_read"));
+            }
+            let displayed = sources.display_for_fork(!linked, boundaries)?;
+            if !super::baseline::same_visible_edit_history(&edit.current, &displayed) {
+                return Err(edit_history_changed("source_read"));
+            }
             let native_context = if import.is_some() {
                 let reader = sources
                     .reader(segment_index)

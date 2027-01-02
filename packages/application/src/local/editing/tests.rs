@@ -5,8 +5,52 @@ mod claude;
 mod codex;
 mod links;
 mod mutation_preconditions;
+mod pi_fallback;
 mod pi_resend;
 mod pi_sdk;
+
+impl CoreRuntime {
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Match the production edit command and its explicit preconditions"
+    )]
+    pub(in crate::local) fn edit_message_for_test(
+        &mut self,
+        runtime_id: &str,
+        conversation_id: &str,
+        message_id: &str,
+        placement: EditPlacement,
+        target_runtime_id: Option<&str>,
+        expected_revision: Option<&str>,
+        selection: Option<crate::ModelSelection>,
+        turn: crate::ComposedTurn,
+        staged: Option<crate::local::attachments::StagedAttachments>,
+    ) -> Result<crate::SnapshotResult, RuntimeError> {
+        let read = self.prepare_edit_read(
+            runtime_id,
+            conversation_id,
+            message_id,
+            placement,
+            target_runtime_id,
+            expected_revision,
+        )?;
+        let loaded = read.map(|read| read.load()).transpose()?;
+        self.set_edit_read(loaded);
+        let result = self.edit_message_with_revision(
+            runtime_id,
+            conversation_id,
+            message_id,
+            placement,
+            target_runtime_id,
+            expected_revision,
+            selection,
+            turn,
+            staged,
+        );
+        self.set_edit_read(None);
+        result
+    }
+}
 
 fn settled_edit_snapshot(core: &mut CoreRuntime) -> ConversationSnapshot {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(6);
@@ -20,6 +64,34 @@ fn settled_edit_snapshot(core: &mut CoreRuntime) -> ConversationSnapshot {
             "control check did not settle"
         );
         std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+fn mcp_fork_admission(
+    core: &mut CoreRuntime,
+    conversation_id: &str,
+    message_id: &str,
+) -> velune_mcp::Result {
+    use crate::local::collaboration::{McpCaller, McpMutation, McpMutationPlan};
+    use velune_mcp::{Conversation, Object, Reference, Scope};
+
+    let device = "history-plan-test";
+    core.bind_mcp_device(device.into());
+    let caller = McpCaller::remote("history-plan".into(), Scope::Device);
+    let plan = core.prepare_mcp_mutation(
+        &caller,
+        Conversation::Fork {
+            conversation_ref: Reference::new(device, Object::Conversation(conversation_id.into()))
+                .to_string(),
+            message_id: message_id.into(),
+            idempotency_key: Some(format!("fork-{message_id}")),
+            submission_token: None,
+        },
+    )?;
+    match plan {
+        McpMutationPlan::Run(_, McpMutation::Fork(_)) => Ok(json!({"state":"planned"})),
+        McpMutationPlan::Reply(result) => result,
+        _ => panic!("expected a fork plan"),
     }
 }
 
@@ -57,6 +129,7 @@ fn edit_revision_only_tracks_user_messages() {
         id: "pi-diagnostic-local".into(),
         role: MessageRole::System,
         timestamp_unix_ms: None,
+        timestamp_is_observed: false,
         completed: true,
         turn_settings: None,
         turn_usage: None,
@@ -278,6 +351,8 @@ for line in sys.stdin:
     );
     for access in [
         crate::conversation::InputAccess::ExternalController,
+        crate::conversation::InputAccess::ExternalQueue,
+        crate::conversation::InputAccess::ExternalExecution,
         crate::conversation::InputAccess::ReadOnly,
     ] {
         view.actions.input_access = access;
@@ -294,7 +369,7 @@ for line in sys.stdin:
     let current = core.current_snapshot().unwrap();
     let revision = core.edit_revision(&current).unwrap();
     let error = core
-        .edit_message_with_revision(
+        .edit_message_for_test(
             "pi",
             "pi:synthetic",
             "u1",
@@ -315,7 +390,7 @@ for line in sys.stdin:
     assert!(error.to_string().contains("已停用"));
     let missing = root.join("missing.txt").to_string_lossy().into_owned();
     let error = core
-        .edit_message_with_revision(
+        .edit_message_for_test(
             "pi",
             "pi:synthetic",
             "u1",
@@ -335,7 +410,7 @@ for line in sys.stdin:
         .unwrap_err();
     assert!(error.to_string().contains("无法读取附件"));
     let error = core
-        .edit_message_with_revision(
+        .edit_message_for_test(
             "pi",
             "pi:synthetic",
             "u1",
@@ -449,18 +524,59 @@ fn editing_choices_matches_deletion_source_across_pi_codex_and_linked_messages()
     }))
     .unwrap();
 
-    let choices = core.editing_choices(&snapshot);
+    let choices = core.editable_messages(&snapshot);
     for choice in &choices {
-        let expected = core.deletion_source(&snapshot, &choice.public.message_id);
-        assert_eq!(choice.public.delete_only, expected.is_some());
+        let expected = core.deletion_source(&snapshot, &choice.message_id);
+        assert_eq!(choice.delete_only, expected.is_some());
         assert_eq!(
-            choice.public.delete_following,
+            choice.delete_following,
             expected.is_some_and(|(_, ids)| !ids.is_empty())
         );
     }
-    assert!(choices[0].public.delete_only);
-    assert!(!choices[1].public.delete_only);
-    assert!(!choices[2].public.delete_only);
+    assert!(choices[0].delete_only);
+    assert!(!choices[1].delete_only);
+    assert!(!choices[2].delete_only);
+
+    for access in [
+        crate::conversation::InputAccess::ExternalController,
+        crate::conversation::InputAccess::ExternalQueue,
+        crate::conversation::InputAccess::ExternalExecution,
+    ] {
+        snapshot.actions.input_access = access;
+        let external = core.editable_messages(&snapshot);
+        assert!(
+            external
+                .iter()
+                .any(|edit| edit.message_id == choices[0].message_id)
+        );
+        assert!(
+            external
+                .iter()
+                .all(|edit| !edit.in_place && !edit.delete_only && !edit.delete_following)
+        );
+        assert!(
+            core.history_edit_plan(&snapshot, &choices[0].message_id, EditPlacement::Fork, None)
+                .target()
+                .is_ok()
+        );
+        assert!(
+            core.history_edit_plan(
+                &snapshot,
+                &choices[0].message_id,
+                EditPlacement::InPlace,
+                None
+            )
+            .target()
+            .is_err()
+        );
+        assert!(
+            core.deletion_plan(&snapshot)
+                .operation(&choices[0].message_id, false)
+                .target()
+                .is_err()
+        );
+    }
+    snapshot.actions.input_access = crate::conversation::InputAccess::Editable;
 
     snapshot.conversation.id = "linked:conv".into();
     snapshot.conversation.runtime_id = "codex".into();
@@ -503,19 +619,73 @@ fn editing_choices_matches_deletion_source_across_pi_codex_and_linked_messages()
             },
         ],
     }];
-    let linked_choices = core.editing_choices(&snapshot);
+    let linked_choices = core.editable_messages(&snapshot);
     for choice in &linked_choices {
-        let expected = core.deletion_source(&snapshot, &choice.public.message_id);
-        assert_eq!(choice.public.delete_only, expected.is_some());
+        let expected = core.deletion_source(&snapshot, &choice.message_id);
+        assert_eq!(choice.delete_only, expected.is_some());
         assert_eq!(
-            choice.public.delete_following,
+            choice.delete_following,
             expected.is_some_and(|(_, ids)| !ids.is_empty())
         );
     }
-    assert!(linked_choices[0].public.delete_only && linked_choices[0].public.delete_following);
-    assert!(linked_choices[1].public.delete_only && !linked_choices[1].public.delete_following);
-    assert!(!linked_choices[2].public.delete_only);
-    assert!(linked_choices[3].public.delete_only && linked_choices[3].public.delete_following);
+    assert!(linked_choices[0].delete_only && linked_choices[0].delete_following);
+    assert!(linked_choices[1].delete_only && !linked_choices[1].delete_following);
+    assert!(!linked_choices[2].delete_only);
+    assert!(linked_choices[3].delete_only && linked_choices[3].delete_following);
+
+    // A gap prevents verification of the edited history. The UI and MCP
+    // must agree even though the selected user message is still visible.
+    snapshot
+        .messages
+        .push(make_msg("logical-history-gap:1", "system"));
+    assert!(core.editable_messages(&snapshot).is_empty());
+    assert!(
+        core.mcp_editing_runtime(&snapshot, "segment-1:tail-user", EditPlacement::InPlace)
+            .is_err()
+    );
+
+    // Cohub keeps its read-only historical editing path in all three entry points.
+    core.conversation_links.clear();
+    core.runtime_instances.push(RuntimeInstance {
+        enabled: true,
+        id: "cohub".into(),
+        name: "Synthetic Cohub".into(),
+        type_id: RuntimeKind::Cohub,
+        gateway_id: String::new(),
+        settings: Default::default(),
+    });
+    snapshot.conversation.id = "cohub:synthetic".into();
+    snapshot.conversation.runtime_id = "cohub".into();
+    snapshot.context_runtime_id = "cohub".into();
+    snapshot.messages = vec![make_msg("input", "user")];
+    core.present_history(snapshot, None);
+    let view = core.current_snapshot().unwrap();
+    assert!(view.follow_up.editable.is_empty());
+    assert!(
+        core.mcp_editing_runtime(&view, "input", EditPlacement::InPlace)
+            .is_err()
+    );
+    let result = core.edit_message_for_test(
+        "cohub",
+        "cohub:synthetic",
+        "input",
+        EditPlacement::InPlace,
+        None,
+        None,
+        None,
+        crate::ComposedTurn {
+            text: "replacement".into(),
+            attachments: vec![],
+            effort: None,
+            permission_mode: None,
+            ignore_daily_limit: false,
+        },
+        None,
+    );
+    assert!(
+        result.unwrap_err().to_string().contains("Cohub"),
+        "Cohub edit must be refused"
+    );
 
     application.close_stopping_work().unwrap();
     drop(application);

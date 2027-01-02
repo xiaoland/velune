@@ -303,7 +303,8 @@ extension ComposerModel {
     }
 
     func setCompletion(_ value: ComposerCompletion?) {
-        if var value, let current = completion, current.kind == value.kind, current.range.location == value.range.location {
+        // Refreshing the same query keeps the choice; typing further starts again at the best match.
+        if var value, let current = completion, current.kind == value.kind, current.range == value.range {
             value.selected = value.items.firstIndex { $0.id == current.items[safe: current.selected]?.id } ?? 0
             if value != completion { completion = value }
         } else if value != completion {

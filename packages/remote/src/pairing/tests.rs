@@ -465,9 +465,11 @@ fn re_pairing_recovers_the_existing_controller() {
 
             host.revoke_control(&phone_id).unwrap();
             wait_phase(&controller, ControllerPhase::Blocked).await;
+            let status = controller.status().unwrap();
+            assert_eq!(status.error_code.as_deref(), Some("unauthorized"));
             assert_eq!(
-                controller.status().unwrap().error_code.as_deref(),
-                Some("unauthorized")
+                status.failure_class,
+                Some(velune_application_api::FailureClass::NeedsAuth)
             );
             assert!(matches!(
                 host.approve_pairing(&first.attempt_id, &phone_id),

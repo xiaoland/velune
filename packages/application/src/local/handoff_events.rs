@@ -42,6 +42,7 @@ pub(super) fn compaction_message(work_id: &str, state: &HandoffCompactionState) 
             HandoffCompactionState::Running | HandoffCompactionState::Cancelling
         ),
         timestamp_unix_ms: None,
+        timestamp_is_observed: false,
         turn_settings: None,
         turn_usage: None,
         branch_point: None,

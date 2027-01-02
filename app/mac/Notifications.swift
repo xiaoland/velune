@@ -86,7 +86,7 @@ final class ConversationNotificationRouter: NSObject, UNUserNotificationCenterDe
         }
         guard let store else {
             (DeviceHub.shared?.localStore ?? applications.first { $0.peerID == nil })?
-                .recordProblem(L10n.text("通知的设备无法确定或已不可用，请从会话列表打开目标会话。"), source: L10n.text("打开通知"))
+                .presentOperationNotice(L10n.text("通知的设备无法确定或已不可用，请从会话列表打开目标会话。"), source: L10n.text("打开通知"))
             return false
         }
         store.showConversation(conversationID)

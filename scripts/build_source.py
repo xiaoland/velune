@@ -6,6 +6,14 @@ import re
 import subprocess
 from pathlib import Path
 
+LOCAL_ROOTS = {".personal", ".work", "tasks", "tmp", "svc.local.json"}
+LOCAL_CONFIG_NAMES = {".svc.env.local", "AGENTS.local.md"}
+
+
+def local_only_path(relative):
+    return relative.partition("/")[0] in LOCAL_ROOTS or not LOCAL_CONFIG_NAMES.isdisjoint(relative.split("/"))
+
+
 SOURCE_OUTPUT_PATHS = (
     ".git", "target", "target-legacy", "build-output", ".build", ".swiftpm", "DerivedData", "dist",
     "app/android/.gradle", "app/android/build", "app/android/.kotlin", "app/android/app/build",
@@ -18,7 +26,7 @@ SOURCE_OUTPUT_PATHS = (
 
 
 def ignored_source_path(relative):
-    return any(relative == path or relative.startswith(path + "/") for path in SOURCE_OUTPUT_PATHS)
+    return local_only_path(relative) or any(relative == path or relative.startswith(path + "/") for path in SOURCE_OUTPUT_PATHS)
 
 
 def source_tree_entries(directory, prefix=""):

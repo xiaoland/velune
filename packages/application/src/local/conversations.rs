@@ -18,6 +18,9 @@ mod trajectory_tests;
 #[serde(rename_all = "camelCase")]
 pub(crate) struct TurnRequest {
     pub submission_id: Option<String>,
+    /// An asynchronous question answered by this ordinary message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub question_id: Option<String>,
     #[serde(default)]
     pub cohub_source: velune_agent_runtime::cohub::CohubPromptSource,
     pub source_runtime_id: String,
@@ -34,6 +37,7 @@ pub(super) struct Prompt {
     pub options: TurnOptions,
     pub cohub_source: velune_agent_runtime::cohub::CohubPromptSource,
     pub codex_mode: Option<velune_agent_runtime::native::CodexCollaborationMode>,
+    pub submission_id: Option<String>,
 }
 
 impl CoreRuntime {
@@ -316,7 +320,9 @@ impl CoreRuntime {
                         .expect("a Pi session has an active runtime instance"),
                     model_record_key,
                 )
-                .map_err(|error| RuntimeError::context("runtime state", error))?
+                .map_err(|error| {
+                    RuntimeError::pi_context("projection_sync", "runtime state", error)
+                })?
         {
             self.drain_runtime()?;
         }

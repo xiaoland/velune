@@ -204,7 +204,7 @@ import VeluneBindings
             locatorSource: .authenticatedPeer, hostsSessions: true)
         hub.installForCheck(RemoteServiceSnapshot(version: 1, deviceId: "synthetic-settings-local", controlIngress: true, portForwardIngress: false, portForwards: [],
             descriptor: nil, contacts: [contact], members: [DeviceMember(peerId: peerID, name: contact.name, canExecute: true)],
-            incomingPairings: [], outgoingPairings: [], pending: [], controllers: [],
+            incomingPairings: [], outgoingPairings: [], pending: [], outbox: [], controllers: [],
             network: NetworkState(saved: nil, phase: .applied, appliedRevision: nil, generation: nil,
                                   errorCode: nil, facilities: [], relayCandidates: []),
             mcpGateway: McpGatewayState(config: nil, revision: 0, identityRevision: 0,

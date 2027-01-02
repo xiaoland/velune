@@ -61,7 +61,7 @@ import VeluneBindings
         guard let original = source.transport else { loadError = L10n.text("暂时无法连接设备。"); return }
         lifecycle = UUID()
         transport = original.clientView("archived-conversations:\(lifecycle.uuidString)")
-        read { try $0.showArchivedConversations(true) }
+        read(reconcile: true) { try $0.showArchivedConversations(true) }
     }
 
     let reloadFeedback = ReloadFeedback()
@@ -88,7 +88,7 @@ import VeluneBindings
             if transport == nil { reloadFeedback.finish(succeeded: false) }
             return
         }
-        read { [ready] in ready ? try $0.list() : try $0.showArchivedConversations(true) }
+        read(reconcile: true) { [ready] in ready ? try $0.list() : try $0.showArchivedConversations(true) }
     }
     func refreshOnActivation() {
         guard ready || !isLoading else { return }
@@ -98,7 +98,7 @@ import VeluneBindings
         guard ready else { return }
         projectLoadedRows()
         if searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            read { try $0.list() }
+            read(reconcile: true) { try $0.list() }
         } else {
             read { _ in nil }
         }
@@ -114,7 +114,7 @@ import VeluneBindings
         read(group: group) { try $0.loadMoreConversations(group: group) }
     }
 
-    private func read(group: ConversationGroupKey? = nil, followPending: Bool = true, _ operation: @escaping @Sendable (Transport) throws -> ConfigurationSnapshot?) {
+    private func read(group: ConversationGroupKey? = nil, followPending: Bool = true, reconcile: Bool = false, _ operation: @escaping @Sendable (Transport) throws -> ConfigurationSnapshot?) {
         guard let transport else { return }
         generation += 1
         let request = generation, token = lifecycle, query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -124,57 +124,60 @@ import VeluneBindings
         let queue = followPending ? reader : DispatchQueue.global(qos: .userInitiated)
         queue.async { [weak self] in
             owner?.recordQueueWait(ProcessInfo.processInfo.systemUptime - queuedAt)
-            let result = Result {
-                let snapshot = try operation(transport)
-                let search = query.isEmpty ? nil : try transport.searchConversations(query)
-                return (snapshot, search)
-            }
-            DispatchQueue.main.async {
-                guard let self, token == self.lifecycle else { return }
-                if let group { self.loadingGroups.remove(group) }
-                guard request == self.generation else { return }
-                self.isLoading = false
-                defer {
-                    if request == self.generation {
-                        self.reloadFeedback.finish(succeeded: self.loadError == nil)
-                    }
+            ProblemWork.run(transport: transport) {
+                let result = Result {
+                    let snapshot = try operation(transport)
+                    let search = query.isEmpty ? nil : try transport.searchConversations(query)
+                    return (snapshot, search)
                 }
-                switch result {
-                case .success(let (snapshot, search)):
-                    if let search {
-                        self.searchRows = search.conversations.filter { $0.group != nil }.map(BindingMapping.listed)
-                        self.searchGroups = search.groups
-                        self.receivedQuery = query
-                    }
-                    if let snapshot { self.apply(snapshot) }
-                    else { self.projectLoadedRows() }
-                    if search?.coverage.isPartial == true && search?.coverage.hasPendingHistory == false {
-                        self.loadError = L10n.text("搜索结果不完整")
-                    } else if search == nil && self.listing?.listFailures.isEmpty == false {
-                        self.loadError = L10n.text("部分代理的归档会话未能读取，请重试。")
-                    } else {
-                        self.loadError = nil
-                    }
-                    if !self.ready {
-                        self.ready = true
-                        if !self.searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && query.isEmpty { self.search() }
-                    }
-                    if followPending && request == self.generation {
-                        if search?.coverage.hasPendingHistory == true {
-                            self.read(followPending: false) { _ in nil }
-                        } else if search == nil && self.listing?.historyPending == true {
-                            self.read(followPending: false) { try $0.list() }
+                ProblemWork.complete {
+                    guard let self, token == self.lifecycle else { return }
+                    if let group { self.loadingGroups.remove(group) }
+                    guard request == self.generation else { return }
+                    self.isLoading = false
+                    defer {
+                        if request == self.generation {
+                            self.reloadFeedback.finish(succeeded: self.loadError == nil)
                         }
                     }
-                case .failure(let error): self.loadError = AppProblem.failure(error, source: L10n.text("读取已归档会话")).localizedDetail
+                    switch result {
+                    case .success(let (snapshot, search)):
+                        if let search {
+                            self.searchRows = search.conversations.filter { $0.group != nil }.map(BindingMapping.listed)
+                            self.searchGroups = search.groups
+                            self.receivedQuery = query
+                        }
+                        if let snapshot {
+                            if reconcile { self.source.problemLog.reconcileListProblems(snapshot) }
+                            self.apply(snapshot)
+                        }
+                        else { self.projectLoadedRows() }
+                        if search?.coverage.isPartial == true && search?.coverage.hasPendingHistory == false {
+                            self.loadError = L10n.text("搜索结果不完整")
+                        } else if search == nil && self.listing?.listFailures.isEmpty == false {
+                            self.loadError = L10n.text("部分代理的归档会话未能读取，请重试。")
+                        } else {
+                            self.loadError = nil
+                        }
+                        if !self.ready {
+                            self.ready = true
+                            if !self.searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && query.isEmpty { self.search() }
+                        }
+                        if followPending && request == self.generation {
+                            if search?.coverage.hasPendingHistory == true {
+                                self.read(followPending: false) { _ in nil }
+                            } else if search == nil && self.listing?.historyPending == true {
+                                self.read(followPending: false, reconcile: true) { try $0.list() }
+                            }
+                        }
+                    case .failure(let error): self.loadError = AppProblem.failure(error, source: L10n.text("读取已归档会话")).localizedDetail
+                    }
                 }
             }
         }
     }
 
     func apply(_ data: ConfigurationSnapshot) {
-        source.problemLog.reconcileListProblems(data.historyFailures, executableHealth: data.harnessExecutableHealth ?? [:],
-                                                runtimeInstances: data.runtimeInstances)
         listing = data
         loadedRows = data.conversations.map(BindingMapping.listed)
         projects = data.conversationProjects
@@ -244,7 +247,7 @@ import VeluneBindings
                 if deleting { source?.noteDeleted(result.succeeded) }
                 else { source?.rememberOrganization(values.filter { result.succeeded.contains($0.id) }, .unarchive) }
                 if !result.succeeded.isEmpty, let original = source?.transport {
-                    source?.browse({ try original.list() }, source: L10n.text("刷新会话列表"))
+                    source?.browse({ try original.list() }, source: L10n.text("刷新会话列表"), actualList: true)
                 }
                 self?.operationError = result.failures.isEmpty ? nil : result.failures.joined(separator: "\n")
                 if result.succeeded.isEmpty { self?.refresh() }

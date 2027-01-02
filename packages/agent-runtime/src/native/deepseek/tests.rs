@@ -176,7 +176,7 @@ fn deepseek_normal_prompt_streams_and_replies_before_its_result() {
         );
         if mode == "turn-error" {
             assert!(f.session.snapshot().unwrap().messages.iter().flat_map(|m| &m.blocks)
-                .any(|b| matches!(b, MessageBlock::Notice { text } if text.contains("Late tool failure"))));
+                .any(|b| matches!(b, MessageBlock::RuntimeFailure { detail: text, .. } if text.contains("Late tool failure"))));
             assert!(
                 !f.session.failed,
                 "native turn rejection is not a transport disconnect"
@@ -218,6 +218,17 @@ fn deepseek_normal_create_routes_early_records_only_after_confirmed_identity() {
     f.until(|session| session.has_pending_requests());
     assert_eq!(f.session.native_id.as_deref(), Some("session"));
     assert!(text_seen(&f.session, "Before identity response"));
+    assert!(
+        f.session
+            .snapshot()
+            .unwrap()
+            .messages
+            .iter()
+            .any(
+                |message| message.role == crate::conversation::MessageRole::Assistant
+                    && message.timestamp_unix_ms.is_some()
+            )
+    );
     assert!(!text_seen(&f.session, "Wrong session must stay invisible"));
     assert_eq!(f.session.snapshot().unwrap().pending_interactions.len(), 1);
     let interaction = f.session.snapshot().unwrap().pending_interactions[0]
@@ -303,6 +314,15 @@ fn deepseek_normal_resume_keeps_recent_events_and_rejection_cannot_send() {
             assert_eq!(resumed.conversation.cwd.as_deref(), saved_cwd.to_str());
             f.until(|session| session.has_pending_requests());
             assert!(text_seen(&f.session, "Before identity response"));
+            assert!(
+                f.session
+                    .snapshot()
+                    .unwrap()
+                    .messages
+                    .iter()
+                    .filter(|message| message.role == crate::conversation::MessageRole::Assistant)
+                    .all(|message| message.timestamp_unix_ms.is_none())
+            );
             assert!(!text_seen(&f.session, "Wrong session must stay invisible"));
         }
     }

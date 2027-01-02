@@ -21,7 +21,14 @@ class ChartReadout: NSView {
     private(set) var pinnedIndex: Int?
     private(set) var hoverIndex: Int?
     private var pressedIndex: Int?
-    private var chartTrackingArea: NSTrackingArea?
+    private lazy var pointer = HoverTracking(self, active: .activeInKeyWindow, moved: { [weak self] event in
+        guard let self else { return }
+        hover(at: convert(event.locationInWindow, from: nil))
+    }, changed: { [weak self] inside in
+        guard !inside, let self else { return }
+        hoverIndex = nil
+        updateReadout()
+    })
     var activeIndex: Int? { hoverIndex ?? pinnedIndex }
     var plot: NSRect {
         NSRect(x: 43, y: 27, width: max(0, bounds.width - 60), height: max(0, bounds.height - 42))
@@ -54,12 +61,7 @@ class ChartReadout: NSView {
 
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
-        if let chartTrackingArea { removeTrackingArea(chartTrackingArea) }
-        let area = NSTrackingArea(rect: .zero,
-                                 options: [.inVisibleRect, .mouseEnteredAndExited, .mouseMoved, .activeInKeyWindow],
-                                 owner: self, userInfo: nil)
-        addTrackingArea(area)
-        chartTrackingArea = area
+        pointer.update()
     }
 
     private var slotCount: Int { max(1, points.count, sharedSlotCount) }
@@ -72,19 +74,10 @@ class ChartReadout: NSView {
         return points.indices.contains(index) ? index : nil
     }
 
-    override func mouseMoved(with event: NSEvent) {
-        hover(at: convert(event.locationInWindow, from: nil))
-    }
-
     func hover(at point: NSPoint) {
         let next = index(at: point)
         guard hoverIndex != next else { return }
         hoverIndex = next
-        updateReadout()
-    }
-
-    override func mouseExited(with event: NSEvent) {
-        hoverIndex = nil
         updateReadout()
     }
 

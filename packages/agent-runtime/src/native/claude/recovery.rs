@@ -2,6 +2,8 @@
 //! silently, an interrupt that never ends the turn, steer echoes, and the idle read-back.
 use super::*;
 use std::time::{Duration, Instant};
+mod later;
+pub use later::{ClaudeLaterFact, ClaudeLaterState};
 
 const INTERRUPT_GRACE: Duration = Duration::from_secs(10);
 const PROBE_GRACE: Duration = Duration::from_secs(15);
@@ -22,6 +24,7 @@ struct TrackedInput {
     id: String,
     text: String,
     steer: bool,
+    later: Option<later::LaterInput>,
 }
 
 #[derive(Default)]
@@ -32,6 +35,7 @@ pub(in crate::native) struct CancelState {
     /// Written to Claude and not yet acknowledged (prompt: started; steer: echoed).
     inputs: Vec<TrackedInput>,
     returned: Vec<ClaudeReturnedInput>,
+    later_facts: Vec<ClaudeLaterFact>,
     pub(in crate::native) probe: Option<(String, Instant)>,
 }
 
@@ -46,6 +50,7 @@ impl NativeSession {
             .cancel
             .inputs
             .iter()
+            .filter(|input| input.later.is_none() || input.later_pending())
             .map(|input| input.id.clone())
             .collect()
     }
@@ -67,6 +72,7 @@ impl NativeSession {
             id: message.id.clone(),
             text,
             steer,
+            later: None,
         });
     }
 
@@ -80,13 +86,16 @@ impl NativeSession {
         };
         if message.delivery != delivery {
             message.delivery = delivery;
-            self.publish_message(message);
+            self.publish_message(message, false);
         }
     }
 
     pub(super) fn claude_confirm_input(&mut self, id: &str) {
         let inputs = &mut self.claude.cancel.inputs;
-        if let Some(position) = inputs.iter().position(|input| input.id == id) {
+        if let Some(position) = inputs
+            .iter()
+            .position(|input| input.id == id && input.later.is_none())
+        {
             inputs.remove(position);
             self.claude_set_delivery(id, MessageDelivery::Confirmed);
         }
@@ -106,6 +115,9 @@ impl NativeSession {
                 let Some(id) = record["command_uuid"].as_str() else {
                     return Ok(());
                 };
+                if self.claude_later_lifecycle(id, record)? {
+                    return Ok(());
+                }
                 match record["state"].as_str() {
                     Some("started") => {
                         self.claude_confirm_input(id);
@@ -128,6 +140,19 @@ impl NativeSession {
             .partition(|input| matches(input));
         self.claude.cancel.inputs = kept;
         for input in taken {
+            if input.later.is_some() {
+                if input.later_pending() {
+                    self.claude_later_fact(
+                        &input.id,
+                        if unconfirmed {
+                            ClaudeLaterState::Unknown
+                        } else {
+                            ClaudeLaterState::Cancelled
+                        },
+                    );
+                }
+                continue;
+            }
             self.claude.steers.remove(&input.id);
             self.claude_set_delivery(&input.id, MessageDelivery::Unconfirmed);
             self.claude.cancel.returned.push(ClaudeReturnedInput {
@@ -146,7 +171,9 @@ impl NativeSession {
 
     fn claude_interrupt_request(&self) -> Value {
         let cancel = &self.claude.cancel;
-        if cancel.cancel_queued_capable && cancel.inputs.iter().any(|input| !input.steer) {
+        if self.claude_later_pending()
+            || cancel.cancel_queued_capable && cancel.inputs.iter().any(|input| !input.steer)
+        {
             json!({"subtype":"interrupt","cancel_queued":true})
         } else {
             json!({"subtype":"interrupt"})
@@ -157,21 +184,50 @@ impl NativeSession {
     /// A detached turn must not block the calling thread: it sends the request and lets
     /// `claude_control_response` read the receipt later.
     pub(in crate::native) fn claude_start_interrupt(&mut self) -> Result<()> {
-        let request = self.claude_interrupt_request();
-        let class = crate::transport::WriteClass::ProtocolReplyCancel;
         if self.detached_handle().is_some() {
-            let id = self.rpc.begin_claude_control(
-                &request,
-                class,
-                Instant::now() + rpc::CONTROL_TIMEOUT,
-            )?;
-            self.claude.cancel.request_id = Some(id);
-        } else {
-            let receipt = self.rpc.claude_control_with_class(request, class)?;
-            self.claude_interrupt_receipt(&receipt);
+            return self.claude_start_interrupt_async(Instant::now() + rpc::CONTROL_TIMEOUT);
+        }
+        self.claude_mark_later_stop();
+        let request = self.claude_interrupt_request();
+        match self
+            .rpc
+            .claude_control_with_class(request, crate::transport::WriteClass::ProtocolReplyCancel)
+        {
+            Ok(receipt) => self.claude_interrupt_receipt(&receipt),
+            Err(error) => {
+                if self.claude_later_stopping() {
+                    self.claude_fail_later_stop();
+                }
+                return Err(error);
+            }
         }
         self.claude.cancel.deadline = Some(Instant::now() + INTERRUPT_GRACE);
         Ok(())
+    }
+
+    pub(in crate::native) fn claude_start_interrupt_async(
+        &mut self,
+        deadline: Instant,
+    ) -> Result<()> {
+        self.claude_mark_later_stop();
+        let request = self.claude_interrupt_request();
+        self.claude.cancel.deadline = Some(Instant::now() + INTERRUPT_GRACE);
+        let id = self.rpc.begin_claude_control(
+            &request,
+            crate::transport::WriteClass::ProtocolReplyCancel,
+            deadline,
+        )?;
+        self.claude.cancel.request_id = Some(id);
+        Ok(())
+    }
+
+    fn claude_fail_later_stop(&mut self) {
+        self.claude_unconfirm_inputs();
+        if self.detached_handle().is_some() && self.cancel_detached_process().is_ok() {
+            self.notice("Claude Code 未能撤回排队输入，已终止独立进程。");
+        } else {
+            self.fail_connection("Claude Code 未能撤回排队输入");
+        }
     }
 
     pub(in crate::native) fn claude_interrupt_receipt(&mut self, response: &Value) {
@@ -186,6 +242,13 @@ impl NativeSession {
         let cancelled = ids("cancelled");
         self.claude_return_inputs(|input| cancelled.contains(&input.id), false);
         let still_queued = ids("still_queued");
+        if still_queued
+            .iter()
+            .any(|id| self.claude_later_holds(Some(id)))
+        {
+            self.claude_fail_later_stop();
+            return;
+        }
         let running_after: Vec<_> = self
             .claude
             .cancel
@@ -214,6 +277,9 @@ impl NativeSession {
             } else {
                 let native = response["error"].as_str().unwrap_or_default();
                 self.notice(&format!("Claude Code 拒绝中断：{native}"));
+                if self.claude_later_stopping() {
+                    self.claude_fail_later_stop();
+                }
             }
         } else if id.is_some() && id == self.claude.cancel.probe.as_ref().map(|(id, _)| id.as_str())
         {
@@ -232,12 +298,18 @@ impl NativeSession {
             .snapshot
             .as_ref()
             .is_some_and(|snapshot| snapshot.run_state == RunState::Stopping);
-        if !stopping {
+        if !stopping && !self.claude_later_stopping() {
             self.claude.cancel.deadline = None;
         } else if at <= Instant::now() {
             self.claude.cancel.deadline = None;
             let background = self.has_background_work();
-            let lost = self.claude.cancel.inputs.len();
+            let lost = self
+                .claude
+                .cancel
+                .inputs
+                .iter()
+                .filter(|input| input.later.is_none())
+                .count();
             self.claude_unconfirm_inputs();
             if self.detached_handle().is_some() {
                 if self.cancel_detached_process().is_err() {
@@ -302,6 +374,14 @@ impl NativeSession {
         let Some(id) = record["uuid"].as_str() else {
             return Ok(());
         };
+        if let Some(timestamp) = crate::activity::record_unix_ms(record)
+            && let Some(snapshot) = &mut self.snapshot
+            && let Some(message) = snapshot.messages.iter_mut().find(|m| m.id == id)
+            && (message.timestamp_is_observed || message.timestamp_unix_ms.is_none())
+        {
+            message.set_native_time(Some(timestamp));
+            snapshot.revision += 1;
+        }
         if self.claude.steers.contains(id) {
             self.claude_confirm_input(id);
             self.claude_accept_steer(id)?;

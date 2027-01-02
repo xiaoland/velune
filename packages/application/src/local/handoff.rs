@@ -394,10 +394,6 @@ impl CoreRuntime {
         self.handoffs.holds.is_err() || self.current_handoff_phase().is_some()
     }
 
-    pub(super) fn current_handoff_is_released(&self) -> bool {
-        self.current_handoff_phase() == Some(Phase::Released)
-    }
-
     fn current_handoff_phase(&self) -> Option<Phase> {
         let holds = self.handoffs.holds.as_ref().ok()?;
         if holds.is_empty() {
@@ -439,6 +435,15 @@ impl CoreRuntime {
                 .and_then(|runtime| self.handoff_identity(runtime, native_id))
                 .is_ok_and(|identity| self.handoffs.get(&identity).is_some())
         })
+    }
+
+    #[cfg(test)]
+    pub(super) fn fixture_released_handoff(&mut self) {
+        let snapshot = self.current_snapshot().unwrap();
+        let identity = self
+            .handoff_identity_for_snapshot(&snapshot, &self.session)
+            .unwrap();
+        self.handoffs.set(&identity, Some(Phase::Released)).unwrap();
     }
 
     pub(crate) fn set_conversation_handoff(
@@ -521,7 +526,9 @@ impl CoreRuntime {
         let released = match target {
             Some(target) => match self.observe_control_target(&runtime, &id, Ok(Some(target))) {
                 InputAccess::Editable => true,
-                InputAccess::ExternalController => had_handle || phase == Phase::HandleClosed,
+                InputAccess::ExternalController | InputAccess::ExternalQueue => {
+                    had_handle || phase == Phase::HandleClosed
+                }
                 _ => false,
             },
             None => had_handle || phase == Phase::HandleClosed,

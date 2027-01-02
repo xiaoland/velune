@@ -1,7 +1,8 @@
 use super::{InputAccess, Target};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{Arc, Condvar, Mutex, mpsc},
+    task::Waker,
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
@@ -13,6 +14,8 @@ const QUEUE: usize = 32;
 const CACHE: usize = 256;
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 const REFRESH: Duration = Duration::from_secs(2);
+const DETAIL_REFRESH: Duration = Duration::from_secs(20);
+const DETAIL_DEMAND_LEASE: Duration = Duration::from_secs(45);
 const RETRY: Duration = Duration::from_secs(5);
 const DEMAND_LEASE: Duration = Duration::from_secs(15);
 
@@ -33,6 +36,8 @@ struct State {
     entries: HashMap<Target, Entry>,
     next_id: u64,
     stopped: bool,
+    owner_waker: Option<Waker>,
+    history_changes: HashSet<Target>,
 }
 
 struct Entry {
@@ -42,6 +47,8 @@ struct Entry {
     cached: Option<Cached>,
     refresh_at: Instant,
     suspended: bool,
+    detailed: bool,
+    history_stamp: Option<String>,
     flight: Option<Flight>,
 }
 
@@ -101,10 +108,10 @@ impl ControlObservations {
                             }
                         })).unwrap_or(Observation::Unknown);
                         let mut state = shared.state.lock().expect("control observations");
-                        state.complete(&request, result, Instant::now());
+                        state.complete(&request, result.clone(), Instant::now());
                         tracing::debug!(target: "velune_application", event = "control_observation_finished",
                             runtime = ?request.target.kind(), elapsed_ms = started.elapsed().as_millis() as u64,
-                            cancelled = request.budget.cancelled(), expired = request.budget.expired(), observation = ?result);
+                            cancelled = request.budget.cancelled(), expired = request.budget.expired(), observation = ?std::mem::discriminant(&result));
                         drop(state);
                         shared.wake.notify_one();
                     });
@@ -148,6 +155,56 @@ impl ControlObservations {
         })
     }
 
+    #[cfg(test)]
+    pub(in crate::local) fn fixture(target: Target, observation: Observation) -> Self {
+        let now = Instant::now();
+        let mut state = State::default();
+        assert!(state.admit(&target, now));
+        let entry = state.entries.get_mut(&target).unwrap();
+        entry.install(observation, now);
+        entry.cached.as_mut().unwrap().valid_until = now + Duration::from_secs(120);
+        Self {
+            shared: Arc::new(Shared {
+                state: Mutex::new(state),
+                wake: Condvar::new(),
+            }),
+            scheduler: None,
+        }
+    }
+
+    pub(super) fn submit_external_queue(
+        &self,
+        target: &Target,
+        owner: &velune_agent_runtime::control::Owner,
+        submission: &str,
+        input: &velune_agent_runtime::TurnInput,
+    ) -> velune_agent_runtime::native::Result<velune_agent_runtime::native::ExternalQueueReceipt>
+    {
+        // A fixture supplies already-attributed ownership. Exercise the actual
+        // receiver protocol and durable submission claims without a real Codex process.
+        #[cfg(test)]
+        if self.scheduler.is_none() {
+            let config = velune_agent_runtime::history::HistoryConfig {
+                kind: velune_agent_runtime::version::RuntimeKind::Codex166,
+                execution: target.execution.clone(),
+                os_home: target.os_home.clone(),
+                environment_settings: Default::default(),
+                binary: owner.binary.clone(),
+                node_binary: Default::default(),
+                resources_directory: Default::default(),
+                root: target.agent_dir.join("sessions"),
+                home: target.agent_dir.clone(),
+            };
+            return velune_agent_runtime::native::submit_external_queue(
+                &config,
+                &target.native_id,
+                submission,
+                input,
+            );
+        }
+        target.submit_external_queue(owner, submission, input)
+    }
+
     pub(in crate::local) fn access(&self, target: Target) -> InputAccess {
         let now = Instant::now();
         let mut state = self.shared.state.lock().expect("control observations");
@@ -170,10 +227,149 @@ impl ControlObservations {
         access
     }
 
+    pub(in crate::local) fn set_waker(&self, waker: Option<Waker>) {
+        self.shared
+            .state
+            .lock()
+            .expect("control observations")
+            .owner_waker = waker;
+    }
+
+    pub(in crate::local) fn external_controller(
+        &self,
+        target: &Target,
+    ) -> Option<crate::conversation::ExternalController> {
+        let state = self.shared.state.lock().expect("control observations");
+        let cached = state.entries.get(target)?.cached.as_ref()?;
+        if Instant::now() >= cached.valid_until {
+            return None;
+        }
+        match &cached.observation {
+            Observation::ExternalControl {
+                owner,
+                queue,
+                takeover,
+                ..
+            } => Some(crate::conversation::ExternalController {
+                name: owner.name.clone(),
+                uses_owner_settings: queue.is_some(),
+                takeover: takeover.as_ref().clone(),
+            }),
+            Observation::HeldElsewhere => Some(crate::conversation::ExternalController {
+                name: "外部进程".into(),
+                uses_owner_settings: false,
+                takeover: crate::conversation::TakeoverAvailability {
+                    owner_token: String::new(),
+                    method: None,
+                    unavailable_reason: Some("暂时无法识别会话持有方，请稍后重试。".into()),
+                    confirmation: None,
+                },
+            }),
+            _ => None,
+        }
+    }
+
+    pub(in crate::local) fn external_queue(
+        &self,
+        target: &Target,
+    ) -> Option<(
+        velune_agent_runtime::control::Owner,
+        Vec<crate::conversation::QueuedMessage>,
+    )> {
+        let state = self.shared.state.lock().expect("control observations");
+        let cached = state.entries.get(target)?.cached.as_ref()?;
+        if Instant::now() >= cached.valid_until {
+            return None;
+        }
+        match &cached.observation {
+            Observation::ExternalControl {
+                owner,
+                queue: Some(queue),
+                ..
+            } => Some((owner.as_ref().clone(), queue.clone())),
+            _ => None,
+        }
+    }
+
+    pub(in crate::local) fn record_external_queue(
+        &self,
+        target: &Target,
+        owner: velune_agent_runtime::control::Owner,
+        message: Option<crate::conversation::QueuedMessage>,
+    ) {
+        let mut state = self.shared.state.lock().expect("control observations");
+        let now = Instant::now();
+        state.next_id += 1;
+        let generation = state.next_id;
+        if let Some(entry) = state.entries.get_mut(target) {
+            entry.generation = generation;
+            if let Some(flight) = &entry.flight {
+                flight.budget.cancel();
+            }
+            if let Some(cached) = entry.cached.as_mut()
+                && let Observation::ExternalControl {
+                    owner: current,
+                    queue: Some(queue),
+                    ..
+                } = &mut cached.observation
+                && current.as_ref() == &owner
+                && let Some(message) = message
+                && !queue.iter().any(|item| item.id == message.id)
+            {
+                queue.push(message);
+            }
+            entry.refresh_at = now;
+        }
+        self.shared.wake.notify_one();
+    }
+
+    pub(in crate::local) fn take_history_changes(&self) -> HashSet<Target> {
+        let mut state = self.shared.state.lock().expect("control observations");
+        std::mem::take(&mut state.history_changes)
+    }
+
+    pub(in crate::local) fn source_changed(&self, target: &Target) {
+        let mut state = self.shared.state.lock().expect("control observations");
+        if let Some(entry) = state.entries.get_mut(target)
+            && !entry.suspended
+        {
+            entry.refresh_at = Instant::now();
+        }
+        self.shared.wake.notify_one();
+    }
+
     pub(in crate::local) fn suspend(&self, target: &Target) {
         let mut state = self.shared.state.lock().expect("control observations");
         state.suspend(target, Instant::now());
         drop(state);
+        self.shared.wake.notify_one();
+    }
+
+    pub(in crate::local) fn renew_detail_leases(&self) {
+        let mut state = self.shared.state.lock().expect("control observations");
+        let now = Instant::now();
+        for entry in state.entries.values_mut() {
+            if entry.detailed && !entry.suspended {
+                entry.last_requested = now;
+            }
+        }
+        self.shared.wake.notify_one();
+    }
+
+    pub(in crate::local) fn retain_detail_targets(
+        &self,
+        targets: &std::collections::HashSet<Target>,
+    ) {
+        let mut state = self.shared.state.lock().expect("control observations");
+        let hidden: Vec<_> = state
+            .entries
+            .iter()
+            .filter(|(target, entry)| entry.detailed && !targets.contains(*target))
+            .map(|(target, _)| target.clone())
+            .collect();
+        for target in hidden {
+            state.suspend(&target, Instant::now());
+        }
         self.shared.wake.notify_one();
     }
 
@@ -220,9 +416,11 @@ impl Drop for ControlObservations {
 impl Entry {
     fn access(&self, now: Instant) -> InputAccess {
         match &self.cached {
-            Some(cached) if now < cached.valid_until => match cached.observation {
+            Some(cached) if now < cached.valid_until => match &cached.observation {
                 Observation::Available | Observation::NotReported => InputAccess::Editable,
                 Observation::HeldElsewhere => InputAccess::ExternalController,
+                Observation::ExternalControl { queue: Some(_), .. } => InputAccess::ExternalQueue,
+                Observation::ExternalControl { queue: None, .. } => InputAccess::ExternalController,
                 Observation::Unknown => InputAccess::ControlUnavailable,
             },
             None if now.duration_since(self.checking_since) < PROBE_TIMEOUT => {
@@ -232,8 +430,33 @@ impl Entry {
         }
     }
 
-    fn install(&mut self, observation: Observation, now: Instant) {
-        let interval = if observation == Observation::Unknown {
+    fn lease(&self) -> Instant {
+        self.last_requested
+            + if self.detailed {
+                DETAIL_DEMAND_LEASE
+            } else {
+                DEMAND_LEASE
+            }
+    }
+
+    fn install(&mut self, observation: Observation, now: Instant) -> bool {
+        let changed = self
+            .cached
+            .as_ref()
+            .is_none_or(|cached| now >= cached.valid_until || cached.observation != observation);
+        // Detailed holders now have a cheap file-change check. Check idle
+        // holders too so a newly started turn promptly hides takeover.
+        let active_holder = matches!(&observation, Observation::ExternalControl { .. });
+        let interval = if self.detailed && active_holder {
+            REFRESH
+        } else if self.detailed
+            && !matches!(
+                observation,
+                Observation::Available | Observation::NotReported
+            )
+        {
+            DETAIL_REFRESH
+        } else if observation == Observation::Unknown {
             RETRY
         } else {
             REFRESH
@@ -243,6 +466,7 @@ impl Entry {
             observation,
             valid_until: self.refresh_at + PROBE_TIMEOUT,
         });
+        changed
     }
 }
 
@@ -260,6 +484,7 @@ impl State {
                 .map(|(target, _)| target.clone());
             let Some(oldest) = oldest else { return false };
             self.entries.remove(&oldest);
+            self.history_changes.remove(&oldest);
         }
         self.next_id += 1;
         self.entries.insert(
@@ -271,6 +496,11 @@ impl State {
                 cached: None,
                 refresh_at: now,
                 suspended: false,
+                detailed: matches!(
+                    target.probe,
+                    velune_agent_runtime::control::Probe::CodexQueue
+                ),
+                history_stamp: None,
                 flight: None,
             },
         );
@@ -312,7 +542,7 @@ impl State {
                 if let Some(flight) = &entry.flight {
                     return (!flight.timeout_reported).then(|| flight.budget.deadline());
                 }
-                let lease = entry.last_requested + DEMAND_LEASE;
+                let lease = entry.lease();
                 (!entry.suspended
                     && now < lease
                     && entry.refresh_at < lease
@@ -330,7 +560,24 @@ impl State {
             {
                 flight.timeout_reported = true;
                 if flight.generation == entry.generation {
-                    entry.install(Observation::Unknown, now);
+                    let mut observation = entry
+                        .cached
+                        .as_ref()
+                        .map(|cached| cached.observation.clone())
+                        .unwrap_or(Observation::Unknown);
+                    if let Observation::ExternalControl { takeover, .. } = &mut observation {
+                        takeover.method = None;
+                        takeover.confirmation = None;
+                        takeover.unavailable_reason =
+                            Some(velune_agent_runtime::control::CONTROL_STATUS_TIMEOUT.into());
+                    } else {
+                        observation = Observation::Unknown;
+                    }
+                    if entry.install(observation, now)
+                        && let Some(waker) = &self.owner_waker
+                    {
+                        waker.wake_by_ref();
+                    }
                     tracing::warn!(target: "velune_application", event = "control_observation_deadline",
                         in_flight_retained = true);
                 }
@@ -343,7 +590,7 @@ impl State {
                 !entry.suspended
                     && entry.flight.is_none()
                     && now >= entry.refresh_at
-                    && now.duration_since(entry.last_requested) < DEMAND_LEASE
+                    && now < entry.lease()
             })
             .map(|(target, entry)| (target.clone(), entry.refresh_at))
             .collect();
@@ -397,12 +644,38 @@ impl State {
         if self.stopped || entry.generation != request.generation {
             return;
         }
-        if request.budget.finished() {
-            if !flight.timeout_reported {
-                entry.install(Observation::Unknown, now);
+        // A substep can reach the deadline after holder identity and queue
+        // evidence were obtained. Keep that observation; only its unfinished
+        // facts are unknown. A cancelled generation must never be published.
+        let partial_holder = matches!(
+            result,
+            Observation::ExternalControl { .. } | Observation::HeldElsewhere
+        );
+        let changed = if request.budget.cancelled() || (request.budget.expired() && !partial_holder)
+        {
+            if !flight.timeout_reported
+                || entry.cached.as_ref().is_some_and(|cached| {
+                    matches!(cached.observation, Observation::ExternalControl { .. })
+                })
+            {
+                entry.install(Observation::Unknown, now)
+            } else {
+                false
             }
         } else {
-            entry.install(result, now);
+            if let Observation::ExternalControl {
+                history_stamp: Some(stamp),
+                ..
+            } = &result
+                && entry.history_stamp.as_ref() != Some(stamp)
+            {
+                entry.history_stamp = Some(stamp.clone());
+                self.history_changes.insert(request.target.clone());
+            }
+            entry.install(result, now)
+        };
+        if changed && let Some(waker) = &self.owner_waker {
+            waker.wake_by_ref();
         }
     }
 }

@@ -104,37 +104,7 @@ fn selected_entry(
 }
 
 pub(super) fn catalog(config: &Config, layout: &Layout, scope: ResourceScope) -> Result<Catalog> {
-    let source = match source(config, layout) {
-        Ok(source) => source,
-        Err(error) if matches!(error.code(), ErrorCode::Invalid | ErrorCode::Unsupported) => {
-            let node = fs::inspect(&config.execution, &layout.root, &layout.prefix)?;
-            return Ok(Catalog {
-                support: Support::Supported,
-                entries: vec![Entry {
-                    key: ResourceKey {
-                        kind: ResourceKind::McpServers,
-                        scope,
-                        path: String::new(),
-                    },
-                    absolute_path: config
-                        .execution
-                        .join_path(&layout.root, Path::new(&layout.prefix))
-                        .to_string_lossy()
-                        .into_owned(),
-                    node: node.node,
-                    revision: node.revision,
-                    state: EntryState::Invalid {
-                        reason: error.to_string(),
-                    },
-                    access: Access::ReadOnly {
-                        reason: "无法安全定位原生 MCP section；请先修复源文件".into(),
-                    },
-                    size: node.size,
-                }],
-            });
-        }
-        Err(error) => return Err(error),
-    };
+    let source = source(config, layout)?;
     let entries = source
         .servers
         .iter()

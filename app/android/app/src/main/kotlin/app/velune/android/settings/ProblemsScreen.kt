@@ -43,7 +43,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import app.velune.bindings.application.DetachedRecoveryProblem
-import app.velune.bindings.telemetry.DiagnosticProblem
+import app.velune.bindings.telemetry.ProblemRecord
+import app.velune.bindings.telemetry.ProblemStatus
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import java.text.DateFormat
@@ -66,30 +67,24 @@ internal fun ProblemsScreen(
     var confirmation by remember { mutableStateOf<Pair<String, DetachedRecoveryProblem>?>(null) }
     var discarding by remember { mutableStateOf(false) }
     var checking by remember { mutableStateOf(emptySet<String>()) }
-    val revision by store.revision.collectAsState()
+    val snapshot by store.snapshot.collectAsState()
     val storageFailure by store.storageFailure.collectAsState()
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var selectedId by rememberSaveable { mutableStateOf<String?>(null) }
-    var records by remember { mutableStateOf<List<DiagnosticProblem>?>(null) }
+    val records = snapshot?.records?.asReversed()?.filter { problem ->
+        location == null || (problem.activity.peerId == location.peer &&
+            (location.conversationId == null || problem.activity.conversationId == location.conversationId))
+    }
     var readFailure by remember { mutableStateOf(false) }
     val refreshFeedback = rememberManualReadFeedback(Unit, loading = { checking.isNotEmpty() },
         failed = { readFailure || recoveryFailures.isNotEmpty() })
     var dismissFailure by remember { mutableStateOf(false) }
     var retry by remember { mutableStateOf(0) }
-    LaunchedEffect(revision, retry, location) {
-        readFailure = false
-        try {
-            records = store.read().asReversed().filter { problem ->
-                location == null || (problem.peerId == location.peer &&
-                    (location.conversationId == null || problem.conversationId == location.conversationId))
-            }
-        } catch (error: CancellationException) {
-            throw error
-        } catch (_: Exception) {
-            readFailure = true
-        }
+    LaunchedEffect(retry) {
+        readFailure = !store.refresh() && store.storageFailure.value
     }
+    LaunchedEffect(storageFailure) { if (!storageFailure) readFailure = false }
     val peers = devices.mapTo(mutableSetOf()) { it.peerId }
     LaunchedEffect(peers, retry, location) {
         checking = peers
@@ -97,7 +92,7 @@ internal fun ProblemsScreen(
         recoveryFailures = emptyMap()
         for (device in devices) launch {
             try {
-                val entries = hub.requests.read(device.peerId, NativeOperation.CONVERSATION_READ) { it.listDetachedRecoveryProblems() }
+                val entries = hub.requests.read(device.peerId, NativeOperation.CONVERSATION_READ, activityKey = "detached-recovery-list") { it.listDetachedRecoveryProblems() }
                 recoveries = recoveries + (device.peerId to entries.filter {
                     location?.conversationId == null || it.conversationId == location.conversationId
                 })
@@ -217,13 +212,15 @@ internal fun ProblemsScreen(
                         Text(selected.headline(), style = MaterialTheme.typography.titleLarge)
                         selected.context()?.let { Text(it, style = MaterialTheme.typography.bodyMedium) }
                         Text(problemTime(selected), style = MaterialTheme.typography.bodySmall)
-                        selected.explanation?.let { Text(L10n.text(it), style = MaterialTheme.typography.bodyLarge) }
-                        val peer = selected.peerId
+                        Text(L10n.text(selected.userFacing.explanation), style = MaterialTheme.typography.bodyLarge)
+                        val peer = selected.activity.peerId
                         if (peer != null && peer in peers) {
                             ProblemRecoveryActions(selected, peer, hub, workspace(peer), openConversation)
                         }
-                        Text(L10n.text("来源 {value}", selected.source), style = MaterialTheme.typography.bodySmall)
-                        selected.code?.takeIf { it.isNotBlank() }?.let { Text(L10n.text("代码 {value}", it), style = MaterialTheme.typography.bodySmall) }
+                        if (L10n.text(selected.activity.operation) != selected.headline()) {
+                            Text(L10n.text("来源 {value}", L10n.text(selected.activity.operation)), style = MaterialTheme.typography.bodySmall)
+                        }
+                        selected.failure.code.takeIf { it.isNotBlank() }?.let { Text(L10n.text("代码 {value}", it), style = MaterialTheme.typography.bodySmall) }
                         HorizontalDivider()
                         var showDetails by rememberSaveable(selected.id) { mutableStateOf(false) }
                         TextButton(onClick = { showDetails = !showDetails }) {
@@ -234,7 +231,7 @@ internal fun ProblemsScreen(
                             style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         TextButton(onClick = {
                             scope.launch {
-                                try { store.dismiss(selected); selectedId = null }
+                                try { if (store.dismiss(selected)) selectedId = null else dismissFailure = true }
                                 catch (error: CancellationException) { throw error }
                                 catch (_: Exception) { dismissFailure = true }
                             }
@@ -251,7 +248,7 @@ internal fun ProblemsScreen(
                 ListItem(headlineContent = { Text(problem.headline()) },
                     overlineContent = problem.context()?.let { context -> @Composable { Text(context) } },
                     supportingContent = {
-                        val time = problemTime(problem) + if (problem.resolvedAtUnixMs != null) L10n.text("（已恢复）") else ""
+                        val time = problemTime(problem)
                         Text(time, style = MaterialTheme.typography.bodySmall)
                     },
                     trailingContent = { Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, contentDescription = null) },
@@ -264,18 +261,18 @@ internal fun ProblemsScreen(
 
 @Composable
 private fun ProblemRecoveryActions(
-    problem: DiagnosticProblem,
+    problem: ProblemRecord,
     peer: String,
     hub: DeviceHub,
     workspace: DeviceWorkspace,
     openConversation: (String, ConversationTarget.Existing) -> Unit,
 ) {
     val listing by workspace.listing.collectAsState()
-    val buttons = if (problem.resolvedAtUnixMs == null) {
+    val buttons = if (problem.status == ProblemStatus.OPEN) {
         val settings = listing.runtimes.mapNotNull { runtime ->
             listing.executableIssue(runtime.id)?.let { runtime.id to (listing.redetectField(runtime) != null) }
         }.toMap()
-        problemRecoveryButtons(problem.recovery.orEmpty(), problem.activityKey, canUsePeer = true, settings = settings)
+        problemRecoveryButtons(problem.userFacing.recovery, problem.activity.id, canUsePeer = true, settings = settings)
     } else emptyList()
     val scope = rememberCoroutineScope()
     var recovering by remember(problem.id) { mutableStateOf(false) }
@@ -299,7 +296,7 @@ private fun ProblemRecoveryActions(
                             }
                         }
                         is ProblemRecoveryButton.Conversation -> {
-                            val listed = hub.requests.read(peer, NativeOperation.CONVERSATION_READ, button.id) {
+                            val listed = hub.requests.read(peer, NativeOperation.CONVERSATION_READ, button.id, "find-conversation") {
                                 it.findConversation(button.id)
                             } ?: error(L10n.text("设备上找不到此会话"))
                             val conversation = listed.conversation
@@ -323,5 +320,17 @@ private fun ProblemRecoveryActions(
     failure?.let { Text(it, color = MaterialTheme.colorScheme.error) }
 }
 
-private fun problemTime(problem: DiagnosticProblem): String =
-    DateFormat.getDateTimeInstance(DateFormat.MEDIUM, DateFormat.MEDIUM).format(Date(problem.occurredAtUnixMs))
+private fun problemTime(problem: ProblemRecord): String {
+    val format = DateFormat.getDateTimeInstance(DateFormat.MEDIUM, DateFormat.MEDIUM)
+    val first = format.format(Date(problem.firstOccurredAtUnixMs))
+    val last = format.format(Date(problem.lastOccurredAtUnixMs))
+    val time = if (problem.firstOccurredAtUnixMs == problem.lastOccurredAtUnixMs) first
+        else L10n.text("首次 {0}，末次 {1}", first, last)
+    val count = L10n.text("发生 {value} 次", problem.occurrences)
+    val status = when (problem.status) {
+        ProblemStatus.OPEN, ProblemStatus.DISMISSED -> ""
+        ProblemStatus.RECOVERED -> L10n.text("（已恢复）")
+        ProblemStatus.SUPERSEDED -> L10n.text("（已结束）")
+    }
+    return L10n.text("{0}，{1}", count, time) + status
+}

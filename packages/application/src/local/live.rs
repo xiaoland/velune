@@ -8,6 +8,7 @@ mod codex_list_state;
 mod external_turns;
 mod source_refresh;
 pub(super) use codex_list_state::CodexListWatch;
+pub(crate) use source_refresh::SourceRefreshOutcome;
 
 mod cohub;
 pub(super) use cohub::CohubObservation;
@@ -15,6 +16,7 @@ pub(crate) use cohub::{CohubLivenessRead, CohubObservationRequest, CohubObservat
 
 const SOURCE_CHECK_INTERVAL: Duration = Duration::from_secs(1);
 const SOURCE_REFRESH_RETRY_INTERVAL: Duration = Duration::from_secs(2);
+const SOURCE_REFRESH_MAX_RETRY_INTERVAL: Duration = Duration::from_secs(60);
 const SOURCE_LOCATE_INTERVAL: Duration = Duration::from_secs(10);
 const OWN_WRITES_SETTLE: Duration = Duration::from_secs(5);
 const LIVENESS_INTERVAL: Duration = Duration::from_secs(5);
@@ -29,10 +31,14 @@ pub(super) struct SourceWatch {
     next_check: Instant,
     settle_until: Instant,
     refresh_due: Instant,
+    retry_not_before: Instant,
+    postponed_until: Instant,
+    retry_interval: Duration,
+    retry_only: bool,
     cohub_live_at: Option<Instant>,
     pub(super) refresh_generation: u64,
     pub(super) refresh_requested: bool,
-    pub(super) refresh_pending: bool,
+    pub(super) refresh_pending: Option<u64>,
 }
 
 impl SourceWatch {
@@ -44,17 +50,58 @@ impl SourceWatch {
             next_check: now,
             settle_until: now,
             refresh_due: now,
+            retry_not_before: now,
+            postponed_until: now,
+            retry_interval: SOURCE_REFRESH_RETRY_INTERVAL,
+            retry_only: false,
             cohub_live_at: None,
-            refresh_generation: 0,
+            refresh_generation: Self::next_generation(),
             refresh_requested: false,
-            refresh_pending: false,
+            refresh_pending: None,
         }
     }
 
+    fn next_generation() -> u64 {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    }
+
     fn request_refresh(&mut self, due: Instant) {
-        self.refresh_generation = self.refresh_generation.wrapping_add(1);
+        self.refresh_generation = Self::next_generation();
+        self.retry_only = false;
         self.refresh_requested = true;
-        self.refresh_due = due;
+        self.refresh_due = due.max(self.retry_not_before).max(self.postponed_until);
+    }
+
+    fn defer_refresh(&mut self, now: Instant) {
+        if now >= self.retry_not_before {
+            self.retry_not_before = now + self.retry_interval;
+            self.retry_interval = (self.retry_interval * 2).min(SOURCE_REFRESH_MAX_RETRY_INTERVAL);
+        }
+        self.retry_only = !self.refresh_requested || self.retry_only;
+        self.refresh_requested = true;
+        self.refresh_due = self.retry_not_before.max(self.postponed_until);
+    }
+
+    fn postpone_refresh(&mut self, now: Instant) {
+        self.refresh_requested = true;
+        self.postponed_until = now + SOURCE_REFRESH_RETRY_INTERVAL;
+        self.refresh_due = self.postponed_until.max(self.retry_not_before);
+    }
+
+    fn reset_retry(&mut self, now: Instant) {
+        if self.retry_only {
+            self.refresh_requested = false;
+        } else if self.refresh_due == self.retry_not_before
+            || self.refresh_due == self.postponed_until
+        {
+            self.refresh_due = now;
+        }
+        self.retry_only = false;
+        self.retry_not_before = now;
+        self.postponed_until = now;
+        self.retry_interval = SOURCE_REFRESH_RETRY_INTERVAL;
     }
 
     fn for_session<'a>(session: &'a mut session::Session, id: &str, now: Instant) -> &'a mut Self {

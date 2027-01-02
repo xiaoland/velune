@@ -133,8 +133,10 @@ import VeluneBindings
             var recorded = false
             device.problemLog.afterPendingWrites { recorded = true }
             wait("问题记录已持久化") { recorded }
-            let history = try! transport.telemetryCoordinator().binding.problems(scope: transport.stateDirectory.path)
-            precondition(history.contains { $0.id == first.id.uuidString && $0.operationId == first.operationID && $0.detail == deployFailure })
+            let history = try! problemWorkerResultForCheck {
+                try transport.telemetryResult.get().binding.problemRecords(scope: transport.stateDirectory.path).records
+            }
+            precondition(history.contains { $0.id == first.id && $0.operationId == first.operationID && $0.failure.message == deployFailure })
             precondition(first.title == "部署 Cloudflare Sandbox" && first.detail == deployFailure &&
                          first.code == "process_exit" && first.phase == "application")
             precondition(first.operationID?.count == 32)
@@ -160,16 +162,16 @@ import VeluneBindings
             }
             let repeated = device.problems.last!
             precondition(repeated.detail == first.detail && repeated.operationID != nil &&
-                         repeated.id != first.id && details.windowsForCheck.count == existingDetails + 1 &&
+                         repeated.id == first.id && repeated.occurrences == 2 && details.windowsForCheck.count == existingDetails + 1 &&
                          details.problemForCheck(in: detailWindow) == repeated)
             device.presentProblem(repeated)
             precondition(details.windowsForCheck.last === detailWindow && details.windowsForCheck.count == existingDetails + 1)
             FileHandle.standardError.write(Data("PASS problem detail: identical unresolved failures and reopening the same record reuse the original window\n".utf8))
 
-            device.recordProblem(TransportError.rejected("轮询失败"), activityKey: "poll:test")
-            device.recordProblem(TransportError.rejected("被动读取失败"), presentWindow: false)
-            precondition(details.windowsForCheck.count == existingDetails + 1 &&
-                         device.problems.suffix(2).map(\.detail) == ["轮询失败", "被动读取失败"])
+            device.recordProblem(TransportError.rejected("轮询失败"), activityKey: "poll:test", work: problemWorkForCheck(transport))
+            device.recordProblem(TransportError.rejected("被动读取失败"), presentWindow: false, work: problemWorkForCheck(transport))
+            wait("后台失败写入问题日志") { device.problems.suffix(2).map(\.detail) == ["轮询失败", "被动读取失败"] }
+            precondition(details.windowsForCheck.count == existingDetails + 1)
             RunLoop.main.run(until: Date().addingTimeInterval(0.1))
             precondition(NSApp.activationPolicy() == .prohibited && !NSApp.isActive && !detailWindow.isVisible && !detailWindow.isKeyWindow)
             precondition(detailWindow.contentView?.frame.size == NSSize(width: 560, height: 420))
@@ -184,21 +186,27 @@ import VeluneBindings
             RunLoop.main.run(until: Date().addingTimeInterval(0.04))
             precondition(detailWindow.contentView?.frame.size == NSSize(width: 440, height: 300))
             try! details.renderForCheck(detailWindow, to: home.appendingPathComponent("problem-detail-cloudflare-minimum.png"))
-            for value in [repeated.id.uuidString, repeated.operationID!] {
+            for value in [repeated.id, repeated.operationID!] {
                 let number = ui.find(NSTextField.self, in: panel) { $0.stringValue == value }!
                 precondition(number.isSelectable && number.bounds.height < 22 && number.visibleRect.height >= number.bounds.height - 1,
                              "复用后的最小窗口首屏应可读到最新的问题编号和操作编号")
             }
-            precondition(log.bounds.height < expandedHeight && log.bounds.height >= 68,
-                         "缩小窗口后日志应能滚动并为字段留出空间")
+            precondition(log.bounds.height < expandedHeight && log.bounds.height > 115 && log.bounds.width >= panel.bounds.width - 48,
+                         "最小窗口也应让诊断日志使用可用宽高")
+            let time = ui.find(NSTextField.self, in: panel) { $0.stringValue.contains("发生 2 次") }
+            precondition(time != nil && time!.bounds.height < 22, "两次发生的时间和次数应合为一行")
+            for field in ["这台 Mac", "类别", "代码", "阶段"] {
+                precondition(ui.find(NSTextField.self, in: panel) { $0.stringValue == field } == nil,
+                             "排查字段与本机来源不应占据常驻行：\(field)")
+            }
             FileHandle.standardError.write(Data("PASS problem detail: background failures stay in history and the real AppKit panel renders offscreen at default and minimum sizes\n".utf8))
 
-            device.problemLog.clearProblem(repeated.id)
+            device.problemLog.clearProblem(repeated)
             wait("清除记录关闭独立窗口") { details.windowsForCheck.count == existingDetails }
-            precondition(!device.problems.contains { $0.id == repeated.id } && device.problems.contains { $0.id == first.id })
+            precondition(!device.problems.contains { $0.id == repeated.id })
             let cleared = ui.button("agent-runtime-problem-detail", in: view)
             precondition(cleared?.isEnabled == false && cleared?.toolTip == "这条问题记录已清除。")
-            FileHandle.standardError.write(Data("PASS problem detail: clearing the displayed record closes its independent panel and retains other occurrences\n".utf8))
+            FileHandle.standardError.write(Data("PASS problem detail: clearing the displayed record closes its independent panel and dismisses the merged record\n".utf8))
             enter("agent-runtime-worker-name", "velune-native-check")
             click("agent-runtime-deploy")
             wait("部署后应用目录并进入完成页") { saved != nil && device.executionEnvironments.contains { $0.id == saved!.id && $0.auth == .configured } }

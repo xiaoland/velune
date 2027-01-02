@@ -4,7 +4,7 @@ import android.content.Context
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
-import app.velune.bindings.application.LocalizedText
+import app.velune.bindings.conversation.LocalizedText
 import app.velune.bindings.conversation.TranscriptSummaryPart
 import org.json.JSONObject
 

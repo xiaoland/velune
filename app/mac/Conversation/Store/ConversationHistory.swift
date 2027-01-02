@@ -157,9 +157,9 @@ extension ConversationStore {
         }
         let scope = projectionScope()
         historyWindow = .loading(before)
-        requests.runControl { [weak self] in
+        requests.runControl(transport: transport) { [weak self] in
             let result = Result { try transport.readConversationTranscriptWindow(runtimeID: source.runtimeID, conversationID: source.id, before: before) }
-            DispatchQueue.main.async {
+            ProblemWork.complete {
                 self?.consumeOlderHistory(result, before: before, scope: scope)
             }
         }

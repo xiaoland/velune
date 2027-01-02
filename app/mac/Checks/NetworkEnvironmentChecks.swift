@@ -129,6 +129,7 @@ extension Wave4SettingsCheck {
         settings.reveal(key)
         settle(window)
         checkNetworkResources(homes: homes, local: local, target: key, settings: settings, directory: catalog.directory, output: output)
+        checkResourceSourceObservations(output: output)
         // Change only the parent directory. The abbreviated labels are identical,
         // but the stored binding and the editor must use the new full path.
         let moved = homes[1].appendingPathComponent("另一个 目录/clone")

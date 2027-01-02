@@ -117,7 +117,7 @@ fn devin_catalog_and_saved_route_invoke_the_selected_variant() {
             .unwrap();
         assert!(result.success());
         let launches = fs::read_to_string(root.join("launches")).unwrap();
-        assert_eq!(launches.lines().count(), 4);
+        assert_eq!(launches.lines().count(), 6);
         assert!(
             launches.lines().all(|path| !Path::new(path).exists()),
             "the CLI history must be private and temporary"
@@ -147,7 +147,9 @@ fn devin_catalog_and_saved_route_invoke_the_selected_variant() {
         &["medium", "high"]
     );
     assert!(!selected[0].needs_selection);
-    let runner = route(home, provider, &selected[0]);
+    let runner = route(home.clone(), provider.clone(), &selected[0]);
+    let invalid_runner = route(home.clone(), provider.clone(), &selected[0]);
+    let weekly_runner = route(home, provider, &selected[0]);
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -158,7 +160,7 @@ fn devin_catalog_and_saved_route_invoke_the_selected_variant() {
                 .timeout(Duration::from_secs(20))
                 .build()
                 .unwrap();
-            let post = |prompt: &str| {
+            let post = |runner: &Runner, prompt: &str| {
                 let payload = json!({
                     "model": "velune/model/via-route",
                     "max_tokens": 24,
@@ -176,17 +178,36 @@ fn devin_catalog_and_saved_route_invoke_the_selected_variant() {
                     .body(payload.to_string())
                     .send()
             };
-            let response = post("hello").await.unwrap();
+            let response = post(&runner, "hello").await.unwrap();
             let status = response.status();
             let body = response.text().await.unwrap();
             assert!(status.is_success(), "{status} {body}");
             let body: Value = serde_json::from_str(&body).unwrap();
             assert_eq!(body["content"][0]["text"], "Devin synthetic reply");
 
-            // Only the native, structured Devin quota error should reach the
-            // client as a rate limit. An already submitted turn is not retried.
-            let limited = post("quota").await.unwrap();
+            let invalid = post(&invalid_runner, "invalid-input").await.unwrap();
+            assert_eq!(invalid.status(), reqwest::StatusCode::BAD_REQUEST);
+            assert!(
+                invalid
+                    .text()
+                    .await
+                    .unwrap()
+                    .contains("invalid tool schema")
+            );
+            // The observed retryable error and a synthetic weekly exhaustion
+            // both preserve their explanations. Submitted turns are never replayed.
+            let limited = post(&runner, "quota").await.unwrap();
             assert_eq!(limited.status(), reqwest::StatusCode::TOO_MANY_REQUESTS);
+            assert!(limited.text().await.unwrap().contains("00:12:34 UTC"));
+            let weekly = post(&weekly_runner, "weekly-quota").await.unwrap();
+            assert_eq!(weekly.status(), reqwest::StatusCode::TOO_MANY_REQUESTS);
+            assert!(
+                weekly
+                    .text()
+                    .await
+                    .unwrap()
+                    .contains("weekly usage quota has been exhausted")
+            );
         });
 }
 

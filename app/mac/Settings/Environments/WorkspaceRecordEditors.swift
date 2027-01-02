@@ -59,11 +59,12 @@ final class LogicalWorkspaceEditorController: EnvironmentSheetController {
         rebuild()
         Task { [weak self] in
             guard let self else { return }
+            let problemWork = await ProblemWork.beginAsync(transport: store.transport)
             do {
                 onSaved(try await store.upsertWorkspace(workspace: input))
                 dismissSheet()
             } catch {
-                self.error = store.recordProblem(error, source: "upsertWorkspace")?.localizedDetail
+                self.error = store.recordProblem(error, source: "upsertWorkspace", work: problemWork)?.localizedDetail
                 saving = false
                 rebuild()
             }
@@ -156,6 +157,7 @@ final class WorkspaceProjectionDetachController: EnvironmentSheetController {
         rebuild()
         Task { [weak self] in
             guard let self else { return }
+            let problemWork = await ProblemWork.beginAsync(transport: store.transport)
             do {
                 switch try await store.detachWorkspaceProjection(workspaceID: workspace.id, projection: projection, action: action) {
                 case .committed(let workspace, _):
@@ -168,7 +170,7 @@ final class WorkspaceProjectionDetachController: EnvironmentSheetController {
                     rebuild()
                 }
             } catch {
-                self.error = store.recordProblem(error, source: "detachWorkspaceProjection")?.localizedDetail
+                self.error = store.recordProblem(error, source: "detachWorkspaceProjection", work: problemWork)?.localizedDetail
                 pending = false
                 rebuild()
             }

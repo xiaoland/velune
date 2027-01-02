@@ -59,7 +59,7 @@ extension ConversationWindowModel {
             guard let self else { return }
             switch result {
             case .success(let target): openSideChat(target, presentation: .sheet, parent: nil)
-            case .failure(let error): list.recordProblem(error, source: L10n.text("打开侧聊"))
+            case .failure(let error): list.presentOperationNotice(error.localizedDescription, source: L10n.text("打开侧聊"))
             }
         }
     }

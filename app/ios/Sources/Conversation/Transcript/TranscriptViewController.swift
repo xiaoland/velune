@@ -260,8 +260,8 @@ final class TranscriptViewController: UIViewController {
                                 openLinked: { _, _ in }, showsActions: false, usesUIKitAttachments: true,
                                 readOnly: true)
                     if !outgoing.acknowledged {
-                        Text(L10n.text("发送中"))
-                            .font(.caption).foregroundStyle(.secondary)
+                        Text(outgoing.unconfirmed ? L10n.text("未确认是否送达，原文已保留") : L10n.text("发送中"))
+                            .font(.caption).foregroundStyle(outgoing.unconfirmed ? .orange : .secondary)
                     }
                 }
             }

@@ -1,6 +1,10 @@
 package app.velune.android
 
 import app.velune.bindings.application.FailureClass
+import app.velune.bindings.application.RuntimeModelReadMode
+import app.velune.bindings.application.identifyRuntimeModel
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.emptyFlow
 import app.velune.bindings.BindingException
 import app.velune.bindings.application.ComposerAttachment
 import app.velune.bindings.application.SnapshotResult
@@ -19,6 +23,8 @@ class QueueActions(
     },
     val executionOptions: suspend (String) -> HistoryEditOptions = { error(L10n.text("执行配置暂不可用")) },
     val upload: suspend (String, ByteArray) -> ComposerAttachment = { _, _ -> error(L10n.text("附件上传暂不可用")) },
+    val refreshCatalog: suspend (HistoryEditOptions, RuntimeModelReadMode) -> HistoryEditOptions = { options, _ -> options },
+    val catalogChanges: Flow<Unit> = emptyFlow(),
 )
 
 sealed interface QueueResult {
@@ -87,6 +93,7 @@ internal val ConversationState.queueProgress: String?
 
 internal val ConversationState.queueRecoveryMessage: String?
     get() = when {
+        controls.externalController != null -> L10n.text("等待 {value} 执行", L10n.text(controls.externalController.name))
         queue.wait == QueueWait.DELIVERY_CONFIRMATION -> L10n.text("正在确认排队消息的发送结果")
         queue.pause == QueuePause.DELIVERY_UNKNOWN -> QueuePause.DELIVERY_UNKNOWN.statusText
         queue.preparation?.canRetrySummary == true -> L10n.text("压缩未完成，消息已保留。请在执行设备上重试压缩。")
@@ -110,7 +117,7 @@ internal val ConversationState.queuePreviewNotice: String?
 internal fun ConversationState.queuedExecutionDiffers(context: QueuedMessageEditContext): Boolean {
     val current = execution.nextTurn ?: return context.runtimeId != execution.selectedRuntimeId
     val model = if (context.selection == null) current.choice.model else current.model
-    return context.runtimeId != current.runtimeId || context.selection != model
+    return context.runtimeId != current.runtimeId || identifyRuntimeModel(context.selection, current.models) != model
 }
 
 private fun disabledReason(review: QueuedMessageActionReview): String? =
@@ -120,6 +127,7 @@ private fun disabledReason(review: QueuedMessageMoveReview): String? =
     if (review.enabled) null else review.disabledReason?.let { L10n.text(it) } ?: L10n.text("此操作当前不可用")
 
 internal fun queueOptions(state: ConversationState, message: QueuedMessage, index: Int): List<QueueMenuOption> {
+    if (state.controls.externalController != null) return emptyList()
     return buildList {
         add(QueueMenuOption(QueueAction.STEER, disabledReason(message.actions.steer)))
         add(QueueMenuOption(QueueAction.EDIT, disabledReason(message.actions.edit)))

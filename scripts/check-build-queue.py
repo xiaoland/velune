@@ -777,6 +777,7 @@ class BuildTargetChecks(unittest.TestCase):
             ["bash", "scripts/build-android.sh", "--profile", "release", "--assemble-only"],
             self.namespace("android", profile="release", android_assemble_only=True),
             ["bash", "scripts/build-android.sh", "--profile", "release", "--assemble-only"])
+        self.assertIn("--isolated-eval", build_targets.android_request(["--profile", "release", "--isolated-eval"])["command"])
 
     def test_ios_xcode_arguments_remain_part_of_the_target(self):
         request = build_targets.script_request(

@@ -94,9 +94,15 @@ extension ConversationStore {
             }
         }
         let request = beginLookup(id)
+        let device = device
         performOnQueue { [weak self] in
             let result = Result { try transport.findConversation(id) }
-            DispatchQueue.main.async {
+            ProblemWork.complete {
+                let key = "conversation-lookup:\(id)"
+                switch result {
+                case .success: device.clearActivityProblem(key)
+                case .failure(let error): device.recordProblem(error, source: L10n.text("打开会话"), activityKey: key, presentWindow: self?.linkedConversationRequest == request, conversationID: id)
+                }
                 self?.finishLinkedConversationLookup(result, id: id, move: move, request: request)
             }
         }
@@ -119,10 +125,9 @@ extension ConversationStore {
             clearInitialOpening()
             let error = TransportError.rejected(L10n.text("找不到这个会话，它可能已被删除或其代理已停用"))
             presentOpeningFailure(error)
-            recordProblem(error, source: L10n.text("打开会话"))
+            presentOperationNotice(error.localizedDescription, source: L10n.text("打开会话"))
         case .failure(let failure):
             noteOpeningFailure(failure)
-            recordProblem(failure, source: L10n.text("打开会话"))
         }
     }
     func selectConversation(id: String, move: NavigationMove = .new) {

@@ -5,7 +5,7 @@ use velune_application_api::{
 };
 
 const CODEX: &str = r#"#!/usr/bin/env python3
-import json, pathlib, sys
+import json, pathlib, sys, time
 root = pathlib.Path(__file__).resolve().parent
 if '--version' in sys.argv:
     print('codex-cli 0.166.0')
@@ -29,6 +29,11 @@ for line in sys.stdin:
     if method == 'config/read':
         result = {'config': {'model_provider': 'openai', 'model': 'fixture-model'}}
     elif method == 'model/list':
+        if (root / 'block-models').exists():
+            deadline = time.monotonic() + 10
+            while not (root / 'release-models').exists() and time.monotonic() < deadline:
+                time.sleep(.01)
+            assert (root / 'release-models').exists(), 'model fixture was not released'
         result = {'data': [{'model': 'fixture-model', 'supportedReasoningEfforts': [
             {'reasoningEffort': 'high'}]}], 'nextCursor': None}
     elif method == 'thread/start':

@@ -8,9 +8,13 @@ use crate::local::attachments::StagedAttachments;
 use crate::{ComposedTurn, ModelSelection, SnapshotResult};
 use execution_workers::ExecutionTicket;
 use std::collections::VecDeque;
+use velune_agent_runtime::native::ClaudeLaterState;
 use velune_application_api::FailureClass;
 
+mod native_later;
+mod question_queue;
 mod submission;
+mod submission_evidence;
 
 mod actions;
 mod active_turn;
@@ -19,6 +23,7 @@ mod preparation;
 
 pub(super) use preparation::ContextPreparationGate;
 pub(crate) use preparation::PreparationState;
+pub(crate) use submission_evidence::SubmissionEvidenceIds;
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -34,6 +39,10 @@ pub(super) struct QueuedTurn {
     mcp: bool,
     #[serde(skip)]
     attachments: Option<QueuedAttachmentStage>,
+    #[serde(skip)]
+    steering: bool,
+    #[serde(skip)]
+    native_later_disabled: bool,
 }
 
 #[derive(Clone)]
@@ -52,6 +61,10 @@ pub(super) enum QueueDelivery {
         ticket: ExecutionTicket,
         preparation: Option<ContextPreparationGate>,
     },
+    Native {
+        operation_id: String,
+        state: ClaudeLaterState,
+    },
     NotAccepted {
         operation_id: String,
     },
@@ -68,6 +81,7 @@ pub(super) enum QueueDelivery {
 )]
 enum PersistedDelivery {
     Ready,
+    Native { operation_id: String },
     NotAccepted { operation_id: String },
     Unknown { operation_id: String },
 }
@@ -76,6 +90,10 @@ impl From<PersistedDelivery> for QueueDelivery {
     fn from(value: PersistedDelivery) -> Self {
         match value {
             PersistedDelivery::Ready => Self::Ready,
+            PersistedDelivery::Native { operation_id } => Self::Native {
+                operation_id,
+                state: ClaudeLaterState::Unknown,
+            },
             PersistedDelivery::NotAccepted { operation_id } => Self::NotAccepted { operation_id },
             PersistedDelivery::Unknown { operation_id } => Self::Unknown { operation_id },
         }
@@ -86,6 +104,7 @@ impl From<QueueDelivery> for PersistedDelivery {
     fn from(value: QueueDelivery) -> Self {
         match value {
             QueueDelivery::Ready => Self::Ready,
+            QueueDelivery::Native { operation_id, .. } => Self::Native { operation_id },
             QueueDelivery::NotAccepted { operation_id } => Self::NotAccepted { operation_id },
             QueueDelivery::Awaiting { operation_id, .. }
             | QueueDelivery::Unknown { operation_id } => Self::Unknown { operation_id },
@@ -98,6 +117,7 @@ impl QueueDelivery {
         match self {
             Self::Ready => None,
             Self::Awaiting { operation_id, .. }
+            | Self::Native { operation_id, .. }
             | Self::NotAccepted { operation_id }
             | Self::Unknown { operation_id } => Some(operation_id),
         }
@@ -106,7 +126,18 @@ impl QueueDelivery {
     fn blocking_class(&self) -> Option<FailureClass> {
         match self {
             Self::Awaiting { .. } => Some(FailureClass::Busy),
-            Self::Unknown { .. } => Some(FailureClass::OutcomeUnknown),
+            Self::Unknown { .. }
+            | Self::Native {
+                state: ClaudeLaterState::Unknown,
+                ..
+            } => Some(FailureClass::OutcomeUnknown),
+            _ => None,
+        }
+    }
+
+    pub(super) fn native_id(&self) -> Option<&str> {
+        match self {
+            Self::Native { operation_id, .. } => Some(operation_id),
             _ => None,
         }
     }
@@ -126,6 +157,8 @@ impl QueuedTurn {
             recovered: false,
             mcp: false,
             attachments: None,
+            steering: false,
+            native_later_disabled: false,
         }
     }
 
@@ -210,13 +243,22 @@ impl SendQueue {
                 .all(|turn| !turn.mcp && turn.request.turn.attachments.is_empty())
     }
 
+    pub(super) fn recovered_tail(&self) -> VecDeque<QueuedTurn> {
+        self.turns
+            .iter()
+            .skip(1)
+            .filter(|item| item.recovered)
+            .cloned()
+            .collect()
+    }
+
     pub(super) fn restart_entries(&self) -> VecDeque<QueuedTurn> {
         if self.restorable() {
             self.turns
                 .iter()
                 .cloned()
                 .map(|mut turn| {
-                    if !turn.delivery.locked() {
+                    if !turn.delivery.locked() && turn.delivery.native_id().is_none() {
                         turn.delivery = QueueDelivery::Ready;
                     }
                     turn
@@ -593,7 +635,14 @@ impl CoreRuntime {
         let admission = Self::submission_admission(&self.session, &head);
         let native_count = snapshot.follow_up.queue.len();
         let local_count = queue.turns.len();
+        let editable = self.editable_messages(snapshot);
+        let edit_in_place_unavailable_reason = if editable.is_empty() {
+            None
+        } else {
+            Self::input_access_reason(snapshot.actions.input_access).map(str::to_owned)
+        };
         FollowUp {
+            interaction_replies: Vec::new(),
             failure_notice: None,
             context_preparation: queue.preparation.as_ref().map(|gate| {
                 crate::conversation::ContextPreparation {
@@ -610,9 +659,11 @@ impl CoreRuntime {
                         gate.state,
                         PreparationState::Failed | PreparationState::Cancelled
                     ),
+                    failure: gate.failure.clone(),
                 }
             }),
             control_handoff: snapshot.follow_up.control_handoff,
+            external_controller: snapshot.follow_up.external_controller.clone(),
             guest_connection_lost: self
                 .detached_turns
                 .connection_lost(&snapshot.conversation.id),
@@ -641,19 +692,23 @@ impl CoreRuntime {
                     item
                 }))
                 .collect(),
-            paused: if queue
-                .turns
-                .front()
-                .is_some_and(|head| matches!(head.delivery, QueueDelivery::Unknown { .. }))
-            {
+            paused: if queue.turns.front().is_some_and(|head| {
+                head.delivery.blocking_class() == Some(FailureClass::OutcomeUnknown)
+            }) {
                 Some(QueuePause::DeliveryUnknown)
             } else {
                 queue.paused.clone()
             },
-            waiting: self.queue_waiting(
-                snapshot.actions.input_access,
-                super::model_selection::TurnPurpose::QueuePreview,
-            ),
+            waiting: if snapshot.actions.input_access == InputAccess::ExternalQueue
+                && !snapshot.follow_up.queue.is_empty()
+            {
+                Some(QueueWait::ExternalController)
+            } else {
+                self.queue_waiting(
+                    snapshot.actions.input_access,
+                    super::model_selection::TurnPurpose::QueuePreview,
+                )
+            },
             can_stop_sub_agents: self
                 .session
                 .active_state
@@ -673,9 +728,9 @@ impl CoreRuntime {
                             && velune_agent_runtime::version::variant(runtime.type_id).can_compact
                     })
                 && !snapshot.messages.is_empty(),
-            editable: self.editable_messages(snapshot),
+            editable,
             edit_unavailable_reason: None,
-            edit_in_place_unavailable_reason: None,
+            edit_in_place_unavailable_reason,
             can_fork: self.forkable(snapshot),
         }
     }

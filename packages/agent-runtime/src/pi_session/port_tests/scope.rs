@@ -520,6 +520,7 @@ fn expired_history_snapshot_cannot_replace_the_current_projection() {
         runtime_id: "pi".into(),
         model_record_key: None,
         snapshot: HistorySnapshot::Awaiting,
+        preserve_title: false,
         deadline: None,
     };
     let error = fixture

@@ -250,6 +250,7 @@ impl NativeSession {
             "session/resume",
             &json!({"sessionId":id,"cwd":cwd,"mcpServers":self.dsh_mcp_servers()}),
         )?;
+        self.rpc.mark_deferred_history();
         self.replace_snapshot(id, Some(&cwd), runtime_id, Vec::new());
         self.receive_native_record(result, |session, result| {
             session.data.replace(DataOwner::Identity);
@@ -363,6 +364,7 @@ impl NativeSession {
             id: message_id,
             role: crate::conversation::MessageRole::User,
             timestamp_unix_ms: None,
+            timestamp_is_observed: false,
             blocks: vec![MessageBlock::Text { text: text.into() }],
         });
         self.running();

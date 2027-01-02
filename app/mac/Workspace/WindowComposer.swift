@@ -215,7 +215,11 @@ extension ConversationWindowModel {
 }
 
 func composerDraftLabel(_ entry: ComposerDraftEntry) -> String {
-    let source = entry.source == .codex ? L10n.text("来自 Codex 的草稿") : L10n.text("搁置草稿")
+    let source = switch entry.source {
+    case .codex: L10n.text("来自 Codex 的草稿")
+    case .retained: L10n.text("搁置草稿")
+    case .submissionUnknown: L10n.text("发送结果未知")
+    }
     let date = entry.updatedAtUnixMs > 0 ? Date(timeIntervalSince1970: Double(entry.updatedAtUnixMs) / 1000).formatted(date: .abbreviated, time: .shortened) : nil
-    return [source, entry.conversationTitle, entry.summary, date].compactMap { $0 }.joined(separator: L10n.text("，"))
+    return [source, entry.summary, date].compactMap { $0 }.joined(separator: L10n.text("，"))
 }

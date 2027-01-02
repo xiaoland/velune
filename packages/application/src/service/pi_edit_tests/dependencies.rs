@@ -182,11 +182,13 @@ fn pi_edit_source_switch_fences_late_branch_and_never_dispatches_old_replacement
         .unwrap()
         .err()
         .expect("old-source edit must end");
+    let diagnostic = error.diagnostics.chain_json(&error.message);
     assert!(
-        error.message.contains("来源") || error.message.contains("配置"),
-        "{}",
-        error.message
+        diagnostic.contains("来源") || diagnostic.contains("配置"),
+        "{diagnostic}"
     );
+    assert_eq!(error.class(), crate::FailureClass::OutcomeUnknown);
+    assert!(!error.message.chars().any(char::is_control));
     fs::write(fixture.0.join("release"), []).unwrap();
     assert_no_successors(&fixture, "branch");
     close_after_cleanup(&service);
@@ -434,6 +436,7 @@ fn historical_mutations_reject_missing_and_malformed_revisions_before_native_io(
         .unwrap();
     let original = fs::read(fixture.0.join("edit-history.json")).unwrap();
     let edit = |expected_revision: Option<String>| Command::EditMessage {
+        submission_id: None,
         runtime_id: "pi".into(),
         conversation_id: conversation_id.clone(),
         message_id: choice.message_id.clone(),

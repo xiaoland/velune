@@ -585,3 +585,53 @@ async fn codex_search_only_request_still_streams_a_completed_response_from_the_p
     assert!(!body.contains("web_search_call"), "{body}");
     assert!(!gateway.launched(BACKUP));
 }
+
+#[tokio::test]
+async fn upstream_failure_acp_weekly_quota_survives_continuation_conflict() {
+    let gateway = Gateway::start("weekly_quota");
+    gateway.runner.begin_user_turn().unwrap();
+    let tools = echo_tool();
+    let history = request_tool_result(&gateway, &tools).await;
+    let answer = gateway.messages(ROUTE, history.clone(), &tools).await;
+    assert_eq!(answer.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert!(
+        answer
+            .text()
+            .await
+            .unwrap()
+            .contains("weekly usage quota has been exhausted")
+    );
+    let conflict = gateway.messages(ROUTE, history, &tools).await;
+    assert_eq!(conflict.status(), StatusCode::CONFLICT);
+    let body = conflict.text().await.unwrap();
+    assert!(
+        body.contains("CLI tool continuation is unavailable")
+            || body.contains("tool results have no matching CLI interaction")
+            || body.contains("provider is cooling down after an upstream failure"),
+        "{body}"
+    );
+    let cause = gateway.runner.turn_failure().unwrap();
+    assert_eq!(cause.status, 429);
+    assert!(cause.detail().contains("08:00 UTC"));
+    assert_eq!(
+        cause.kind,
+        velune_conversation::RuntimeFailureKind::QuotaExceeded
+    );
+    gateway.runner.finish_user_turn();
+    gateway.runner.begin_user_turn().unwrap();
+    assert!(gateway.runner.turn_failure().is_none());
+}
+
+#[tokio::test]
+async fn upstream_failure_acp_invalid_input_keeps_explanation() {
+    let gateway = Gateway::start("invalid_input");
+    let answer = gateway.messages(PRIMARY, user_turn(), &[]).await;
+    assert_eq!(answer.status(), StatusCode::BAD_REQUEST);
+    assert!(
+        answer
+            .text()
+            .await
+            .unwrap()
+            .contains("Tool schema requires a name")
+    );
+}

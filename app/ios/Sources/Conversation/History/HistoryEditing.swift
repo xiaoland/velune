@@ -41,6 +41,8 @@ struct HistoryEdit: Identifiable {
     var inPlaceUnavailable: String? = nil
     /// The history moved after the editor opened; the next submit confirms the new range.
     var historyChanged = false
+    var deliveryUnconfirmed = false
+    var deliverySubmissionID: String?
     var id: String { message.id }
 
     /// Only the text the user typed; notices and attachments are not editable text.
@@ -102,6 +104,7 @@ struct HistoryEditSheet: View {
     let opened: (ConversationTarget) -> Void
     @State private var text: String
     @State private var placement: EditPlacement
+    @State private var confirmingResend = false
     @FocusState private var focused: Bool
 
     init(model: ConversationModel, edit: HistoryEdit, opened: @escaping (ConversationTarget) -> Void) {
@@ -169,10 +172,23 @@ struct HistoryEditSheet: View {
         }
         .interactiveDismissDisabled(model.submittingEdit)
         .onAppear { focused = true }
+        .confirmationDialog(L10n.text("发送结果未知"), isPresented: $confirmingResend, titleVisibility: .visible) {
+            Button(L10n.text("再次发送")) { sendEdit() }
+        } message: {
+            Text(L10n.text("请核对会话。原消息可能已发送，再次发送可能产生重复消息。"))
+        }
     }
 
     private func submit() {
         guard canSubmit else { return }
+        if model.editing?.deliveryUnconfirmed == true {
+            confirmingResend = true
+            return
+        }
+        sendEdit()
+    }
+
+    private func sendEdit() {
         model.submitEdit(text.trimmingCharacters(in: .whitespacesAndNewlines), placement: placement, opened: opened)
     }
 }

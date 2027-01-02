@@ -185,7 +185,7 @@ impl CoreRuntime {
                     .find(|g| g.id == harness.gateway_id)
                     .ok_or_else(|| RuntimeError::not_found("命名模型的网关", &harness.gateway_id))?
                     .resolve_dispatch(key)
-                    .map_err(|error| RuntimeError::invalid(error))?;
+                    .map_err(|reason| reason.failure())?;
             }
         }
         let mut harnesses = self.agent_harnesses.clone();
@@ -260,6 +260,7 @@ impl CoreRuntime {
             .map(|h| project_instance(&runtimes, h))
             .collect::<Result<Vec<_>, _>>()?;
         let mut changed_executions = BTreeSet::new();
+        let mut changed_resource_sources = BTreeSet::new();
         let mut previous_sources = Vec::new();
         let execution_facts = |catalog: &[AgentRuntime], harness: &AgentHarness| {
             resolve_binding(catalog, harness).ok().map(|(spec, home)| {
@@ -290,6 +291,23 @@ impl CoreRuntime {
                 || next.is_none_or(|r| r.execution_configuration() != old.execution_configuration())
             {
                 changed_executions.insert(old.id.clone());
+            }
+            let location_changed = match (&old_binding, &new_binding) {
+                (
+                    Some((old_target, _, old_home, _, old_enabled)),
+                    Some((new_target, _, new_home, _, new_enabled)),
+                ) => old_target != new_target || old_home != new_home || old_enabled != new_enabled,
+                (None, None) => false,
+                _ => true,
+            };
+            if location_changed
+                || next.is_none_or(|runtime| {
+                    runtime.type_id != old.type_id
+                        || runtime.enabled != old.enabled
+                        || runtime.settings.get("agentDir") != old.settings.get("agentDir")
+                })
+            {
+                changed_resource_sources.insert(old.id.clone());
             }
             previous_sources.push((old.id.clone(), self.runtime_source_key(old).ok()));
         }
@@ -403,6 +421,9 @@ impl CoreRuntime {
         self.agent_harnesses = harnesses;
         self.runtime_instances = instances;
         self.gateways = gateways;
+        for id in changed_resource_sources {
+            self.invalidate_resource_sources(&id);
+        }
         if !changed_instances.is_empty() {
             // Targets and their native resource locations are part of the library.
             self.data_changes
@@ -435,19 +456,13 @@ impl CoreRuntime {
                 .filter(|r| self.runtime_availability_for(r).execution_enabled)
                 .and_then(|r| self.runtime_source_key(r).ok());
             if current.is_none() || current != old_source {
-                if old_source
-                    .as_ref()
-                    .is_some_and(|source| source.kind() == RuntimeKind::Cohub)
-                    || current
-                        .as_ref()
-                        .is_some_and(|source| source.kind() == RuntimeKind::Cohub)
-                {
-                    self.model_catalogs.borrow_mut().invalidate();
-                }
                 self.discard_runtime_source_caches(&id);
                 self.forget_history_failure(&id);
                 changed_sources.insert(id);
             }
+        }
+        for id in &changed_instances {
+            self.invalidate_model_catalog(id);
         }
         for id in &changed_executions {
             self.acp_capability_cache.borrow_mut().remove(id);

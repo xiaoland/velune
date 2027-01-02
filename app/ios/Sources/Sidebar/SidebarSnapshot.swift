@@ -109,8 +109,9 @@ struct SidebarSnapshot {
         let listed = row.row.listed
         let id = listed.conversation.id
         let browser = row.row.browser
-        return RowDisplay(title: listed.conversation.title.localizedText, subtitle: row.subtitle, unread: listed.status == .unread, failed: listed.failed,
-                          pinned: listed.pinned, activity: browser.activity(id), managing: browser.isManaging(id),
+        let activity = browser.activity(id, status: listed.status)
+        return RowDisplay(title: listed.conversation.title.localizedText, subtitle: row.subtitle, unread: activity.unread, failed: listed.failed,
+                          pinned: listed.pinned, activity: activity, managing: browser.isManaging(id),
                           managementFailure: browser.managementFailure(id),
                           device: row.subtitle != nil && lists.showsMultipleDevices ? nil : lists.deviceName(browser.peer),
                           fork: row.fork)

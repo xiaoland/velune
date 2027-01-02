@@ -88,6 +88,7 @@ pub struct Client {
     agent_info: Option<AgentInfo>,
     auth_methods: Vec<AuthMethod>,
     options: Vec<ConfigOption>,
+    options_observed_at_ms: Option<i64>,
     config_unconfirmed: bool,
     cancel_grace: std::time::Duration,
     cancel_deadline: Option<Instant>,
@@ -104,6 +105,7 @@ pub struct Client {
     message_sequence: u64,
     pending_user_echo: Option<String>,
     establishing: bool,
+    replaying_history: bool,
     initial_updates: crate::transport::DeferredRecords,
     stream: Option<projection::Stream>,
     mcp_servers: Vec<Value>,
@@ -179,6 +181,7 @@ impl Client {
             agent_info: None,
             auth_methods: Vec::new(),
             options: Vec::new(),
+            options_observed_at_ms: None,
             config_unconfirmed: false,
             cancel_grace: CANCEL_GRACE,
             cancel_deadline: None,
@@ -195,6 +198,7 @@ impl Client {
             message_sequence: 0,
             pending_user_echo: None,
             establishing: false,
+            replaying_history: false,
             initial_updates: Default::default(),
             stream: None,
             mcp_servers: Vec::new(),
@@ -470,6 +474,7 @@ impl Client {
             role: MessageRole::User,
             completed: true,
             timestamp_unix_ms: None,
+            timestamp_is_observed: false,
             blocks: (!text.is_empty())
                 .then(|| MessageBlock::Text { text: text.into() })
                 .into_iter()

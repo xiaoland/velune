@@ -7,6 +7,10 @@ pub struct Message {
     pub id: String,
     pub role: MessageRole,
     pub timestamp_unix_ms: Option<i64>,
+    /// Host observation time is provisional until a native timestamp arrives.
+    /// This provenance is used only while projecting on the host.
+    #[serde(skip)]
+    pub timestamp_is_observed: bool,
     pub blocks: Vec<MessageBlock>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turn_settings: Option<TurnSettings>,
@@ -41,6 +45,82 @@ pub enum ReplyPhase {
 }
 
 impl Message {
+    /// Only the first live observation of a new message can supply a missing time.
+    pub fn observe_time(&mut self, now_unix_ms: i64) {
+        if self.timestamp_unix_ms.is_none()
+            && matches!(self.role, MessageRole::User | MessageRole::Assistant)
+        {
+            self.timestamp_unix_ms = Some(now_unix_ms);
+            self.timestamp_is_observed = true;
+        }
+    }
+
+    pub fn set_native_time(&mut self, timestamp: Option<i64>) {
+        if let Some(timestamp) = timestamp
+            && (self.timestamp_unix_ms.is_none() || self.timestamp_is_observed)
+        {
+            self.timestamp_unix_ms = Some(timestamp);
+            self.timestamp_is_observed = false;
+        }
+    }
+
+    /// Native timestamps outrank observation times; two observations retain the first.
+    /// When two native times exist, the preferred message retains its known time.
+    fn preferred_time(&self, alternative: &Self) -> (Option<i64>, bool) {
+        if self.timestamp_unix_ms.is_none()
+            || (self.timestamp_is_observed
+                && alternative.timestamp_unix_ms.is_some()
+                && (!alternative.timestamp_is_observed
+                    || alternative.timestamp_unix_ms < self.timestamp_unix_ms))
+        {
+            (
+                alternative.timestamp_unix_ms,
+                alternative.timestamp_is_observed,
+            )
+        } else {
+            (self.timestamp_unix_ms, self.timestamp_is_observed)
+        }
+    }
+
+    /// Preserve facts when replacing the presentation of an identified message.
+    pub fn inherit_metadata(&mut self, previous: &Self) {
+        (self.timestamp_unix_ms, self.timestamp_is_observed) = self.preferred_time(previous);
+        if self.turn_usage.is_none() {
+            self.turn_usage.clone_from(&previous.turn_usage);
+        }
+        if self.turn_settings.is_none() {
+            self.turn_settings.clone_from(&previous.turn_settings);
+        }
+        if self.branch_point.is_none() {
+            self.branch_point.clone_from(&previous.branch_point);
+        }
+        if self.agent_source.is_none() {
+            self.agent_source.clone_from(&previous.agent_source);
+        }
+        if self.phase.is_none() {
+            self.phase = previous.phase;
+        }
+    }
+
+    /// Insert new rows in arrival order, or replace an existing row in place.
+    /// Replayed and loaded rows have no observation time.
+    pub fn publish(messages: &mut Vec<Self>, mut message: Self, observed_at: Option<i64>) {
+        if let Some(previous) = messages
+            .iter_mut()
+            .find(|previous| previous.id == message.id)
+        {
+            let time = previous.preferred_time(&message);
+            message.inherit_metadata(previous);
+            (message.timestamp_unix_ms, message.timestamp_is_observed) = time;
+            *previous = message;
+        } else {
+            if let Some(now) = observed_at {
+                message.observe_time(now);
+            }
+            messages.push(message);
+        }
+    }
+
     /// Compare the ordered input as sent, independently of its storage in a
     /// live projection or a native history. Never reopen a mutable file.
     pub fn same_input_content(&self, other: &Self) -> bool {
@@ -498,6 +578,7 @@ mod input_content_tests {
             role: MessageRole::User,
             completed: true,
             timestamp_unix_ms: None,
+            timestamp_is_observed: false,
             blocks,
             turn_settings: None,
             turn_usage: None,

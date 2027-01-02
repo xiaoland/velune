@@ -5,7 +5,7 @@ use velune_application::ApplicationService;
 use velune_application_api::{
     ApplicationReply, ClientViewId, Command, ComposerContextKey, ComposerTargetChoices,
     ComposerTargetRequest, DeliveredBlock, ExecutionContext, Failure, NextTurn, Response,
-    conversation::MessageRole, resolve_next_turn,
+    conversation::MessageRole,
 };
 use velune_remote::{
     McpContext, McpFuture, SendTarget, SharedActions, SharedControlHandler, SharedError,

@@ -23,7 +23,7 @@ struct WorkspaceCommands: Commands {
         }
         CommandGroup(after: .textEditing) { items(.find, .searchConversations, .selectSidebarRows, .sidebarActions, .attach) }
         CommandMenu(L10n.text("会话")) {
-            items(.submit, .steer, .stop, .stopSubAgents, .continueTurn, .compactContext, .sideChat)
+            items(.submit, .steer, .stop, .stopSubAgents, .continueTurn, .compactContext, .sessionControl, .sideChat)
             Divider()
             items(.executionSettings, .chooseRuntime, .chooseModel, .chooseEffort, .choosePermission)
             items(.composerStatus, .composerQuota, .retainedInputs, .previousInput, .nextInput)
@@ -60,7 +60,11 @@ struct WorkspaceCommands: Commands {
 
     @ViewBuilder private func items(_ commands: WorkspaceCommand...) -> some View {
         let workspace = self.workspace
-        ForEach(commands.filter { WorkspaceCommand.interfaceCommands.contains($0) && (![.steer, .sideChat].contains($0) || workspace?.canPerform($0) == true) }) { command in
+        ForEach(commands.filter { command in
+            WorkspaceCommand.interfaceCommands.contains(command)
+                && (![.steer, .sideChat].contains(command) || workspace?.canPerform(command) == true)
+                && (command != .sessionControl || workspace?.model?.controlMenuAction != nil)
+        }) { command in
             Group {
                 if command == .editorOnly {
                     Toggle(command.title, isOn: Binding(

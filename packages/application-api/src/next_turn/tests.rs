@@ -1,7 +1,7 @@
 use super::*;
 use crate::{ModelRoute, ProviderModel, RoutingStrategy, RuntimeKind};
 
-fn native(id: &str) -> ModelSelection {
+pub(super) fn native(id: &str) -> ModelSelection {
     ModelSelection::Native {
         provider_id: None,
         model_id: id.into(),
@@ -14,12 +14,12 @@ fn managed(key: &str) -> ModelSelection {
     }
 }
 
-fn model(selection: ModelSelection, name: &str, efforts: &[&str]) -> RuntimeModel {
+pub(super) fn model(selection: ModelSelection, name: &str, efforts: &[&str]) -> RuntimeModel {
     RuntimeModel {
         selection,
         name: name.into(),
         provider_model_id: None,
-        reasoning_efforts: efforts.iter().map(|level| level.to_string()).collect(),
+        reasoning_efforts: Some(efforts.iter().map(|level| level.to_string()).collect()),
         is_default: false,
         managed_unavailable: None,
     }
@@ -98,7 +98,10 @@ fn provider() -> ProviderSummary {
     }
 }
 
-fn input(catalog: Option<Vec<RuntimeModel>>, turns: Vec<TranscriptTurn>) -> NextTurnInput {
+pub(super) fn input(
+    catalog: Option<Vec<RuntimeModel>>,
+    turns: Vec<TranscriptTurn>,
+) -> NextTurnInput {
     let conversation_runtime_id = turns
         .last()
         .and_then(|turn| turn.settings.as_ref())
@@ -107,7 +110,7 @@ fn input(catalog: Option<Vec<RuntimeModel>>, turns: Vec<TranscriptTurn>) -> Next
         runtime_id: "runtime".into(),
         runtime_type: Some(runtime_type()),
         providers: vec![provider()],
-        catalog,
+        catalog: catalog.map(crate::RuntimeModelCatalog::from_models),
         known_efforts: None,
         permission_options: None,
         turn_settings: turns.into_iter().filter_map(|turn| turn.settings).collect(),
@@ -255,7 +258,7 @@ fn an_unread_catalog_offers_the_gateway_models_and_keeps_the_choice() {
         vec![RuntimeModel {
             selection: managed("key"),
             name: "gpt（Provider）".into(),
-            reasoning_efforts: Vec::new(),
+            reasoning_efforts: None,
             provider_model_id: Some("gpt".into()),
             is_default: false,
             managed_unavailable: None,
@@ -280,7 +283,7 @@ fn a_current_claude_model_the_catalog_lists_under_an_alias_comes_first() {
     });
     let next = resolve_next_turn(claude);
     assert_eq!(next.models[0].name, "claude-opus-4");
-    assert_eq!(next.models[0].reasoning_efforts, ["low", "high"]);
+    assert_eq!(next.models[0].reasoning_efforts, None);
     assert_eq!(next.model, Some(native("claude-opus-4")));
     assert_eq!(next.current_model, next.model);
     assert!(next.has_current);
@@ -510,10 +513,14 @@ fn explicitly_incompatible_effort_blocks_start() {
 #[test]
 fn known_effort_levels_apply_only_to_the_target_the_host_checked() {
     let mut target = input(None, Vec::new());
-    target.known_efforts = Some(ModelEfforts {
-        model: Some(managed("key")),
-        levels: vec!["low".into(), "medium".into(), "high".into()],
-    });
+    target.known_efforts = Some(
+        ModelEfforts::new(
+            target.runtime_id.clone(),
+            Some(managed("key")),
+            EffortSource::NativeCatalog,
+        )
+        .known(Some(vec!["low".into(), "medium".into(), "high".into()]), 1),
+    );
     assert!(!resolve_next_turn(target.clone()).effort_ready);
     target.kept = Some(TurnChoice {
         model: Some(managed("key")),
@@ -527,10 +534,14 @@ fn known_effort_levels_apply_only_to_the_target_the_host_checked() {
 #[test]
 fn a_read_catalog_supersedes_earlier_confirmed_effort_levels() {
     let mut target = input(Some(vec![model(native("a"), "A", &["low"])]), Vec::new());
-    target.known_efforts = Some(ModelEfforts {
-        model: Some(native("a")),
-        levels: vec!["high".into()],
-    });
+    target.known_efforts = Some(
+        ModelEfforts::new(
+            target.runtime_id.clone(),
+            Some(native("a")),
+            EffortSource::NativeCatalog,
+        )
+        .known(Some(vec!["high".into()]), 1),
+    );
     target.kept = Some(TurnChoice {
         model: Some(native("a")),
         effort: Some("high".into()),
@@ -648,6 +659,7 @@ fn changing_models_clears_effort_in_the_turn_and_reusable_defaults() {
     )
     .unwrap();
     assert_eq!(update.choice.effort, None);
+    assert_eq!(update.cleared_model_effort.as_deref(), Some("high"));
     assert_eq!(update.runtime_choices.unwrap().last_chosen.effort, None);
     target.kept = Some(update.choice);
     let resolved = resolve_next_turn(target);
@@ -679,24 +691,12 @@ fn a_retired_last_choice_can_only_be_replaced_for_a_reusable_first_turn() {
         context: crate::ComposerContextKey::NewConversation,
         default_runtime_id: "runtime".into(),
         input: basis,
-        validated_managed_effort: None,
         history_input: None,
     };
-    let strict = crate::resolve_composer_plan(
-        source.clone(),
-        Default::default(),
-        crate::ComposerCatalog::Unrequested,
-        false,
-    )
-    .unwrap();
+    let strict =
+        crate::resolve_composer_plan(source.clone(), Default::default(), None, false).unwrap();
     assert!(strict.next.chosen_model_unavailable);
-    let plan = crate::resolve_composer_plan(
-        source,
-        Default::default(),
-        crate::ComposerCatalog::Unrequested,
-        true,
-    )
-    .unwrap();
+    let plan = crate::resolve_composer_plan(source, Default::default(), None, true).unwrap();
     assert_eq!(plan.next.model, Some(native("new")));
     assert_eq!(plan.choices.choices[0].choice.model, plan.next.model);
     assert_eq!(plan.next.choice.effort, None);
@@ -715,12 +715,6 @@ fn even_a_supported_level_does_not_belong_to_a_different_model() {
         model: Some(native("new")),
         ..Default::default()
     });
-    assert_eq!(
-        target
-            .resolve_effort(&["medium".into(), "high".into()])
-            .as_deref(),
-        Some("medium")
-    );
     let next = resolve_next_turn(target);
     assert_eq!(next.effective_effort.as_deref(), Some("medium"));
     assert_eq!(next.delivery_choice.unwrap().effort, None);

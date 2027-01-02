@@ -257,8 +257,8 @@ impl NativeSession {
                         .find(|message| Some(message.id.as_str()) == params["item"]["id"].as_str())
                 }) {
                     message.completed = method == "item/completed";
-                    if message.timestamp_unix_ms.is_none() {
-                        message.timestamp_unix_ms = params["startedAtMs"].as_i64();
+                    if params["item"]["startedAtMs"].as_i64().is_none() {
+                        message.set_native_time(params["startedAtMs"].as_i64());
                     }
                     for block in &mut message.blocks {
                         if let MessageBlock::Tool { state, .. } = block
@@ -311,6 +311,7 @@ impl NativeSession {
                         id: id.into(),
                         role: crate::conversation::MessageRole::Assistant,
                         timestamp_unix_ms: None,
+                        timestamp_is_observed: false,
                         blocks: vec![MessageBlock::Text { text: old + delta }],
                     });
                 }

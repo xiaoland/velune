@@ -24,17 +24,6 @@ build_command() {
     return 1
 }
 
-# The user can ban agent builds on this Mac. Velune's gate sends what it can to a remote host and
-# refuses the rest; a gate without the ban, another repository or an admitted build stops here.
-ban="$HOME/.local/libexec/velune/local-build-ban"
-if [ "$(/usr/bin/uname -s)" = Darwin ] && [ -x "$ban" ] && build_command "$@" && ! reason=$("$ban" "cargo $1" 2>&1); then
-    root=$(git rev-parse --show-toplevel 2>/dev/null) || root=
-    if [ -z "${VELUNE_ADMISSION_LEASE:-}" ] && [ -n "$root" ] && [ -x "$root/scripts/local-build-ban" ]; then
-        exec python3 -B "$root/scripts/build_gate.py" "$candidate" "$@"
-    fi
-    printf '%s\n' "$reason" >&2
-    exit 75
-fi
 # An admitted command already covers its recursive Cargo work.
 if [ -n "${VELUNE_ADMISSION_LEASE:-}" ]; then
     exec "$candidate" "$@"

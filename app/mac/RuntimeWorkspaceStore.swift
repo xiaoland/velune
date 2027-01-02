@@ -82,7 +82,7 @@ final class RuntimeWorkspaceStore: ObservableObject {
         catalogs[runtimeId] = .loading(previous: previous?.catalog)
         device.performOnQueue { [weak self] in
             let result = Result { try request(transport, runtimeId) }
-            DispatchQueue.main.async {
+            ProblemWork.complete {
                 guard let self, self.reads[runtimeId] == token else { return }
                 self.reads[runtimeId] = nil
                 let active = self.device?.isShuttingDown == false
@@ -133,7 +133,7 @@ final class RuntimeWorkspaceStore: ObservableObject {
         }
         device.performOnQueue { [weak self] in
             let result = Result { try operation(transport) }
-            DispatchQueue.main.async {
+            ProblemWork.complete {
                 guard let self, let device = self.device else { return }
                 self.mutatingRuntimeIDs.remove(runtimeId)
                 switch result {

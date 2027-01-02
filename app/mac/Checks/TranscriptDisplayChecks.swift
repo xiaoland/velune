@@ -394,15 +394,20 @@ import VeluneTranscriptRendering
     func timeLabel(_ cell: TranscriptCellView) -> TranscriptTextView? { cell.subviews.compactMap { $0 as? TranscriptTextView }.first { $0.accessibilityIdentifier() == "message-created-at" } }
     checkCopyButtons()
     precondition(timeLabel(work) == nil)
+    func pointer(in row: NSView) -> NSPoint {
+        let shown = row.visibleRect.intersection(row.bounds)
+        return row.convert(NSPoint(x: shown.midX, y: shown.midY), to: nil)
+    }
     for row in [user, answer] {
         let label = timeLabel(row)!
         let buttons = row.subviews.compactMap { $0 as? NSButton }.filter { !$0.isHidden }
         let controls: [NSView] = [label] + buttons
         precondition(!buttons.isEmpty && controls.allSatisfy { $0.alphaValue == 0 })
+        row.hover.pointerForCheck = pointer(in: row)
         for shown in [true, false] {
             let event = NSEvent.enterExitEvent(with: shown ? .mouseEntered : .mouseExited, location: .zero, modifierFlags: [], timestamp: 0,
                 windowNumber: host.windowNumber, context: nil, eventNumber: 0, trackingNumber: 0, userData: nil)!
-            if shown { row.mouseEntered(with: event) } else { row.mouseExited(with: event) }
+            if shown { row.hover.mouseEntered(with: event) } else { row.hover.mouseExited(with: event) }
             let expected: CGFloat = shown ? 1 : 0
             let end = Date().addingTimeInterval(2)
             while controls.contains(where: { $0.alphaValue != expected }), Date() < end {
@@ -415,7 +420,8 @@ import VeluneTranscriptRendering
     }
     let creationTimes = descendants(scroll).compactMap { $0 as? TranscriptTextView }.filter { $0.accessibilityIdentifier() == "message-created-at" && !$0.isHidden }
     precondition(creationTimes.count == 2, "仅真实用户消息和最终回复拥有创建时间")
-    answer.mouseEntered(with: NSEvent.enterExitEvent(with: .mouseEntered, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: 0, context: nil, eventNumber: 0, trackingNumber: 0, userData: nil)!)
+    answer.hover.pointerForCheck = pointer(in: answer)
+    answer.hover.mouseEntered(with: NSEvent.enterExitEvent(with: .mouseEntered, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: 0, context: nil, eventNumber: 0, trackingNumber: 0, userData: nil)!)
     RunLoop.main.run(until: Date().addingTimeInterval(0.18))
     scroll.layoutSubtreeIfNeeded(); scroll.displayIfNeeded()
     if let bitmap = scroll.bitmapImageRepForCachingDisplay(in: scroll.bounds) {

@@ -16,7 +16,7 @@ import AppKit
     }
 }
 
-@MainActor private final class SettingsButtonTitleCell: NSButtonCell {
+@MainActor private final class SettingsButtonTitleCell: ActionFeedbackButtonCell {
     override func drawTitle(_ title: NSAttributedString, withFrame frame: NSRect, in controlView: NSView) -> NSRect {
         super.drawTitle(title, withFrame: centeredTitleFrame(frame, cell: self, in: controlView), in: controlView)
     }

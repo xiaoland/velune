@@ -282,18 +282,32 @@ internal fun LibraryCategoriesPage(
                         trailingContent = { Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, contentDescription = null) },
                     )
                 }
-                val importable = catalog.runtimes.filter { catalog.unmanaged(it.runtimeId).isNotEmpty() }
+                val importable = catalog.runtimes
                 if (importable.isNotEmpty()) {
                     item(key = "import") { SectionHeader(L10n.text("从代理导入")) }
-                    items(importable, key = { "import/${it.runtimeId}" }) { runtime ->
-                        ListItem(
-                            modifier = Modifier.clickable(role = Role.Button) {
-                                actions.navigate(route.copy(peer = device.connection.peer, importFor = runtime.runtimeId))
-                            },
-                            headlineContent = { Text(runtime.name) },
-                            supportingContent = { Text(L10n.text("{value} 项可导入", catalog.unmanaged(runtime.runtimeId).size)) },
-                            trailingContent = { Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, contentDescription = null) },
-                        )
+                    for (runtime in importable) {
+                        item(key = "import/${runtime.runtimeId}") {
+                            ListItem(
+                                modifier = Modifier.clickable(role = Role.Button) {
+                                    actions.navigate(route.copy(peer = device.connection.peer, importFor = runtime.runtimeId))
+                                },
+                                headlineContent = { Text(runtime.name) },
+                                supportingContent = {
+                                    val count = catalog.entries(runtime.runtimeId).size
+                                    if (count > 0) Text(L10n.text("{value} 项可导入", count))
+                                },
+                                trailingContent = { Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, contentDescription = null) },
+                            )
+                        }
+                        catalog.sources(runtime.runtimeId).filter { it.failure != null }.forEach { source ->
+                            item(key = "source-failure/${source.runtimeId}/${source.kind.name}") {
+                                ListItem(
+                                    headlineContent = { Text(L10n.text("{0}：{1}", catalog.runtimeName(source.runtimeId), source.kind.title())) },
+                                    supportingContent = { Text(checkNotNull(source.caption()), color = MaterialTheme.colorScheme.error) },
+                                    trailingContent = { TextButton(onClick = { model.requestRefresh(device.connection.peer, manual = true) }, enabled = device.connected && !device.loading) { Text(L10n.text("重试")) } },
+                                )
+                            }
+                        }
                     }
                 }
             }

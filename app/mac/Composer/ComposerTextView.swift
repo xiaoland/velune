@@ -247,11 +247,11 @@ import VeluneTranscriptRendering
     }
 }
 
-@MainActor final class ComposerFieldView: NSScrollView {
+@MainActor final class ComposerFieldView: OverlayScrollView {
     static let cornerRadius: CGFloat = 6
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
-        // 沿用系统多行输入框的滚动条布局。按溢出切换滚动条会改变折行宽度，退格后仍可能多出一行。
+        // 滚动条悬浮在正文上，不占折行宽度，也不留下空轨道。
         hasVerticalScroller = true
         borderType = .noBorder
         drawsBackground = false
@@ -259,6 +259,7 @@ import VeluneTranscriptRendering
         layer?.cornerRadius = Self.cornerRadius
         layer?.masksToBounds = true
     }
+    @available(*, unavailable)
     required init?(coder: NSCoder) { fatalError("init(coder:) is unavailable") }
     override var wantsUpdateLayer: Bool { true }
     override func updateLayer() {

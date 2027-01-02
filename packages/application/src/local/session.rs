@@ -62,6 +62,8 @@ pub(super) struct Session {
     pub(super) history_cache_weight: Option<(u64, usize, usize)>,
     pub(super) active_state: ActiveState,
     pub(super) resumed_history: Option<ResumedHistory>,
+    pub(super) legacy_input_identities:
+        Option<super::legacy_history_identity::LegacyInputIdentities>,
     pub(super) history_window: Option<transcript_window::HistoryWindow>,
     pub(super) history_validation_failure: Option<crate::Failure>,
     pub(super) native_controls: super::native_control::NativeControls,
@@ -127,6 +129,10 @@ impl Session {
         state: ActiveState,
         execution: super::execution::SessionExecution,
     ) {
+        if self.history_validation_failure.is_some() && state.live().is_some() {
+            self.history_validation_failure = None;
+            self.source = None;
+        }
         self.active_state = state;
         self.close_generation = None;
         if let Some(previous) = self.execution.replace(execution) {
@@ -323,7 +329,7 @@ impl Session {
             || self
                 .source
                 .as_ref()
-                .is_some_and(|watch| watch.refresh_pending)
+                .is_some_and(|watch| watch.refresh_pending.is_some())
             || self.naming.is_some()
             || self.executing()
             || !self.send_queue.is_empty()
@@ -353,6 +359,8 @@ impl Session {
         )
     }
 
+    /// The adapter projection may contain only live messages after a resume.
+    /// Use `native_transcript_snapshot` to read the known native transcript.
     pub(super) fn projected(&self) -> Option<&crate::conversation::ConversationSnapshot> {
         match &self.active_state {
             ActiveState::History(snapshot) => Some(snapshot.as_ref()),
@@ -424,6 +432,7 @@ impl Session {
 
     pub(super) fn set_retained_history(&mut self, snapshot: impl Into<browsing::HistorySnapshot>) {
         self.resumed_history = None;
+        self.legacy_input_identities = None;
         self.history_requires_reload = false;
         self.history_validation_failure = None;
         self.active_state = ActiveState::History(Box::new(snapshot.into()));

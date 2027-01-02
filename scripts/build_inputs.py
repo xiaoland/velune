@@ -50,6 +50,9 @@ def source_inputs(platform):
               "scripts/android-licenses.py", "app/android/licenses", "scripts/version.py"]
     if platform in ("macos", "windows"):
         paths += ["THIRD_PARTY_NOTICES.md", "scripts/install-runtime-support.sh", "scripts/install-xurl.py"]
+    if platform in ("macos", "ios"):
+        paths += ["scripts/apple_builder.py", "scripts/remote_apple.py", "scripts/remote_apple_worker.py", "scripts/apple_cross_cc.py",
+                  "scripts/apple_link_inputs.py", "scripts/remote_build.py", "scripts/remote_build_worker.py"]
     if platform == "macos":
         paths = ["app/mac" if p == "app/macos" else p for p in paths]
         paths += ["Package.swift", "Package.resolved", "assets", "scripts/build-macos.sh", "scripts/macos_build.py", "scripts/macos_identity.py", "scripts/macos_slots.py", "scripts/macos_signing.py", "scripts/render-app-icon.swift", "scripts/quit-macos.swift",
@@ -59,7 +62,7 @@ def source_inputs(platform):
         paths += ["global.json", ".gitattributes", "assets", "app/mac/Licenses", "scripts/build-windows.ps1", "scripts/render-windows-icon.ps1",
                   "scripts/dotnet-licenses.py", "scripts/install-xurl.ps1"]
     elif platform == "ios":
-        paths += ["app/mac/Licenses", "app/mac/L10n.swift", "app/mac/ClientTelemetry.swift", "app/mac/TelemetryExporters.swift", "app/mac/RemoteNetworkSettings.swift", "app/mac/SideChatIcon.swift", "app/mac/WorkspaceModel/PaneLayout.swift", "scripts/build-ios.sh", "scripts/build-ios-native.sh"]
+        paths += ["app/mac/Licenses", "app/mac/L10n.swift", "app/mac/ClientTelemetry.swift", "app/mac/TelemetryExporters.swift", "app/mac/RemoteNetworkSettings.swift", "app/mac/SideChatIcon.swift", "app/mac/WorkspaceModel/PaneLayout.swift", "app/mac/TranscriptRendering/TranscriptMarkdownDocument.swift", "scripts/build-ios.sh", "scripts/build-ios-native.sh"]
     if platform == "android":
         paths += ["scripts/build-android.sh", "scripts/build-android-native.sh", "scripts/android_lint_metadata.py",
                   "scripts/remote_android.py", "scripts/remote-android-build.sh",
@@ -218,6 +221,10 @@ MACOS_NATIVE_EXTRA_FILES = (
     "scripts/macos_native_cache.py",
     "scripts/admission-bin/mktemp",
 )
+MACOS_REMOTE_EXTRA_FILES = (
+    "scripts/remote_apple.py", "scripts/remote_apple_worker.py", "scripts/apple_cross_cc.py",
+    "scripts/apple_link_inputs.py", "scripts/remote_build.py", "scripts/remote_build_worker.py",
+)
 MACOS_NATIVE_EXTRA_DIRS = ("app/android/licenses",)
 
 MACOS_NATIVE_ENV = (
@@ -293,7 +300,8 @@ def macos_native_snapshot(root, profile, purpose="development", environment=None
     snapshot = {key: value for key, value in snapshot.items()
                 if not key.startswith("env:") and key != "rust-toolchain.toml"
                 and key != ".cargo" and not key.startswith(".cargo/")}
-    for relative in MACOS_NATIVE_EXTRA_FILES:
+    remote = environment.get("VELUNE_APPLE_REMOTE_BUILD") == "1" and environment.get("VELUNE_APPLE_REMOTE_IDENTITY")
+    for relative in MACOS_NATIVE_EXTRA_FILES + (MACOS_REMOTE_EXTRA_FILES if remote else ()):
         add_file_snapshot(snapshot, root, relative)
     for extra_dir in MACOS_NATIVE_EXTRA_DIRS:
         directory = root / extra_dir
@@ -317,6 +325,8 @@ def macos_native_snapshot(root, profile, purpose="development", environment=None
                   "--features", "velune-mcp/stdio"],
         "artifacts": ["libvelune_bindings.dylib", "velune", "swift-bindings"],
     }
+    if remote:
+        snapshot["macos-native-config"]["apple_remote_toolchain"] = remote
     return snapshot
 
 def managed_snapshot(root, platform, profile, *, native_only):

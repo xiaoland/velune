@@ -68,7 +68,7 @@ struct DeviceSettingsPreview: UIViewControllerRepresentable {
         let locator = DeviceLocator(relayUrls: ["https://relay.example.com/"], directAddresses: [], lookupUrls: [])
         let contacts = [
             DeviceContact(peerId: "preview-mac", name: "工作室 Mac mini", locator: locator, confirmation: .confirmed(attemptId: "pair-mac"), paused: false, locatorSource: .authenticatedPeer, hostsSessions: true),
-            DeviceContact(peerId: "preview-windows", name: "win-ws", locator: locator, confirmation: .confirmed(attemptId: "pair-windows"), paused: false, locatorSource: .authenticatedPeer, hostsSessions: true),
+            DeviceContact(peerId: "preview-windows", name: "Windows PC", locator: locator, confirmation: .confirmed(attemptId: "pair-windows"), paused: false, locatorSource: .authenticatedPeer, hostsSessions: true),
             DeviceContact(peerId: "preview-laptop", name: "MacBook Air", locator: locator, confirmation: .confirmed(attemptId: "pair-laptop"),
                           paused: !ProcessInfo.processInfo.arguments.contains("--preview-library"), locatorSource: .authenticatedPeer, hostsSessions: true)
         ]
@@ -85,7 +85,7 @@ struct DeviceSettingsPreview: UIViewControllerRepresentable {
                 + [DeviceMember(peerId: "preview-tablet", name: "iPad", canExecute: false)],
             incomingPairings: [],
             outgoingPairings: [],
-            pending: [],
+            pending: [], outbox: [],
             controllers: controllers,
             network: networkState,
             mcpGateway: McpGatewayState(config: nil, revision: 0, identityRevision: 0, authorization: McpGatewayAuthorization(

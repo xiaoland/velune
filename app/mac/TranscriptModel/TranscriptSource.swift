@@ -13,13 +13,15 @@ package protocol TranscriptSource {
 
 /// Local submissions can appear and settle between two delivered revisions.
 package struct SubmissionPreview: Equatable {
+    package enum Status: Equatable, Sendable { case sending, unconfirmed, accepted }
+
     package let id: String
     package let blocks: [DeliveredBlock]
-    package let sending: Bool
+    package let status: Status
 
-    package init(id: String, blocks: [DeliveredBlock], sending: Bool) {
+    package init(id: String, blocks: [DeliveredBlock], status: Status) {
         self.id = id
         self.blocks = blocks
-        self.sending = sending
+        self.status = status
     }
 }

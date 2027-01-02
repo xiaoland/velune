@@ -50,7 +50,7 @@ func checkTableAppearance() {
     let table = TranscriptMarkdownTable(alignments: [nil, nil, .right], rows: [
         TranscriptMarkdownTableRow(header: true, cells: [cell("设备"), cell("状态"), cell("耗时")]),
         TranscriptMarkdownTableRow(header: false, cells: [cell("iPad"), cell(String(repeating: "覆盖安装成功，横屏启动正常。", count: 8)), cell("8 分")]),
-        TranscriptMarkdownTableRow(header: false, cells: [cell("RT3"), cell("等待重新连接"), cell("12 分")]),
+        TranscriptMarkdownTableRow(header: false, cells: [cell("Android Phone"), cell("等待重新连接"), cell("12 分")]),
     ], markdown: "")
     let light = UITraitCollection(userInterfaceStyle: .light)
     guard case .table(_, let cells, _) = TranscriptMarkdownRenderer(traits: light).render(TranscriptMarkdownModel(segments: [.table(table)]))[0] else {

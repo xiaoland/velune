@@ -638,3 +638,8 @@ fn distributed_scope_keeps_a_session_only_copy_until_the_last_rule_is_removed() 
     );
     assert_eq!(std::fs::read(peer_file).ok(), before);
 }
+
+#[path = "mcp/model_observations.rs"]
+mod model_observations;
+#[path = "mcp/resource_observations.rs"]
+mod resource_observations;

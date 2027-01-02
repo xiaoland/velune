@@ -19,11 +19,18 @@ import app.velune.bindings.application.ResourceCatalogSnapshot
 import app.velune.bindings.application.ResourceDriftFile
 import app.velune.bindings.application.ResourceRuntime
 import app.velune.bindings.application.ResourceSyncState
-import app.velune.bindings.application.ResourceSyncStatus
+import app.velune.bindings.application.ResourceSyncKnown
+import app.velune.bindings.application.ResourceSyncObservation
+import app.velune.bindings.application.ResourceSourceContents
+import app.velune.bindings.application.ResourceSourceKnown
+import app.velune.bindings.application.ResourceSourceObservation
 import app.velune.bindings.application.ResourceTemplate
 import app.velune.bindings.application.ResourceTemplateImport
 import app.velune.bindings.application.ResourceTemplateSummary
 import app.velune.bindings.application.RuntimeModel
+import app.velune.bindings.application.RuntimeModelCatalog
+import app.velune.bindings.application.RuntimeModelKnown
+import app.velune.bindings.application.RuntimeModelReadMode
 import app.velune.bindings.application.TemplateApplyTarget
 import app.velune.bindings.application.UnmanagedRuntimeResource
 import app.velune.bindings.conversation.ModelSelection
@@ -73,15 +80,16 @@ private class SampleLibrary : LibraryRemote {
 
     private fun snapshot(peer: String) = ResourceCatalogSnapshot(
         templates = if (peer == "mac") items else emptyList(),
-        statuses = if (peer == "mac") listOf(
-            ResourceSyncStatus("review", "codex", ResourceSyncState.Synced),
-            ResourceSyncStatus("long", "codex", ResourceSyncState.Pending),
-            ResourceSyncStatus("docs", "claude", ResourceSyncState.Drifted(listOf("CLAUDE.md"))),
-            ResourceSyncStatus("git", "codex", ResourceSyncState.Synced),
+        statuses = emptyList(),
+        syncObservations = if (peer == "mac") listOf(
+            ResourceSyncObservation("review", "codex", 1uL, 1uL, ResourceSyncKnown(ResourceSyncState.Synced, 100), null),
+            ResourceSyncObservation("long", "codex", 1uL, 1uL, ResourceSyncKnown(ResourceSyncState.Pending, 100), null),
+            ResourceSyncObservation("docs", "claude", 1uL, 1uL, ResourceSyncKnown(ResourceSyncState.Drifted(listOf("CLAUDE.md")), 100), null),
+            ResourceSyncObservation("git", "codex", 1uL, 1uL, ResourceSyncKnown(ResourceSyncState.Synced, 100), null),
         ) else emptyList(),
-        unmanaged = if (peer == "mac") listOf(
-            UnmanagedRuntimeResource("codex", RuntimeResourceKind.SKILLS, "skills/test/SKILL.md"),
-        ) else emptyList(),
+        unmanaged = emptyList(),
+        sources = if (peer == "mac") listOf(ResourceSourceObservation("codex", RuntimeResourceKind.SKILLS, 1uL, 1uL,
+            ResourceSourceKnown(ResourceSourceContents.Supported(listOf(UnmanagedRuntimeResource("codex", RuntimeResourceKind.SKILLS, "skills/test/SKILL.md"))), 100), null)) else emptyList(),
         runtimes = listOf(ResourceRuntime("codex", "Codex", "codex"), ResourceRuntime("claude", "Claude Code", "claude"),
             ResourceRuntime("pi", "Pi", "pi")),
     )
@@ -121,8 +129,8 @@ private class SampleLibrary : LibraryRemote {
     override suspend fun deleteRule(peer: String, ruleId: String) = unavailable()
     override suspend fun loaded(peer: String) = emptyList<LoadedResource>()
     override suspend fun setOverride(peer: String, templateId: String, enabled: Boolean?) = unavailable()
-    override suspend fun models(peer: String, runtimeId: String): List<RuntimeModel> {
-        if (runtimeId == "pi") return emptyList()
+    override suspend fun models(peer: String, runtimeId: String, mode: RuntimeModelReadMode): RuntimeModelCatalog {
+        if (runtimeId == "pi") return RuntimeModelCatalog(lastGood = RuntimeModelKnown(emptyList(), 0L, true))
         if (runtimeId == "claude" && failModels) {
             failModels = false
             error("读取超时")
@@ -130,6 +138,6 @@ private class SampleLibrary : LibraryRemote {
         val catalog = (1..42).map { index ->
             RuntimeModel(ModelSelection.Native(null, "release-$index"), if (index < 3) "代码评审" else "项目助手 $index", emptyList())
         }
-        return catalog + catalog.first()
+        return RuntimeModelCatalog(lastGood = RuntimeModelKnown(catalog + catalog.first(), 0L, true))
     }
 }

@@ -368,10 +368,10 @@ import VeluneBindings
         command(.stopSubAgents, in: menu)
         add(L10n.text("释放会话控制权"), to: menu, state: { context in
             guard let command = context.store?.controlCommand else { return State(enabled: false, hidden: true) }
-            return State(enabled: command.enabled, title: command.title)
+            return State(enabled: command.enabled, title: context.store?.activeTakeover != nil ? L10n.text("正在接管…") : command.title)
         }) { context in
             guard let store = context.store, let command = store.controlCommand else { return }
-            store.changeControl(command)
+            store.changeControl(command, in: context.key)
         }
         menu.addItem(.separator())
         conversationManagement(in: menu)
@@ -405,7 +405,7 @@ import VeluneBindings
         }
         draftItems = []
         guard let window = context.window, let input = context.input, !input.store.isSideChat else { return }
-        let alternatives = input.store.device.composerInputs.state?.drafts ?? []
+        let alternatives = input.draftAlternatives
         guard !alternatives.isEmpty else { return }
         let separator = NSMenuItem.separator()
         menu.addItem(separator)

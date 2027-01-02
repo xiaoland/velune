@@ -60,6 +60,7 @@ internal fun UserBubble(
     blocks: List<DeliveredBlock>,
     maxWidth: Dp,
     pending: Boolean = false,
+    unconfirmed: Boolean = false,
     messageId: String? = null,
     marks: TranscriptFindMarks? = null,
     attachment: @Composable (Int) -> Unit = { index -> AttachmentLabel(blocks[index]) },
@@ -70,7 +71,7 @@ internal fun UserBubble(
         Surface(
             color = MaterialTheme.colorScheme.secondaryContainer, contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
             shape = RoundedCornerShape(topStart = 18.dp, topEnd = 18.dp, bottomStart = 18.dp, bottomEnd = 4.dp),
-            modifier = Modifier.widthIn(max = maxWidth).alpha(if (pending) 0.6f else 1f),
+            modifier = Modifier.widthIn(max = maxWidth).alpha(if (pending && !unconfirmed) 0.6f else 1f),
         ) {
             SelectionContainer {
                 Column(
@@ -94,8 +95,15 @@ internal fun UserBubble(
         // precedes the server's copy of the message.
         if (messageId == null) {
             Box(Modifier.heightIn(min = MessageActionHeight).padding(end = 4.dp * spacing), contentAlignment = Alignment.CenterEnd) {
-                if (pending) Text(L10n.text("发送中…"), style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text(
+                    when {
+                        unconfirmed -> L10n.text("未确认是否送达，原文已保留")
+                        pending -> L10n.text("发送中…")
+                        else -> L10n.text("已接纳，等待同步")
+                    },
+                    style = MaterialTheme.typography.labelSmall,
+                    color = if (unconfirmed) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
+                )
             }
         }
     }

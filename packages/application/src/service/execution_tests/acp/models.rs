@@ -193,6 +193,7 @@ fn acp_catalog_without_a_session_is_probed_behind_a_fetching_answer() {
                     conversation_id: None,
                     project: None,
                     model_id: None,
+                    mode: Default::default(),
                 },
             )
             .unwrap()
@@ -225,7 +226,11 @@ fn acp_catalog_without_a_session_is_probed_behind_a_fetching_answer() {
     };
     let cursor = watch(0).expect("initial cursor");
     let first = read();
-    assert!(first.models.is_empty() && first.refreshing, "{first:?}");
+    assert!(
+        first.retained_models().unwrap_or_default().is_empty() && first.attempt.is_some(),
+        "{first:?}"
+    );
+    assert!(first.last_good.is_none() && first.attempt.is_some());
     let deadline = Instant::now() + Duration::from_secs(15);
     while watch(cursor).is_none() {
         assert!(
@@ -235,11 +240,21 @@ fn acp_catalog_without_a_session_is_probed_behind_a_fetching_answer() {
     }
     let known = read();
     assert!(
-        !known.refreshing && known.observed_at_ms.is_some(),
+        !known.attempt.is_some()
+            && known
+                .last_good
+                .as_ref()
+                .map(|known| known.observed_at_ms)
+                .is_some()
+            && known.last_good.is_some(),
         "{known:?}"
     );
     assert!(
-        known.models.iter().any(|model| model.name == "Next"),
+        known
+            .retained_models()
+            .unwrap_or_default()
+            .iter()
+            .any(|model| model.name == "Next"),
         "{known:?}"
     );
 }
@@ -398,6 +413,7 @@ fn acp_catalog_survives_a_session_without_model_options() {
                     conversation_id: None,
                     project: None,
                     model_id: None,
+                    mode: Default::default(),
                 })
                 .unwrap()
             else {
@@ -416,13 +432,93 @@ fn acp_catalog_survives_a_session_without_model_options() {
         wait();
         let first = read();
         assert!(
-            first.models.iter().any(|model| model.name == "Next"),
+            first
+                .retained_models()
+                .unwrap_or_default()
+                .iter()
+                .any(|model| model.name == "Next"),
             "{first:?}"
         );
         peer.send("omit session selector").unwrap();
         wait();
         let next = read();
-        assert_eq!(next.models, first.models, "{kind:?}");
-        assert!(next.observed_at_ms.is_some(), "must reuse observed catalog");
+        assert_eq!(
+            next.retained_models().unwrap_or_default(),
+            first.retained_models().unwrap_or_default(),
+            "{kind:?}"
+        );
+        assert!(
+            next.last_good
+                .as_ref()
+                .map(|known| known.observed_at_ms)
+                .is_some(),
+            "must reuse observed catalog"
+        );
     }
+}
+
+#[test]
+fn devin_current_effort_observation_matches_send_admission() {
+    use velune_application_api::{
+        ComposerRuntimeChoice, ComposerTargetChoices, ComposerTargetRequest, EffortSource,
+        TurnChoice, resolve_next_turn,
+    };
+    let fixture = Fixture(TempRoot::new("devin-active-effort"));
+    let binary = fixture.0.join("peer");
+    fs::write(&binary, include_str!("../fixtures/acp_control.py")).unwrap();
+    fs::write(fixture.0.join("can-load"), []).unwrap();
+    fs::write(fixture.0.join("effort-options"), []).unwrap();
+    let peer = AcpControlPeer::launch(fixture, &binary, crate::conversation::RuntimeKind::Devin);
+    let Response::ReadComposerOwner(owner) = peer.execute(Command::ReadComposerOwner).unwrap()
+    else {
+        panic!("owner")
+    };
+    let model = crate::ModelSelection::Native {
+        provider_id: None,
+        model_id: "model".into(),
+    };
+    let choice = TurnChoice {
+        model: Some(model.clone()),
+        effort: Some("high".into()),
+        ..Default::default()
+    };
+    let Response::ReadComposerTargetBasis(basis) = peer
+        .execute(Command::ReadComposerTargetBasis {
+            request: ComposerTargetRequest {
+                runtime_id: "synthetic".into(),
+                conversation_id: Some(peer.id.clone()),
+            },
+            choices: Some(ComposerTargetChoices {
+                choice_edited: true,
+                choices: vec![ComposerRuntimeChoice {
+                    owner_id: owner,
+                    runtime_id: "synthetic".into(),
+                    choice,
+                }],
+                ..Default::default()
+            }),
+        })
+        .unwrap()
+    else {
+        panic!("basis")
+    };
+    let next = resolve_next_turn(basis.input);
+    let evidence = next.effort_observation.unwrap();
+    assert_eq!(evidence.source, EffortSource::ActiveSession);
+    assert_eq!(evidence.levels.as_deref().unwrap(), ["low"]);
+    assert!(!next.can_start);
+    let mut turn = control_turn("must not send");
+    turn.effort = Some("high".into());
+    assert!(
+        peer.execute(Command::SendTurn {
+            submission_id: None,
+            source_runtime_id: "synthetic".into(),
+            target_runtime_id: "synthetic".into(),
+            conversation_id: peer.id.clone(),
+            selection: Some(model),
+            turn,
+        })
+        .is_err()
+    );
+    peer.app.close(true).unwrap();
 }

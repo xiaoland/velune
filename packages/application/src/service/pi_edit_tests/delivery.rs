@@ -183,6 +183,50 @@ fn pi_live_model_switch_preserves_background_work_and_send_acceptance() {
             assert!(Instant::now() < deadline, "{}: {:?}", mode, view.run_state);
             std::thread::sleep(Duration::from_millis(5));
         }
+        if mode == "live-model" {
+            use velune_application_api::{
+                ComposerTargetRequest, EffortSource, TurnChoice, resolve_next_turn,
+            };
+            let selected = selection("alpha");
+            let Response::ReadComposerTargetBasis(basis) = service
+                .execute(
+                    ClientViewId("edit".into()),
+                    Command::ReadComposerTargetBasis {
+                        request: ComposerTargetRequest {
+                            runtime_id: "pi".into(),
+                            conversation_id: Some(id.clone()),
+                        },
+                        choices: None,
+                    },
+                )
+                .unwrap()
+            else {
+                panic!("composer basis")
+            };
+            let mut input = basis.input;
+            input.kept = Some(TurnChoice {
+                model: selected.clone(),
+                effort: Some("high".into()),
+                ..Default::default()
+            });
+            let preview = resolve_next_turn(input);
+            let evidence = preview.effort_observation.as_ref().unwrap();
+            assert_eq!(evidence.source, EffortSource::ActiveSession);
+            assert_eq!(evidence.conversation_id.as_deref(), Some(id.as_str()));
+            assert!(!preview.can_start);
+            let rejection = service.execute(
+                ClientViewId("edit".into()),
+                Command::SendTurn {
+                    submission_id: None,
+                    source_runtime_id: "pi".into(),
+                    target_runtime_id: "pi".into(),
+                    conversation_id: id.clone(),
+                    selection: selected,
+                    turn: turn("must not send", Some("high")),
+                },
+            );
+            assert!(rejection.is_err());
+        }
         let next = "next Pi input";
         service
             .execute(
@@ -234,6 +278,8 @@ fn pi_live_model_switch_preserves_background_work_and_send_acceptance() {
             .unwrap();
         if mode == "live-model" {
             assert!(follow.queue.is_empty());
+            // Pi acknowledges the prompt before recording the model used to deliver it.
+            fixture.wait("next-model-written");
             let next_prompt = wire
                 .iter()
                 .position(|request| request["message"] == next)

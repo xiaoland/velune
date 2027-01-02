@@ -78,7 +78,7 @@ class ConversationDeliveryTest {
                 release.complete(Unit)
                 val caughtUp = delivered.receive()
                 assertEquals(6uL, caughtUp.list)
-                assertEquals(SnapshotUpdate.Absent, caughtUp.transcripts[slow])
+                assertEquals(SnapshotUpdate.Absent, caughtUp.transcripts[slow]?.update)
                 coroutineContext.cancelChildren()
             }
         }
@@ -112,7 +112,7 @@ class ConversationDeliveryTest {
                 val resumed = host.requests.receive()
                 assertEquals(listOf(fast), resumed.watches)
                 resumed.deliver(fast)
-                assertEquals(SnapshotUpdate.Absent, received.receive().transcripts[fast])
+                assertEquals(SnapshotUpdate.Absent, received.receive().transcripts[fast]?.update)
                 replacement.cancelAndJoin()
                 coroutineContext.cancelChildren()
             }

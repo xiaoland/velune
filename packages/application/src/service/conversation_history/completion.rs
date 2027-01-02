@@ -47,7 +47,7 @@ impl Owner {
 
     fn complete_history_read(
         &mut self,
-        pending: PendingHistory,
+        mut pending: PendingHistory,
         history: LoadedConversationHistory,
         completion: mpsc::Sender<Job>,
     ) {
@@ -55,6 +55,8 @@ impl Owner {
             .runtime
             .end_history_read(&pending.conversation_id);
         let stale_view = !self.views.is_current(&pending.view, pending.view_created);
+        let joined_refreshes = std::mem::take(&mut pending.joined_refreshes);
+        let follow_generation = pending.source_generation;
         // A concurrent write (often the phone marking the row read) superseded
         // this observation. Recheck the head now, without applying stale data
         // or backing off as if the source had failed. Never replay a user action.
@@ -72,6 +74,16 @@ impl Owner {
                 )
         };
         if reread {
+            if !matches!(pending.purpose, HistoryPurpose::FollowSource(_))
+                && let Some(generation) = follow_generation
+            {
+                self.application.runtime.settle_source_refresh_for(
+                    &pending.runtime_id,
+                    &pending.conversation_id,
+                    generation,
+                    SourceRefreshOutcome::Postponed,
+                );
+            }
             self.start_history(StartHistoryRequest {
                 view: pending.view,
                 context: pending.context,
@@ -81,16 +93,15 @@ impl Owner {
                 reply: pending.reply,
                 completion,
             });
+            for joined in joined_refreshes {
+                self.resume_joined_refresh(joined);
+            }
             return;
         }
         let retry_after_read = matches!(&pending.purpose, HistoryPurpose::Retry(_));
         let pending_invalidated = pending.invalidated;
         let source_view = pending.view.clone();
         let source_context = pending.context.clone();
-        let follow_generation = match &pending.purpose {
-            HistoryPurpose::FollowSource(generation) => Some(*generation),
-            _ => None,
-        };
         let history_runtime_id = history.runtime_id().to_owned();
         let history_id = history.id().to_owned();
         let external = history.validates_external_source();
@@ -132,6 +143,7 @@ impl Owner {
             }
             purpose => PendingHistory { purpose, ..pending },
         };
+        let mut source_outcome = SourceRefreshOutcome::Postponed;
         let result = (|| {
             if stale_view {
                 return Err(Failure::new(
@@ -160,6 +172,7 @@ impl Owner {
                                     *retain,
                                 );
                                 core.report_history_validation(
+                                    &history_runtime_id,
                                     &history_id,
                                     external && first,
                                     result,
@@ -170,7 +183,9 @@ impl Owner {
                     .map_err(Failure::from)?;
                 return self.history_page_response(&pending.view, remote, page, first);
             }
-            let is_refresh = matches!(&pending.purpose, HistoryPurpose::Refresh);
+            let is_refresh = matches!(&pending.purpose, HistoryPurpose::Refresh)
+                || (matches!(&pending.purpose, HistoryPurpose::FollowSource(_))
+                    && !joined_refreshes.is_empty());
             let purpose = pending.purpose;
             let (result, has_execution_context) = self
                 .with_view(&pending.view, remote, |application| {
@@ -179,6 +194,15 @@ impl Owner {
                         Login::Allows,
                         |core| {
                             if pending_invalidated {
+                                if is_refresh || !joined_refreshes.is_empty() {
+                                    return Err(Error::from(
+                                        Failure::new(
+                                            FailureClass::Stale,
+                                            "读取期间会话已改变，请重新刷新",
+                                        )
+                                        .with_code("history_source_changed"),
+                                    ));
+                                }
                                 let result = core
                                     .read_present_conversation(history.runtime_id(), history.id())?
                                     .ok_or_else(|| {
@@ -190,15 +214,40 @@ impl Owner {
                                 return Ok((result, true));
                             }
                             let result = if let Some(generation) = follow_generation {
-                                core.finish_source_refresh(history, generation)
-                                    .map(|result| (result, false))
+                                core.finish_source_refresh_with_intent(
+                                    history,
+                                    generation,
+                                    is_refresh || !joined_refreshes.is_empty(),
+                                )
+                                .map(|result| {
+                                    (result, matches!(purpose, HistoryPurpose::ReadConversation))
+                                })
                             } else if is_refresh {
                                 core.finish_conversation_refresh(history)
                                     .map(|result| (result, false))
                             } else {
                                 core.finish_conversation_read_with_context(history)
                             };
-                            core.report_history_validation(&history_id, external, result)
+                            let result = core.report_history_validation(
+                                &history_runtime_id,
+                                &history_id,
+                                external,
+                                result,
+                            );
+                            source_outcome = match &result {
+                                Ok(_) => SourceRefreshOutcome::Succeeded,
+                                Err(error)
+                                    if {
+                                        let failure = Failure::from(error);
+                                        failure.failure_class == FailureClass::Stale
+                                            || failure.code == "history_refresh_busy"
+                                    } =>
+                                {
+                                    SourceRefreshOutcome::Postponed
+                                }
+                                Err(_) => SourceRefreshOutcome::Failed,
+                            };
+                            result
                         },
                     )
                 })
@@ -239,19 +288,75 @@ impl Owner {
                 }
             }
         })();
-        if let Some(generation) = follow_generation
-            && (stale_view || pending_invalidated || result.is_err())
-        {
-            self.application.runtime.fail_source_refresh_for(
+        if let Some(generation) = follow_generation {
+            self.application.runtime.settle_source_refresh_for(
                 &history_runtime_id,
                 &history_id,
                 generation,
+                source_outcome,
             );
+        }
+        for joined in joined_refreshes {
+            if stale_view {
+                self.resume_joined_refresh(joined);
+            } else {
+                self.complete_joined_refresh(joined, &result);
+            }
         }
         if retry_after_read {
             self.schedule_source_refresh(source_view, source_context, completion);
         }
         pending.reply.send(result);
+    }
+
+    fn resume_joined_refresh(&mut self, joined: JoinedRefresh) {
+        if self
+            .views
+            .is_current(&joined.request.view, joined.view_created)
+        {
+            self.start_history(joined.request);
+        } else {
+            joined.request.reply.send(Err(Failure::new(
+                FailureClass::Stale,
+                "历史读取期间会话视图已关闭，请重新打开会话",
+            )
+            .with_code("history_view_closed")));
+        }
+    }
+
+    fn complete_joined_refresh(
+        &mut self,
+        joined: JoinedRefresh,
+        primary: &Result<ApplicationReply, Failure>,
+    ) {
+        let request = joined.request;
+        if !self.views.is_current(&request.view, joined.view_created) {
+            request.reply.send(Err(Failure::new(
+                FailureClass::Stale,
+                "历史读取期间会话视图已关闭，请重新打开会话",
+            )
+            .with_code("history_view_closed")));
+            return;
+        }
+        if let Err(failure) = primary {
+            request.reply.send(Err(failure.clone()));
+            return;
+        }
+        let remote = request.context.is_some();
+        let result = self.with_view(&request.view, remote, |application| {
+            application.runtime.serve(
+                Focus::Conversation(request.id.clone()),
+                Login::Allows,
+                |core| core.read_present_conversation(&request.runtime_id, &request.id),
+            )
+        });
+        match result {
+            Ok(Some(snapshot)) => request
+                .reply
+                .send(self.response_for(remote, Response::OpenConversation(snapshot))),
+            Ok(None) => self.start_history(request),
+            Err(error) => request.reply.send(Err(Failure::from(error))),
+        }
     }
 
     pub(super) fn history_response(

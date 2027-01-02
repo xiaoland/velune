@@ -48,6 +48,7 @@ impl NativeSession {
             id: format!("{}:user", self.turn_id.as_deref().unwrap_or_default()),
             role: MessageRole::User,
             timestamp_unix_ms: None,
+            timestamp_is_observed: false,
             blocks: vec![MessageBlock::Text {
                 text: input.text.clone(),
             }],
@@ -78,6 +79,7 @@ impl NativeSession {
                     id: format!("{}:answer", self.turn_id.as_deref().unwrap_or_default()),
                     role: MessageRole::Assistant,
                     timestamp_unix_ms: None,
+                    timestamp_is_observed: false,
                     blocks: vec![MessageBlock::Text {
                         text: answer.into(),
                     }],
@@ -90,13 +92,14 @@ impl NativeSession {
                 self.finish_turn(RunState::Idle)
             }
             None => {
-                let detail = response["error"]
+                let text = match response["error"]
                     .as_str()
                     .filter(|detail| !detail.is_empty())
-                    .unwrap_or("未返回回答");
-                self.claude_error(vec![MessageBlock::Notice {
-                    text: format!("Claude Code 未回答侧聊问题：{detail}"),
-                }]);
+                {
+                    Some(detail) => format!("Claude Code 未回答侧聊问题：{detail}"),
+                    None => "Claude Code 未返回侧聊回答".into(),
+                };
+                self.claude_error(vec![MessageBlock::Notice { text }]);
                 self.claude_finish_received_outcome(TurnOutcome::Failed);
                 self.finish_turn(RunState::Failed)
             }

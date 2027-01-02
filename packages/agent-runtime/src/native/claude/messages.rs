@@ -1,3 +1,4 @@
+use super::blocks::{claude_blocks, claude_error_blocks, claude_failure_kind};
 use super::*;
 use crate::conversation::ReplyPhase;
 
@@ -118,7 +119,9 @@ impl NativeSession {
             self.claude.result = Some((TurnOutcome::Failed, std::time::Instant::now()));
 
             self.claude.failure_message_id = record["uuid"].as_str().map(str::to_owned);
-            self.claude_error(claude_error_blocks(record));
+            let blocks = claude_error_blocks(record);
+            let failure = claude_failure_kind(record, &blocks);
+            self.claude_error_with_failure(blocks, failure);
             return Ok(());
         }
         if self.compacting && record["type"] == "assistant" {
@@ -150,6 +153,15 @@ impl NativeSession {
             stream_id.or(native_id)
         }
         .unwrap_or("message");
+        if let Some(snapshot) = &mut self.snapshot
+            && let Some(existing) = snapshot.messages.iter_mut().find(|m| m.id == id)
+            && let Some(timestamp) = crate::activity::record_unix_ms(record)
+            && (existing.timestamp_is_observed || existing.timestamp_unix_ms.is_none())
+        {
+            existing.set_native_time(Some(timestamp));
+            snapshot.revision += 1;
+        }
+        let mut draft_message = None;
         let position =
             if detached && let Some(stream_id) = stream_id.filter(|stream_id| *stream_id != id) {
                 let (position, draft) = self.take_message(stream_id);
@@ -163,7 +175,7 @@ impl NativeSession {
                     }
                     // A text-bearing journal record confirms the stream's presentation identity.
                     // Reasoning fragments preceding it have their own native identity.
-                    if draft.is_some_and(|message| {
+                    if draft.as_ref().is_some_and(|message| {
                         message
                             .blocks
                             .iter()
@@ -180,6 +192,7 @@ impl NativeSession {
                             });
                     }
                 }
+                draft_message = draft;
                 position.filter(|_| {
                     self.snapshot.as_ref().is_some_and(|snapshot| {
                         !snapshot.messages.iter().any(|message| message.id == id)
@@ -277,22 +290,24 @@ impl NativeSession {
                 snapshot.executions.attach(id);
                 return Ok(());
             }
-            self.message_at(
-                Message {
-                    turn_settings: None,
-                    turn_usage: None,
-                    branch_point: None,
-                    agent_source: None,
-                    phase,
-                    delivery: Default::default(),
-                    completed: true,
-                    id: id.into(),
-                    role,
-                    timestamp_unix_ms: None,
-                    blocks,
-                },
-                position,
-            );
+            let mut message = Message {
+                turn_settings: None,
+                turn_usage: None,
+                branch_point: None,
+                agent_source: None,
+                phase,
+                delivery: Default::default(),
+                completed: true,
+                id: id.into(),
+                role,
+                timestamp_unix_ms: crate::activity::record_unix_ms(record),
+                timestamp_is_observed: false,
+                blocks,
+            };
+            if let Some(draft) = draft_message.as_ref() {
+                message.inherit_metadata(draft);
+            }
+            self.message_at(message, position);
         }
         Ok(())
     }
@@ -307,6 +322,8 @@ impl NativeSession {
             self.data.retain(DataOwner::Stream);
             self.claude_settle_response_phases(event["message"]["id"].as_str());
             self.claude.stream_id = event["message"]["id"].as_str().map(str::to_owned);
+            self.claude.stream_timestamp = crate::activity::record_unix_ms(&event["message"])
+                .or_else(|| crate::activity::record_unix_ms(record));
             self.claude.stream_can_prove_progress =
                 claude_model_response(record, &event["message"]);
         }
@@ -392,8 +409,14 @@ impl NativeSession {
                     id,
                     role: MessageRole::Assistant,
                     timestamp_unix_ms: None,
+                    timestamp_is_observed: false,
                     blocks: Vec::new(),
                 });
+                message.set_native_time(
+                    self.claude
+                        .stream_timestamp
+                        .or_else(|| crate::activity::record_unix_ms(record)),
+                );
                 match message.blocks.last_mut() {
                     Some(MessageBlock::Text { text }) if !thought => text.push_str(delta),
                     Some(MessageBlock::Reasoning { text }) if thought => text.push_str(delta),
@@ -421,6 +444,7 @@ impl NativeSession {
             self.claude.result =
                 terminal.then(|| (TurnOutcome::Completed, std::time::Instant::now()));
         }
+        self.claude_settle_retry(Some(RuntimeRetry::Recovered));
         let current_failure = self.claude.failure_message_id.take();
         let Some(snapshot) = &mut self.snapshot else {
             return;
@@ -457,6 +481,14 @@ impl NativeSession {
     }
 
     pub(super) fn claude_error(&mut self, blocks: Vec<MessageBlock>) {
+        self.claude_error_with_failure(blocks, RuntimeFailureKind::Other);
+    }
+
+    pub(super) fn claude_error_with_failure(
+        &mut self,
+        blocks: Vec<MessageBlock>,
+        failure: RuntimeFailureKind,
+    ) {
         self.claude.stream_can_prove_progress = false;
         if self.compacting {
             let text = blocks
@@ -470,6 +502,8 @@ impl NativeSession {
             self.claude_compaction_status(format!("上下文压缩失败：{text}"), true, None);
             return;
         }
+        // The final error carries the cause; its retry card would repeat it.
+        self.claude_settle_retry(None);
         let Some(turn) = &self.turn_id else { return };
         let id = self
             .claude
@@ -489,6 +523,7 @@ impl NativeSession {
             id,
             role: MessageRole::System,
             timestamp_unix_ms: None,
+            timestamp_is_observed: false,
             blocks: Vec::new(),
             completed: true,
             turn_settings: None,
@@ -518,7 +553,7 @@ impl NativeSession {
             details.push("Claude Code 执行失败（上游未提供错误详情）。".into());
         }
         message.blocks = vec![MessageBlock::RuntimeFailure {
-            failure: RuntimeFailureKind::Other,
+            failure,
             detail: details.join("\n"),
             retry: None,
         }];
@@ -598,113 +633,6 @@ pub(super) fn claude_refusal_blocks(record: &Value) -> Vec<MessageBlock> {
         blocks.push(MessageBlock::Notice { text });
     }
     blocks
-}
-
-fn claude_error_text(error: &Value) -> String {
-    error
-        .as_str()
-        .or_else(|| error["message"].as_str())
-        .map_or_else(|| error.to_string(), str::to_owned)
-}
-
-pub(super) fn claude_error_blocks(record: &Value) -> Vec<MessageBlock> {
-    let mut details = Vec::new();
-    if record["type"] == "assistant" {
-        for block in claude_blocks(&record["message"]["content"], None) {
-            if let MessageBlock::Text { text } = block {
-                details.push(text);
-            }
-        }
-        if let Some(code) = record["error"].as_str() {
-            details.push(format!("Claude Code 错误类型：{code}"));
-        }
-    } else {
-        // Native error entries are diagnostics: keep whatever shape arrives rather than
-        // failing the whole connection over it.
-        match &record["errors"] {
-            Value::Null => {}
-            Value::Array(errors) => details.extend(errors.iter().map(claude_error_text)),
-            other => details.push(claude_error_text(other)),
-        }
-        if let Some(result) = record["result"].as_str() {
-            details.push(result.into());
-        }
-        if let Some(code) = record["subtype"].as_str().filter(|code| *code != "success") {
-            details.push(format!("Claude Code 错误类型：{code}"));
-        }
-        if let Some(status) = record["api_error_status"].as_u64() {
-            details.push(format!("HTTP {status}"));
-        }
-    }
-    details
-        .into_iter()
-        .filter(|text| !text.trim().is_empty())
-        .map(|text| MessageBlock::Notice { text })
-        .collect()
-}
-
-pub(super) fn claude_blocks(content: &Value, agent: Option<String>) -> Vec<MessageBlock> {
-    fn visible(text: &Value) -> Option<&str> {
-        text.as_str().filter(|text| !text.trim().is_empty())
-    }
-    if content.is_string() {
-        return visible(content)
-            .map(|text| MessageBlock::Text { text: text.into() })
-            .into_iter()
-            .collect();
-    }
-    content
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|block| match block["type"].as_str() {
-            Some("text") => {
-                visible(&block["text"]).map(|text| MessageBlock::Text { text: text.into() })
-            }
-            Some("image") if block["source"]["type"] == "base64" => Some(MessageBlock::Image {
-                media_type: block["source"]["media_type"].as_str().map(str::to_owned),
-                source: ImageSource::Data {
-                    data: block["source"]["data"].as_str()?.into(),
-                },
-            }),
-            Some("thinking") => visible(&block["thinking"])
-                .map(|text| MessageBlock::Reasoning { text: text.into() }),
-            Some("tool_use") => Some(MessageBlock::Tool {
-                interrupted: false,
-                activity: Some(crate::conversation::ToolActivity::named(
-                    block["name"].as_str().unwrap_or_default(),
-                    &block["input"],
-                )),
-                tool_id: block["id"].as_str().map(str::to_owned),
-                title: crate::conversation::ToolActivity::command_title(
-                    block["name"].as_str().unwrap_or("工具操作"),
-                    &block["input"],
-                )
-                .into(),
-                state: ToolState::Running,
-                output: None,
-                conversation_id: None,
-            }),
-            Some("tool_result") => Some(MessageBlock::Tool {
-                interrupted: false,
-                activity: None,
-                tool_id: block["tool_use_id"].as_str().map(str::to_owned),
-                title: "工具结果".into(),
-                state: if block["is_error"] == true {
-                    ToolState::Failed
-                } else {
-                    ToolState::Completed
-                },
-                output: Some(if let Some(text) = block["content"].as_str() {
-                    text.into()
-                } else {
-                    block["content"].to_string()
-                }),
-                conversation_id: agent.clone(),
-            }),
-            _ => None,
-        })
-        .collect()
 }
 
 pub(super) fn claude_usage(usage: &Value) -> TurnUsage {

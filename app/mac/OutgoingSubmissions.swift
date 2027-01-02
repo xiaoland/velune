@@ -13,6 +13,8 @@ import VeluneTranscriptModel
         let previousUserRowID: String?
         let previousUserCount: Int
         var receiptSettled = false
+        var unconfirmed = false
+        var status: SubmissionPreview.Status { receiptSettled ? .accepted : unconfirmed ? .unconfirmed : .sending }
         var submittedMessageID: String?
         var echoVisible = false
         var pendingQueueID: String?
@@ -27,7 +29,7 @@ import VeluneTranscriptModel
                   !submission.queueObserved, submission.pendingQueueID == nil else { return nil }
             let blocks = (submission.text.isEmpty ? [] : [DeliveredBlock.text(text: submission.text)])
                 + submission.attachments.map(Self.attachmentBlock)
-            return SubmissionPreview(id: submission.id, blocks: blocks, sending: !submission.receiptSettled)
+            return SubmissionPreview(id: submission.id, blocks: blocks, status: submission.status)
         }
     }
     private static func attachmentBlock(_ path: String) -> DeliveredBlock {
@@ -51,11 +53,13 @@ import VeluneTranscriptModel
     nonisolated static func makeID() -> String { "submission:" + UUID().uuidString.lowercased() }
 
     func begin(text: String, attachments: [String], sendingFrom snapshot: ConversationSnapshot? = nil,
-               steering: Bool = false, id: String = OutgoingSubmissions.makeID()) -> String {
+               steering: Bool = false, queued: Bool = false, id: String = OutgoingSubmissions.makeID()) -> String {
+        // A new send means the reader moved past an earlier unconfirmed one; its draft and problem record remain.
+        submissions.removeAll(where: \.unconfirmed)
         submissions.append(Submission(id: id, text: text, attachments: attachments, steering: steering,
-                                      showsInTranscript: snapshot != nil, previousUserRowID: snapshot?.transcriptOutline.last?.id,
+                                      showsInTranscript: !queued, previousUserRowID: snapshot?.transcriptOutline.last?.id,
                                       previousUserCount: snapshot?.transcriptOutline.count ?? 0))
-        if snapshot != nil { changes.send() }
+        if !queued { changes.send() }
         return id
     }
 
@@ -80,6 +84,7 @@ import VeluneTranscriptModel
 
     private func accept(_ id: String, receipt: SubmissionReceipt?, hasSnapshot: Bool, submittedMessageID: String?) {
         guard let index = submissions.firstIndex(where: { $0.id == id }) else { return }
+        submissions[index].unconfirmed = false
         switch receipt {
         case .queued(let queueID):
             if !hasSnapshot, !submissions[index].queueObserved, submissions[index].visible {
@@ -98,8 +103,24 @@ import VeluneTranscriptModel
         changes.send()
     }
 
+    /// The call ended without an answer. Keep the message in place until its receipt settles.
+    func markUnconfirmed(_ id: String) {
+        guard let index = submissions.firstIndex(where: { $0.id == id }) else { return }
+        if submissions[index].showsInTranscript, submissions[index].visible { submissions[index].unconfirmed = true }
+        else { submissions.remove(at: index) }
+        changes.send()
+    }
+
+    func confirm(_ id: String) { accept(id, receipt: nil, hasSnapshot: false, submittedMessageID: nil) }
+
+    func remove(_ id: String) {
+        guard let index = submissions.firstIndex(where: { $0.id == id }) else { return }
+        submissions.remove(at: index)
+        changes.send()
+    }
+
     func reset() {
-        submissions.removeAll { $0.pendingQueueID != nil || $0.receiptSettled }
+        submissions.removeAll { $0.pendingQueueID != nil || $0.receiptSettled || $0.unconfirmed }
         for index in submissions.indices { submissions[index].visible = false }
         changes.send()
     }
@@ -130,6 +151,7 @@ import VeluneTranscriptModel
         }
         let count = submissions.count
         submissions.removeAll { submission in
+            if submission.unconfirmed, submission.echoVisible || submission.queueObserved { return true }
             guard submission.receiptSettled else { return false }
             return submission.echoVisible || submission.queueObserved
                 || (!afterReceipt && snapshot.runState != .running && snapshot.runState != .stopping)
@@ -138,41 +160,12 @@ import VeluneTranscriptModel
     }
 
     private static func echoVisible(for submission: Submission, in snapshot: ConversationSnapshot) -> Bool {
-        if let id = submission.submittedMessageID {
-            let currentID = snapshot.messageIdentityConfirmations.first { $0.previousId == id }?.currentId ?? id
-            if snapshot.transcriptOutline.contains(where: { $0.messageId == currentID }) { return true }
-            if currentID != id { return false }
-        }
-        let next: TranscriptOutlineEntry?
-        if let anchor = submission.previousUserRowID {
-            if let index = snapshot.transcriptOutline.firstIndex(where: { $0.id == anchor }) {
-                guard submission.submittedMessageID == nil else { return false }
-                next = snapshot.transcriptOutline.dropFirst(index + 1).first
-            } else {
-                // 接续只读历史时旧行可能换了 ID，只核对恰好多出的一条用户消息。
-                guard snapshot.transcriptOutline.count == submission.previousUserCount + 1 else { return false }
-                next = snapshot.transcriptOutline.last
-            }
-        } else {
-            guard submission.submittedMessageID == nil else { return false }
-            next = snapshot.transcriptOutline.first
-        }
-        guard let next, let message = snapshot.messages.first(where: { $0.id == next.messageId && $0.role == .user }) else { return false }
-        guard !message.blocks.contains(where: { if case .agentSender = $0 { return true }; return false }) else { return false }
-        let attachments = message.blocks.compactMap { block -> DeliveredBlock? in
-            switch block { case .file, .image: block; default: nil }
-        }
-        let expected = submission.attachments.map(attachmentBlock)
-        guard attachments.count == expected.count else { return false }
-        func attachmentIdentity(_ block: DeliveredBlock) -> String? {
-            switch block {
-            case .file(let path, _): path
-            case .image: "image"
-            default: nil
-            }
-        }
-        return message.copiedText.trimmingCharacters(in: .whitespacesAndNewlines) == submission.text
-            && attachments.compactMap(attachmentIdentity).sorted() == expected.compactMap(attachmentIdentity).sorted()
+        guard let candidate = submissionEchoCandidate(submittedMessageId: submission.submittedMessageID,
+                previousAnchor: submission.previousUserRowID, previousCount: UInt64(submission.previousUserCount),
+                outline: snapshot.transcriptOutline, confirmations: snapshot.messageIdentityConfirmations) else { return false }
+        return submissionEchoMatches(candidate: candidate, text: submission.text,
+                                     hasAttachments: !submission.attachments.isEmpty,
+                                     message: snapshot.messages.first { $0.id == candidate.messageId })
     }
 
     static func queuedCancellation(_ receipt: SubmissionReceipt?, snapshot: DeliveredSnapshot? = nil) -> SendQueueOperation? {

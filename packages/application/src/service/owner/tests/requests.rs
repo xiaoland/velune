@@ -19,7 +19,7 @@ pub(super) fn test_request(
             history_completion: service.sender.clone(),
             dispatch: tracing::dispatcher::get_default(Clone::clone),
             span: tracing::Span::none(),
-            reply,
+            reply: reply.into(),
         },
         receiver,
     )

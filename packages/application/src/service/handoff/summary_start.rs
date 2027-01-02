@@ -124,51 +124,26 @@ impl Owner {
             let _ = reply.send(Err(failure));
             return;
         }
-        let selected_native = match &summary_model {
-            None => None,
-            Some(velune_application_api::ModelSelection::Native {
-                provider_id: Some(provider),
-                model_id,
-            }) if provider == &source_provider_id => facts
-                .models
-                .iter()
-                .find(|candidate| {
-                    matches!(&candidate.selection, velune_application_api::ModelSelection::Native { provider_id: Some(candidate_provider), model_id: candidate_model } if candidate_provider == provider && candidate_model == model_id)
-                })
-                .map(|candidate| velune_agent_runtime::native::RuntimeModel {
-                    provider_id: Some(provider.clone()),
-                    id: model_id.clone(),
-                    name: candidate.name.clone(),
-                }),
-            _ => None,
-        };
-        if summary_model.is_some() && selected_native.is_none() {
-            let failure = Failure::rejected_input(
-                "摘要模型",
-                "摘要模型必须来自来源会话当前 provider 的可用模型目录",
-            )
-            .with_code("incompatible_summary_model");
-            let _ = reply.send(Err(failure));
-            return;
-        }
-        if let Some(effort) = &effort {
-            let supported = match &summary_model {
-                Some(selection) => facts.models.iter().any(|candidate| {
-                    candidate.selection == *selection
-                        && candidate
-                            .reasoning_efforts
-                            .iter()
-                            .any(|level| level == effort)
-                }),
-                None => true,
-            };
-            if !supported {
-                let failure = Failure::rejected_input("推理强度", "所选摘要模型不支持此推理强度")
-                    .with_code("unsupported_summary_effort");
-                let _ = reply.send(Err(failure));
+        let selected = self.application.runtime.serve(
+            Focus::Conversation(conversation_id.clone()),
+            Login::Allows,
+            |core| {
+                core.handoff_summary_selection(
+                    &source.physical_runtime_id,
+                    &conversation_id,
+                    &source_provider_id,
+                    summary_model.clone(),
+                    effort.as_deref(),
+                )
+            },
+        );
+        let selected_native = match selected {
+            Ok(model) => model,
+            Err(error) => {
+                let _ = reply.send(Err(error.into()));
                 return;
             }
-        }
+        };
         let work_id = crate::new_record_key();
         let request = velune_agent_runtime::native::HandoffSummaryRequest {
             work_id: work_id.clone(),

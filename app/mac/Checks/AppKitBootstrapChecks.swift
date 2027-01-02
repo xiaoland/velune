@@ -265,7 +265,7 @@ import VeluneBindings
 
     stage("settings")
     let auxiliary = AuxiliaryWindows.shared
-    let selection = UUID()
+    let selection = UUID().uuidString
     let settings = auxiliary.showSettings(tab: .runtimes, peer: "wave-0-peer")!
     require(auxiliary.settings.tab == .runtimes && auxiliary.settings.catalogPeerID == "wave-0-peer", "settings tab/peer route")
     for tab in [SettingsTab.runtimes, .providers] {

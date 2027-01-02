@@ -5,7 +5,12 @@ use rpc::dependencies::Setting;
 
 impl NativeSession {
     pub(crate) fn plan_send(&self, settings: &SendSettings<'_>) -> SendPlan {
-        self.plan(Some(settings), settings.effort, settings.permission_mode)
+        self.plan(
+            Some(settings),
+            settings.effort,
+            settings.permission_mode,
+            false,
+        )
     }
 
     pub(super) fn plan_current(
@@ -13,7 +18,15 @@ impl NativeSession {
         effort: Option<&str>,
         permission_mode: Option<&str>,
     ) -> SendPlan {
-        self.plan(None, effort, permission_mode)
+        self.plan(None, effort, permission_mode, false)
+    }
+
+    pub fn can_queue_claude_later(&self, settings: &SendSettings<'_>) -> bool {
+        self.claude_later_eligible()
+            && !settings.selection_changed()
+            && !matches!(settings.selection, Some(ModelSelection::Managed { .. }))
+            && matches!(self.plan(Some(settings), settings.effort, settings.permission_mode, true),
+                SendPlan::Write { live_changes: LiveChanges::Claude(changes) } if changes.is_empty())
     }
 
     fn plan(
@@ -21,9 +34,10 @@ impl NativeSession {
         settings: Option<&SendSettings<'_>>,
         effort: Option<&str>,
         permission_mode: Option<&str>,
+        later: bool,
     ) -> SendPlan {
         use SendPlan::*;
-        if self.turn_running() || self.compacting {
+        if (!later && self.turn_running()) || self.compacting || self.claude_later_pending() {
             return Hold {
                 reason: SendHold::Foreground,
             };

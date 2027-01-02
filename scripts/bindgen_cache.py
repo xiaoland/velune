@@ -29,6 +29,7 @@ from macos_native_cache import (
     clone_file,
     command_path,
     command_tokens,
+    configured_cache_root,
     file_record,
     run_text,
     rust_linker_requests,
@@ -36,21 +37,16 @@ from macos_native_cache import (
     tree_metadata,
     write,
 )
+from remote_build import ROOT
 
 SCHEMA = 1
-DEFAULT_CACHE = Path("/Volumes/WorkSSD/.dev-cache/velune-bindgen")
 DEFAULT_BUDGET_GIB = 1.0
 GENERATOR = "velune-bindgen.exe" if os.name == "nt" else "velune-bindgen"
 TOOL_ENV_NAMES = ("CARGO_HOME", "RUSTC", "CARGO_BUILD_RUSTC")
 
 
-def cache_root(environment, cache=None):
-    if cache is not None:
-        return Path(cache)
-    if configured := environment.get("VELUNE_BINDGEN_CACHE"):
-        path = Path(configured)
-        return path if path.is_absolute() else None
-    return DEFAULT_CACHE if os.path.ismount("/Volumes/WorkSSD") else None
+def cache_root(environment, cache=None, root=ROOT):
+    return configured_cache_root(environment, cache, root, "VELUNE_BINDGEN_CACHE", "velune-bindgen")
 
 
 def budget_bytes(environment):
@@ -285,7 +281,7 @@ def ensure_generator(root, destination, environment=None, cache=None):
     """Return (generator_path, status, key), compiling only on a verified miss."""
     root = Path(root).resolve()
     environment = dict(os.environ if environment is None else environment)
-    cache = cache_root(environment, cache)
+    cache = cache_root(environment, cache, root)
     if cache is None:
         return build_local(root, environment), "uncached", None
     if problem := macos_native_environment_problem(environment):

@@ -67,7 +67,7 @@ extension DeviceStore {
         await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
             performOnQueue {
                 let result = Result { try transport.executionCatalog() }
-                DispatchQueue.main.async { [weak self] in
+                ProblemWork.complete { [weak self] in
                     defer { continuation.resume() }
                     guard let self, !self.isShuttingDown else { return }
                     self.applyCatalogRead(result)

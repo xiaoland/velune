@@ -53,6 +53,12 @@ struct ComposerInputSync {
         }
     }
 
+    mutating func beginSubmission() {
+        generation &+= 1
+        pendingContent = false
+        contentBaseline = nil
+    }
+
     mutating func replace(with value: ComposerInput, needsBinding: Bool) {
         input = value
         pendingBinding = needsBinding

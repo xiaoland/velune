@@ -772,3 +772,5 @@ fn local_mcp_keeps_existing_user_template_editable_and_never_claims_its_native_s
     );
     app.close(true).unwrap();
 }
+
+mod observations;

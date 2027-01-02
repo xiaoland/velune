@@ -1,5 +1,8 @@
 use crate::*;
+mod outbox;
 mod recovery;
+pub(crate) use outbox::Outbox;
+pub use outbox::{OutboxItem, OutboxKind, OutboxPhase};
 pub use recovery::{ControllerPhase, ControllerStatus};
 use serde::Serialize;
 use std::sync::{Arc, Mutex, Weak};
@@ -15,6 +18,7 @@ pub struct Controller {
     connection: Mutex<ControllerConnection>,
     dial: tokio::sync::Mutex<()>,
     recovery: recovery::Recovery,
+    outbox_lanes: Mutex<std::collections::HashSet<(String, bool)>>,
 }
 struct ControllerConnection {
     client: Option<Arc<RemoteClient>>,
@@ -280,6 +284,8 @@ pub struct RemoteServiceSnapshot {
     pub incoming_pairings: Vec<PairingStatus>,
     pub outgoing_pairings: Vec<PairingStatus>,
     pub pending: Vec<PendingOperation>,
+    #[serde(skip)]
+    pub outbox: Vec<OutboxItem>,
     pub controllers: Vec<ControllerStatus>,
     pub network: NetworkState,
     pub mcp_gateway: McpGatewayState,
@@ -384,6 +390,7 @@ impl RemoteAccessService {
                 next_route_probe: Instant::now(),
             }),
             dial: tokio::sync::Mutex::new(()),
+            outbox_lanes: Mutex::default(),
             recovery: recovery::Recovery::new(self.state.store.contact(peer)?.paused),
         });
         controllers.insert(peer.into(), controller.clone());
@@ -442,6 +449,7 @@ impl RemoteAccessService {
                 .map(|pairing| pairing.status.clone())
                 .collect(),
             pending: stored.pending,
+            outbox: self.state.store.outbox.items(),
             controllers: self
                 .controllers
                 .lock()
@@ -465,6 +473,7 @@ impl RemoteAccessService {
     }
     pub fn forget_device(&self, peer: &str) -> Result<()> {
         let mut access = self.state.access()?;
+        self.state.store.outbox.forget(&self.state.store, peer)?;
         self.state.store.forget_contact(peer)?;
         access.pairing.revoke(peer);
         if let Ok(network) = self.network() {

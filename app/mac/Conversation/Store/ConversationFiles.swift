@@ -30,7 +30,7 @@ extension ConversationStore {
         let reference = HistoryPageMessageReference(id: message.id, stamp: message.stamp)
         DispatchQueue.global(qos: .userInitiated).async {
             let result = Result { try transport.openTranscriptFile(runtimeID: runtimeID, conversationID: conversationID, message: reference, source: source) }
-            DispatchQueue.main.async { completion(result) }
+            ProblemWork.complete { completion(result) }
         }
     }
 
@@ -54,14 +54,14 @@ extension ConversationStore {
         }
         DispatchQueue.global(qos: .utility).async {
             let result = Result { try transport.workingChanges(runtimeID: conversation.runtimeID, conversationID: conversation.id) }
-            DispatchQueue.main.async { apply(result) }
+            ProblemWork.complete { apply(result) }
         }
     }
     func readWorkingBranch(_ apply: @escaping (String?) -> Void) {
         guard !isPreview, !isShuttingDown, let transport, let conversation = snapshot?.conversation, !isDraft else { apply(nil); return }
         DispatchQueue.global(qos: .utility).async {
             let branch = (try? transport.workingBranch(runtimeID: conversation.runtimeID, conversationID: conversation.id)) ?? nil
-            DispatchQueue.main.async { apply(branch) }
+            ProblemWork.complete { apply(branch) }
         }
     }
     func readFileDiff(path: String, _ apply: @escaping (Result<FileDiff, Error>) -> Void) {
@@ -72,7 +72,7 @@ extension ConversationStore {
         }
         DispatchQueue.global(qos: .utility).async {
             let result = Result { try transport.fileDiff(runtimeID: conversation.runtimeID, conversationID: conversation.id, path: path) }
-            DispatchQueue.main.async { apply(result) }
+            ProblemWork.complete { apply(result) }
         }
     }
 }

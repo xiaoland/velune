@@ -70,7 +70,7 @@ internal fun QueuePreview(
                         Icon(Icons.Filled.ExpandMore, contentDescription = L10n.text("查看排队消息"), modifier = Modifier.size(18.dp))
                     }
                 }
-                if (state.queue.awaitingResume) {
+                if (state.queue.awaitingResume && state.controls.externalController == null) {
                     TextButton(onClick = actions.resumeQueue, enabled = available && state.canResumeQueue) { Text(L10n.text("发送队列")) }
                 }
             }

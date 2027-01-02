@@ -240,6 +240,16 @@ private class GallerySessionBrowser(manyProjects: Boolean, startArchived: Boolea
         if (action == SessionManagementAction.Stop) {
             active = active + (row.peer to (active[row.peer].orEmpty() - row.listed.conversation.id))
         }
+        if (action == SessionManagementAction.StopBackground) {
+            val id = row.listed.conversation.id
+            val facts = active[row.peer].orEmpty()
+            val fact = facts[id]
+            val remaining = if (fact?.ownRunning == true) {
+                facts + (id to fact.copy(backgroundRunning = false, canStopBackground = false,
+                    backgroundTasksRunning = false, subagentsRunning = false, backgroundKindUnknown = false))
+            } else facts - id
+            active = active + (row.peer to remaining)
+        }
         rows = rows + (row.peer to rows.getValue(row.peer).map { item ->
             if (item.conversation.id != row.listed.conversation.id) item else item.applying(
                 action, title, samples.getValue(row.peer).first { it.conversation.id == item.conversation.id }.project,
@@ -250,7 +260,7 @@ private class GallerySessionBrowser(manyProjects: Boolean, startArchived: Boolea
 }
 
 internal fun ListedConversation.applying(action: SessionManagementAction, title: String?, originalProject: String?) = when (action) {
-    SessionManagementAction.Stop, SessionManagementAction.Resume, SessionManagementAction.Delete, SessionManagementAction.CopyId,
+    SessionManagementAction.Stop, SessionManagementAction.StopBackground, SessionManagementAction.Resume, SessionManagementAction.Delete, SessionManagementAction.CopyId,
     SessionManagementAction.CopyXurl, SessionManagementAction.CopyDirectory, SessionManagementAction.Info -> this
     SessionManagementAction.MoveProject -> copy(project = title, moved = true)
     SessionManagementAction.ResetProject ->

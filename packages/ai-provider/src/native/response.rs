@@ -1,3 +1,4 @@
+use super::stream_failure::{Frames, explicit_error, frame_error};
 use crate::{
     config::RequestProfile,
     gemini,
@@ -41,6 +42,17 @@ pub(super) async fn receive(
                 return Err(NativeFailure::sent(transport_kind(&error), Some(meta)));
             }
         };
+        if let Some(error) = serde_json::from_slice(&body)
+            .ok()
+            .and_then(|value| explicit_error(&value))
+        {
+            return Err(NativeFailure {
+                kind: NativeErrorKind::ProviderFailure,
+                response: Some(meta),
+                body: Some(Payload::new(error)),
+                submitted: true,
+            });
+        }
         let completed = match protocol {
             Protocol::Responses => responses::body_terminal(&body)
                 .map(|terminal| terminal == responses::Terminal::Completed),
@@ -88,20 +100,67 @@ async fn relay(
     }
     let delivered = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
     let delivery = delivered.clone();
+    let failure = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let observed_failure = failure.clone();
+    let sse = meta.headers.iter().any(|header| {
+        header.name.eq_ignore_ascii_case("content-type")
+            && header
+                .value
+                .split(';')
+                .next()
+                .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("text/event-stream"))
+    });
     let chunks = futures_util::stream::unfold(
-        (response.bytes_stream(), events, delivery),
-        |(mut chunks, mut events, delivered)| async move {
-            let chunk = chunks.next().await?;
-            if let Ok(chunk) = &chunk
-                && !chunk.is_empty()
-                && events(NativeEvent::Body(Payload::new(chunk.to_vec())))
+        (
+            Box::pin(response.bytes_stream()),
+            events,
+            delivery,
+            Frames::default(),
+            false,
+            observed_failure,
+        ),
+        move |(mut chunks, mut events, delivered, mut frames, mut ended, failure)| async move {
+            let bytes = loop {
+                if sse && let Some(frame) = frames.next(ended) {
+                    if let Some(error) = frame_error(&frame) {
+                        *failure.lock().expect("owned stream failure") = Some(error);
+                        return None;
+                    }
+                    break frame;
+                }
+                if ended {
+                    return None;
+                }
+                match chunks.next().await {
+                    Some(Ok(chunk)) if sse => {
+                        frames.append(&chunk);
+                        if frames.oversized() {
+                            *failure.lock().expect("owned stream failure") = Some(Vec::new());
+                            return None;
+                        }
+                    }
+                    Some(Ok(chunk)) => break chunk.to_vec(),
+                    Some(Err(error)) => {
+                        return Some((
+                            Err(error),
+                            (chunks, events, delivered, frames, true, failure),
+                        ));
+                    }
+                    None => ended = true,
+                }
+            };
+            if !bytes.is_empty()
+                && events(NativeEvent::Body(Payload::new(bytes.clone())))
                     .await
                     .is_err()
             {
                 delivered.store(false, std::sync::atomic::Ordering::Release);
                 return None;
             }
-            Some((chunk, (chunks, events, delivered)))
+            Some((
+                Ok(bytes),
+                (chunks, events, delivered, frames, ended, failure),
+            ))
         },
     );
     let ended = match protocol {
@@ -121,6 +180,14 @@ async fn relay(
     };
     if !delivered.load(std::sync::atomic::Ordering::Acquire) {
         return Err(NativeFailure::sent(NativeErrorKind::Cancelled, Some(meta)));
+    }
+    if let Some(body) = failure.lock().expect("owned stream failure").take() {
+        return Err(NativeFailure {
+            kind: NativeErrorKind::ProviderFailure,
+            response: Some(meta),
+            body: Some(Payload::new(body)),
+            submitted: true,
+        });
     }
     match ended {
         Ok(completed) => Ok(NativeSuccess {

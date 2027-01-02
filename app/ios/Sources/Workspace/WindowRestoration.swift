@@ -1,6 +1,18 @@
 import Foundation
 
-struct PendingComposerCreation: Codable { var inputID: String; var ownerID: String; var runtimeID: String; var conversationID: String; var choices: ComposerTargetChoices? = nil }
+struct PendingComposerCreation: Codable { var inputID: String; var ownerID: String; var runtimeID: String; var conversationID: String; var choices: ComposerTargetChoices? = nil; var submissionID: String? = nil }
+
+struct PendingComposerSubmission: Codable {
+    var id: String
+    var ownerID: String
+    var conversationID: String?
+    var original: ComposerInput
+
+    var registration: ComposerSubmissionRegistration {
+        .init(submissionId: id, context: conversationID.map { .conversation(ownerId: ownerID, conversationId: $0) } ?? .newConversation,
+              inputId: original.id, expectedRevision: original.revision, content: original.content)
+    }
+}
 
 struct ComposerState: Codable {
     var composerSchema: Int? = 2
@@ -23,6 +35,9 @@ struct ComposerState: Codable {
     var composerUnbound: Bool?
     var composerDirectoryRevision: UInt64?
     var pendingCreation: PendingComposerCreation?
+    var pendingSubmission: PendingComposerSubmission?
+    var pendingSubmissionChecks: [PendingComposerSubmission]?
+    var pendingEditSubmissionIDs: [String]?
     var composerBindingRevision: UInt64?
     var composerBindingBaseline: UInt64?
     var windowChoice: WindowExecutionChoice?

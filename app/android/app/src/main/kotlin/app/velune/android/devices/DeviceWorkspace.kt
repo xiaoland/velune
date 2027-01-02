@@ -24,12 +24,8 @@ import app.velune.bindings.application.AgentHarnessInput
 import app.velune.bindings.application.AgentRuntimeSummary
 import app.velune.bindings.application.EnvironmentAuth
 import app.velune.bindings.application.ConfigurationSnapshot
-import app.velune.bindings.application.ConfirmedProjectLocation
-import app.velune.bindings.application.ProjectLibraryEdit
 import app.velune.bindings.application.ProjectLibraryOperation
 import app.velune.bindings.application.ProjectLibraryResult
-import app.velune.bindings.application.ProjectLocation
-import app.velune.bindings.application.ProjectLocationInput
 import app.velune.bindings.application.ConversationBrowserPreferences
 import app.velune.bindings.application.ConversationReference
 import app.velune.bindings.application.ConversationGroup
@@ -303,7 +299,7 @@ class DeviceWorkspace internal constructor(
     suspend fun refresh(): Boolean = refresh(forceRead = true)
 
     suspend fun redetect(runtime: RuntimeInstance, field: ExecutableField): List<ExecutableCandidate> =
-        hub.requests.read(peer, NativeOperation.CONFIGURATION_READ) { it.redetectRuntimeExecutable(runtime, field) }
+        hub.requests.read(peer, NativeOperation.CONFIGURATION_READ, activityKey = "redetect:${runtime.id}:$field") { it.redetectRuntimeExecutable(runtime, field) }
 
     suspend fun applyExecutable(runtime: RuntimeInstance, field: ExecutableField, candidate: ExecutableCandidate) {
         val key = if (field == ExecutableField.BINARY) "binary" else "nodeBinary"
@@ -322,23 +318,26 @@ class DeviceWorkspace internal constructor(
         refresh()
     }
 
+    suspend fun browseFolders(environment: String, path: String?) =
+        hub.requests.read(peer, NativeOperation.CONFIGURATION_READ) {
+            it.manageProjectLibrary(ProjectLibraryOperation.BrowseFolders(environment, path)) as ProjectLibraryResult.Folders
+        }
+
+    suspend fun createProject(runtime: String, path: String, name: String): String {
+        val id = listRefresh.withLock {
+            hub.requests.call(peer, NativeOperation.CONFIGURATION_WRITE) { app ->
+                createDirectoryProject(runtime, path, name) { app.manageProjectLibrary(it) }
+            }.also { invalidateList() }
+        }
+        refresh()
+        return id
+    }
+
     /** Rewrites the directories of one runtime on a project-library entry; its other locations stay as they are. */
     suspend fun saveProjectDirectory(runtimeId: String, projectId: String, name: String, primary: String, folders: List<String>) {
         listRefresh.withLock {
             hub.requests.call(peer, NativeOperation.CONFIGURATION_WRITE) { app ->
-                val confirmed = (listOf(primary) + folders).distinct().map { path ->
-                    val result = app.manageProjectLibrary(ProjectLibraryOperation.ConfirmLocation(ProjectLocationInput.Directory(runtimeId, path)))
-                    (result as ProjectLibraryResult.ConfirmedLocation).location
-                }
-                val library = (app.manageProjectLibrary(ProjectLibraryOperation.Read) as ProjectLibraryResult.Library).library
-                val project = checkNotNull(library.projects.firstOrNull { it.id == projectId }) { L10n.text("无法保存项目目录，请重试。") }
-                val sites = confirmed.mapNotNull { (it.location as? ProjectLocation.Directory)?.site }.toSet()
-                val kept = project.locations.filter { (it as? ProjectLocation.Directory)?.site !in sites }
-                    .map { ConfirmedProjectLocation(it, emptyList()) }
-                app.manageProjectLibrary(ProjectLibraryOperation.Edit(
-                    library.revision,
-                    ProjectLibraryEdit.Edit(projectId, name, confirmed + kept, project.matchClues),
-                ))
+                app.updateProjectDirectories(runtimeId, projectId, name, primary, folders)
             }
             invalidateList()
         }
@@ -385,7 +384,7 @@ class DeviceWorkspace internal constructor(
     internal suspend fun sessionInfo(runtime: String, id: String): SessionInfo {
         val connection = hub.conversationConnectionId(peer)
         logLoad("session_info_request")
-        val info = hub.requests.read(peer, NativeOperation.CONVERSATION_READ, id) { it.sessionInfo(runtime, id) }
+        val info = hub.requests.read(peer, NativeOperation.CONVERSATION_READ, id, "session-info:$runtime") { it.sessionInfo(runtime, id) }
         currentCoroutineContext().ensureActive()
         if (connection != null && connection == hub.conversationConnectionId(peer)) {
             information.put(InfoKey(connection, runtime, id), info)
@@ -414,6 +413,17 @@ class DeviceWorkspace internal constructor(
             invalidateList()
             return
         }
+        if (action == SessionManagementAction.StopBackground) {
+            withManagementList {
+                val current = requireMenuTarget(row, action)
+                val fact = checkNotNull(current.active)
+                hub.requests.call(peer, NativeOperation.CANCEL, fact.conversationId) {
+                    it.stopSubAgents(fact.contextRuntimeId, fact.conversationId)
+                }
+                invalidateList()
+            }
+            return
+        }
         if (action == SessionManagementAction.Resume) {
             withManagementList {
                 val current = requireMenuTarget(row, action)
@@ -438,7 +448,7 @@ class DeviceWorkspace internal constructor(
                             check(value in current.menuProjectChoices())
                             ConversationOrganizationChange.MoveToProject(checkNotNull(value))
                         } else checkNotNull(action.change)
-                        val observed = action == SessionManagementAction.MarkRead || action == SessionManagementAction.MarkUnread
+                        val observed = action == SessionManagementAction.MarkRead
                         application.organizeConversations(listOf(identity.browserReference(observed)), change)
                             .managementFeedback()
                     }
@@ -481,7 +491,7 @@ class DeviceWorkspace internal constructor(
     }
 
     private suspend fun applyManagement(body: (VeluneApplication) -> ConversationManagementFeedback) {
-        val feedback = browse(BrowserOperation.MANAGE, body)
+        val feedback = browse(BrowserOperation.MANAGE, body = body)
         feedback.snapshot?.let { publishList(it, _listing.value.path) }
         if (feedback.issues.isNotEmpty()) {
             invalidateList()
@@ -489,27 +499,24 @@ class DeviceWorkspace internal constructor(
         }
     }
 
-    internal suspend fun acknowledgeDisplayedRead(reference: ConversationReference) = scope.async {
+    internal suspend fun acknowledgeDisplayedRead(reference: ConversationReference, visitStarted: Long) = scope.async {
         listRefresh.withLock {
             prepareBrowser(requestedBrowser)
-            val receipt = hub.requests.markDisplayedRead(peer, reference)
+            val receipt = hub.requests.markDisplayedRead(peer, list, reference, visitStarted)
             val status = receipt.items.firstOrNull()?.status
             check(status != OrganizationItemStatus.NotAttempted) { L10n.text("此会话尚未处理") }
             status?.managementFailure()?.let { return@withLock it }
             when (val listing = receipt.listing) {
                 is ConversationListing.Refreshed -> publishList(listing.snapshot, _listing.value.path)
-                is ConversationListing.Failed -> {
-                    hub.problems.record(NativeOperation.CONFIGURATION_READ.wireName, ProblemLocation(peer, reference.conversationId), listing.failure)
-                    invalidateList()
-                }
+                is ConversationListing.Failed -> invalidateList()
                 ConversationListing.NotAttempted -> Unit
             }
             null
         }
     }.await()
 
-    private suspend fun <T> browse(operation: BrowserOperation, body: (VeluneApplication) -> T): T =
-        hub.requests.browse(peer, list, operation, body)
+    private suspend fun <T> browse(operation: BrowserOperation, listResult: ((T) -> ConfigurationSnapshot?)? = null, body: (VeluneApplication) -> T): T =
+        hub.requests.browse(peer, list, operation, listResult, body)
 
     private suspend fun prepareBrowser(request: BrowserRequest): ConfigurationSnapshot? {
         if (request == appliedBrowser) return null
@@ -518,15 +525,15 @@ class DeviceWorkspace internal constructor(
         val expanded = previous?.preferences?.collapsed.orEmpty() - request.preferences.collapsed.toSet()
         val projected = browse(BrowserOperation.CONFIGURE) { application ->
             val page = application.setConversationBrowserPreferences(request.preferences)
-            if (initializeArchive) {
-                application.showArchivedConversations(true)
-            } else {
-                page.conversationGroups.filter { it.key in expanded && it.loaded == 0u && it.total > 0u }
-                    .fold(page) { _, group -> application.loadMoreConversations(group.key) }
-            }
+            if (initializeArchive) page else page.conversationGroups
+                .filter { it.key in expanded && it.loaded == 0u && it.total > 0u }
+                .fold(page) { _, group -> application.loadMoreConversations(group.key) }
         }
+        val result = if (initializeArchive) {
+            browse(BrowserOperation.LIST, listResult = { it }) { it.showArchivedConversations(true) }
+        } else projected
         appliedBrowser = request
-        return projected
+        return result
     }
 
     private suspend fun publishInitialPreview(activity: Job) {
@@ -600,7 +607,7 @@ class DeviceWorkspace internal constructor(
                     _listing.value.conversations.isEmpty()) {
                     publishList(projected, _listing.value.path, fromIndex = true)
                 }
-                browse(BrowserOperation.LIST) { application ->
+                browse(BrowserOperation.LIST, listResult = { it.first }) { application ->
                     logLoad("sessions_list_request")
                     application.list().also { logLoad("sessions_list_reply") } to path(application)
                 }
@@ -633,7 +640,6 @@ class DeviceWorkspace internal constructor(
         if (!list.conversationBrowserPreferences.matchesIgnoringFolds(requestedBrowser.preferences)) return
         // 首次目录可能先于活动读取完成。它已在当前前台展示，往返详情无需再隐藏。
         if (listing.value.conversations.isEmpty()) orderEndpoint = hub.endpointGeneration
-        hub.problems.reconcileList(peer, list)
         val page = listing(list).copy(path = path)
         _listing.update { previous ->
             val incoming = if (refreshingHistory) page.refreshingHistory(previous) else page
@@ -653,9 +659,9 @@ class DeviceWorkspace internal constructor(
             // 代理与运行环境按 ID 关联。两个读取独立，只在两份都成功后发布可用选项。
             val harnesses = coroutineScope {
                 val environments = async {
-                    hub.requests.read(peer, NativeOperation.CONFIGURATION_READ) { it.listAgentRuntimes() }
+                    hub.requests.read(peer, NativeOperation.CONFIGURATION_READ, activityKey = "agent-runtimes") { it.listAgentRuntimes() }
                 }
-                val catalog = hub.requests.read(peer, NativeOperation.CONFIGURATION_READ) { it.listAgentHarnesses() }
+                val catalog = hub.requests.read(peer, NativeOperation.CONFIGURATION_READ, activityKey = "agent-harnesses") { it.listAgentHarnesses() }
                 catalog.labels(environments.await())
             }
             lastCatalogRead = SystemClock.elapsedRealtime()
@@ -759,6 +765,7 @@ private fun AgentHarnessCatalog.labels(environments: List<AgentRuntimeSummary>):
             family = type?.familyId,
             enabled = harness.executionEnabled,
             agentEnabled = harness.enabled,
+            environmentId = binding?.runtimeId,
             environment = environment?.displayName() ?: "运行环境未知",
             permissionLabels = type?.permissionModes.orEmpty().associate { it.id to it.label },
             customEnvironmentName = environment?.takeUnless { it.kind == RuntimeEnvironmentKind.LOCAL && it.builtIn }?.name,

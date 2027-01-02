@@ -7,7 +7,7 @@ impl CoreRuntime {
         home_lock: crate::repository::HomeLock,
     ) -> Result<Self, RuntimeError> {
         options.validate()?;
-        let model_catalogs = model_selection::ModelCatalogs::open(&options.home_directory);
+        let model_catalogs = model_selection::ModelCatalogs::open(&options.home_directory)?;
         let (repository, persisted) =
             crate::repository::Repository::open_with_lock(&options.home_directory, home_lock)?;
         if let Err(error) = runtime_environment_auth::recover_deleted_environment_credentials(
@@ -109,6 +109,7 @@ impl CoreRuntime {
             gateways: persisted.gateways,
             model_templates: persisted.model_templates,
             conversation_links,
+            history_source_generations: BTreeMap::new(),
             pending_history_reads: BTreeMap::new(),
             conversation_browser_limits: crate::ConversationBrowserLimits {
                 page: persisted.conversation_browser_group_limit,
@@ -130,6 +131,7 @@ impl CoreRuntime {
             client_baseline: None,
             device_usage_display_in_view: None,
             local_presentation_commit: std::cell::RefCell::new(None),
+            unread_holds: Default::default(),
             last_listed: Default::default(),
             installed_entries: Default::default(),
             archived_listing: Default::default(),
@@ -151,6 +153,9 @@ impl CoreRuntime {
             pending_turn_requests: None,
             edit_read: None,
             resource_templates,
+            resource_observations: std::cell::RefCell::new(
+                resource_library::ResourceObservations::new()?,
+            ),
             resource_sync_due: resource_bindings
                 .iter()
                 .map(|binding| binding.runtime_id.clone())

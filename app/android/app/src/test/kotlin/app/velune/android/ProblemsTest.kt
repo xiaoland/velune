@@ -2,10 +2,13 @@ package app.velune.android
 
 import app.velune.bindings.BindingException
 import app.velune.bindings.application.FailureClass
-import app.velune.bindings.application.LocalizedText
+import app.velune.bindings.conversation.LocalizedText
 import app.velune.bindings.application.RecoveryAction
 import app.velune.bindings.application.RequestId
 import app.velune.bindings.application.UserFacing
+import app.velune.bindings.telemetry.ProblemActivity
+import app.velune.bindings.telemetry.ProblemRecord
+import app.velune.bindings.telemetry.ProblemStatus
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -61,31 +64,25 @@ class ProblemsTest {
             LocalizedText("暂时无法连接设备或外部服务。请稍后重试。", emptyList()),
             listOf(RecoveryAction.Retry),
         )
-        fun problem(source: String, userFacing: UserFacing) = diagnosticProblem(
-            source, null,
-            bindingFailureFixture("detail", "unavailable", "", FailureClass.UNAVAILABLE, userFacing = userFacing),
-        )
-        val core = problem("bindings.list_agent_runtimes", copy)
+        val attempt = ProblemAttempt(ProblemActivity("activity", LocalizedText("读取配置", emptyList()), "Codex · device", null, "device"), 1uL)
+        val event = attempt.failed(bindingFailureFixture("detail", "unavailable", "", FailureClass.UNAVAILABLE, userFacing = copy), 10)
+        val core = ProblemRecord("record", event.activity, event.attempt, event.failure, copy, 10, 10, 1uL, ProblemStatus.OPEN, null, null)
         assertEquals("读取可用代理", core.headline())
-        assertEquals(null, core.context())
-        assertEquals(FailureClass.UNAVAILABLE, core.failureClass)
-        assertEquals(copy.explanation, core.explanation)
-        assertEquals("Codex", problem("Codex", copy).context())
-        assertEquals("操作失败", diagnosticProblem("remote.query_request", null, IllegalStateException("detail")).headline())
-        assertEquals("本地诊断存储", diagnosticProblem("本地诊断存储", null, IllegalStateException("detail")).headline())
+        assertEquals("Codex · device", core.context())
+        assertEquals(FailureClass.UNAVAILABLE, core.failure.failureClass)
+        assertEquals(copy.explanation, core.userFacing.explanation)
     }
 
     @Test
     fun copiedReportRetainsCorrelationWithoutRevealingLocalErrorDetail() {
         val location = ProblemLocation("executor-42", "harness:conversation-42")
-        val problem = diagnosticProblem(
-            NativeOperation.COMPOSER_SAVE.wireName, location,
-            bindingFailureFixture("private-code-and-draft", "application_failed", "apply", FailureClass.STALE,
-                operationId = "operation-42", requestId = RequestId("incarnation", "client", 1uL)),
-        )
+        val attempt = ProblemAttempt(ProblemActivity("activity", LocalizedText("保存草稿", emptyList()), "device · conversation", location.conversationId, location.peer), 1uL)
+        val event = attempt.failed(bindingFailureFixture("private-code-and-draft", "application_failed", "apply", FailureClass.STALE,
+            operationId = "operation-42", requestId = RequestId("incarnation", "client", 1uL)), 10)
+        val problem = ProblemRecord("record", event.activity, event.attempt, event.failure, checkNotNull(event.userFacing), 10, 10, 1uL, ProblemStatus.OPEN, null, event.operationId)
         val report = problemReport(location, problem, "Velune test")
-        assertEquals("private-code-and-draft\n请求 ID incarnation/client/1", problem.detail)
-        assertEquals(location.conversationId, problem.conversationId)
+        assertEquals("private-code-and-draft\n请求 ID incarnation/client/1", problem.failure.message)
+        assertEquals(location.conversationId, problem.activity.conversationId)
         assertTrue("执行端 ID executor-42" in report)
         assertTrue("Velune 会话 ID harness:conversation-42" in report)
         assertTrue("操作 ID operation-42" in report)

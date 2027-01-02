@@ -78,13 +78,6 @@ struct SavedComposerWorkspace: Codable, Equatable {
         }
     }
 
-    func retain(_ model: ComposerModel, name: String) {
-        register(model, name: name)
-        device?.composerInputs.save(model.id, draft: model.savedDraft)
-        keep(model.id)
-        changes.send()
-    }
-
     private func keep(_ id: UUID) {
         if let model = models[id], model.hasUnfinishedInput, !retained.contains(id) { retained.append(id) }
     }

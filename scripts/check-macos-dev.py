@@ -242,7 +242,7 @@ class AcceptanceLifetimeTests(unittest.TestCase):
                 self.assertEqual(launcher.existing_paths(workspace)[1], runtime)
 
     def test_gui_runtime_does_not_inherit_external_temp_paths(self):
-        external = {key: "/Volumes/WorkSSD/tmp" for key in ("TMPDIR", "TMP", "TEMP")}
+        external = {key: "/tmp/external-fixture" for key in ("TMPDIR", "TMP", "TEMP")}
         with tempfile.TemporaryDirectory(dir=launcher.common.DEVELOPMENT_TEMP) as directory, \
              patch.dict(launcher.os.environ, external):
             home = Path(directory)

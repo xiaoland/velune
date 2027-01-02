@@ -6,6 +6,7 @@ import app.velune.bindings.VeluneApplication
 import app.velune.bindings.VeluneRemoteEndpoint
 import app.velune.bindings.VeluneTranscriptCache
 import app.velune.bindings.application.DataTopic
+import app.velune.bindings.application.ConfigurationSnapshot
 import app.velune.bindings.application.ConversationWatch
 import app.velune.bindings.application.ConversationReference
 import app.velune.bindings.application.ConversationOrganizationChange
@@ -24,6 +25,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import android.os.SystemClock
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 
@@ -99,38 +101,45 @@ internal class DeviceRequests(
         peer: String,
         operation: NativeOperation,
         conversationId: String? = null,
+        activityKey: String? = null,
         body: (VeluneApplication) -> T,
-    ): T = request(peer, operation, conversationId, Reporting.NORMAL, body)
+    ): T = request(peer, operation, conversationId, Reporting.NORMAL, body, activityKey = activityKey)
+
+    // An enclosing operation owns this failure fact and its already allocated attempt.
+    internal suspend fun <T> callOwned(peer: String, operation: NativeOperation, conversationId: String?, body: (VeluneApplication) -> T): T =
+        request(peer, operation, conversationId, Reporting.QUIET, body)
 
     internal suspend fun <T> read(
         peer: String,
         operation: NativeOperation,
         conversationId: String? = null,
+        activityKey: String? = null,
         body: (VeluneApplication) -> T,
-    ): T = retryTransientRead { request(peer, operation, conversationId, Reporting.OBSERVATION, body) }
+    ): T = retryTransientRead { request(peer, operation, conversationId, Reporting.OBSERVATION, body, activityKey = activityKey) }
 
     internal suspend fun <T> browse(
         peer: String,
         list: SessionList,
         action: BrowserOperation,
+        listResult: ((T) -> ConfigurationSnapshot?)? = null,
         body: (VeluneApplication) -> T,
     ): T = if (action.replayable) {
         retryTransientRead {
-            request(peer, action.operation, null, Reporting.OBSERVATION, body, list, action.activityKey)
-        }.also {
-            action.activityKey?.let { key -> problems.resolved(action.operation.wireName, ProblemLocation(peer), key) }
+            request(peer, action.operation, null, Reporting.OBSERVATION, body, list, action.activityKey, listResult)
         }
     } else {
-        request(peer, action.operation, null, Reporting.NORMAL, body, list)
+        request(peer, action.operation, null, Reporting.NORMAL, body, list, activityKey = action.activityKey, listResult = listResult)
     }
 
-    internal suspend fun markDisplayedRead(peer: String, reference: ConversationReference) =
-        request(peer, NativeOperation.CONVERSATION_WRITE, reference.conversationId, Reporting.QUIET, {
-            it.organizeConversations(listOf(reference), ConversationOrganizationChange.NoteDisplayed)
-        })
+    internal suspend fun markDisplayedRead(peer: String, list: SessionList, reference: ConversationReference, visitStarted: Long) =
+        request(peer, NativeOperation.CONVERSATION_WRITE, reference.conversationId, Reporting.NORMAL, {
+            it.organizeConversations(listOf(reference), ConversationOrganizationChange.NoteDisplayed(
+                (SystemClock.elapsedRealtime() - visitStarted).toULong(),
+            ))
+        }, list)
 
     internal suspend fun stopConversation(peer: String, runtimeId: String, conversationId: String, target: String) =
-        call(peer, NativeOperation.CANCEL, conversationId) { it.cancelObservedTurn(runtimeId, conversationId, target) }
+        call(peer, NativeOperation.CANCEL, conversationId, "turn:$runtimeId:$target") { it.cancelObservedTurn(runtimeId, conversationId, target) }
 
     private suspend fun <T> request(
         peer: String,
@@ -140,20 +149,25 @@ internal class DeviceRequests(
         body: (VeluneApplication) -> T,
         list: SessionList = SessionList.ACTIVE,
         activityKey: String? = null,
+        listResult: ((T) -> ConfigurationSnapshot?)? = null,
     ): T {
+        val attempt = if (reporting != Reporting.QUIET) problems.begin(operation.wireName, operation.problemLabel,
+            ProblemLocation(peer, conversationId), activityKey) else null
         try {
-            return telemetry().operation(operation) { carrier ->
+            val result = telemetry().operation(operation) { carrier ->
                 val application = opened().application(peer, list, view, transcripts)
                 withContext(Dispatchers.IO) { body(application.withTraceContext(carrier)) }
             }
+            listResult?.invoke(result)?.let { problems.reconcileList(attempt, peer, it) }
+            if (activityKey != null) problems.recover(attempt)
+            return result
         } catch (error: CancellationException) {
             throw error
         } catch (error: Exception) {
             val transient = reporting == Reporting.OBSERVATION && (error.isInterruptedRead() || error.isHistoryReadPending())
             if (reporting != Reporting.QUIET && !transient &&
                 (operation != NativeOperation.COMPOSER_SAVE || (error as? BindingException.Diagnostic)?.failureClass != FailureClass.STALE)) {
-                val location = ProblemLocation(peer, conversationId)
-                problems.record(operation.wireName, location, error, activityKey ?: location.activityKey)
+                problems.fail(attempt, error)
             }
             throw error
         }
@@ -164,10 +178,18 @@ internal class DeviceRequests(
 
     private fun feed(peer: String) = feeds.computeIfAbsent(peer) {
         DeviceChangeFeed(scope, online, visibleEndpoint) { listToken, revision, watches, data, waitMs ->
-            request(peer, NativeOperation.CONFIGURATION_READ, null, Reporting.QUIET, {
+            val attempt = if (watches.isEmpty()) null else problems.begin("observe-conversation", "观察会话", ProblemLocation(peer), "watch-read")
+            val notice = request(peer, NativeOperation.CONFIGURATION_READ, null, Reporting.QUIET, {
                 logLoad("device_change_wait")
                 it.awaitChangesWithData(listToken, revision, watches, data, waitMs)
             })
+            if (attempt != null) for (change in notice.conversations) {
+                val observation = change.observation ?: continue
+                val activity = problems.activityFor(attempt.attempt, "observe-conversation", "观察会话",
+                    ProblemLocation(peer, change.conversationId), change.runtimeId)
+                problems.observe(activity, observation.cursor.toString(), observation.failure)
+            }
+            notice
         }
     }
 

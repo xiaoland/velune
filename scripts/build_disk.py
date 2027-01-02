@@ -1,4 +1,4 @@
-"""Budgeted WorkSSD build-cache reclamation. No automatic writes without opt-in."""
+"""Budgeted build-cache reclamation on a configured volume. No automatic writes without opt-in."""
 from __future__ import annotations
 
 import argparse
@@ -20,10 +20,10 @@ from reclaim_worktree import registered_worktrees as worktrees
 from remote_build import local_setting
 
 GIB = 1 << 30
-VOLUME = Path("/Volumes/WorkSSD")
+VOLUME_SETTING = "VELUNE_BUILD_VOLUME"
 SETTING = "VELUNE_BUILD_DISK_RECLAIM"
-BUDGET = 160 * GIB
-FREE_FLOOR = 200 * GIB
+BUDGET = 100 * GIB
+FREE_FLOOR = 20 * GIB
 MERGED_AGE = 30 * 60
 DEVELOPING_AGE = 6 * 3600
 EMERGENCY_AGE = 30 * 60
@@ -40,7 +40,7 @@ CARGO_DOMAINS = ("target", "build-output/cross-rust", "build-output/build-tools"
 COLD_DIRS = ("build-output/macos-dev", "build-output/macos-dev-release",
              "build-output/ios/Build/Products", "build-output/ios/SourcePackages",
              ".build/repositories", ".build/checkouts", "build-output/remote-source",
-             "build-output/native-reuse")
+             "build-output/native-reuse", "build-output/apple-native")
 OWNED = {
     "swift": (".build/apple/Intermediates.noindex", ".build/apple/Products",
               ".build/apple/ModuleCache.noindex", ".build/apple/SDKStatCaches.noindex"),
@@ -256,7 +256,9 @@ def lock_paths(candidate, primary=False):
         paths.append(root / ".build/.lock")
     if primary:
         from build_gate import lock_path
-        paths.extend((lock_path().with_suffix(".priority.lock"), root / ".git/reinstall-ipad.lock", root / ".git/reinstall-rt3.lock"))
+        names = map(str.strip, local_setting("VELUNE_REINSTALL_LOCK_NAMES", root).split(","))
+        locks = [root / ".git" / name for name in names if re.fullmatch(r"reinstall-[A-Za-z0-9_-]+\.lock", name)]
+        paths.extend((lock_path().with_suffix(".priority.lock"), *locks))
     return paths
 
 
@@ -404,7 +406,7 @@ def reclaim(roots, temp, budget, min_free, *, apply=False, current=None, repo=No
                 if apply:
                     if volume and (not os.path.ismount(volume) or volume.stat().st_dev != device
                                    or candidate.path.stat().st_dev != device):
-                        raise RuntimeError("WorkSSD 挂载或缓存所在卷已改变")
+                        raise RuntimeError("构建卷挂载或缓存所在卷已改变")
                     latest_roots = worktrees(repo) if repo else roots
                     latest = inspect_tree(candidate.path, kind=kind)
                     reason = eligibility(candidate, latest, index_activity(activity()), latest_roots, current,
@@ -456,22 +458,24 @@ def invocation(repo, *, apply=False, current=None, budget=None, min_free=None):
         budget = configured_gib("VELUNE_BUILD_DISK_BUDGET_GIB", BUDGET)
     if min_free is None:
         min_free = configured_gib("VELUNE_BUILD_DISK_MIN_FREE_GIB", FREE_FLOOR)
-    if not os.path.ismount(VOLUME):
-        raise RuntimeError("WorkSSD 未挂载")
+    configured = local_setting(VOLUME_SETTING, repo)
+    volume = Path(configured) if configured else None
+    if volume is None or not volume.is_absolute() or not os.path.ismount(volume):
+        raise RuntimeError("构建卷未挂载")
     roots = worktrees(repo)
-    roots = [root for index, root in enumerate(roots) if index == 0 or VOLUME in root.parents]
-    temp = VOLUME / "tmp/velune"
+    roots = [root for index, root in enumerate(roots) if index == 0 or volume in root.parents]
+    temp = volume / "tmp/velune"
     if temp.resolve() != temp or not temp.is_dir():
         raise RuntimeError("临时数据路径无法验证")
-    print(f"WorkSSD 可用 {shutil.disk_usage(VOLUME).free / GIB:.1f} GiB，"
+    print(f"构建卷可用 {shutil.disk_usage(volume).free / GIB:.1f} GiB，"
           f"编译缓存预算 {budget / GIB:.1f} GiB，可用空间下限 {min_free / GIB:.1f} GiB")
-    result = reclaim(roots, temp, budget, min_free, apply=apply, current=current, repo=repo, volume=VOLUME)
+    result = reclaim(roots, temp, budget, min_free, apply=apply, current=current, repo=repo, volume=volume)
     print_result(result, summary_only=current is not None, apply=apply)
     remaining = result.total_bytes - (
         result.removed_bytes if apply else result.selected_bytes)
     if remaining > budget:
         print(f"预算仍超出 {(remaining - budget) / GIB:.3f} GiB；因保护规则或未知内容无法继续回收。")
-    if shutil.disk_usage(VOLUME).free + (0 if apply else result.selected_bytes) < min_free:
+    if shutil.disk_usage(volume).free + (0 if apply else result.selected_bytes) < min_free:
         print("预计仍低于可用空间下限，请检查报告中保留的目录。")
     print("保留：所有工作树本身、源文件、开发 home、签名登记、配对、运行实例、回执、验收和未能识别的任务临时目录。")
     print("保留：mbx、共享依赖、共享原生和 bindgen 缓存由各自所有者的配额管理。")
@@ -490,14 +494,16 @@ def configured_gib(name, default):
 
 
 def automatic(repo):
-    if local_setting(SETTING, repo) != "1" or not os.path.ismount(VOLUME):
+    configured = local_setting(VOLUME_SETTING, repo)
+    volume = Path(configured) if configured else None
+    if local_setting(SETTING, repo) != "1" or volume is None or not volume.is_absolute() or not os.path.ismount(volume):
         return
     from host_admission import state_dir
     stamp = state_dir() / "build-disk-last-scan"
     try:
         with FileLock(stamp.with_suffix(".lock"), blocking=False):
             floor = configured_gib("VELUNE_BUILD_DISK_MIN_FREE_GIB", FREE_FLOOR)
-            interval = 3600 if shutil.disk_usage(VOLUME).free < floor else 6 * 3600
+            interval = 3600 if shutil.disk_usage(volume).free < floor else 6 * 3600
             if stamp.exists() and time.time() - stamp.stat().st_mtime < interval:
                 return
             subprocess.Popen(["/usr/sbin/taskpolicy", "-b", "nice", "-n", "10", sys.executable, "-B", __file__,
@@ -509,7 +515,7 @@ def automatic(repo):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="预览 WorkSSD 可再生构建缓存")
+    parser = argparse.ArgumentParser(description="预览构建卷可再生构建缓存")
     parser.add_argument("--automatic-current", type=Path, help=argparse.SUPPRESS)
     parser.add_argument("--apply", action="store_true", help="明确执行回收")
     parser.add_argument("--budget-gib", type=float, default=configured_gib("VELUNE_BUILD_DISK_BUDGET_GIB", BUDGET) / GIB)

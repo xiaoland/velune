@@ -108,7 +108,7 @@ for line in sys.stdin:
         session.replace_snapshot(ID, Some(root.path()), "synthetic", vec![]);
     }
     if kind == NativeKind::ClaudeCode {
-        session.claude_replay_user_input(PROMPT, &json!([{"type":"text","text":"question"}]));
+        session.claude_replay_user_input(PROMPT, &json!([{"type":"text","text":"question"}]), None);
     } else {
         session.turn_id = Some("turn".into());
         session

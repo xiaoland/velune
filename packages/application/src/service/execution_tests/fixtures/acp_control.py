@@ -10,6 +10,8 @@ model = '["provider","model"]' if deepseek else 'model'
 next_model = '[ "provider", "next-model" ]' if deepseek else 'next-model'
 catalog = [{"id":"model","name":"Model","type":"select","category":"model","currentValue":model,
     "options":[{"group":"models","name":"Models","options":[{"value":model,"name":"Model"}, {"value":next_model,"name":"Next"}]}]}]
+if (root/"effort-options").exists():
+    catalog.append({"id":"thought_level","name":"Effort","type":"select","category":"thought_level","currentValue":"low","options":[{"value":"low","name":"Low"}]})
 # Observe file discovery at process start, before ACP initialization.
 rule = pathlib.Path.home() / ".devin/rules/conditional.md"
 has_rule = rule.is_file() and "synthetic rule" in rule.read_text()

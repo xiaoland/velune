@@ -15,6 +15,10 @@ struct QueueSummary: Equatable {
             pending == queue.count ? L10n.text("待插入（{value}）", pending) :
             L10n.text("排队 {0} 条（{1} 条待插入）", queue.count, pending)
         symbol = followUp.paused != nil ? "pause.circle" : pending == queue.count ? "arrow.turn.up.left" : "list.bullet"
+        if let owner = followUp.externalController {
+            detail = L10n.text("等待 {value} 执行", L10n.text(owner.name))
+            return
+        }
         switch (followUp.paused, followUp.waiting, followUp.contextPreparation) {
         case (.deliveryUnknown, _, _): detail = L10n.text("第一条发送结果未知，请先核对会话")
         case (_, .deliveryConfirmation, _): detail = L10n.text("正在确认队首发送结果")
@@ -178,12 +182,12 @@ final class ConversationQueueController: DeviceSettingsListController {
             let changing = model.queueChanges.contains(item.id)
             let awaitingProjection = model.composer.pendingQueuedMessages.contains { $0.id == item.id }
             let pending = changing ? L10n.text("正在更新排队消息…") : model.queueChangeFailures[item.id]
-            let label = awaitingProjection ? L10n.text("排队中") : item.pendingSteer
-                ? L10n.text("此消息已安排插入本轮，正在等待当前工具调用结束") : item.editContext.map { model.queuedChoice($0) }
+            let label = follow.externalController.map { L10n.text("等待 {value} 执行", L10n.text($0.name)) } ?? (awaitingProjection ? L10n.text("排队中") : item.pendingSteer
+                ? L10n.text("此消息已安排插入本轮，正在等待当前工具调用结束") : item.editContext.map { model.queuedChoice($0) })
             let attachments = item.attachments.isEmpty ? nil : L10n.text("附件 {value}", item.attachments.count)
             var row = Row(id: "item:" + item.id, title: item.text.isEmpty ? L10n.text("（仅附件）") : String(item.text.prefix(180)),
                           detail: [pending, label, attachments].compactMap { $0 }.joined(separator: L10n.text("，")),
-                          symbol: item.deliveryLocked ? "lock" : item.pendingSteer ? "arrow.turn.up.left" : "clock", menu: !changing && !awaitingProjection)
+                          symbol: item.deliveryLocked ? "lock" : item.pendingSteer ? "arrow.turn.up.left" : "clock", menu: !changing && !awaitingProjection && follow.externalController == nil)
             row.busy = changing
             row.reorderable = idle && model.queueChanges.isEmpty && follow.canReorder(index)
             return row
@@ -354,7 +358,7 @@ final class ConversationQueueController: DeviceSettingsListController {
 private extension ConversationModel {
     func queuedChoice(_ context: QueuedMessageEditContext) -> String {
         let name: String
-        if let model = composer.catalog.models(for: context.runtimeId)?.first(where: { $0.selection == context.selection }) {
+        if let model = runtimeModelEntry(selection: context.selection, models: composer.catalog.models(for: context.runtimeId) ?? []) {
             name = model.name
         } else if case .native(_, let id) = context.selection { name = id }
         else { name = L10n.text("原排队模型") }

@@ -249,8 +249,10 @@ fn descendant_activity_reaches_every_ancestor_once() {
             .find(|fact| fact.conversation_id == id)
             .unwrap_or_else(|| panic!("missing activity fact for {id}: {facts:?}"))
     };
+    assert!(fact(&grandchild_id).own_running);
     let child = fact(&child_id);
     assert!(child.running && child.background_running);
+    assert!(!child.own_running && child.subagents_running);
     assert!(child.needs_attention);
     assert_eq!(child.attention_count, 1);
     let root = fact(&root_id);
@@ -258,6 +260,7 @@ fn descendant_activity_reaches_every_ancestor_once() {
         root.running && root.background_running,
         "grandchild running must reach the root: {root:?}"
     );
+    assert!(!root.own_running && root.subagents_running);
     assert!(
         root.needs_attention,
         "grandchild attention must reach the root: {root:?}"

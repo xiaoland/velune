@@ -171,6 +171,7 @@ mod initiator_tests {
             id: "fixture".into(),
             role,
             timestamp_unix_ms: None,
+            timestamp_is_observed: false,
             blocks,
             turn_settings: None,
             turn_usage: None,

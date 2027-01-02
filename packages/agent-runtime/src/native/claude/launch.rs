@@ -325,14 +325,14 @@ impl NativeSession {
 
 fn claude_model_option(model: &Value, id: &str) -> ModelOption {
     let reasoning_efforts = if model["supportsEffort"] == false {
-        Vec::new()
+        Some(Vec::new())
     } else {
-        model["supportedEffortLevels"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|level| level.as_str().map(str::to_owned))
-            .collect()
+        model["supportedEffortLevels"].as_array().map(|levels| {
+            levels
+                .iter()
+                .filter_map(|level| level.as_str().map(str::to_owned))
+                .collect()
+        })
     };
     ModelOption {
         model: RuntimeModel {

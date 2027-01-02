@@ -90,7 +90,7 @@ enum PreviewData {
     }
     static func draft() -> ConversationModel {
         let model = ConversationModel(client: RemoteClient(), target: .init(peer: "preview", runtime: "sample", cwd: "/sample/velune"))
-        model.loading = false; model.composer.catalog.models = models
+        model.loading = false; model.composer.catalog.installPreview(models, for: model.composer.catalogTarget)
         return model
     }
 
@@ -114,7 +114,7 @@ enum PreviewData {
         if ProcessInfo.processInfo.arguments.contains("--preview-composer") { snapshot.followUp.canCompact = true }
         model.merge(snapshot)
         model.loading = false
-        model.composer.catalog.models = models
+        model.composer.catalog.installPreview(models, for: model.composer.catalogTarget)
         if id == "sample" {
             validateTranscript(model, snapshot: snapshot, user: user, assistant: assistant, turn: turn)
             validateDraftSync()

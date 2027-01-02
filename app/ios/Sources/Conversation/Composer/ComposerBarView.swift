@@ -11,8 +11,9 @@ final class ComposerBarView: UIView, UITextViewDelegate {
     private let textView = ComposerTextView()
     private lazy var attachments = ComposerAttachments(model: model)
     private let message = UILabel()
+    private let ownerDetails = UIButton(type: .system)
     private let recovery = UIButton(type: .system)
-    private lazy var notice = UIStackView(arrangedSubviews: [message, recovery])
+    private lazy var notice = UIStackView(arrangedSubviews: [message, ownerDetails, recovery])
     private var status: ComposerStatus?
     private let project = UIButton(type: .system)
     private let sessionStatus = UIButton(type: .system)
@@ -134,7 +135,7 @@ final class ComposerBarView: UIView, UITextViewDelegate {
         send.addAction(UIAction { [weak self] _ in self?.submitDraft() }, for: .touchUpInside)
         stop.addAction(UIAction { [weak self] _ in
             guard let self, isTarget else { return }
-            model.requestStop(from: attachmentPresenter)
+            model.requestStop(from: attachmentPresenter, deferred: deferActions)
         }, for: .touchUpInside)
         sessionStatus.accessibilityLabel = L10n.text("会话状态")
         sessionStatus.addAction(UIAction { [weak self] _ in self?.showStatus() }, for: .touchUpInside)
@@ -158,6 +159,17 @@ final class ComposerBarView: UIView, UITextViewDelegate {
         message.adjustsFontForContentSizeCategory = true
         message.numberOfLines = 0
         message.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        ownerDetails.configuration = .plain()
+        ownerDetails.configuration?.titleLineBreakMode = .byWordWrapping
+        ownerDetails.configuration?.image = UIImage(systemName: "info.circle")
+        ownerDetails.configuration?.imagePlacement = .trailing
+        ownerDetails.configuration?.imagePadding = 4
+        ownerDetails.contentHorizontalAlignment = .leading
+        ownerDetails.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        ownerDetails.setContentHuggingPriority(.required, for: .vertical)
+        ownerDetails.heightAnchor.constraint(greaterThanOrEqualToConstant: 44).isActive = true
+        ownerDetails.isHidden = true
+        ownerDetails.addAction(UIAction { [weak self] _ in self?.showOwnerDetails() }, for: .touchUpInside)
         recovery.addAction(UIAction { [weak self] _ in self?.recover() }, for: .touchUpInside)
         recovery.setContentHuggingPriority(.required, for: .horizontal)
         recovery.setContentCompressionResistancePriority(.required, for: .horizontal)
@@ -289,16 +301,30 @@ final class ComposerBarView: UIView, UITextViewDelegate {
         refreshExecution()
         textView.isEditable = !composer.continuedByParent && !composer.switchingInput
         let browser = controller?.browser(for: model)
-        let next = model.composerStatus(in: browser, connection: disconnectedDeviceStatus)
+        var next = model.composerStatus(in: browser, connection: disconnectedDeviceStatus)
+        let actions = queuedActions
+        if !actions.isEmpty, next?.failed != true {
+            let attention = actions.contains { $0.needsAttention }
+            next = ComposerStatus(message: L10n.text("待执行操作（{value}）", actions.count),
+                                  recovery: .outbox, failed: attention)
+        }
         if next != status {
             status = next
             message.text = next?.message
+            message.isHidden = next?.details != nil
+            ownerDetails.isHidden = next?.details == nil
+            ownerDetails.configuration?.title = next?.message
+            ownerDetails.accessibilityLabel = next?.message
+            ownerDetails.accessibilityHint = next?.details
             message.textColor = next?.failed == true ? .systemRed : .secondaryLabel
             recovery.configuration?.title = next?.recovery?.title
             recovery.isHidden = next?.recovery == nil
             notice.isHidden = next == nil
         }
-        recovery.isEnabled = !model.busy || status?.recovery == .reload
+        recovery.isEnabled = (!model.busy && model.activeTakeover == nil) || status?.recovery == .reload
+        if status?.recovery == .takeover {
+            recovery.accessibilityHint = model.activeTakeover == nil ? L10n.text("接管会话") : L10n.text("正在接管…")
+        } else { recovery.accessibilityHint = nil }
         refreshActions()
         suggestions.update()
     }
@@ -343,6 +369,15 @@ final class ComposerBarView: UIView, UITextViewDelegate {
         return directory.status(model.peer)
     }
 
+    private var queuedActions: [OutboxItem] {
+        controller?.windowStore.directory.state?.outbox.filter {
+            $0.peerId == model.peer && $0.conversationId == model.snapshot?.conversation.id
+        } ?? []
+    }
+    private var deferActions: Bool {
+        controller?.windowStore.directory.defersActions(for: model) == true
+    }
+
     private func refreshActions() {
         let composer = model.composer
         let showsSessionUsage = refreshSessionStatus()
@@ -354,9 +389,10 @@ final class ComposerBarView: UIView, UITextViewDelegate {
             hasRetainedDrafts: !composer.retainedInputs.isEmpty,
             showsSessionUsage: showsSessionUsage,
             canStop: model.canStopTurn,
-            canSteer: composer.canSteer,
+            canSteer: composer.canSteer && !deferActions,
             connected: disconnectedDeviceStatus == nil,
-            canSubmit: composer.primarySubmit != nil && agentExecutable))
+            canDefer: deferActions,
+            canSubmit: (deferActions ? composer.deferredMode : composer.primarySubmit) != nil && (agentExecutable || model.snapshot?.actions.inputAccess == .externalQueue)))
         attachments.button.isHidden = !controls.attachments
         project.isHidden = !controls.project
         chip.isHidden = !controls.execution
@@ -480,14 +516,30 @@ final class ComposerBarView: UIView, UITextViewDelegate {
         attachmentPresenter?.present(navigation, animated: true)
     }
 
+    private func showOwnerDetails() {
+        guard isTarget, let status, let detail = status.details, let presenter = attachmentPresenter,
+              presenter.presentedViewController == nil else { return }
+        let alert = UIAlertController(title: status.message, message: detail, preferredStyle: .alert)
+        alert.addAction(UIAlertAction(title: L10n.text("完成"), style: .cancel))
+        presenter.present(alert, animated: true)
+    }
+
     private func recover() {
         guard isTarget, recovery.isEnabled else { return }
         switch status?.recovery {
+        case .outbox:
+            guard let directory = controller?.windowStore.directory else { return }
+            let page = OutboxViewController(directory: directory)
+            page.navigationItem.rightBarButtonItem = UIBarButtonItem(systemItem: .done, primaryAction: UIAction { [weak page] _ in
+                page?.dismiss(animated: true)
+            })
+            attachmentPresenter?.present(UINavigationController(rootViewController: page), animated: true)
         case .reload: model.requestReload()
         case .sync: Task { [model] in await model.composer.pollComposer() }
         case .chooseAgent: if focusBoundModel() { controller?.perform(.chooseRuntime) }
         case .chooseModel: if focusBoundModel() { controller?.perform(.chooseModel) }
         case .chooseProject: showProjects()
+        case .takeover: model.requestTakeover(from: attachmentPresenter)
         case .resume, .cancelHandoff: model.reclaimControl()
         case .retryAttachment(let id): model.composer.retryAttachment(id)
         case .clearDraft: model.composer.draft = ""
@@ -627,13 +679,13 @@ final class ComposerBarView: UIView, UITextViewDelegate {
 
     private func submitDraft(steer: Bool = false) {
         guard isTarget, textView.markedTextRange == nil else { return }
-        if disconnectedDeviceStatus != nil { return }
-        if !steer, controller?.browser(for: model)?.harness(model.runtimeID)?.enabled == false { return }
+        if disconnectedDeviceStatus != nil && !deferActions || steer && deferActions { return }
+        if !steer, model.snapshot?.actions.inputAccess != .externalQueue, controller?.browser(for: model)?.harness(model.runtimeID)?.enabled == false { return }
         #if DEBUG
         if let previewSubmission { previewSubmission(model.composer.draft); return }
         #endif
         if steer { model.composer.steer() }
-        else { model.composer.send() }
+        else { model.composer.send(deferred: deferActions) }
     }
 }
 

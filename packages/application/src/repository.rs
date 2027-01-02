@@ -5,6 +5,7 @@ use std::{
     fs::{self, File, OpenOptions, TryLockError},
     io::Write,
     path::{Path, PathBuf},
+    time::{Duration, Instant},
 };
 use velune_application_api::{AgentHarness, AgentRuntime};
 mod assembly_overrides;
@@ -284,14 +285,22 @@ impl Repository {
             use std::os::unix::fs::PermissionsExt;
             home_lock.set_permissions(fs::Permissions::from_mode(0o600))?;
         }
-        match home_lock.try_lock() {
-            Ok(()) => {}
-            Err(TryLockError::WouldBlock) => {
-                return Err(RuntimeError::invalid(
-                    "另一个 Velune 实例正在使用此状态目录；请退出它后重试",
-                ));
+        // A killed instance's half-spawned child can hold the inherited lock until it execs,
+        // so reopening right after a crash must outwait it before blaming another instance.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            match home_lock.try_lock() {
+                Ok(()) => break,
+                Err(TryLockError::WouldBlock) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Err(TryLockError::WouldBlock) => {
+                    return Err(RuntimeError::invalid(
+                        "另一个 Velune 实例正在使用此状态目录；请退出它后重试",
+                    ));
+                }
+                Err(TryLockError::Error(error)) => return Err(error.into()),
             }
-            Err(TryLockError::Error(error)) => return Err(error.into()),
         }
         Ok(HomeLock {
             file: home_lock,

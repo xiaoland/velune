@@ -104,6 +104,58 @@ impl ReadFixture {
 }
 
 #[test]
+fn cohub_cold_failure_reason_reaches_the_snapshot_classified_and_redacted() {
+    let helper = READ_HELPER.replace(
+        r#""messages":[{"id":"cohub-user:one","role":"user","completed":True,"blocks":[{"kind":"text","text":"hello"}]}]"#,
+        r#""messages":[{"id":"cohub-failure:one","role":"system","completed":True,"blocks":[{"kind":"runtimeFailure","failure":"other","detail":"Provider rate limit reached Authorization: Bearer cohub-secret","retry":None}]}]"#,
+    );
+    assert_ne!(
+        helper, READ_HELPER,
+        "failure fixture did not replace the read message"
+    );
+    let root = TempRoot::new("cohub-cold-failure-read");
+    root.write("activity", b"1");
+    fs::write(root.join("cohub_history.mjs"), helper).unwrap();
+    let app = open_cohub_agent_fixture(&root);
+    let view = ClientViewId("cohub-cold-failure-read".into());
+    import_cohub_fixture_agent(&root, &app, &view);
+
+    let Response::OpenConversation(opened) = app
+        .execute(
+            view,
+            Command::OpenConversation {
+                runtime_id: "cohub-1".into(),
+                conversation_id: ID.into(),
+            },
+        )
+        .unwrap()
+    else {
+        panic!("expected the transcript");
+    };
+    let snapshot = opened.snapshot.unwrap();
+    let block = snapshot
+        .messages
+        .iter()
+        .flat_map(|message| &message.blocks)
+        .find_map(|block| match block {
+            crate::DeliveredBlock::RuntimeFailure {
+                failure, detail, ..
+            } => Some((*failure, detail)),
+            _ => None,
+        })
+        .expect("cold Cohub history keeps the runtime failure");
+    assert_eq!(
+        block.0,
+        velune_conversation::RuntimeFailureKind::RateLimited
+    );
+    assert_eq!(
+        block.1,
+        "Provider rate limit reached Authorization: Bearer [redacted]"
+    );
+    app.close(false).unwrap();
+}
+
+#[test]
 fn cohub_read_stays_read_when_a_directory_refresh_reports_activity_it_already_showed() {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

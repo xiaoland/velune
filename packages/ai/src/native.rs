@@ -164,6 +164,12 @@ impl NativeFailure {
     }
 }
 
+impl From<NativeErrorKind> for NativeFailure {
+    fn from(kind: NativeErrorKind) -> Self {
+        Self::unsent(kind)
+    }
+}
+
 pub type NativeCompletion = Result<NativeSuccess, NativeFailure>;
 
 pub trait NativeProvider: Send + Sync {

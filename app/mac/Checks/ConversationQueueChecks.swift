@@ -111,11 +111,11 @@ extension ConversationStore {
         let native = ModelSelection.native(providerId: "openai", modelId: "synthetic-native")
         let device = DeviceStore(transport: transport)
         device.applyList(try transport.list())
-        let catalog = try transport.runtimeModels(runtimeID: runtimeID)
+        let catalog = try transport.runtimeModelSnapshot(runtimeID: runtimeID, mode: .automatic).lastGood?.models ?? []
         let store = ConversationStore(device: device)
         store.receivesOffscreenNativeWakesForCheck = true
-        store.checkAccess.seedModelCatalog(.ready(catalog), runtimeID: runtimeID)
         store.adopt(seed)
+        store.checkAccess.seedModelCatalog(.ready(catalog), runtimeID: runtimeID)
         store.checkAccess.started = true
         defer { store.close() }
 
@@ -129,7 +129,7 @@ extension ConversationStore {
         wait { !store.checkAccess.pollPending && store.checkAccess.snapshot?.runState == .idle }
         let target = resolveNextTurn(input: NextTurnInput(runtimeId: runtimeID,
             runtimeType: device.runtimeTypes.first { $0.id == .codex166 }, providers: [],
-            catalog: catalog, turnSettings: [], conversationRuntimeId: runtimeID, modelRecordKey: nil,
+            catalog: RuntimeModelCatalog.preview(catalog).observation, turnSettings: [], conversationRuntimeId: runtimeID, modelRecordKey: nil,
             kept: TurnChoice(model: native), runtimeChoices: nil, newConversation: .chosen(choice: TurnChoice(model: native))))
         let tab = ConversationTab(activeStore: store)
         let composer = tab.composer
@@ -146,24 +146,29 @@ extension ConversationStore {
             throw TransportError.rejected("late echo fixture lost its opened conversation")
         }
         device.composerInputs.bind(conversationID, input: composer)
+        // A window syncs its inputs with the core through this owner. Restoring a draft needs it.
+        let drafts = ComposerDrafts(device: device)
+        drafts.adopt(composer, conversationID: conversationID, tab: tab)
         let pinned = ComposerContext(tab: tab, model: composer, fixedTarget: target)
-        wait { pinned.submission().canSubmitDraft }
+        wait { pinned.submission().canSubmitDraft && device.composerInputs.inputID(for: conversationID) == composer.id }
         let firstSubmission = pinned.submission()
         let firstIssue = ComposerContext(tab: tab, model: composer).inputIssue
         pinned.send()
-        guard composer.isEmpty, store.transcript.previews.first?.sending == true else {
+        guard composer.isEmpty, store.transcript.previews.first?.status == .sending else {
             throw TransportError.rejected("clicking Send must stage the draft; action=\(firstSubmission.action), enabled=\(firstSubmission.enabled), issue=\(firstIssue ?? "none")")
         }
-        wait { !store.checkAccess.isLoading }
-        guard composer.submission == rejected, composer.attachments == [attachment],
+        wait { !store.checkAccess.isLoading && composer.submission == rejected }
+        // The core restores its own copy, so the path differs while name and bytes must not.
+        let restored = composer.attachments.map { "\($0.lastPathComponent):\((try? String(contentsOf: $0, encoding: .utf8)) ?? "unreadable")" }
+        guard composer.submission == rejected, restored == ["restore-on-rejection.txt:isolated attachment"],
               store.transcript.rows.map(\.id) == history, store.acceptedSubmissions == 0 else {
-            throw TransportError.rejected("rejected input must disappear from the list and restore its exact draft")
+            throw TransportError.rejected("rejected input must disappear from the list and restore its exact draft; text=\(composer.submission), attachments=\(restored), accepted=\(store.acceptedSubmissions)")
         }
         let retained = Set(device.composerInputs.state?.inputs.map(\.id) ?? [])
         wait { pinned.submission().canSubmitDraft }
         let retryIssue = ComposerContext(tab: tab, model: composer).inputIssue
         pinned.send()
-        guard store.transcript.previews.first?.sending == true else {
+        guard store.transcript.previews.first?.status == .sending else {
             throw TransportError.rejected("retry must stage the retained input; issue=\(retryIssue ?? "none")")
         }
         composer.restoreSavedDraft(.init(text: "new draft while sending", attachments: []))
@@ -188,7 +193,7 @@ extension ConversationStore {
         store.adopt(warmSeed)
         store.checkAccess.pollProjection()
         wait { !store.checkAccess.pollPending && store.checkAccess.snapshot?.runState == .idle }
-        let warmCatalog = try transport.runtimeModels(runtimeID: runtimeID, conversationID: warmID)
+        let warmCatalog = try transport.runtimeModelSnapshot(runtimeID: runtimeID, conversationID: warmID, mode: .automatic).lastGood?.models ?? []
         store.checkAccess.seedModelCatalog(.ready(warmCatalog), runtimeID: runtimeID)
         let prompt = "synthetic late user echo"
         func lastUserRowID() -> String? {
@@ -196,14 +201,22 @@ extension ConversationStore {
         }
         composer.restoreSavedDraft(.init(text: prompt, attachments: []))
         device.composerInputs.bind(warmID, input: composer)
+        drafts.adopt(composer, conversationID: warmID, tab: tab)
         wait { pinned.submission().canSubmitDraft }
+        let unrecorded = ComposerContext(tab: tab, model: composer)
+        guard unrecorded.nextTurnEffort == nil, unrecorded.nextTurn?.canStart == true else {
+            throw TransportError.rejected("an unrecorded effort must stay unclaimed and must not block sending")
+        }
+        unrecorded.selectEffort("medium")
+        // A context captures one resolution, so read the store until the choice is resolved.
+        wait { store.nextTurn?.effectiveEffort == "medium" && ComposerContext(tab: tab, model: composer).submission().canSubmitDraft }
         let composerContext = ComposerContext(tab: tab, model: composer)
         guard composerContext.nextTurnEffort == "medium" else {
-            throw TransportError.rejected("the ordinary composer must display the resolved medium effort")
+            throw TransportError.rejected("the ordinary composer must display the chosen medium effort")
         }
         composerContext.send()
         guard let staged = store.transcript.previews.first, staged.id.hasPrefix("submission:"),
-              staged.blocks == [.text(text: prompt)], staged.sending, composer.isEmpty else {
+              staged.blocks == [.text(text: prompt)], staged.status == .sending, composer.isEmpty else {
             throw TransportError.rejected("send must synchronously show its own in-flight message")
         }
         wait { store.acceptedSubmissions == 1 && !store.checkAccess.isLoading }
@@ -214,8 +227,10 @@ extension ConversationStore {
         RunLoop.main.run(until: Date().addingTimeInterval(0.5))
         guard store.acceptedSubmissions == 1, store.transcript.previews.first?.id == staged.id,
               !store.transcript.rows.contains(where: { $0.message.copiedText == prompt }),
-              store.transcript.previews.first?.sending == false, store.isGenerating else {
-            throw TransportError.rejected("ACK must remove the sending badge without hiding the bubble while waiting for native history")
+              store.transcript.previews.first?.status == .accepted, store.isGenerating else {
+            let previews = store.transcript.previews.map { "\($0.id == staged.id ? "staged" : $0.id):\($0.status)" }
+            let echoed = store.transcript.rows.contains { $0.message.copiedText == prompt }
+            throw TransportError.rejected("ACK must remove the sending badge without hiding the bubble while waiting for native history; accepted=\(store.acceptedSubmissions), previews=\(previews), echoed=\(echoed), generating=\(store.isGenerating), problems=\(store.device.problems.suffix(3).map { $0.source + ": " + $0.detail })")
         }
         let released = ProcessInfo.processInfo.systemUptime
         try Data().write(to: home.appendingPathComponent("release-user-echo"))
@@ -263,7 +278,7 @@ extension ConversationStore {
         let native = ModelSelection.native(providerId: "openai", modelId: "synthetic-native")
         let next = resolveNextTurn(input: NextTurnInput(runtimeId: runtimeID,
             runtimeType: device.runtimeTypes.first { $0.id == .codex166 }, providers: [],
-            catalog: try transport.runtimeModels(runtimeID: runtimeID), turnSettings: [], conversationRuntimeId: runtimeID,
+            catalog: try transport.runtimeModelSnapshot(runtimeID: runtimeID, mode: .automatic), turnSettings: [], conversationRuntimeId: runtimeID,
             modelRecordKey: nil, kept: TurnChoice(model: native), runtimeChoices: nil,
             newConversation: .chosen(choice: TurnChoice(model: native))))
 
@@ -272,9 +287,11 @@ extension ConversationStore {
         }
         let draftID = store.unsentContextID
         let input = window.composer(for: tab)
+        input.restoreSavedDraft(.init(text: "busy gate first turn", attachments: []))
         client.bind(draftID, input: input)
         client.poll(force: true)
-        guard wait(until: { client.ownerID != nil && client.inputID(for: draftID) == input.id }),
+        guard wait(until: { client.ownerID != nil && client.inputID(for: draftID) == input.id
+                  && client.pendingBinding(draftID) == nil && !client.isDirty(input.id) }),
               window.composerDrafts.owns(input, for: tab) else {
             throw TransportError.rejected("workspace does not own the first-turn input")
         }
@@ -371,6 +388,15 @@ extension ConversationStore {
         expect(sent && failed && settled && reset && retried,
             "c: send admitted behind unrelated work, native rejection clears all sending state, and retry is accepted")
 
+        let reported = device.problems.count
+        for reportsFailure in [false, true] {
+            var consumed = false
+            failing.checkAccess.enqueue({ () throws -> Bool in throw TransportError.rejected("synthetic settled failure") },
+                                        consumeReceipt: { _ in consumed = true }, reportsFailure: reportsFailure) { _ in }
+            expect(wait { !failing.checkAccess.isLoading && consumed && device.problems.count == reported + (reportsFailure ? 1 : 0) },
+                "c: a failure settled by its receipt consumer is not also reported by the request")
+        }
+
         let stale = ConversationStore(device: device)
         defer { stale.close() }
         let releaseStale = DispatchSemaphore(value: 0)
@@ -388,12 +414,10 @@ extension ConversationStore {
 
         var shutdown: Result<ShutdownReceipt, Error>?
         device.shutdown(mode: .stoppingWork) { shutdown = $0 }
-        let oldProblems = Set(device.problems.map(\.id))
         var appliedDuringShutdown = false
         probe.checkAccess.enqueue({ true }) { _ in appliedDuringShutdown = true }
-        let rejected = device.problems.filter { !oldProblems.contains($0.id) }
         expect(device.isShuttingDown && !appliedDuringShutdown && !probe.checkAccess.isLoading &&
-            rejected.contains { $0.source != L10n.text("操作") && $0.detail.contains(L10n.text("设备正在关闭")) },
+            device.problemLog.operationNotice.map { $0.source != L10n.text("操作") && $0.detail.contains(L10n.text("设备正在关闭")) } == true,
             "control: shutdown rejects the operation and records its name and reason")
         if wait(until: { shutdown != nil }) { _ = try shutdown?.get() }
         else { throw TransportError.rejected("shutdown did not finish") }

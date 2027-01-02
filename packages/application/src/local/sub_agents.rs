@@ -388,6 +388,7 @@ mod tests {
             id: "launch".into(),
             role: crate::conversation::MessageRole::Tool,
             timestamp_unix_ms: None,
+            timestamp_is_observed: false,
             blocks: vec![MessageBlock::Tool {
                 interrupted: false,
                 tool_id: Some("call".into()),
@@ -436,6 +437,7 @@ mod tests {
                     conversation_id: Some(id.into()),
                 }],
                 timestamp_unix_ms: time,
+                timestamp_is_observed: false,
                 completed: true,
                 turn_settings: None,
                 turn_usage: None,

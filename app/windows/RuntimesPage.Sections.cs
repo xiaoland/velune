@@ -281,7 +281,7 @@ sealed partial class RuntimesPage
         readonly TextBlock state = new() { Style = Ui.Style("SecondaryTextStyle"), TextWrapping = TextWrapping.Wrap };
         readonly StackPanel chosenParts = new() { Spacing = 8 };
         List<(ModelSelection? Selection, string Name)> models = [(null, L10n.Text("代理默认"))];
-        RuntimeModel[]? catalog;
+        RuntimeModelCatalog? catalog;
         string? chosenEffort;
         bool showingModels;
         bool read;
@@ -373,9 +373,11 @@ sealed partial class RuntimesPage
             model.IsEnabled = false;
             try
             {
-                var listed = await core.Call(device, NativeOperation.ConfigurationRead, application => application.RuntimeModels(runtimeID));
+                var observed = await core.Call(device, NativeOperation.ConfigurationRead, application =>
+                    application.RuntimeModelObservation(runtimeID, null, null, null, RuntimeModelReadMode.Automatic));
+                var listed = observed.LastGood?.Models ?? [];
                 var keep = Selected();
-                catalog = listed;
+                catalog = observed;
                 models = [(null, L10n.Text("代理默认")), .. listed.Select(entry => ((ModelSelection?)entry.Selection, entry.Name))];
                 if (keep is { } selection && !models.Any(entry => Equals(entry.Selection, selection)))
                 {
