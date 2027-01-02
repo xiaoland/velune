@@ -9,7 +9,21 @@ fn cold_pi_edit_installs_the_backend_pool_captured_before_worker_launch() {
     let core = &mut app.runtime;
     save(core, provider("edit", "http://127.0.0.1:1/v1"), "test-key");
     let conversation_id = format!("pi:{}", root.join("session.jsonl").display());
-    let source = snapshot(&conversation_id);
+    let mut source = snapshot(&conversation_id);
+    let message_id = "pi:session:entry:0";
+    source.actions.input_access = crate::conversation::InputAccess::Editable;
+    source.messages.push(
+        serde_json::from_value(json!({
+            "id": message_id, "role": "user", "completed": true,
+            "blocks": [{"kind": "text", "text": "edit me"}]
+        }))
+        .unwrap(),
+    );
+    let HistoryOperationPlan::Native(point) =
+        core.history_edit_plan(&source, message_id, EditPlacement::InPlace, None)
+    else {
+        panic!("fixture must have a native point");
+    };
     core.session.set_history(source.clone());
     let revision = core.edit_revision(&source).unwrap();
     core.begin_execution_command(ExecutionCommandKind::Edit)
@@ -34,9 +48,9 @@ fn cold_pi_edit_installs_the_backend_pool_captured_before_worker_launch() {
         link: None,
         revision: revision.parse().unwrap(),
         conversation_id: conversation_id.clone(),
-        message_id: String::new(),
+        message_id: message_id.into(),
         native_id: conversation_id,
-        entry: String::new(),
+        point,
         selection: Some(crate::ModelSelection::Managed {
             model_record_key: "edit".into(),
         }),
@@ -48,7 +62,6 @@ fn cold_pi_edit_installs_the_backend_pool_captured_before_worker_launch() {
         fallback_install: None,
         fallback_committed: false,
         fallback_closed: false,
-        action: EditAction::Replace,
         delete_install_error: None,
         source_to_prepare: None,
         phase: Phase::PrepareSource,

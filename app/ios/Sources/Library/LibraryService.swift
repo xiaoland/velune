@@ -70,6 +70,7 @@ struct LibraryReceipt: Sendable {
     func isWorking(_ peer: String) -> Bool { (working[peer] ?? 0) > 0 }
     func catalog(_ peer: String) -> LibraryCatalog? { devices.catalog(peer) }
 
+    let modelChanges = PassthroughSubject<String, Never>()
     private var feeds: [String: Task<Void, Never>] = [:]
 
     /// The host announces library writes, so another device's edit shows here without a manual refresh.
@@ -80,14 +81,14 @@ struct LibraryReceipt: Sendable {
         #endif
         guard feeds[peer] == nil else { return }
         feeds[peer] = Task { [weak self, client] in
-            var cursor: UInt64 = 0, list: UInt64 = 0, composer: UInt64 = 0
+            var cursor: UInt64 = 0, models: UInt64 = 0, list: UInt64 = 0, composer: UInt64 = 0
             var baselined = false
             while !Task.isCancelled {
                 do {
-                    let (watched, listCursor, composerCursor) = (cursor, list, composer)
+                    let (watched, modelCursor, listCursor, composerCursor) = (cursor, models, list, composer)
                     let notice = try await client.application(peer, operation: .configurationRead) {
                         try $0.awaitChangesWithData(list: listCursor, composer: composerCursor, conversations: [],
-                                                    topics: [DataCursor(topic: .resourceLibrary, cursor: watched)], waitMs: 2_500)
+                                                    topics: [DataCursor(topic: .resourceLibrary, cursor: watched), DataCursor(topic: .runtimeModels, cursor: modelCursor)], waitMs: 2_500)
                     }
                     guard let self, !Task.isCancelled else { return }
                     list = notice.list
@@ -96,6 +97,10 @@ struct LibraryReceipt: Sendable {
                         cursor = changed.cursor
                         // The first answer only establishes where the host is; it is not a change.
                         if baselined { await refresh(peer) }
+                    }
+                    if let changed = notice.topics.first(where: { $0.topic == .runtimeModels }), changed.cursor != models {
+                        models = changed.cursor
+                        modelChanges.send(peer)
                     }
                     baselined = true
                 } catch {

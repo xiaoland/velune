@@ -145,8 +145,9 @@ final class RuntimeCommandController: EnvironmentSheetController {
         rebuild()
         Task { [weak self] in
             guard let self else { return }
+            let problemWork = await ProblemWork.beginAsync(transport: store.transport)
             do { result = try await store.runRuntimeCommand(request: request) }
-            catch { self.error = store.recordProblem(error, source: "runRuntimeCommand")?.localizedDetail }
+            catch { self.error = store.recordProblem(error, source: "runRuntimeCommand", work: problemWork)?.localizedDetail }
             running = false
             rebuild()
         }

@@ -167,6 +167,7 @@ fn model_catalog_intents_wait_for_worker_capacity() {
                     conversation_id: Some(format!("cloud:space-{index}/session")),
                     project: None,
                     model_id: None,
+                    mode: Default::default(),
                 },
             )
         })
@@ -177,7 +178,7 @@ fn model_catalog_intents_wait_for_worker_capacity() {
     for reply in replies {
         assert!(matches!(
             reply.recv_timeout(Duration::from_secs(10)).unwrap().unwrap().response,
-            Response::ReadRuntimeModels(models) if models.iter().any(|model| model.name == "Synthetic")
+            Response::ReadRuntimeModels(models) if models.retained_models().unwrap_or_default().iter().any(|model| model.name == "Synthetic")
         ));
     }
     app.close(false).unwrap();

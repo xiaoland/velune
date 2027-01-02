@@ -21,7 +21,7 @@
 
 ## 按平台复现
 
-用户的 iPad 和手机只[原位重装日常版](../deployment/development.md#移动端日常版重装)，在「设备」中切换 Mac。下列 Android Gallery 和 iPad Debug 预览只用于专用测试环境。
+Android Gallery 和 iPad Debug 预览用于隔离测试环境。
 
 - Mac 使用[原生离屏检查](../../scripts/check-macos-composer.py)。列表看 `list-reveal`、`aggregated-list` 和 `archived`。菜单走实际打开回调，核对可用性、勾选和写入值。退出流程见[退出确认](#检查-mac-退出确认)。
 - Android 使用 Debug 版 [GalleryActivity 的场景](../../app/android/app/src/debug/kotlin/app/velune/android/preview/PreviewCatalog.kt)。从 `session-browser`、`conversation`、`library` 和 `scheduled-tasks` 进入，点击正式控件。用 360 dp 宽度重走关键路径。键盘出现后比较输入前后的按钮边界。检查可点父控件的大小和读屏标签，区分图标本身与点击区域。
@@ -70,6 +70,12 @@ python3 -B scripts/check-android-input-captures.py rule --ime-top "$IME_TOP" typ
 - 测量通过后用 `--preview-account-quota` 验证整页。从默认字号调到最大辅助功能字号再切回，检查读数和进度条是否回到原位。实际列表在 1180 点与 310 点间切换时，核对相邻行边界。窄栏同时放入「100%」和四个模型名，说明应能正常换行，避免挤成每行一个字。
 - 在独立的 iPhone 测试环境中用 `--preview-side-chat` 检查单栏导航。返回列表点另一条会话，再返回点已选会话，两次都要进入详情，核对选中的标签、正文和输入框。返回列表点新建，确认输入框获得焦点。输入草稿后切到已有会话，再点新建，确认原草稿仍在且没有出现在已有会话里。
 
+### 检查三端会话运行指示
+
+Mac、iPad 和 Android 的列表由核心提供行状态、指示类型和组计数。主会话自己的轮次运行时显示转圈；结束回复后仍有后台任务或子代理时显示静态终端图标，提示按实际活动类型区分，未读点可与之同时存在。等待处理优先显示活动图标，未读只在本会话轮次运行时隐藏；等待且未读的会话同时显示两者，列表和标签页直接使用核心未读指示。iPad 行首固定 18pt、Android 行尾固定 18dp，活动图标居中，未读叠在右上角（失败未读为红色，使用随界面外观变化的背景描边），只有未读时居中显示。核对浅色、深色与选中态，从未读标记为已读时标题区域宽度保持一致，主会话已停止且未读的后台活动同时列在「进行中」和「待验收」，折叠自定义组时只有主轮次运行才显示转圈。宿主组计数包含未加载页；在新的宿主组描述符未返回、只能投影已加载行时，核心提供计数范围，iPad 组标题提示仅统计已加载的会话。
+
+使用有主轮次、后台任务和子代理的独立开发会话核对父子行、折叠组、标签页和标记已读/未读菜单；后台仍运行时仍可从后台工作入口停止，子代理自己的行显示其主轮次状态。
+
 ### 检查 iPad 会话列表和标签栏
 
 横向拖宽会话列表，再移到右侧。新建、筛选和关闭应保持相邻。进入多选，确认完成和批量操作原位替换前两个按钮。退出后，点筛选菜单内的「设备」，从一台未连接的设备切回「全部设备」。核对勾选、筛选图标和搜索词。这里改变本窗口的列表范围，设备连接开关仍在「管理设备…」里。
@@ -93,7 +99,7 @@ adb -s "$ANDROID_SERIAL" shell am start -S -n app.velune.android/.GalleryActivit
 ```
 
 - 在已启动的隔离模拟器安装中文调试版后，运行 `python3 -B scripts/check-android-session-order.py --serial "$ANDROID_SERIAL" "$TMPDIR/session-order"`。脚本重新打开 `session-browser`，用系统触摸事件检查置顶行的长按菜单、拖动换位、恢复自动排序及点按打开。真实列表同时处理点击、滚动和长按，单测只验证移动距离时会漏掉按住松手后误进会话的问题。见[手势识别](../../app/android/app/src/main/kotlin/app/velune/android/browser/SessionOrderGesture.kt)及[对应控件](../../app/android/app/src/main/kotlin/app/velune/android/browser/SessionRows.kt)。
-- 用隔离的中继行程实测从启动到确认。点标题和点更多看会话信息分别计时。上滚要看到新内容并保留原锚点。选完配置、接续另一端草稿再发送，核对宿主只按所选设置执行一次。
+- 用专用模拟器和隔离的中继实测从启动到确认。点标题和点更多看会话信息分别计时。上滚要看到新内容并保留原锚点。选完配置、接续另一端草稿再发送，核对宿主只按所选设置执行一次。
 - 用配套生成的 Kotlin 绑定和原生库冷启动主界面。Android 14 的应用进程可能将 /data/user/0 映射到 /data/data，在设备列表尚为空时也要能启动远控服务。[日志目录检查](../../packages/telemetry/src/local_log/files.rs) 只接受系统持有且目标匹配的别名，进入应用目录后仍拒绝符号链接。
 - 调试画廊的 `running` 场景中，输入一条新消息并排队。在队列中把新消息的推理强度改为 high，保存后移回输入区。检查输入区保留正文和 high，队列里仍有原消息和附件。
 - `queue-delivery-unknown` 场景中，放弃结果未知的消息。检查其余消息留在队列里，原消息的再次发送操作消失。

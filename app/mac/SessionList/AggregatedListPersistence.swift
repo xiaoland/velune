@@ -19,18 +19,21 @@ struct WindowListIntent: Codable, Equatable {
 @MainActor final class AggregatedListPersistence {
     private(set) var intent = WindowListIntent(filter: "all", collapsed: [], groupOrder: [])
     private let url: URL?
+    private let problemTransport: Transport?
     private let failed: (Error) -> Void
     private var pending: DispatchWorkItem?
     private var canWrite = true
 
-    init(home: URL?, failed: @escaping (Error) -> Void) {
+    init(home: URL?, problemTransport: Transport? = nil, failed: @escaping (Error) -> Void) {
         self.failed = failed
+        self.problemTransport = problemTransport
         url = home?.appendingPathComponent("mac-aggregated-list.json")
         guard let url, FileManager.default.fileExists(atPath: url.path) else { return }
+        let attempt = ProblemWork.beforeSynchronousOperation(transport: problemTransport)
         let data = try? Data(contentsOf: url)
         let file = data.flatMap { try? JSONDecoder().decode(WindowListIntent.self, from: $0) }
         guard let file, file.schema == WindowListIntent.schema else {
-            canWrite = UnreadableStateFile.replaceWithDefaults(url, report: failed)
+            canWrite = ProblemWork.$current.withValue(attempt) { UnreadableStateFile.replaceWithDefaults(url, report: failed) }
             return
         }
         intent = file
@@ -40,12 +43,14 @@ struct WindowListIntent: Codable, Equatable {
         intent = file
         guard canWrite, let url else { return }
         pending?.cancel()
-        let work = DispatchWorkItem { [url, failed] in
-            do {
-                let data = try JSONEncoder().encode(file)
-                try data.write(to: url, options: .atomic)
-            } catch {
-                failed(NSError(domain: "VelunePersistence", code: 2, userInfo: [NSLocalizedDescriptionKey: L10n.text("聚合列表设置保存失败：{value}", error.localizedDescription)]))
+        let work = DispatchWorkItem { [url, failed, problemTransport] in
+            ProblemWork.run(transport: problemTransport) {
+                do {
+                    let data = try JSONEncoder().encode(file)
+                    try data.write(to: url, options: .atomic)
+                } catch {
+                    ProblemWork.complete { failed(NSError(domain: "VelunePersistence", code: 2, userInfo: [NSLocalizedDescriptionKey: L10n.text("聚合列表设置保存失败：{value}", error.localizedDescription)])) }
+                }
             }
         }
         pending = work

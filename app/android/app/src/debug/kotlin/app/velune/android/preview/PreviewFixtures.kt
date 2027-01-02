@@ -3,6 +3,7 @@ package app.velune.android.preview
 import app.velune.bindings.application.WorkingDirectoryProject
 import app.velune.android.BackgroundTasksState
 import app.velune.android.ConversationState
+import app.velune.android.TurnControls
 import app.velune.android.ComposerState
 import app.velune.android.TranscriptState
 import app.velune.android.DeviceListing
@@ -16,6 +17,7 @@ import app.velune.bindings.application.ConversationActivityFact
 import app.velune.bindings.application.ComposerAttachment
 import app.velune.bindings.application.ComposerInput
 import app.velune.bindings.application.ComposerDraftEntry
+import app.velune.bindings.application.ComposerContextKey
 import app.velune.bindings.application.ComposerDraftAction
 import app.velune.bindings.application.ComposerDraftSource
 import app.velune.bindings.application.ComposerInputContent
@@ -39,6 +41,9 @@ import app.velune.bindings.conversation.ConversationTitle
 import app.velune.bindings.conversation.EditableMessage
 import app.velune.bindings.conversation.ApprovalMode
 import app.velune.bindings.conversation.InteractionKind
+import app.velune.bindings.conversation.AsyncQuestionDelivery
+import app.velune.bindings.conversation.InteractionQuestion
+import app.velune.bindings.conversation.InteractionReplyAccess
 import app.velune.bindings.conversation.InteractionOption
 import app.velune.bindings.conversation.MessageRole
 import app.velune.bindings.conversation.ModelSelection
@@ -140,7 +145,7 @@ internal object PreviewFixtures {
 
     val devices = listOf(
         DeviceSummary(macPeer, "工作室 Mac mini", DeviceStatus("已连接，直连 12 ms", Tone.Positive), true),
-        DeviceSummary(windowsPeer, "win-ws", DeviceStatus("已连接，中继 48 ms", Tone.Positive), true),
+        DeviceSummary(windowsPeer, "Windows PC", DeviceStatus("已连接，中继 48 ms", Tone.Positive), true),
         DeviceSummary("laptop", "MacBook Air", DeviceStatus("已停用", Tone.Neutral), true, enabled = false),
     )
 
@@ -315,7 +320,7 @@ internal object PreviewFixtures {
             composer = composer.copy(
                 draft = "当前草稿：补充安装步骤",
                 drafts = listOf("早期草稿：核对发版清单", "保留草稿：整理版本号", "另一台设备留下的草稿：补充验证截图").mapIndexed { index, text ->
-                    ComposerDraftEntry("preview-$index", ComposerDraftSource.RETAINED, null, null, text, 0L,
+                    ComposerDraftEntry("preview-$index", ComposerContextKey.Conversation("preview", "drafts"), ComposerDraftSource.RETAINED, null, null, text, 0L,
                         ComposerDraftAction.BindInput("preview-$index"))
                 },
             ),
@@ -501,13 +506,41 @@ internal object PreviewFixtures {
         val content = composer.content
         if (content.text.isEmpty() && content.attachments.isEmpty()) return composer.drafts
         return composer.drafts + ComposerDraftEntry(
-            id, ComposerDraftSource.RETAINED, null, null,
+            id, ComposerContextKey.Conversation("preview", "queue"), ComposerDraftSource.RETAINED, null, null,
             content.text.ifEmpty { content.attachments.first().name }, 0L,
             ComposerDraftAction.BindInput(id),
         )
     }
 
     fun newConversation() = ConversationState(loading = false, composer = ComposerState(ready = true))
+
+    fun asyncQuestionConversation(): ConversationState {
+        val id = "async-question-preview"
+        val interaction = RuntimeInteraction(
+            id,
+            InteractionKind.AsyncUserInput(
+                listOf(
+                    InteractionQuestion(
+                        "release-checks",
+                        "异步问题：发布前还需要确认什么？",
+                        emptyList(),
+                        false,
+                        defaultText = "已核对变更和回归结果，建议继续。",
+                        multiline = true,
+                    ),
+                ),
+                AsyncQuestionDelivery.CONVERSATION_INPUT,
+            ),
+        )
+        return completedConversation().copy(
+            interactions = listOf(interaction),
+            controls = TurnControls().copy(
+                interactionReplies = listOf(
+                    InteractionReplyAccess(id, allowed = true, answerInParent = false, reason = "提交后由 Codex 执行"),
+                ),
+            ),
+        )
+    }
 
     fun newConversationWithAttachment() = newConversation().run {
         copy(

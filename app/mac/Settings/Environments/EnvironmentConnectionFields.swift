@@ -170,6 +170,7 @@ final class EnvironmentConnectionFields {
         refresh()
         Task { [weak self] in
             guard let self else { return }
+            let problemWork = await ProblemWork.beginAsync(transport: store.transport)
             do {
                 let items = try await store.listCloudflareSandboxes(endpointURL: endpoint,
                                                                    authToken: token.flatMap(optionalRuntimeSetting), runtimeID: runtimeID)
@@ -178,7 +179,7 @@ final class EnvironmentConnectionFields {
                 lookupFeedback.finish(succeeded: true)
             } catch {
                 guard lookupID == id else { return }
-                lookupProblem = store.recordProblem(error, source: "listCloudflareSandboxes")
+                lookupProblem = store.recordProblem(error, source: "listCloudflareSandboxes", work: problemWork)
                 lookupFeedback.finish(succeeded: false)
             }
             lookupID = nil

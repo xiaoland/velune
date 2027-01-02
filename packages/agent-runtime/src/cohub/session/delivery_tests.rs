@@ -259,7 +259,40 @@ fn streaming_a_second_native_turn_preserves_the_previous_reply_and_outcome() {
                                     "blocks":[{"kind":"text","text":"second reply"}], "completed":false}
         }
     })).unwrap();
-    let turns = &session.snapshot().unwrap().transcript_turns;
+    let snapshot = session.snapshot().unwrap();
+    assert!(
+        snapshot
+            .messages
+            .iter()
+            .find(|message| message.id == "cohub-user:prev")
+            .unwrap()
+            .timestamp_unix_ms
+            .is_none()
+    );
+    let observed = snapshot
+        .messages
+        .iter()
+        .find(|message| message.id == "cohub-live:accepted")
+        .unwrap()
+        .timestamp_unix_ms;
+    assert!(observed.is_some());
+    session.apply_rpc_event(json!({
+        "type":"event", "event":"stream_update", "update":{
+            "turnRunning":true, "turnId":"accepted",
+            "liveAssistantMessage":{"id":"cohub-live:accepted","role":"assistant","blocks":[{"kind":"text","text":"second reply extended"}],"completed":false}
+        }
+    })).unwrap();
+    let snapshot = session.snapshot().unwrap();
+    assert_eq!(
+        snapshot
+            .messages
+            .iter()
+            .find(|message| message.id == "cohub-live:accepted")
+            .unwrap()
+            .timestamp_unix_ms,
+        observed
+    );
+    let turns = &snapshot.transcript_turns;
     assert_eq!(turns.len(), 2);
     assert_eq!(
         turns[0].last_reply().map(|reply| reply.message_id.as_str()),
@@ -301,5 +334,49 @@ fn streaming_maintenance_does_not_reopen_the_previous_user_turn() {
         snapshot
             .execution_ends()
             .contains_key("cohub-user:accepted")
+    );
+}
+
+#[test]
+fn message_time_cohub_recovered_active_turn_stays_unknown() {
+    let root = TempRoot::new("cohub-recovered-time");
+    let mut session = connect_fixture(
+        &root,
+        r#"#!/usr/bin/python3
+import json, sys
+for line in sys.stdin:
+    cmd = json.loads(line)
+    if cmd['type'] == 'init':
+        print(json.dumps(dict(type='event', event='snapshot', snapshot=dict(messages=[], executions=dict(records=[]), turnRunning=True, turnId='restored'))), flush=True)
+        print(json.dumps(dict(type='response', id=cmd['id'], ok=True, data={})), flush=True)
+"#,
+    );
+    let active = |turn: &str| {
+        json!({
+            "type":"event", "event":"stream_update", "update":{
+                "turnRunning":true, "turnId":turn,
+                "userMessage":{"id":format!("cohub-user:{turn}"),"role":"user","blocks":[],"completed":true},
+                "liveAssistantMessage":{"id":format!("cohub-live:{turn}"),"role":"assistant",
+                    "blocks":[{"kind":"text","text":"reply"}],"completed":false}
+            }
+        })
+    };
+    session.apply_rpc_event(active("restored")).unwrap();
+    let snapshot = session.snapshot().unwrap();
+    assert_eq!(snapshot.messages.len(), 2);
+    assert!(
+        snapshot
+            .messages
+            .iter()
+            .all(|message| message.timestamp_unix_ms.is_none())
+    );
+    session.apply_rpc_event(active("new")).unwrap();
+    let snapshot = session.snapshot().unwrap();
+    assert_eq!(snapshot.messages.len(), 2);
+    assert!(
+        snapshot
+            .messages
+            .iter()
+            .all(|message| message.timestamp_unix_ms.is_some())
     );
 }

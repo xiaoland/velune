@@ -77,7 +77,7 @@ struct CheckActionButtons {
         let format = UIGraphicsImageRendererFormat()
         format.scale = 2
         for (name, width, selecting, filter) in [
-            ("normal", 360, false, nil), ("active", 520, false, "RT3"),
+            ("normal", 360, false, nil), ("active", 520, false, "Android Phone"),
             ("batch", 260, true, nil), ("restored", 260, false, nil),
         ] {
             controls.update(canCreate: true, selecting: selecting, filterValue: filter)

@@ -288,6 +288,7 @@ impl CoreRuntime {
                 }
                 let (result, _, _) = self.dispatch_send(|core| {
                     core.send_turn(crate::local::conversations::TurnRequest {
+                        question_id: None,
                         submission_id: None,
                         cohub_source: velune_agent_runtime::cohub::CohubPromptSource::PublicApi,
                         source_runtime_id: source,

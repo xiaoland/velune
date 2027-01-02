@@ -2,8 +2,7 @@ use super::*;
 use velune_application_api::{
     CohubAgent, ComposerContextKey, ComposerTargetBasis, ComposerTargetChoices,
     ComposerTargetIdentity, ComposerTargetRequest, DeliveredSnapshot, HistoryComposerInput,
-    LocalConversation, ManagedComposerEffort, ModelEfforts, ModelSelection, NextTurnInput,
-    PermissionOptions, normalize_composer_target_choices,
+    LocalConversation, NextTurnInput, PermissionOptions, normalize_composer_target_choices,
 };
 
 impl CoreRuntime {
@@ -171,6 +170,15 @@ impl CoreRuntime {
         })?;
         let target = self
             .read_address_control_target(&head.context_runtime_id, &head.native_conversation_id);
+        let external_target = target.as_ref().ok().and_then(|target| {
+            target.clone().map(|target| {
+                self.control_observation_target(
+                    &head.context_runtime_id,
+                    &head.conversation.id,
+                    target,
+                )
+            })
+        });
         let access =
             self.observe_control_target(&head.context_runtime_id, &head.conversation.id, target);
         head.native_can_send = runtime_enabled;
@@ -183,9 +191,13 @@ impl CoreRuntime {
                 input_access: head.input_access,
                 can_send: admission.send.is_ok() && self.check_head_handoff(&head).is_ok(),
                 can_cancel: false,
-                can_switch: head.native_can_switch,
+                can_switch: head.native_can_switch
+                    && head.input_access != crate::conversation::InputAccess::ExternalQueue,
             },
             control_handoff: head.control_handoff,
+            external_controller: external_target
+                .as_ref()
+                .and_then(|target| self.control_observations.external_controller(target)),
         });
         Ok(Some(basis))
     }
@@ -260,22 +272,22 @@ impl CoreRuntime {
                 }
             });
         }
-        let validated_managed_effort = self.validated_managed_composer_effort(runtime, &input);
-        let model = velune_application_api::resolve_next_turn(input.clone()).model;
-        let knows_scope = runtime.type_id != RuntimeKind::Cohub
+        let next = velune_application_api::resolve_next_turn(input.clone());
+        let model = next.model.or(next.model_unavailable);
+        // A draft's selected project can supply a different Cohub Space.
+        // Only a known conversation scope may constrain the client observation.
+        if configured.instance().type_id != RuntimeKind::Cohub
             || request
                 .conversation_id
                 .as_deref()
-                .is_some_and(|id| LocalConversation::of(id).is_none());
-        if knows_scope {
-            input.known_efforts = self
-                .known_effort_levels(
-                    configured.instance(),
-                    agent,
-                    request.conversation_id.as_deref(),
-                    model.as_ref(),
-                )
-                .map(|levels| ModelEfforts { model, levels });
+                .is_some_and(|id| LocalConversation::of(id).is_none())
+        {
+            input.known_efforts = Some(self.effort_observation(
+                configured.instance(),
+                agent,
+                request.conversation_id.as_deref(),
+                model.as_ref(),
+            ));
         }
         Ok(ComposerTargetBasis {
             request,
@@ -283,29 +295,7 @@ impl CoreRuntime {
             context,
             default_runtime_id,
             input,
-            validated_managed_effort,
             history_input: None,
-        })
-    }
-
-    fn validated_managed_composer_effort(
-        &self,
-        runtime: &RuntimeInstance,
-        input: &NextTurnInput,
-    ) -> Option<ManagedComposerEffort> {
-        let choice = input.configured_choice();
-        let effort = choice.effort?;
-        let selection = choice.model?;
-        let ModelSelection::Managed { model_record_key } = &selection else {
-            return None;
-        };
-        self.validate_effort(runtime, Some(&selection), &effort)
-            .ok()?;
-        self.validate_model_selection(runtime, Some(&selection))
-            .ok()?;
-        Some(ManagedComposerEffort {
-            model_record_key: model_record_key.clone(),
-            effort,
         })
     }
 
@@ -486,7 +476,7 @@ mod tests {
                 ..Default::default()
             };
             let choice = TurnChoice {
-                model: Some(ModelSelection::Managed {
+                model: Some(velune_application_api::ModelSelection::Managed {
                     model_record_key: "managed".into(),
                 }),
                 effort: Some(effort.into()),

@@ -70,6 +70,12 @@ for line in sys.stdin:
         assert models["currentValue"] == "explicit-variant"
         assert thought["currentValue"] == "high"
         assert "synthetic instructions" in notes
+        if params["prompt"] == [{"type": "text", "text": "invalid-input"}]:
+            send(id=message["id"], error={"code": -32602, "message": "Fixture request has an invalid tool schema"})
+            continue
+        if params["prompt"] == [{"type": "text", "text": "weekly-quota"}]:
+            send(id=message["id"], error={"code": -32011, "message": "Your weekly usage quota has been exhausted"})
+            continue
         if params["prompt"] == [{"type": "text", "text": "quota"}]:
             send(id=message["id"], error={
                 "code": -32010,

@@ -88,14 +88,11 @@ extension Transport {
         }
     }
 
-    func runtimeModels(runtimeID: String, conversationID: String? = nil, project: String? = nil) throws -> [RuntimeModel] {
-        try runtimeModelSnapshot(runtimeID: runtimeID, conversationID: conversationID, project: project).models
-    }
-
-    /// The host's list with when it was read, whether it is being refreshed, and why the last refresh failed.
-    func runtimeModelSnapshot(runtimeID: String, conversationID: String? = nil, project: String? = nil, modelID: String? = nil) throws -> VeluneBindings.RuntimeModelCatalog {
+    /// The model catalog as observed and installed by the host.
+    func runtimeModelSnapshot(runtimeID: String, conversationID: String? = nil, project: String? = nil,
+                              modelID: String? = nil, mode: RuntimeModelReadMode = .automatic) throws -> VeluneBindings.RuntimeModelCatalog {
         try withApplication("runtimeModels", .reads, .configurationRead) {
-            try $0.runtimeModelsForSelection(runtimeId: runtimeID, conversationId: conversationID, project: project, modelId: modelID)
+            try $0.runtimeModelObservation(runtimeId: runtimeID, conversationId: conversationID, project: project, modelId: modelID, mode: mode)
         }
     }
 

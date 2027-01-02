@@ -93,18 +93,45 @@ import VeluneBindings
         conversationId: "sample-0", outcome: .cancelled)
     let silent = FinishedTurn(silent: true, sequence: 3, contextRuntimeId: stale.contextRuntimeID,
         conversationId: "sample-2", outcome: .completed)
-    let finished = ConversationActivity(sessions: [], finished: [completed, cancelled, silent], cursor: 3)
+    var backgroundOnly = running
+    backgroundOnly.ownRunning = false
+    backgroundOnly.backgroundRunning = true
+    backgroundOnly.backgroundTasksRunning = true
+    backgroundOnly.needsAttention = false
+    backgroundOnly.attentionCount = 0
+    backgroundOnly.blocksIdleSubmission = false
+    let finished = ConversationActivity(sessions: [backgroundOnly], finished: [completed, cancelled, silent], cursor: 3)
     local.applyConversationActivity(finished)
     localNotifier.observe(finished)
     precondition(activityWindow.focused !== background && background.store.isGenerating,
                  "验收应保留未选中标签的旧正文快照")
-    precondition(!background.store.tabIsRunning && !background.store.tabIsWaiting,
-                 "已结束的标签必须立即跟随设备状态，不能继续显示等待或运行")
+    precondition(!background.store.tabIsRunning && !background.store.tabIsWaiting &&
+                 background.store.tabListIndicator(status: .unread) == .init(activity: .backgroundTasks, unread: true),
+                 "主轮次结束后，尚有后台任务的标签必须立即切换为静态指示")
     precondition(submitted.count == 1 && submitted[0].content.body == "已完成"
                  && ConversationNotificationTarget(userInfo: submitted[0].content.userInfo) == localTarget,
                  "后台完成应提交正确的通知，取消和静默轮次应跳过")
+    let unreadRows = local.conversations.map { conversation in
+        var row = conversation
+        if row.id == stale.conversation.id { row.status = .unread; row.unread = true }
+        return row
+    }
+    local.directory.seedPreview(unreadRows)
+    let tabView = TabItemView(tab: background, bar: nil, model: activityWindow)
+    tabView.refresh()
+    precondition(!tabView.dot.isHidden && !tabView.icon.isHidden)
+    var waitingOnly = backgroundOnly
+    waitingOnly.needsAttention = true
+    waitingOnly.attentionCount = 1
+    local.applyConversationActivity(.init(sessions: [waitingOnly], finished: [], cursor: 3))
+    precondition(background.store.tabListIndicator(status: .unread) == .init(activity: .waiting, unread: true))
+    for selected in [false, true] {
+        tabView.selected = selected
+        tabView.refresh()
+        precondition(!tabView.dot.isHidden && !tabView.icon.isHidden && tabView.icon.contentTintColor == .systemOrange)
+    }
     activityWindow.noteWindowClosed()
-    note("PASS background completion: unselected tab clears its running and waiting states from device activity, and one completion notification targets that tab")
+    note("PASS background completion: unselected tab switches to the background-work indicator, and one completion notification targets that tab")
 
     let transport = Transport(stateDirectory: home.appendingPathComponent("hub"), resourcesDirectory: Bundle.main.resourceURL!)
     let hub = DeviceHub(local: transport)

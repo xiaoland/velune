@@ -9,6 +9,9 @@ import app.velune.bindings.conversation.ConversationSummary
 import app.velune.bindings.conversation.ConversationTitle
 import app.velune.bindings.conversation.ControlHandoff
 import app.velune.bindings.conversation.InputAccess
+import app.velune.bindings.conversation.ExternalController
+import app.velune.bindings.conversation.TakeoverAvailability
+import app.velune.bindings.conversation.TakeoverMethod
 import app.velune.bindings.conversation.ModelSelection
 import app.velune.bindings.conversation.QueuePause
 import app.velune.bindings.conversation.QueueWait
@@ -108,6 +111,56 @@ class ComposerSubmissionTest {
     private val preparing = ContextPreparation("head", "work", "next", true, false, true, false)
 
     @Test
+    fun externalQueueUsesHolderSettingsWithoutLocalNextTurnAndScopesTakeoverFailure() {
+        val owner = ExternalController("Codex", true, TakeoverAvailability("owner", TakeoverMethod.SESSION, null, null))
+        val current = failed.copy(
+            conversation = child.conversation!!.copy(id = "existing", parentConversationId = null),
+            controls = TurnControls(inputAccess = InputAccess.EXTERNAL_QUEUE, canQueue = true, externalController = owner),
+            execution = TurnExecutionState(),
+            composer = ComposerState(draft = "draft", ready = true),
+        )
+        assertTrue(current.canSubmitNextTurn)
+        assertEquals(SubmitAction.QUEUE, current.submitAction(false))
+        assertFalse(current.executionSettings().canEdit)
+        val request = checkNotNull(current.takeoverRequest)
+        assertFalse(current.copy(takeoverPending = request).canSubmitNextTurn)
+        val failedTakeover = current.copy(takeoverFailure = TakeoverFailure(request, "failure"))
+        assertEquals("failure", failedTakeover.currentTakeoverFailure)
+        assertNull(failedTakeover.copy(conversation = current.conversation!!.copy(id = "other")).currentTakeoverFailure)
+        val changed = owner.copy(takeover = owner.takeover.copy(ownerToken = "new"))
+        assertNull(failedTakeover.copy(controls = current.controls.copy(externalController = changed)).currentTakeoverFailure)
+        val unavailable = owner.copy(takeover = owner.takeover.copy(method = null, unavailableReason = "running"))
+        assertNull(failedTakeover.copy(controls = current.controls.copy(externalController = unavailable)).takeoverRequest)
+        assertNull(failedTakeover.copy(controls = current.controls.copy(externalController = unavailable)).currentTakeoverFailure)
+        assertNull(failedTakeover.copy(controls = TurnControls()).currentTakeoverFailure)
+        assertEquals("draft", failedTakeover.composer.draft)
+    }
+
+    @Test
+    fun interruptedTurnReleasesSendEvenWhenTheUserTypedAnotherDraftBeforeTheReceipt() {
+        val first = failed.copy(composer = failed.composer.copy(draft = "first"))
+        val message = OutgoingMessage("first-id", first.composer.content, null)
+        for (action in listOf(null, FollowUpSubmission.QUEUE, FollowUpSubmission.STEER)) {
+            val pending = first.beginTurnSubmission(message.takeIf { action == null }, action)
+            val waiting = pending.copy(composer = failed.composer.copy(draft = "next", attachments = listOf(file)))
+            val previousFinished = waiting.finishAction(turnSubmission = false)
+            assertFalse(previousFinished.canSubmitNextTurn)
+            assertEquals(pending.submissionProgress, previousFinished.submissionProgress)
+            val finished = previousFinished.copy(busy = true, submittingFollowUp = action).finishAction(turnSubmission = true)
+            assertFalse(finished.pendingOperation)
+            assertNull(finished.submissionProgress)
+            assertNull(finished.outgoing)
+            assertEquals(waiting.composer.content, finished.composer.content)
+            assertTrue(finished.canSubmitNextTurn)
+            assertEquals(SubmitAction.SEND, finished.submitAction(recovering = false))
+        }
+        val accepted = message.copy(acknowledged = true)
+        val finished = first.beginTurnSubmission(message).copy(outgoing = accepted).finishAction(turnSubmission = true)
+        assertEquals(accepted, finished.outgoing)
+        assertNull(finished.submissionProgress)
+    }
+
+    @Test
     fun executionSettingsUseTheAccessRulesOfTheirOwnEditor() {
         assertEquals(ExecutionSettingsAccess.READ_ONLY, child.executionSettings().access)
         assertFalse(child.executionSettings().canEdit)
@@ -151,6 +204,19 @@ class ComposerSubmissionTest {
     }
 
     @Test
+    fun delayedLocalEnqueueDoesNotClearANewDraftWithTheSameText() {
+        val draft = ComposerDraft()
+        val text = ComposerState(draft = "follow up", ready = true, disconnected = true)
+        draft.edit(text.content)
+        val sameInput = draft.pendingClear()
+        assertTrue(sameInput())
+        assertTrue(failed.copy(composer = text).canSubmitNextTurn)
+        draft.edit(text.copy(draft = "").content)
+        draft.edit(text.content)
+        assertFalse(sameInput())
+    }
+
+    @Test
     fun onlyAnEmptyDraftOnTheOriginalRuntimeCanContinue() {
         assertEquals(SubmitAction.RESUME, failed.submitAction(false))
         assertEquals(SubmitAction.RESUME, failed.copy(composer = failed.composer.copy(draft = "   \n")).submitAction(false))
@@ -163,6 +229,22 @@ class ComposerSubmissionTest {
         assertNull(child.submitAction(false))
         assertNull(failed.copy(controls = failed.controls.copy(inputAccess = InputAccess.EXTERNAL_CONTROLLER)).submitAction(false))
         assertNull(failed.copy(controls = failed.controls.copy(controlHandoff = ControlHandoff.RELEASED)).submitAction(false))
+    }
+
+    @Test
+    fun catalogDisplayStatesDoNotDisableSend() {
+        val draft = failed.copy(composer = failed.composer.copy(draft = "next"))
+        for (execution in listOf(
+            draft.execution.copy(loadingModelCatalog = true),
+            draft.execution.copy(modelCatalogFailure = "offline"),
+            draft.execution.copy(modelCatalogNote = "retained", modelCatalogFailure = "offline"),
+            draft.execution.copy(catalogModels = emptyList()),
+            draft.execution.copy(explicitTurnChoice = TurnChoice(model = app.velune.bindings.conversation.ModelSelection.Native(null, "saved"))),
+        )) {
+            val state = draft.copy(execution = execution)
+            assertTrue(state.canSubmitNextTurn)
+            assertEquals(SubmitAction.SEND, state.submitAction(false))
+        }
     }
 
     @Test

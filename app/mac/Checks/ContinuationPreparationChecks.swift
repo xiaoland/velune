@@ -32,7 +32,7 @@ private final class ContinuationCheckBackend: @unchecked Sendable {
                 let result: ContinuationRequirement
                 if state.checking > 0 { state.checking -= 1; result = .checking("synthetic-requirements") }
                 else if let detail = state.preflightFailure { result = .failed(detail) }
-                else { result = state.required ? .summary(state.basisOverride ?? basis, state.defaultIssue) : .ready }
+                else { result = state.required ? .summary(state.basisOverride ?? basis, (state.basisOverride ?? basis).catalog ?? .init(), state.defaultIssue) : .ready }
                 let gate = state.requirementsGate; state.requirementsGate = nil
                 return (result, gate)
             }
@@ -61,7 +61,6 @@ private final class ContinuationCheckBackend: @unchecked Sendable {
     var capturedText: String?
     var capturedAttachmentPaths: [String] = []
     var holdSend = false
-    var retainedInputs: [ComposerModel] = []
 }
 @MainActor private final class ContinuationCheckFixture {
     let device: DeviceStore
@@ -88,14 +87,14 @@ private final class ContinuationCheckBackend: @unchecked Sendable {
         let models = [RuntimeModel(selection: alpha, name: "Alpha", reasoningEfforts: ["low", "high"]),
                       RuntimeModel(selection: beta, name: long ? "Beta " + String(repeating: "Long source-compatible model name ", count: 8) : "Beta", reasoningEfforts: ["low", "high"])]
         let basis = NextTurnInput(runtimeId: "sample-instance", runtimeType: device.runtimeTypes.first,
-            providers: [], catalog: models,
+            providers: [], catalog: RuntimeModelCatalog.preview(models).observation,
             turnSettings: [.init(runtimeId: "sample-instance", model: "alpha", effort: "low", modelSelection: alpha)],
             conversationRuntimeId: "sample-instance", modelRecordKey: nil, kept: nil, runtimeChoices: nil,
             newConversation: .chosen(choice: TurnChoice()))
         backend = ContinuationCheckBackend(basis: basis)
         let piModel = ModelSelection.native(providerId: "synthetic-target", modelId: "pi-target-model")
         target = resolveNextTurn(input: NextTurnInput(runtimeId: "sample-review", runtimeType: device.runtimeTypes.first,
-            providers: [], catalog: [.init(selection: piModel, name: "Pi 接续模型", reasoningEfforts: ["low", "high"])],
+            providers: [], catalog: RuntimeModelCatalog.preview([.init(selection: piModel, name: "Pi 接续模型", reasoningEfforts: ["low", "high"])]).observation,
             turnSettings: [], conversationRuntimeId: "sample-instance", modelRecordKey: nil,
             kept: TurnChoice(model: piModel, effort: "high"), runtimeChoices: nil,
             newConversation: .chosen(choice: TurnChoice())))
@@ -110,10 +109,7 @@ private final class ContinuationCheckBackend: @unchecked Sendable {
             send: { session in
                 observer.sends += 1; observer.capturedText = session.text; observer.capturedAttachmentPaths = session.attachments.map(\.path)
                 if !observer.holdSend { session.accepted() }
-            }, finish: { _ in observer.finishes += 1 },
-            retainInput: { model in
-                if !observer.retainedInputs.contains(where: { $0 === model }) { observer.retainedInputs.append(model) }
-            })
+            }, finish: { _ in observer.finishes += 1 })
     }
     func close() { store.close() }
 }
@@ -185,9 +181,13 @@ private final class ContinuationCheckBackend: @unchecked Sendable {
         default: fatalError("必须保留派发结果的不确定性")
         }
         session.finishSubmission(outcome)
-        require(session.phase == .failed && session.isPresented && !f.input.isEmpty && f.observer.sends == 1,
-                "接续回执失败必须退出发送中并保留输入，不能自动重发")
-        session.cancel()
+        if case .interrupted(_, .deliveryUnknown) = outcome {
+            require(session.phase == .closed && !session.isPresented, "结果未知不在原表单提供隐式重发")
+        } else {
+            require(session.phase == .failed && session.isPresented, "确定未发送可在原表单核对")
+            session.cancel()
+        }
+        require(!f.input.isEmpty && f.observer.sends == 1, "客户端不应自行清除或重发")
         require(f.observer.finishes == 1, "失败后可以结束接续")
         f.close()
     }
@@ -213,25 +213,13 @@ private final class ContinuationCheckBackend: @unchecked Sendable {
         require(f.backend.withState { $0.requestIDs == [nil, nil, "synthetic-requirements"] && $0.selectedModel == f.beta && $0.effort == "high" && $0.queueCalls == 1 }, "每次确认fresh读/精确Checking并保留手选")
         f.close(); passed("确认重新预检，Checking同ID完成后仅一次原子受理")
     }
-    for accepted in [false, true] {
+    do {
         let f = fixture(); let session = f.session(); session.start(); wait { session.phase == .ready }
         f.input.restoreSavedDraft(.init(text: "后来新草稿", attachments: []))
-        f.backend.withState { $0.queueFailure = !accepted }; session.proceed()
-        if accepted { wait { f.observer.finishes == 1 } } else { wait { session.phase == .failed } }
-        require(f.input.submission == "后来新草稿", "ACK或失败不覆盖后来稿")
-        if !accepted { require(f.observer.retainedInputs.first?.savedDraft == .init(text: session.text, attachments: session.attachments) && !session.isPresented, "失败经既有保留输入恢复捕获，不自动弹表单"); session.close() }
-        f.close(); passed(accepted ? "真实接受只按revision消费，原composer后来输入保留" : "受理失败保留新草稿并找回旧capture，不自动弹表单")
-    }
-    for edited in [false, true] {
-        let f = fixture(); let session = f.session(); session.start(); wait { session.phase == .ready }
-        f.input.restoreSavedDraft(.init(text: "后来输入", attachments: []))
-        f.backend.withState { $0.queueFailure = true }; session.proceed(); wait { session.phase == .failed }
-        let recovered = f.observer.retainedInputs.first!
-        if edited { recovered.restoreSavedDraft(.init(text: "恢复副本又修改", attachments: [])) }
-        f.backend.withState { $0.queueFailure = false }; session.proceed(); wait { f.observer.finishes == 1 }
-        require(edited ? recovered.submission == "恢复副本又修改" : recovered.isEmpty, "重试接受按恢复副本revision消费")
-        require(f.input.submission == "后来输入", "恢复副本不抢回新草稿")
-        f.close(); passed(edited ? "恢复副本已修改时重试接受保留它" : "恢复副本未修改时重试接受消费它，避免重复输入")
+        session.proceed(); wait { f.observer.finishes == 1 }
+        require(f.input.submission == "后来新草稿", "接续准备不能覆盖后来稿")
+        require(f.backend.withState { $0.queueCalls == 0 }, "捕获内容已改变，不能提交另一个版本")
+        f.close(); passed("接续确认前输入已换，不派发并保留当前输入")
     }
     do {
         let f = fixture(); let gate = DispatchSemaphore(value: 0); let session = f.session()
@@ -252,14 +240,14 @@ private final class ContinuationCheckBackend: @unchecked Sendable {
     }
     do {
         let f = fixture(); let session = f.session(); session.start(); wait { session.phase == .ready }; session.choose(.model(selection: f.beta))
-        var basis = f.backend.basis; basis.catalog = basis.catalog?.filter { $0.selection != f.beta }; f.backend.withState { $0.basisOverride = basis }
+        var basis = f.backend.basis; basis.catalog?.lastGood?.models.removeAll { $0.selection == f.beta }; f.backend.withState { $0.basisOverride = basis }
         session.proceed(); wait { session.phase == .ready }
         require(session.modelIssue != nil && session.modelTitle == "所选摘要模型不可用" && !session.canProceed && f.backend.withState { $0.queueCalls == 0 }, "失效不fallback/计费")
         session.close(); f.close(); passed("fresh模型失效只提示重选，不静默回退或受理")
     }
     do {
         let f = fixture(); var basis = f.backend.basis
-        basis.catalog?.append(.init(selection: f.target.model!, name: "同名Native", reasoningEfforts: ["high"]))
+        basis.catalog?.lastGood?.models.append(.init(selection: f.target.model!, name: "同名Native", reasoningEfforts: ["high"]))
         f.backend.withState { $0.basisOverride = basis }; let session = f.session(); session.start(); wait { session.phase == .ready }
         require(session.summaryChoice.model == nil, "Native同ID不证明同账户")
         session.close(); f.close(); passed("跨运行时Native同名仍默认源账户")

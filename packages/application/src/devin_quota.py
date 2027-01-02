@@ -49,7 +49,8 @@ def query(server, method, metadata):
     plan = json.loads(raw)["userStatus"]["planStatus"]
     return {period + field: plan[period + field]
             for period in ("daily", "weekly")
-            for field in ("QuotaRemainingPercent", "QuotaResetAtUnix")}
+            for field in ("QuotaRemainingPercent", "QuotaResetAtUnix")
+            if period + field in plan}
 
 
 if __name__ == "__main__":

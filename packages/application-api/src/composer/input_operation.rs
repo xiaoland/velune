@@ -21,6 +21,12 @@ pub enum ComposerInputOperation {
         expected_revision: Option<u64>,
         content: ComposerInputContent,
     },
+    RetainDraft {
+        context: ComposerContextKey,
+        input_id: String,
+        content: ComposerInputContent,
+        outcome_unknown: bool,
+    },
     EnsureTarget {
         context: ComposerContextKey,
         seed: ComposerTargetChoices,
@@ -56,5 +62,39 @@ pub enum ComposerInputOperation {
     },
     Forget {
         context: ComposerContextKey,
+    },
+    RegisterSubmission {
+        registration: ComposerSubmissionRegistration,
+    },
+    RegisterEditSubmission {
+        submission_id: String,
+        context: ComposerContextKey,
+        content: ComposerInputContent,
+    },
+    /// A side chat question has no shared draft: its client keeps the text, and only the
+    /// delivery outcome is recorded.
+    RegisterSideChatSubmission {
+        submission_id: String,
+        side_chat_id: String,
+    },
+    BeginSubmission {
+        submission_id: String,
+    },
+    ResolveSubmission {
+        submission_id: String,
+        status: ComposerSubmissionStatus,
+        conversation_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[uniffi(default = None)]
+        queued: Option<bool>,
+    },
+    QuerySubmission {
+        submission_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[uniffi(default = None)]
+        original: Option<ComposerSubmissionRegistration>,
+    },
+    DiscardSubmission {
+        submission_id: String,
     },
 }

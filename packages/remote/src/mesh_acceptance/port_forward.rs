@@ -90,7 +90,7 @@ fn forward_opens_a_local_page_preserving_private_path_without_sharing_it_with_th
         let mut received = vec![];
         upstream.read_to_end(&mut received).await.unwrap();
         assert_eq!(received, request);
-        let response = b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\n\r\nArtideck";
+        let response = b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\n\r\nPreview!";
         upstream.write_all(response).await.unwrap();
         upstream.shutdown().await.unwrap();
         received.clear();

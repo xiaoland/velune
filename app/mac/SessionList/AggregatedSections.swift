@@ -161,6 +161,7 @@ extension AggregatedListModel {
             } else if var current = signals {
                 current.waiting += next.waiting
                 current.running += next.running
+                current.backgroundRunning += next.backgroundRunning
                 current.failed += next.failed
                 current.unread += next.unread
                 signals = current

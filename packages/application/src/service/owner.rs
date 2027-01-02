@@ -11,6 +11,7 @@ use super::{
     mcp_configuration::{ConfigurationWorker, RemoteConfigBridge},
     runtime_catalog::CatalogWorker,
     shutdown_wait::ShutdownImpactWatch,
+    tracked_submission::{SubmissionEvidenceScan, SubmissionSettlement},
     workspace_projection::WorkspaceJobs,
 };
 use crate::{
@@ -65,6 +66,7 @@ impl OwnerStep {
                 command = Some(request.command.kind());
                 ("owner_execute", "execute")
             }
+            Job::SettleSubmission(_) => ("owner_execute", "settle_submission"),
             Job::Progress(progress) => {
                 event = Some(*progress);
                 ("owner_event", "progress")
@@ -173,6 +175,8 @@ pub(super) struct Owner {
     /// List requests that need a scan the pending refresh does not cover.
     pub(super) deferred_list_waiters: Vec<ListWaiter>,
     pub(super) execution_replies: ExecutionReplies,
+    pub(super) submission_evidence: SubmissionEvidenceScan,
+    pub(super) submission_settlements: BTreeMap<String, SubmissionSettlement>,
     pub(super) handoff: handoff::HandoffState,
     pub(super) change_waits: Vec<change_feed::ChangeWait>,
     shutdown_watches: Vec<ShutdownImpactWatch>,
@@ -260,6 +264,8 @@ impl Owner {
             executable_check_id: 0,
             pending_search_views: Vec::new(),
             execution_replies: ExecutionReplies::default(),
+            submission_evidence: SubmissionEvidenceScan::default(),
+            submission_settlements: BTreeMap::new(),
             handoff: handoff::HandoffState::new(),
             change_waits: Vec::new(),
             shutdown_watches: Vec::new(),
@@ -469,6 +475,9 @@ impl Owner {
                         self.signal(OwnerEvent::Changes);
                     }
                 }
+                Ok(Job::SettleSubmission(settlement)) => {
+                    self.settle_submission(settlement);
+                }
                 Ok(Job::Progress(event)) => {
                     self.wakes[&event].queued.swap(false, Ordering::AcqRel);
                     if let Some(telemetry) = &telemetry {
@@ -612,6 +621,7 @@ impl Owner {
                 self.finish_reaping_reads();
                 self.schedule_queued_attachment_work();
                 self.finish_execution_commands();
+                self.observe_submission_queue(false);
                 if self.has_queued_handoffs() {
                     self.signal(OwnerEvent::Handoff);
                 }
@@ -627,6 +637,7 @@ impl Owner {
             }
             OwnerEvent::Cohub => {
                 self.application.runtime.advance_cohub_observations();
+                self.observe_submission_queue(false);
                 self.schedule_cohub_observation();
                 if self.application.runtime.observes_cohub_history() {
                     self.schedule_cohub_liveness(self.owner_sender.clone());
@@ -651,6 +662,7 @@ impl Owner {
             OwnerEvent::Scheduled => self.application.runtime.advance_scheduled_events(),
             OwnerEvent::Restart => {
                 self.application.runtime.advance_restart_resume();
+                self.observe_submission_queue(true);
                 None
             }
             OwnerEvent::Handoff => {
@@ -675,6 +687,7 @@ impl Owner {
                 self.expire_observation_leases(Instant::now());
                 self.observation_deadline()
             }
+            OwnerEvent::SubmissionSettlement => self.advance_submission_settlements(),
         };
         self.arm(event, deadline);
     }

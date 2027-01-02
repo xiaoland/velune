@@ -25,7 +25,8 @@ import VeluneBindings
         let agent: NetworkAgentID
         let title: String
         let subtitle: String
-        let state: ResourceSyncState
+        let state: ResourceSyncState?
+        let syncIssue: String?
         let blocked: String?
         let version: String
         let copy: ResourceTemplateSummary?
@@ -103,7 +104,7 @@ import VeluneBindings
 
     private func render() {
         let all = bindings
-        let visible = agent == nil ? all : all.filter { $0.resource.item.isVeluneMCP || $0.status.isEnabled || !$0.scopeRules.isEmpty }
+        let visible = agent == nil ? all : all.filter { $0.resource.item.isVeluneMCP || $0.syncIssue != nil || $0.status.isEnabled || !$0.scopeRules.isEmpty }
         let available = all.filter { $0.blocked == nil && !$0.status.isEnabled }
         let relevant = network.nodes.filter { node in
             if let agent { return node.peer == agent.peer }
@@ -131,7 +132,7 @@ import VeluneBindings
                 hint = L10n.text("{0}（{1}）", item.item.kind.templateTitle, item.sourceName)
             } else { hint = item.item.kind.templateTitle }
             return Row(key: binding.resource.key, agent: binding.agent.key, title: title, subtitle: hint,
-                       state: binding.status, blocked: binding.blocked, version: binding.resource.item.version, copy: binding.copy,
+                       state: binding.status, syncIssue: binding.syncIssue, blocked: binding.blocked, version: binding.resource.item.version, copy: binding.copy,
                        rules: binding.scopeRules, scope: binding.scopeTitle)
         }
         let hint: String?
@@ -179,7 +180,10 @@ import VeluneBindings
             if agent == nil {
                 for (binding, line) in zip(visible, lines) { scopeViews[binding.agent.key] = line }
             }
-            rows += lines
+            for (binding, line) in zip(visible, lines) {
+                rows.append(line)
+                if let issue = binding.syncIssue { rows.append(syncFailureRow(binding, issue: issue)) }
+            }
         }
         if let highlight, let row = scopeViews[highlight.agent] { mark(row) }
         for note in notes { rows.append(caption(note, lines: 0)) }
@@ -216,11 +220,18 @@ import VeluneBindings
             let line = scopeRow(binding)
             scopeViews[binding.agent.key] = line
             rows.append(line)
+            if let issue = binding.syncIssue { rows.append(syncFailureRow(binding, issue: issue)) }
         }
         let stack = ToolUI.column(rows, spacing: 0)
         for row in rows { ToolUI.width(row, in: stack) }
         ToolUI.pin(stack, in: group.contentView!, inset: 1)
         return group
+    }
+
+    private func syncFailureRow(_ binding: NetworkBinding, issue: String) -> NSView {
+        let library = binding.target.library
+        return ReadFailureView(title: L10n.text("{0}：{1}", binding.agent.instance.name, issue), detail: nil,
+                               retryDisabled: library.isRefreshing) { library.reload(manual: true) }
     }
 
     private func scopeRow(_ binding: NetworkBinding) -> NSView {
@@ -337,6 +348,7 @@ import VeluneBindings
     }
 
     private func row(_ binding: NetworkBinding, entry: Row) -> ToolUI.StatusRow {
+        guard entry.state != nil else { return (ToolUI.label(entry.title), caption(entry.state.title), nil) }
         let toggle = ToolToggle(entry.title, checked: entry.state.isEnabled) { [weak self] on in
             guard let self else { return }
             previous = nil
@@ -364,7 +376,7 @@ import VeluneBindings
         let unavailable = binding.target.issue != nil
         let status = caption(unavailable ? L10n.text("不可用") : entry.state.title, lines: 2)
         status.toolTip = entry.blocked ?? entry.state.title
-        if case .pending = entry.state {
+        if case .pending? = entry.state {
             let sync = ToolButton(L10n.text("同步")) { [weak self] in
                 guard let self else { return }
                 network.enable([binding], in: view.window)
@@ -448,7 +460,7 @@ import VeluneBindings
 
     private func actions(_ row: NetworkBinding) -> NSButton {
         let menu = NSMenu.workspace()
-        if case .drifted = row.status {
+        if case .drifted? = row.status {
             menu.command(L10n.text("查看差异…")) { [weak self] in self?.review(row) }
             menu.divider()
             if row.canTakeNative {
@@ -458,7 +470,7 @@ import VeluneBindings
             }
         }
         let missing: Bool
-        if case .missing = row.status { missing = true } else { missing = false }
+        if case .missing? = row.status { missing = true } else { missing = false }
         menu.command(missing ? L10n.text("按资源库重新创建") : L10n.text("用资源库的内容覆盖")) { [weak self] in
             guard let self else { return }
             network.enable([row], overwrite: true, in: actionWindow)

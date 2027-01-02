@@ -118,7 +118,7 @@ struct RawModelOption {
     id: String,
     name: String,
     #[serde(default)]
-    reasoning_efforts: Vec<String>,
+    reasoning_efforts: Option<Vec<String>>,
     #[serde(default)]
     is_default: bool,
 }
@@ -334,7 +334,8 @@ pub fn fork_conversation(
     Ok((raw.space_id, project_read(raw.read)))
 }
 
-fn project_read(raw: RawReadResponse) -> Retained<CohubHistoryRead> {
+fn project_read(mut raw: RawReadResponse) -> Retained<CohubHistoryRead> {
+    super::failures::normalize_messages(&mut raw.history.messages);
     let history = History {
         native_read_state: raw.history.native_read_state,
         native_id: raw.history.native_id,
@@ -345,6 +346,7 @@ fn project_read(raw: RawReadResponse) -> Retained<CohubHistoryRead> {
         executions: raw.history.executions,
         can_resume: raw.history.can_resume,
         native_turns: Vec::new(),
+        legacy_codex: false,
     };
     Retained::from_parts(
         CohubHistoryRead {

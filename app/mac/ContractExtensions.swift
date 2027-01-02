@@ -255,7 +255,7 @@ extension RuntimeFailureKind {
 extension InputAccess {
     var composerTitle: String {
         switch self {
-        case .editable: L10n.text("可输入")
+        case .editable, .externalQueue: L10n.text("可输入")
         case .checkingControl: L10n.text("正在检查")
         case .externalController: L10n.text("会话已锁定")
         case .controlUnavailable: L10n.text("暂不可发送")
@@ -265,7 +265,7 @@ extension InputAccess {
     }
     var composerPlaceholder: String {
         switch self {
-        case .editable: L10n.text("输入消息")
+        case .editable, .externalQueue: L10n.text("输入消息")
         case .checkingControl: L10n.text("正在检查会话控制权…")
         case .externalController: L10n.text("可继续编辑草稿，控制权释放后可发送")
         case .controlUnavailable: L10n.text("可继续编辑草稿，确认会话控制权后可发送")
@@ -275,7 +275,7 @@ extension InputAccess {
     }
     var message: String? {
         switch self {
-        case .editable: nil
+        case .editable, .externalQueue: nil
         case .checkingControl: L10n.text("正在检查会话控制权…")
         case .externalController: L10n.text("另一个客户端正在控制此会话。草稿可继续编辑，控制权释放后可发送。")
         case .controlUnavailable: L10n.text("暂时无法确认会话控制权，正在重试。请检查代理连接。")

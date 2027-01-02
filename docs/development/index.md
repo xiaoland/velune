@@ -10,7 +10,7 @@
 | Rust 全量或单个用例 | [准备本机或远端依赖](cohub-sdk.md#准备测试依赖) · [测试命令](validation.md#rust-验证) · [依赖治理](validation.md#依赖治理) |
 | 发送、排队、分叉与恢复 | [跨运行时执行契约](validation.md#执行边界) · [Pi 回环测试](validation.md#pi-回环测试) |
 | 原生界面 | [三端场景与复现步骤](native-clients.md) · [界面状态](validation.md#界面状态) · [图标对齐](validation.md#图标对齐) |
-| 移动端实机操作 | [日常版重装与选设备](../deployment/development.md#移动端日常版重装) · [iPad 与 iPhone 真机验收](validation.md#ipad-与-iphone-真机验收) |
+| 移动端实机操作 | [移动端安装与选设备](../deployment/development.md#移动端安装与设备选择) · [iPad 与 iPhone 真机验收](validation.md#ipad-与-iphone-真机验收) |
 
 ## 按平台查接口
 

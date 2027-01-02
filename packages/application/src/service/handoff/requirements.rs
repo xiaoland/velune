@@ -17,7 +17,6 @@ pub(in crate::service) struct HandoffRequirementFacts {
     pub(in crate::service) required: bool,
     pub(in crate::service) source_provider_id: Option<String>,
     pub(in crate::service) source_model_id: Option<String>,
-    pub(in crate::service) models: Vec<velune_application_api::RuntimeModel>,
     pub(in crate::service) default_model_issue: Option<String>,
 }
 
@@ -35,7 +34,6 @@ pub(in crate::service) fn read_handoff_requirement_facts(
                 required: false,
                 source_provider_id: None,
                 source_model_id: None,
-                models: Vec::new(),
                 default_model_issue: None,
             },
             DataRetention::default(),
@@ -43,37 +41,14 @@ pub(in crate::service) fn read_handoff_requirement_facts(
     }
     let source = velune_agent_runtime::history::codex_thread_model(history, native_id)
         .map_err(|error| (error.code().to_owned(), error.to_string()))?;
-    let default_model_issue = None;
-    let listed = velune_agent_runtime::history::codex_models_for_provider(history, &source.1)
-        .map_err(|error| (error.code().to_owned(), error.to_string()))?;
-    Ok(source
-        .zip(listed)
-        .map(|((source_model_id, source_provider_id), listed)| {
-            let models = listed
-                .into_iter()
-                .filter(|item| {
-                    item.model.provider_id.as_deref() == Some(source_provider_id.as_str())
-                })
-                .map(|item| velune_application_api::RuntimeModel {
-                    is_default: item.model.id == source_model_id,
-                    selection: velune_application_api::ModelSelection::Native {
-                        provider_id: item.model.provider_id,
-                        model_id: item.model.id,
-                    },
-                    name: item.model.name,
-                    provider_model_id: None,
-                    reasoning_efforts: item.reasoning_efforts,
-                    managed_unavailable: None,
-                })
-                .collect();
-            HandoffRequirementFacts {
-                required: true,
-                source_provider_id: Some(source_provider_id),
-                source_model_id: Some(source_model_id),
-                models,
-                default_model_issue,
-            }
-        }))
+    Ok(source.map(
+        |(source_model_id, source_provider_id)| HandoffRequirementFacts {
+            required: true,
+            source_provider_id: Some(source_provider_id),
+            source_model_id: Some(source_model_id),
+            default_model_issue: None,
+        },
+    ))
 }
 
 pub(in crate::service) struct HandoffRequirementEntry {
@@ -169,7 +144,36 @@ impl Owner {
                         && entry.conversation_id == conversation_id
                         && entry.target_runtime_id == target_runtime_id
                 })
-                .map(|entry| entry.status.clone())
+                .map(|entry| {
+                    let mut status = entry.status.clone();
+                    if let Requirements::PortableSummaryRequired {
+                        model_observation, ..
+                    } = &mut status
+                        && let Some(provider) = entry
+                            .facts
+                            .as_ref()
+                            .and_then(|facts| facts.source_provider_id.as_deref())
+                        && let Ok(observation) = self.application.runtime.serve(
+                            Focus::Conversation(conversation_id.clone()),
+                            Login::Allows,
+                            |core| {
+                                core.handoff_summary_observation(
+                                    entry
+                                        .source
+                                        .as_ref()
+                                        .map_or(source_runtime_id.as_str(), |source| {
+                                            source.physical_runtime_id.as_str()
+                                        }),
+                                    &conversation_id,
+                                    provider,
+                                )
+                            },
+                        )
+                    {
+                        *model_observation = observation;
+                    }
+                    status
+                })
                 .unwrap_or_else(|| Requirements::Failed {
                     code: "request_expired".into(),
                     detail: "预检已过期，请重新检查接续条件".into(),
@@ -304,37 +308,64 @@ impl Owner {
         let Some(entry) = self.handoff.requirements.entries.get(&request_id) else {
             return;
         };
-        let source_runtime_id = entry.source_runtime_id.clone();
-        let basis_runtime_id = entry
-            .source
-            .as_ref()
-            .map(|source| source.physical_runtime_id.clone())
-            .unwrap_or_else(|| source_runtime_id.clone());
+        let source_runtime_id = entry.source.as_ref().map_or_else(
+            || entry.source_runtime_id.clone(),
+            |source| source.physical_runtime_id.clone(),
+        );
+        let conversation_id = entry.conversation_id.clone();
         let result = result.map(Arc::new);
         let status = match &result {
             Ok(facts) if !facts.required => Requirements::Ready,
             Ok(facts) => match (&facts.source_provider_id, &facts.source_model_id) {
-                (Some(provider), Some(model)) => match self.application.runtime.serve(
-                    Focus::Conversation(entry.conversation_id.clone()),
-                    Login::Allows,
-                    |core| {
-                        Ok(core.handoff_summary_basis(
-                            &basis_runtime_id,
-                            model,
-                            provider,
-                            facts.models.clone(),
-                        ))
-                    },
-                ) {
-                    Ok(summary_basis) => Requirements::PortableSummaryRequired {
-                        summary_basis: Box::new(summary_basis),
-                        default_model_issue: facts.default_model_issue.clone(),
-                    },
-                    Err(error) => Requirements::Failed {
-                        code: "requirements_unavailable".into(),
-                        detail: error.to_string(),
-                    },
-                },
+                (Some(provider), Some(model)) => {
+                    use crate::local::model_selection::SharedRuntimeCatalog;
+                    let read = self
+                        .application
+                        .runtime
+                        .serve(Focus::None, Login::Allows, |core| {
+                            core.prepare_shared_runtime_catalog(
+                                &source_runtime_id,
+                                Some(&conversation_id),
+                                None,
+                                None,
+                                velune_application_api::RuntimeModelReadMode::Automatic,
+                            )
+                        });
+                    if let Ok(
+                        SharedRuntimeCatalog::Load(read) | SharedRuntimeCatalog::Refresh(_, read),
+                    ) = read
+                    {
+                        self.queue_runtime_catalog(read, self.owner_sender.clone());
+                    }
+                    match self.application.runtime.serve(
+                        Focus::Conversation(conversation_id.clone()),
+                        Login::Allows,
+                        |core| {
+                            let basis =
+                                core.handoff_summary_basis(&source_runtime_id, model, provider);
+                            let observation = core
+                                .handoff_summary_observation(
+                                    &source_runtime_id,
+                                    &conversation_id,
+                                    provider,
+                                )
+                                .unwrap_or_default();
+                            Ok((basis, observation))
+                        },
+                    ) {
+                        Ok((summary_basis, model_observation)) => {
+                            Requirements::PortableSummaryRequired {
+                                summary_basis: Box::new(summary_basis),
+                                model_observation,
+                                default_model_issue: facts.default_model_issue.clone(),
+                            }
+                        }
+                        Err(error) => Requirements::Failed {
+                            code: "requirements_unavailable".into(),
+                            detail: error.to_string(),
+                        },
+                    }
+                }
                 _ => Requirements::Failed {
                     code: "source_model_unavailable".into(),
                     detail: "无法确认来源会话当前模型，请刷新后重试".into(),

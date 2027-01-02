@@ -36,6 +36,7 @@ struct ConversationTranscript {
     private var messages: [String: DeliveredMessage] = [:]
     private var payloads: [String: DeliveredMessage] = [:]
     private(set) var requestVersion: UInt64 = 0
+    var observationCursor: UInt64 = 0
     private(set) var needsFullSnapshot = false
     private var workIntent: [String: Bool] = [:]
 
@@ -64,7 +65,7 @@ struct ConversationTranscript {
 
     var watch: ConversationWatch? {
         guard !needsFullSnapshot, let current = snapshot else { return nil }
-        return ConversationWatch(runtimeId: current.contextRuntimeId, conversationId: current.conversation.id, since: current.cursor)
+        return ConversationWatch(runtimeId: current.contextRuntimeId, conversationId: current.conversation.id, since: current.cursor, observationCursor: observationCursor)
     }
 
     mutating func install(_ next: DeliveredSnapshot, requestedAt: UInt64) -> Bool {
@@ -96,6 +97,7 @@ struct ConversationTranscript {
                 workIntent[segment.id] = true
             }
         }
+        if snapshot?.conversation.id != next.conversation.id || snapshot?.contextRuntimeId != next.contextRuntimeId { observationCursor = 0 }
         snapshot = next
         return true
     }

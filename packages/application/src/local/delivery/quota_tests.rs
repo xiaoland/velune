@@ -29,6 +29,7 @@ fn text_message(id: &str, text: &str) -> Message {
         id: id.into(),
         role: MessageRole::Assistant,
         timestamp_unix_ms: None,
+        timestamp_is_observed: false,
         blocks: vec![MessageBlock::Text { text: text.into() }],
         turn_settings: None,
         turn_usage: None,

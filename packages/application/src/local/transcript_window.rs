@@ -92,6 +92,11 @@ pub(super) fn merge_history<'a>(
     pages: impl Iterator<Item = &'a HistorySnapshot> + Clone,
 ) {
     use crate::conversation::ConversationTitle;
+    for page in pages.clone().filter(|page| page.legacy_codex) {
+        let confirmations =
+            super::legacy_history_identity::confirm_legacy_users(&recent.messages, &page.messages);
+        super::legacy_history_identity::apply_confirmations(recent, &confirmations);
+    }
     if !matches!(
         recent.conversation.title,
         ConversationTitle::Native(_) | ConversationTitle::Generated(_)
@@ -134,6 +139,7 @@ pub(super) fn merge_history<'a>(
             .filter(|message| !obsolete.contains(message.id.as_str())),
         &mut recent.messages,
         |message| &message.id,
+        |recent, older| recent.inherit_metadata(older),
     );
     overlay_older(
         pages
@@ -141,6 +147,7 @@ pub(super) fn merge_history<'a>(
             .flat_map(|page| page.executions.records.iter()),
         &mut recent.executions.records,
         |record| &record.id,
+        |_, _| {},
     );
     for page in pages.clone() {
         for id in &page.work_notification_ids {
@@ -182,6 +189,7 @@ fn overlay_older<'a, T: Clone + 'a>(
     older: impl Iterator<Item = &'a T>,
     recent: &mut Vec<T>,
     id: impl Fn(&T) -> &str,
+    merge: impl Fn(&mut T, &T),
 ) {
     let mut older = older.peekable();
     if older.peek().is_none() {
@@ -190,15 +198,22 @@ fn overlay_older<'a, T: Clone + 'a>(
     let ordinals: std::collections::HashMap<_, _> = recent
         .iter()
         .enumerate()
-        .map(|(index, row)| (id(row), index))
+        .map(|(index, row)| (id(row).to_owned(), index))
         .collect();
     let mut seen = std::collections::HashSet::new();
-    let mut insertions = BTreeMap::<usize, Vec<T>>::new();
+    let mut insertions = BTreeMap::<usize, Vec<&str>>::new();
+    let mut missing = std::collections::HashMap::<&str, T>::new();
     let mut pending = Vec::new();
     let mut boundary = 0;
     for row in older {
         let key = id(row);
+        if let Some(&index) = ordinals.get(key) {
+            merge(&mut recent[index], row);
+        }
         if !seen.insert(key) {
+            if let Some(previous) = missing.get_mut(key) {
+                merge(previous, row);
+            }
             continue;
         }
         if let Some(&index) = ordinals.get(key) {
@@ -209,7 +224,8 @@ fn overlay_older<'a, T: Clone + 'a>(
                 boundary = index + 1;
             }
         } else {
-            pending.push(row.clone());
+            missing.insert(key, row.clone());
+            pending.push(key);
         }
     }
     if !pending.is_empty() {
@@ -220,13 +236,87 @@ fn overlay_older<'a, T: Clone + 'a>(
     }
     let mut result = Vec::with_capacity(recent.len() + seen.len());
     for (index, row) in std::mem::take(recent).into_iter().enumerate() {
-        if let Some(mut insert) = insertions.remove(&index) {
-            result.append(&mut insert);
+        if let Some(insert) = insertions.remove(&index) {
+            result.extend(
+                insert
+                    .into_iter()
+                    .map(|key| missing.remove(key).expect("history row")),
+            );
         }
         result.push(row);
     }
-    for mut insert in insertions.into_values() {
-        result.append(&mut insert);
+    for insert in insertions.into_values() {
+        result.extend(
+            insert
+                .into_iter()
+                .map(|key| missing.remove(key).expect("history row")),
+        );
     }
     *recent = result;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::conversation::{Message, MessageRole};
+    use crate::local::execution::gateway_execution_tests::snapshot;
+
+    #[test]
+    fn message_time_history_fills_live_metadata_without_reordering() {
+        let mut recent = snapshot("pi:time-test");
+        let row = |id: &str, timestamp_unix_ms| Message {
+            id: id.into(),
+            role: MessageRole::User,
+            timestamp_unix_ms,
+            timestamp_is_observed: false,
+            completed: true,
+            blocks: vec![],
+            turn_settings: None,
+            turn_usage: None,
+            branch_point: None,
+            agent_source: None,
+            phase: None,
+            delivery: Default::default(),
+        };
+        recent.messages = vec![row("same", None), row("next", Some(2))];
+        recent.messages[1].timestamp_is_observed = true;
+        let mut history = snapshot("pi:time-test");
+        let mut known = row("same", Some(10));
+        known.branch_point = Some("native-branch".into());
+        known.turn_settings = Some(Default::default());
+        known.turn_usage = Some(crate::conversation::TurnUsage {
+            input_tokens: Some(42),
+            ..Default::default()
+        });
+        history.messages = vec![row("earlier", None), known, row("next", Some(20))];
+        let page = HistorySnapshot::from(history);
+        let mut overlap = snapshot("pi:time-test");
+        overlap.messages = vec![row("earlier", None), row("earlier-known", Some(5))];
+        let overlap = HistorySnapshot::from(overlap);
+        let mut oldest = snapshot("pi:time-test");
+        oldest.messages = vec![row("earlier-known", None)];
+        let oldest = HistorySnapshot::from(oldest);
+        merge_history(&mut recent, [&oldest, &overlap, &page].into_iter());
+        assert_eq!(
+            recent
+                .messages
+                .iter()
+                .map(|m| m.id.as_str())
+                .collect::<Vec<_>>(),
+            ["earlier-known", "earlier", "same", "next"]
+        );
+        assert_eq!(recent.messages[0].timestamp_unix_ms, Some(5));
+        assert_eq!(recent.messages[1].timestamp_unix_ms, None);
+        assert_eq!(recent.messages[2].timestamp_unix_ms, Some(10));
+        assert_eq!(
+            recent.messages[2].branch_point.as_deref(),
+            Some("native-branch")
+        );
+        assert_eq!(recent.messages[3].timestamp_unix_ms, Some(20));
+        assert!(recent.messages[2].turn_settings.is_some());
+        assert_eq!(
+            recent.messages[2].turn_usage.as_ref().unwrap().input_tokens,
+            Some(42)
+        );
+    }
 }

@@ -91,7 +91,9 @@ impl NativeSession {
             "DeepSeek",
             None,
         )?;
-        if let Some(detail) = &end.notice {
+        if let Some((failure, detail)) = &end.failure {
+            self.runtime_failure(*failure, detail);
+        } else if let Some(detail) = &end.notice {
             self.notice(detail);
         }
         self.dsh_settle_usage();
@@ -154,8 +156,10 @@ impl NativeSession {
                     id,
                     role: crate::conversation::MessageRole::Assistant,
                     timestamp_unix_ms: None,
+                    timestamp_is_observed: false,
                     blocks: Vec::new(),
                 });
+                message.set_native_time(crate::activity::record_unix_ms(update));
                 if thought {
                     message
                         .blocks
@@ -184,6 +188,7 @@ impl NativeSession {
                     id,
                     role: MessageRole::Tool,
                     timestamp_unix_ms: None,
+                    timestamp_is_observed: false,
                     blocks: Vec::new(),
                 });
                 let (old_title, old_state, old_output) = std::mem::take(&mut message.blocks)

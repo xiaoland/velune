@@ -137,7 +137,6 @@ final class DeviceQuotaStore: ObservableObject {
             quotaReadsPending[id] = nil
             quotaReadsQueued.remove(id)
             interestedProviders.remove(id)
-            device?.clearActivityProblem("quota:\(id)")
         }
         // A route can introduce a daily cap on an already visible account. Refresh the
         // observation without treating the change as a new login or losing its history.
@@ -186,7 +185,7 @@ final class DeviceQuotaStore: ObservableObject {
                     try transport.providerQuota(gatewayID: binding.gatewayID, providerID: binding.providerID, refresh: refresh)
                 })
             }
-            DispatchQueue.main.async { self?.accept(results, token: token) }
+            ProblemWork.complete { self?.accept(results, token: token) }
         }
     }
 
@@ -209,10 +208,10 @@ final class DeviceQuotaStore: ObservableObject {
             switch result {
             case .success(let quota):
                 observations[id] = Observation(binding: expected, value: quota)
-                device.clearActivityProblem("quota:\(id)")
+                device.clearActivityProblem("quota:\(expected.gatewayID.utf8.count):\(expected.gatewayID):\(id)")
                 if !quota.refreshing { settleRefresh(id, observation: quota) }
             case .failure(let failure):
-                device.recordProblem(failure, source: L10n.text("读取额度"), activityKey: "quota:\(id)")
+                device.recordProblem(failure, source: L10n.text("读取额度"), activityKey: "quota:\(expected.gatewayID.utf8.count):\(expected.gatewayID):\(id)")
                 settleRefresh(id, failure: L10n.diagnostic(failure.localizedDescription))
             }
         }
@@ -235,7 +234,7 @@ final class DeviceQuotaStore: ObservableObject {
     private func composerTargetMatches(_ request: ComposerQuotaRequest, owner: ConversationStore) -> Bool {
         guard let device, device === owner.device, !device.isShuttingDown else { return false }
         return request.conversationID == (owner.isDraft ? nil : owner.snapshot?.conversation.id)
-            && request.conversationCursor == owner.snapshot?.cursor
+            && request.recordedQuota == owner.recordedQuotaFacts
             && request.binding == composerBinding(runtimeID: request.runtimeID)
             && request.configurationRevision == device.configurationRevision
             && request.providerReportRevision == device.providerReportRevision
@@ -308,7 +307,7 @@ final class DeviceQuotaStore: ObservableObject {
         let since = quotaAlertCursor
         device.performOnQueue { [weak self] in
             let result = Result { try transport.quotaAlerts(since: since) }
-            DispatchQueue.main.async {
+            ProblemWork.complete {
                 guard let self, let device = self.device else { return }
                 self.quotaAlertPollPending = false
                 switch result {

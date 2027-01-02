@@ -217,6 +217,17 @@ impl CoreRuntime {
         })
     }
 
+    pub(in crate::local) fn persist_native_queue_head(
+        &self,
+        head: follow_up::QueuedTurn,
+    ) -> Result<(), RuntimeError> {
+        let mut turn = self.capture_restart_turn()?.turn;
+        turn.resume_pending = false;
+        turn.queue = self.session.send_queue.recovered_tail();
+        turn.queue.push_front(head);
+        store_ledger(&self.options.home_directory, vec![turn])
+    }
+
     pub(in crate::local) fn observe_restart_shutdown(&mut self) {
         let Some(candidate) = self
             .restart_shutdown

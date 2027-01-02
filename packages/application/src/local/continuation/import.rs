@@ -112,7 +112,7 @@ impl ContextImporter {
                         history,
                         &imported.ownership,
                     ) {
-                        return Err(RuntimeError::invalid_message(format!(
+                        return Err(RuntimeError::copy_created(format!(
                             "建立 Codex 历史索引失败：{error}；新副本无法清理：{cleanup}；恢复路径：{}",
                             imported.ownership.source_path().display()
                         )));

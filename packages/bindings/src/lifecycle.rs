@@ -20,6 +20,8 @@ impl VeluneApplication {
             trace_carrier: None,
             composer_authority: None,
             diagnostics,
+            resource_catalog_install: Default::default(),
+            model_catalog_install: Default::default(),
             #[cfg(all(feature = "local-runtime", feature = "remote"))]
             remote_service: Arc::new(Mutex::new(None)),
         })
@@ -39,6 +41,8 @@ impl VeluneApplication {
             trace_carrier,
             composer_authority,
             diagnostics: self.diagnostics.clone(),
+            resource_catalog_install: self.resource_catalog_install.clone(),
+            model_catalog_install: self.model_catalog_install.clone(),
             #[cfg(all(feature = "local-runtime", feature = "remote"))]
             remote_service: self.remote_service.clone(),
         }))
@@ -242,6 +246,8 @@ impl VeluneApplication {
                 trace_carrier: self.trace_carrier.clone(),
                 composer_authority: self.composer_authority.clone(),
                 diagnostics: self.diagnostics.clone(),
+                resource_catalog_install: self.resource_catalog_install.clone(),
+                model_catalog_install: self.model_catalog_install.clone(),
                 #[cfg(all(feature = "local-runtime", feature = "remote"))]
                 remote_service: self.remote_service.clone(),
             }))

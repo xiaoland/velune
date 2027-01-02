@@ -224,10 +224,14 @@ func stickyExplanation(_ strategy: RoutingStrategy) -> String {
         }
         toggle.setAccessibilityIdentifier("settings-route-enabled")
         form.section(route.name, trailing: ToolUI.row(toggle, compaction, edit))
+        let modelID = SettingsControls.identifier(route.recordKey)
+        modelID.textColor = .secondaryLabelColor
+        modelID.alignment = .right
+        form.row(L10n.text("模型 ID"), modelID, trailing: true)
         let policy = SettingsFormView()
         policy.row(L10n.text("策略"), ToolUI.label(route.policyLabel))
         policy.row(L10n.text("会话保持"), ToolUI.label(route.affinityLabel))
-        policy.note(L10n.text("{0}{1}", route.strategy.explanation, route.affinityHelp))
+        policy.note(L10n.text("{0}{1}", route.policyExplanation, route.affinityHelp))
         policy.note(L10n.text("跳过需要登录、冷却中或已达上限的模型。遇到限流或连接故障时，允许重试的请求会切换模型。"))
         if providers.contains(where: { $0.composition.cliBinary != nil }) {
             policy.note(L10n.text("已交给 CLI 的请求不会自动改派。"))

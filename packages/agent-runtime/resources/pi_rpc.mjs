@@ -2,6 +2,7 @@ import { readFileSync } from "node:fs";
 import { dirname, isAbsolute, join } from "node:path";
 import { createRequire } from "node:module";
 import { pathToFileURL } from "node:url";
+import { observePiCompactions } from "./pi_transcript.mjs";
 import { resolvePiSdk } from "./pi_sdk.mjs";
 import { attachBackgroundNotificationCancellation } from "./pi_background_work.mjs";
 const args = process.argv.slice(2);
@@ -63,9 +64,9 @@ function observeRecovery(session, isAborting) {
       const edit = branch.findLast(entry => entry.type === "context_edit" && entry.targetId === tail.id);
       if (!event.aborted && edit?.replacement !== null) return;
       if (recovery) {
-        const compaction = branch.findLast(entry => entry.type === "compaction");
-        if (compaction) manager.appendCustomEntry("velune.execution-retry", {
-          entryId:tail.id, compactionId:compaction.id,
+        const compactionId = event.veluneCompactionEntryId;
+        if (compactionId) manager.appendCustomEntry("velune.execution-retry", {
+          entryId:tail.id, compactionId,
         });
       } else {
         manager.appendCustomEntry("velune.execution-settled", {
@@ -116,6 +117,7 @@ async function main() {
   if (modelsPath) process.env.VELUNE_PI_MODELS_PATH = modelsPath;
   else delete process.env.VELUNE_PI_MODELS_PATH;
   const sdk = await installation.importSdk();
+  const {sessionEntryToContextMessages} = await installation.importModule("dist/core/session-manager.js");
   const compactionReserves = new Map(Object.entries(JSON.parse(process.env.VELUNE_PI_COMPACTION_RESERVES ?? "{}")));
   delete process.env.VELUNE_PI_COMPACTION_RESERVES;
   const configuredReserve = model => model ? compactionReserves.get(`${model.provider}/${model.id}`) : undefined;
@@ -207,6 +209,7 @@ async function main() {
     validateReserve(model);
     const result = await sdk.createAgentSessionFromServices({services,sessionManager,model,thinkingLevel:"off",sessionStartEvent});
     const isAborting = attachBackgroundNotificationCancellation(result.session);
+    observePiCompactions(result.session, sessionEntryToContextMessages);
     observeRecovery(result.session, isAborting);
     observeDialogSignals(result.session);
     if (result.session.model !== model) validateReserve(result.session.model);

@@ -659,6 +659,7 @@ fn queued_edits_and_steering_validate_the_conversation_source() {
             },
         },
         |runtime_id, conversation_id| Command::SteerTurn {
+            submission_id: None,
             runtime_id,
             conversation_id,
             turn: crate::ComposedTurn {

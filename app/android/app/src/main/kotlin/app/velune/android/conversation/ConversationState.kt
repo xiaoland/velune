@@ -26,6 +26,8 @@ data class ConversationState(
     val contextRuntimeId: String = "",
     val refreshing: Boolean = false,
     val backgroundTasks: BackgroundTasksState = BackgroundTasksState(),
+    val takeoverPending: TakeoverRequest? = null,
+    val takeoverFailure: TakeoverFailure? = null,
     val controls: TurnControls = TurnControls(),
     val execution: TurnExecutionState = TurnExecutionState(),
     val composer: ComposerState = ComposerState(),
@@ -33,7 +35,7 @@ data class ConversationState(
     val transcript: TranscriptState = TranscriptState(),
     val collaboration: CollaborationState = CollaborationState(),
 ) {
-    internal val pendingOperation: Boolean get() = busy || submittingTurn || pendingStop != null ||
+    internal val pendingOperation: Boolean get() = busy || submittingTurn || pendingStop != null || takeoverPending != null ||
         replyingInteractionId != null || composer.uploadingAttachment || execution.switchingRuntime ||
         queue.changesInProgress.isNotEmpty()
 
@@ -49,7 +51,7 @@ data class ConversationState(
     val awaitingTurnUpdate: Boolean get() = running || controls.inputAccess == InputAccess.CHECKING_CONTROL ||
         controls.inputAccess == InputAccess.EDITABLE && !controls.canSend
     val usesCurrentRuntime: Boolean get() = execution.selectedRuntimeId == contextRuntimeId
-    val canResumeQueue: Boolean get() = queue.awaitingResume && controls.acceptsInput && !running && !busy &&
+    val canResumeQueue: Boolean get() = queue.awaitingResume && controls.inputAccess == InputAccess.EDITABLE && controls.acceptsInput && !running && !busy &&
         queue.changesInProgress.isEmpty()
     val isChildConversation: Boolean get() = conversation?.parentConversationId != null
     internal val canEditDraft: Boolean get() = !isChildConversation

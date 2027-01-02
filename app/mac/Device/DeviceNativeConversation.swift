@@ -56,7 +56,7 @@ extension DeviceStore {
         performOnQueue { [weak self] in
             do {
                 if let address = try transport.openNativeConversation(runtimeID: conversation.runtimeID, conversationID: conversation.id) {
-                    DispatchQueue.main.async {
+                    ProblemWork.complete {
                         guard let url = URL(string: address), NSWorkspace.shared.open(url) else {
                             self?.recordProblem(L10n.text("无法打开原生会话网页"), source: L10n.text("在原生代理查看"))
                             return
@@ -64,7 +64,7 @@ extension DeviceStore {
                     }
                 }
             } catch {
-                DispatchQueue.main.async { self?.recordProblem(error, source: L10n.text("在原生代理查看")) }
+                ProblemWork.complete { self?.recordProblem(error, source: L10n.text("在原生代理查看")) }
             }
         }
     }

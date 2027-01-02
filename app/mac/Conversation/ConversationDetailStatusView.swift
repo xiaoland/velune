@@ -33,7 +33,7 @@ import AppKit
 
 @MainActor final class ConversationDetailStatusView: ConversationAccessorySlot {
     private enum State: Equatable {
-        case hidden, deleting, forking, connectionLost, recovery(String)
+        case hidden, deleting, forking, connectionLost, observation(String), recovery(String)
     }
 
     private var state: State = .hidden
@@ -54,6 +54,7 @@ import AppKit
         else if store.isDeletingMessage { next = .deleting }
         else if store.isForking { next = .forking }
         else if store.followUp.guestConnectionLost { next = .connectionLost }
+        else if let failure = store.projection.observationFailure { next = .observation(failure) }
         else if let recovery { next = .recovery(recovery.id) }
         else { next = .hidden }
 
@@ -67,6 +68,10 @@ import AppKit
             case .connectionLost:
                 let notice = ReadFailureView(title: L10n.text("与客机的连接已断开"), detail: L10n.text("客机可能仍在执行。"),
                                              icon: "wifi.exclamationmark")
+                notice.edgeInsets = NSEdgeInsets(top: 10, left: 0, bottom: 10, right: 0)
+                display(notice)
+            case .observation(let detail):
+                let notice = ReadFailureView(title: L10n.text("会话内容可能过期"), detail: detail, icon: "exclamationmark.circle")
                 notice.edgeInsets = NSEdgeInsets(top: 10, left: 0, bottom: 10, right: 0)
                 display(notice)
             case .recovery(let id):

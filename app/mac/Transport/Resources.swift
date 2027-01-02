@@ -11,10 +11,6 @@ extension Transport {
         }
     }
 
-    func listResourceTemplates() throws -> [ResourceTemplateSummary] {
-        try withApplication("listResourceTemplates", .reads, .read) { try $0.listResourceTemplates() }
-    }
-
     func readResourceTemplate(_ id: String) throws -> ResourceTemplate {
         try withApplication("readResourceTemplate", .reads, .read) { try $0.readResourceTemplate(templateId: id) }
     }
@@ -63,10 +59,6 @@ extension Transport {
         try withApplication("adoptRuntimeResource", .writes, .write) {
             try $0.adoptRuntimeResource(runtimeId: runtimeID, kind: kind, path: path)
         }
-    }
-
-    func resourceSyncStatus() throws -> [ResourceSyncStatus] {
-        try withApplication("resourceSyncStatus", .reads, .read) { try $0.resourceSyncStatus() }
     }
 
     func resourceDrift(runtimeID: String, templateID: String) throws -> [ResourceDriftFile] {

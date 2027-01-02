@@ -224,19 +224,23 @@ impl<'a> ListRow<'a> {
                 .is_some_and(|activity| activity.needs_attention)
                 || self.failed);
         if preferences.grouping == ConversationBrowserGrouping::Status && !archived {
-            let mut groups = Vec::with_capacity(2);
+            let mut groups = Vec::with_capacity(3);
             if attention {
                 groups.push(ListGroup::Status(ConversationStatusGroup::Attention));
             }
-            groups.push(ListGroup::Status(
-                if self.activity.is_some_and(|activity| activity.running) {
-                    ConversationStatusGroup::Running
-                } else if self.unread {
-                    ConversationStatusGroup::Review
-                } else {
-                    ConversationStatusGroup::Idle
-                },
-            ));
+            let running = self.activity.is_some_and(|activity| activity.running);
+            if running {
+                groups.push(ListGroup::Status(ConversationStatusGroup::Running));
+            }
+            match super::conversation_activity_status(self.activity, self.unread) {
+                crate::ConversationActivityStatus::Unread => {
+                    groups.push(ListGroup::Status(ConversationStatusGroup::Review))
+                }
+                crate::ConversationActivityStatus::Read if !running => {
+                    groups.push(ListGroup::Status(ConversationStatusGroup::Idle))
+                }
+                _ => {}
+            }
             return groups;
         }
         if preferences.attention_first && attention {
@@ -280,13 +284,20 @@ impl<'a> ListRow<'a> {
         {
             signals.waiting += 1;
         }
-        if self.activity.is_some_and(|activity| activity.running) {
+        if self.activity.is_some_and(|activity| activity.own_running) {
             signals.running += 1;
+        } else if self
+            .activity
+            .is_some_and(|activity| activity.background_running)
+        {
+            signals.background_running += 1;
         }
         if self.failed {
             signals.failed += 1;
         }
-        if self.unread && !self.activity.is_some_and(|activity| activity.running) {
+        if super::conversation_activity_status(self.activity, self.unread)
+            == crate::ConversationActivityStatus::Unread
+        {
             signals.unread += 1;
         }
     }

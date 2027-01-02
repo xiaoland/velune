@@ -16,7 +16,10 @@ use velune_application::{
     config::RuntimeInstance,
     conversation::{EditPlacement, MessageRole, RunState, RuntimeKind},
 };
-use velune_application_api::{AgentHarnessBindingSummary, RuntimeEnvironmentSpec};
+use velune_application_api::{
+    AgentHarnessBindingSummary, ComposerInputOperation, ComposerSubmissionStatus,
+    RuntimeEnvironmentSpec, composer_submission_id,
+};
 use velune_test_support::{TempRoot, wait_until};
 
 #[path = "send_turn/scheduling.rs"]
@@ -329,10 +332,17 @@ fn check_queued_native_effort(chosen_effort: Option<&str>, dispatched_effort: &s
         conversation_id: Some(CONVERSATION.into()),
         project: None,
         model_id: None,
+        mode: Default::default(),
     }) else {
         panic!("expected model catalog");
     };
-    assert!(catalog.iter().any(|model| model.is_default));
+    assert!(
+        catalog
+            .retained_models()
+            .unwrap_or_default()
+            .iter()
+            .any(|model| model.is_default)
+    );
     fixture.execute(Command::SendTurn {
         submission_id: None,
         source_runtime_id: "synthetic".into(),
@@ -564,6 +574,7 @@ fn side_chat_with_removed_worktree_delivers_reply_through_snapshot_polling() {
         let Err(error) = fixture.service.execute(
             ClientViewId("sender".into()),
             Command::SendSideChat {
+                submission_id: None,
                 side_chat_id: side_id.clone(),
                 target_runtime_id: address.into(),
                 selection: None,
@@ -594,7 +605,8 @@ fn side_chat_with_removed_worktree_delivers_reply_through_snapshot_polling() {
         }
     }
 
-    let Response::SendSideChat(result) = fixture.execute(Command::SendSideChat {
+    let ask = |submission_id: &str| Command::SendSideChat {
+        submission_id: Some(submission_id.into()),
         side_chat_id: side_id.clone(),
         target_runtime_id: "synthetic".into(),
         selection: None,
@@ -605,9 +617,43 @@ fn side_chat_with_removed_worktree_delivers_reply_through_snapshot_polling() {
             permission_mode: None,
             attachments: vec![],
         },
-    }) else {
+    };
+    let conclusion = |submission_id: &str| {
+        let Response::ManageComposerInputs(update) =
+            fixture.execute(Command::ManageComposerInputs {
+                operation: ComposerInputOperation::QuerySubmission {
+                    submission_id: submission_id.into(),
+                    original: None,
+                },
+            })
+        else {
+            panic!("expected a submission receipt")
+        };
+        update.submission.unwrap().status
+    };
+    // A client that gave up waiting asks first; the question arriving late must not run.
+    let late = composer_submission_id("00000000-0000-4000-8000-0000000000a1".into());
+    assert_eq!(conclusion(&late), ComposerSubmissionStatus::NotSent);
+    let Err(error) = fixture
+        .service
+        .execute(ClientViewId("test".into()), ask(&late))
+    else {
+        panic!("a sealed side chat question was sent")
+    };
+    assert_eq!(error.code, "submission_not_dispatched");
+
+    let submission = composer_submission_id("00000000-0000-4000-8000-0000000000a2".into());
+    let Response::SendSideChat(result) = fixture.execute(ask(&submission)) else {
         panic!("expected a side chat send response")
     };
+    assert_eq!(conclusion(&submission), ComposerSubmissionStatus::Accepted);
+    let Err(error) = fixture
+        .service
+        .execute(ClientViewId("test".into()), ask(&submission))
+    else {
+        panic!("the same side chat question was sent twice")
+    };
+    assert_eq!(error.code, "message_delivery_accepted");
     let sent = result.snapshot.unwrap();
     assert!(!sent.actions.can_send);
 

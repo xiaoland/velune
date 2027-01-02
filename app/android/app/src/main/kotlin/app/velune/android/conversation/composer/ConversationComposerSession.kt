@@ -1,7 +1,7 @@
 package app.velune.android
 
+import app.velune.bindings.conversation.InputAccess
 import app.velune.bindings.BindingException
-import app.velune.bindings.application.ComposedTurn
 import app.velune.bindings.application.ComposerContextKey
 import app.velune.bindings.application.ComposerInput
 import app.velune.bindings.application.ComposerDraftSource
@@ -9,16 +9,19 @@ import app.velune.bindings.application.ComposerInputContent
 import app.velune.bindings.application.ComposerInputOperation
 import app.velune.bindings.application.ComposerInputState
 import app.velune.bindings.application.ComposerInputUpdate
+import app.velune.bindings.application.ComposerSubmissionReceipt
+import app.velune.bindings.application.ComposerSubmissionRegistration
 import app.velune.bindings.application.ComposerTarget
 import app.velune.bindings.application.ComposerTargetChoices
 import app.velune.bindings.application.DataTopic
 import app.velune.bindings.application.ComposerTargetRequest
 import app.velune.bindings.application.FailureClass
-import app.velune.bindings.application.FirstTurnComposer
 import app.velune.bindings.application.NextTurn
 import app.velune.bindings.application.RuntimeModel
+import app.velune.bindings.application.RuntimeModelReadMode
 import app.velune.bindings.application.SnapshotResult
 import app.velune.bindings.application.TurnChoice
+import app.velune.bindings.application.composerDraftsForContext
 import app.velune.bindings.application.draftConversationId
 import app.velune.bindings.conversation.ModelSelection
 import java.util.UUID
@@ -37,7 +40,6 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
-
 internal class ConversationComposerSession(
     private val conversation: ConversationModel,
     initialDraft: String?,
@@ -48,23 +50,24 @@ internal class ConversationComposerSession(
     private val state get() = conversation.mutableState
     private val target get() = conversation.target
     private val snapshot get() = conversation.snapshot
-
     private val transfersText = initialDraft != null
     private val draft = ComposerDraft()
     private var composerOwner: String? = null
+    val ownerForDelivery: String? get() = composerOwner
     var composerRevision: ULong? = null
         private set
-    private var submittingInput: ComposerInputContent? = null
     private val selection = ComposerTargetSelection()
-    private val creation = ConversationCreation(conversation, selection)
+    val creation = ConversationCreation(conversation, selection)
     private var composerCacheBlocked = false
     private var composerLoaded = false
     private var awaitingQueueWithdrawal = false
     private val composerLock = Mutex()
-    private val catalog = ComposerModelCatalog(scope) { request ->
+    private val submissionChecks = SubmissionChecks(conversation)
+    private var pendingImports: List<RetainedComposerInput> = emptyList()
+    private val catalog = ComposerModelCatalog(scope) { request, mode ->
         val id = snapshot?.conversation?.id ?: (target as? ConversationTarget.Existing)?.conversationId
         hub.requests.read(peer, NativeOperation.CONFIGURATION_READ, id) {
-            it.runtimeModelsFor(request.runtimeId, request.conversationId, request.projectId)
+            it.runtimeModelObservation(request.runtimeId, request.conversationId, request.projectId, request.modelId, mode)
         }
     }
     private var composerSave: Job? = null
@@ -81,19 +84,16 @@ internal class ConversationComposerSession(
         if (initialDraft != null && initialDraft != state.value.composer.draft) {
             val destinationInput = content()
             if (destinationInput.text.isNotEmpty()) {
-                val retained = RetainedComposerInput(destinationInput)
-                state.updateComposer { it.copy(retainedInputs = (it.retainedInputs + retained).distinct()) }
+                pendingImports = pendingImports + RetainedComposerInput(destinationInput)
             }
             editDraft(initialDraft)
         }
     }
-
     fun retargetableNewSession(): ConversationTarget.New? =
         (target as? ConversationTarget.New)?.takeIf {
             !state.value.busy && !state.value.submittingTurn && !state.value.composer.uploadingAttachment &&
                 !state.value.execution.switchingRuntime && creation.pending == null
         }
-
     fun updateNewSession(next: ConversationTarget.New) {
         val previous = retargetableNewSession() ?: return
         if (next.runtimeId != previous.runtimeId) {
@@ -109,29 +109,12 @@ internal class ConversationComposerSession(
             loadComposerCatalog()
         }
     }
-
     fun selectedRuntimeId(): String =
         choicesForExecution().runtimeId ?: snapshot?.contextRuntimeId ?: target.runtimeId
-
-    fun ConversationState.withRuntime(runtime: String) = if (runtime == execution.selectedRuntimeId) this else
-        copy(
-            execution = execution.copy(
-                selectedRuntimeId = runtime,
-                nextTurn = null,
-                explicitTurnChoice = null,
-                firstTurnChoices = null,
-                catalogModels = emptyList(),
-                providers = emptyList(),
-                loadingModelCatalog = false,
-                modelCatalogFailure = null,
-            ),
-            composer = composer.copy(ready = false),
-        )
-
     fun selectRuntime(runtimeId: String) {
         val current = state.value
         val owner = composerOwner ?: return
-        if (!current.canEditDraft || !current.execution.canSwitch || current.submittingTurn || current.execution.switchingRuntime) {
+        if (!current.executionSettings().canEdit || !current.execution.canSwitch || current.submittingTurn || current.execution.switchingRuntime) {
             return
         }
         if (current.execution.selectedRuntimeId == runtimeId && current.composer.ready) return
@@ -140,7 +123,7 @@ internal class ConversationComposerSession(
             try {
                 composerLock.withLock {
                     val latest = state.value
-                    if (composerOwner != owner || !latest.canEditDraft || !latest.execution.canSwitch) return@withLock
+                    if (composerOwner != owner || !latest.canEditDraft || latest.controls.externalController?.usesOwnerSettings == true || !latest.execution.canSwitch) return@withLock
                     selection.chooseRuntime(owner, runtimeId)
                     catalog.invalidateModels()
                     state.update {
@@ -174,14 +157,19 @@ internal class ConversationComposerSession(
     fun select(selection: ModelSelection?) = updateTurnChoice(pickedModel = true) {
         it.selectingModel(selection ?: state.value.execution.nextTurn?.defaultModelOverride)
     }
-    fun selectEffort(effort: String) = updateTurnChoice { it.copy(effort = effort) }
+    fun selectEffort(effort: String?) = updateTurnChoice { it.copy(effort = effort) }
     fun selectPermissionMode(modeId: String?) = updateTurnChoice { it.copy(permissionMode = modeId) }
+    fun pendingClear() = draft.pendingClear()
+    fun queued(original: ComposerState) {
+        if (content() != original.content) return
+        state.updateComposer { it.copy(draft = "", attachments = emptyList()) }
+        composerChanged()
+    }
     fun editDraft(text: String) {
         if (!state.value.canEditDraft) return
         state.updateComposer { it.copy(draft = text) }
         composerChanged()
     }
-
     fun recoverInput(inputId: String): Boolean {
         if (!state.value.canUseRetainedDraft) return false
         conversation.act {
@@ -195,7 +183,8 @@ internal class ConversationComposerSession(
                 val selected = directory.draftFor(context)
                 val input = checkNotNull(selected.input)
                 draft.adopt(input, selected.binding?.revision)
-                state.updateComposer { it.copy(draft = input.content.text, attachments = input.content.attachments, drafts = directory.drafts, followsCodex = false, retainedInputs = it.retainedInputs.filterNot { record -> record.inputId == inputId }) }
+                state.updateComposer { it.copy(draft = input.content.text, attachments = input.content.attachments,
+                    drafts = composerDraftsForContext(directory.drafts, context, input.id), followsCodex = false) }
                 cacheComposer()
             }
         }
@@ -254,13 +243,15 @@ internal class ConversationComposerSession(
 
     private fun content(): ComposerInputContent = state.value.composer.content
 
-    private fun contentToSave() = submittingInput ?: content()
+    private fun contentToSave() = draft.submitting ?: content()
 
     private fun restoreComposer(saved: SavedComposerInput) {
-        draft.restore(saved.draft)
+        draft.restore(saved.draft, checkingSubmission = saved.pendingSubmissions.isNotEmpty())
         selection.restore(saved.target)
         composerRevision = saved.directoryRevision
         creation.restore(saved.creation)
+        submissionChecks.restore(saved.pendingSubmissions, saved.pendingHistory)
+        pendingImports = saved.retainedInputs
         val runtime = selectedRuntimeId()
         state.update { it.withSavedComposer(saved, runtime, selection.turnChoice(runtime, composerOwner)) }
     }
@@ -268,13 +259,15 @@ internal class ConversationComposerSession(
     fun cacheComposer() {
         if (composerCacheBlocked) return
         val composer = state.value.composer
-        val savedDraft = draft.snapshot(visible = composer.content, submitting = submittingInput) ?: return
+        val savedDraft = draft.snapshot(composer.content) ?: return
         val saved = SavedComposerInput(
             draft = savedDraft,
             target = selection.snapshot(),
             directoryRevision = composerRevision,
             creation = creation.pending,
-            retainedInputs = composer.retainedInputs,
+            retainedInputs = pendingImports,
+            pendingSubmissions = submissionChecks.saved,
+            pendingHistory = submissionChecks.savedHistory,
         )
         hub.drafts.save(composerKey, saved)
     }
@@ -291,17 +284,19 @@ internal class ConversationComposerSession(
     private fun executionPlan(owner: String, runtime: String) = selection.basis?.let { prepared ->
         if (prepared.request != composerTargetRequest() || prepared.ownerId != owner || prepared.input.runtimeId != runtime ||
             snapshot?.let { it.contextRuntimeId != prepared.defaultRuntimeId } == true) return@let null
-        hub.telemetry().binding.resolveComposerPlan(prepared, choicesForExecution(), catalog.observation(catalogTarget(runtime)),
+        hub.telemetry().binding.resolveComposerPlan(prepared, choicesForExecution(), catalog.planningObservation(catalogTarget(runtime)),
             selection.mayReusePreference(owner, runtime))
     }
 
     private fun catalogTarget(runtime: String): ComposerCatalogTarget {
         val project = (target as? ConversationTarget.New)?.takeIf { it.nativeProject }?.projectId
-        return ComposerCatalogTarget(runtime, composerConversationId(), project)
+        val model = selection.basis?.takeIf { it.input.runtimeId == runtime }?.let {
+            app.velune.bindings.application.resolveComposerPlan(it, choicesForExecution(), null, selection.mayReusePreference(it.ownerId, runtime))?.claudeCatalogModel
+        }
+        return ComposerCatalogTarget(runtime, composerConversationId(), project, model)
     }
 
     private fun catalogFor(runtime: String): List<RuntimeModel>? = catalog.models(catalogTarget(runtime))
-
     private fun targetContext(owner: String) = composerConversationId()?.let { ComposerContextKey.Conversation(owner, it) } ?: ComposerContextKey.NewConversation
     private fun composerError(error: Throwable) = if (selection.writeFailed) {
         L10n.text("{value}；重新选择以采用当前配置", error.describe())
@@ -317,7 +312,7 @@ internal class ConversationComposerSession(
         state.update {
             it.copy(
                 composer = it.composer.copy(
-                    ready = false,
+                    ready = disconnected && it.composer.ready,
                     disconnected = disconnected,
                     accessBlock = block,
                     failure = if (recovering) it.composer.failure else composerError(error),
@@ -336,7 +331,7 @@ internal class ConversationComposerSession(
 
     private fun composerChanged() {
         state.updateComposer { it.copy(followsCodex = false) }
-        if (submittingInput != null) {
+        if (draft.submitting != null) {
             cacheComposer()
             return
         }
@@ -359,6 +354,9 @@ internal class ConversationComposerSession(
         if (state.value.composer.disconnected || state.value.composer.accessBlock != null) return
         try {
             flushComposer()
+            // A successful edit after a sync error is a chance to revalidate the
+            // execution settings even when the host directory did not advance.
+            if (state.value.composer.failure != null) conversation.requestComposerRefresh()
         } catch (error: CancellationException) {
             throw error
         } catch (error: Exception) {
@@ -380,9 +378,7 @@ internal class ConversationComposerSession(
         if (selection.pending) {
             val owner = composerOwner ?: return
             selection.save { baseline, choices ->
-                conversation.io(NativeOperation.CONVERSATION_WRITE) {
-                    it.manageComposerInputs(ComposerInputOperation.SaveTarget(targetContext(owner), baseline, choices))
-                }.state?.targets?.firstOrNull { it.context == targetContext(owner) } ?: error(L10n.text("设备没有返回目标配置"))
+                hub.saveComposerTarget(peer, composerConversationId(), targetContext(owner), baseline, choices)
             }
             publishComposerChoices(owner)
             cacheComposer()
@@ -399,7 +395,7 @@ internal class ConversationComposerSession(
 
     private suspend fun commitDraftWrite(attempt: DraftWrite): Boolean {
         val directory = try {
-            checkNotNull(conversation.io(NativeOperation.COMPOSER_SAVE) {
+            checkNotNull(conversation.io(NativeOperation.COMPOSER_SAVE, "draft:${attempt.inputId}:${attempt.expectedRevision}") {
                 it.manageComposerInputs(ComposerInputOperation.Save(attempt.inputId, attempt.expectedRevision, attempt.content))
             }.state)
         } catch (error: BindingException.Diagnostic) {
@@ -413,19 +409,21 @@ internal class ConversationComposerSession(
         val saved = checkNotNull(directory.inputs.firstOrNull { it.id == attempt.inputId })
         val visible = contentToSave()
         draft.committed(saved, visible)
+        val drafts = composerDraftsForContext(directory.drafts, targetContext(directory.ownerId), saved.id)
         state.updateComposer {
-            val content = if (submittingInput == null && visible == attempt.content) saved.content else it.content
-            it.copy(draft = content.text, attachments = content.attachments, drafts = directory.drafts,
+            val content = if (draft.submitting == null && visible == attempt.content) saved.content else it.content
+            it.copy(draft = content.text, attachments = content.attachments, drafts = drafts,
                 followsCodex = !draft.pending && directory.drafts.any { entry -> entry.inputId == saved.id && entry.source == ComposerDraftSource.CODEX })
         }
         cacheComposer()
         return true
     }
 
-    fun observeTarget(observed: ComposerTarget) {
+    suspend fun observeTarget(observed: ComposerTarget) {
         if (selection.observe(observed)) {
             val runtime = selectedRuntimeId()
             state.update { it.withRuntime(runtime) }
+            hub.settleEditedTarget(peer, composerConversationId(), observed)
         }
     }
 
@@ -482,7 +480,8 @@ internal class ConversationComposerSession(
         draft.adopt(input, restored.binding?.revision)
         selection.acceptEdited(restoredTarget)
         awaitingQueueWithdrawal = false
-        state.update { it.withRuntime(selectedRuntimeId()).installWithdrawnDraft(input.content, directory.drafts) }
+        val drafts = composerDraftsForContext(directory.drafts, context, input.id)
+        state.update { it.withRuntime(selectedRuntimeId()).installWithdrawnDraft(input.content, drafts) }
         cacheComposer()
     }
 
@@ -519,10 +518,11 @@ internal class ConversationComposerSession(
             } else null
             val owner = composerOwner ?: (firstDirectory?.let { checkNotNull(it.state).ownerId }
                 ?: conversation.observe { it.composerOwnerId() }).also { composerOwner = it }
+            submissionChecks.refresh { querySubmission(it) }
             creation.complete(owner)
             val refresh = ComposerRefresh(owner, composerTargetRequest())
             val baseline = composerRevision ?: 0uL
-            val update = firstDirectory ?: conversation.readComposerDirectory(composerRevision.takeIf { state.value.composer.retainedInputs.none { record -> !record.uploaded } })
+            val update = firstDirectory ?: conversation.readComposerDirectory(composerRevision.takeIf { pendingImports.isEmpty() })
             if (refresh.request != composerTargetRequest()) return@coroutineScope
             val directory = update.state
             if (directory != null && !applyDirectory(refresh, directory, baseline)) return@coroutineScope
@@ -573,20 +573,19 @@ internal class ConversationComposerSession(
                 cacheComposer()
             }
         }
-        state.updateComposer { it.copy(drafts = directory.drafts,
+        val drafts = composerDraftsForContext(directory.drafts, context, draft.input?.id)
+        state.updateComposer { it.copy(drafts = drafts,
             followsCodex = !draft.pending && directory.drafts.any { entry -> entry.inputId == draft.input?.id && entry.source == ComposerDraftSource.CODEX }) }
-        // Upload local recovery records once, using their persisted input identity for retries.
-        val retained = state.value.composer.retainedInputs.filter { record -> !record.uploaded || directory.drafts.any { it.inputId == record.inputId } }
-        state.updateComposer { it.copy(retainedInputs = retained) }
-        for (pending in retained.filterNot { it.uploaded }) {
-            if (pending.content.text.isEmpty() && pending.content.attachments.isEmpty()) continue
-            val saved = checkNotNull(conversation.io(NativeOperation.COMPOSER_SAVE) {
-                it.manageComposerInputs(ComposerInputOperation.Save(pending.inputId, null, pending.content))
-            }.state)
-            state.updateComposer {
-                val records = it.retainedInputs - pending
-                it.copy(retainedInputs = if (pending.outcomeUnknown) records + pending.copy(uploaded = true) else records, drafts = saved.drafts)
+        for (pending in pendingImports) {
+            if ((!pending.uploaded || directory.inputs.any { it.id == pending.inputId }) &&
+                (pending.content.text.isNotEmpty() || pending.content.attachments.isNotEmpty())) {
+                val saved = checkNotNull(conversation.io(NativeOperation.COMPOSER_SAVE, "retain:${pending.inputId}") {
+                    it.manageComposerInputs(ComposerInputOperation.RetainDraft(context, pending.inputId, pending.content, pending.outcomeUnknown))
+                }.state)
+                directory = saved
+                state.updateComposer { it.copy(drafts = composerDraftsForContext(saved.drafts, context, draft.input?.id)) }
             }
+            pendingImports = pendingImports - pending
             cacheComposer()
         }
         val recordedTarget = directory.targetFor(context)
@@ -602,11 +601,8 @@ internal class ConversationComposerSession(
         val owner = refresh.owner
         val request = refresh.request
         val context = refresh.context
-        val editedKey = composerConversationId()?.let { peer to it }
-        val pendingEdit = editedKey?.let(hub.pendingEditedTargets::get)
-        if (pendingEdit != null && pendingEdit.choices.runtimeOwnerId == owner) {
-            selection.stageEdited(pendingEdit.choices, pendingEdit.expectedRevision)
-            hub.pendingEditedTargets.remove(editedKey)
+        hub.stageEditedTarget(peer, composerConversationId(), owner)?.let {
+            selection.stageEdited(it.choices, it.expectedRevision)
             cacheComposer()
         }
         val openingComposer = !composerLoaded
@@ -632,6 +628,7 @@ internal class ConversationComposerSession(
                         canSend = input.actions.canSend,
                         inputAccess = input.actions.inputAccess,
                         controlHandoff = input.controlHandoff,
+                        externalController = input.externalController,
                     ),
                     execution = it.execution.copy(canSwitch = input.actions.canSwitch),
                 )
@@ -644,7 +641,8 @@ internal class ConversationComposerSession(
         if (openingComposer) {
             logLoad(if (state.value.readyForNewTurn) "composer_open_prepared" else "composer_open_needs_configuration")
         }
-        if (resolved != null && catalog.failure(catalogTarget(resolved.runtimeId)) == null &&
+        if (resolved != null && catalog.observation(catalogTarget(resolved.runtimeId)) == null &&
+            catalog.failure(catalogTarget(resolved.runtimeId)) == null &&
             (!resolved.effortReady || resolved.hasCurrent && resolved.model == null || needsNativeCatalog(resolved))) {
             loadComposerCatalog()
         }
@@ -652,7 +650,6 @@ internal class ConversationComposerSession(
         // the same lock, so the picker can already use the validated basis.
         saveComposer()
     }
-
     // Known effort levels alone do not prove a saved native model still exists.
     private fun needsNativeCatalog(next: NextTurn) = target is ConversationTarget.New &&
         next.choice.model is ModelSelection.Native && catalogFor(next.runtimeId) == null && selection.basis?.input?.catalog == null
@@ -679,23 +676,27 @@ internal class ConversationComposerSession(
                     providers = selection.basis?.input?.providers.orEmpty(),
                     catalogModels = if (resolved == null) catalog.models(catalogTarget).orEmpty() else emptyList(),
                     loadingModelCatalog = catalog.loading(catalogTarget),
-                    modelCatalogFailure = catalogFailure,
+                    modelCatalogFailure = catalog.failure(catalogTarget) ?: catalogFailure,
+                    modelObservation = catalog.observation(catalogTarget),
                     modelCatalogNote = catalog.staleNote(catalogTarget),
                 ),
-                composer = it.composer.copy(ready = resolved?.canStart == true &&
+                composer = it.composer.copy(ready = (resolved?.canStart == true ||
+                    it.controls.inputAccess == InputAccess.EXTERNAL_QUEUE && draft.input != null) &&
                     it.composer.failure == null && !it.composer.disconnected && it.composer.accessBlock == null),
             )
         }
         return resolved
     }
 
-    fun loadComposerCatalog() {
+    fun loadComposerCatalog() = readComposerCatalog(RuntimeModelReadMode.AUTOMATIC)
+
+    private fun readComposerCatalog(mode: RuntimeModelReadMode) {
         val request = catalogTarget(selectedRuntimeId())
-        catalog.load(request, currentRequest = { catalogTarget(selectedRuntimeId()) }) { showCatalog(request) }
+        catalog.load(request, currentRequest = { catalogTarget(selectedRuntimeId()) }, mode = mode) { showCatalog(request) }
     }
 
     fun reopen() {
-        if (composerCacheBlocked || submittingInput != null || draft.pending) return
+        if (composerCacheBlocked || draft.pending) return
         val saved = runCatching { hub.drafts.read(composerKey) }.getOrNull() ?: return
         val latest = draft.reopen(saved.draft) ?: return
         state.updateComposer { it.copy(draft = latest.text, attachments = latest.attachments) }
@@ -722,51 +723,62 @@ internal class ConversationComposerSession(
 
     fun retryExecutionSettings() {
         if (state.value.execution.nextTurn == null || !state.value.composer.ready) scope.launch { pollComposer() }
-        catalog.invalidateModels()
-        loadComposerCatalog()
+        readComposerCatalog(RuntimeModelReadMode.REFRESH)
     }
 
-    suspend fun createConversation(
-        destination: TurnDestination.Create,
-        input: ComposerInput,
-        creationChoices: ComposerTargetChoices,
-        next: NextTurn,
-        turn: ComposedTurn,
-        dispatch: TurnDispatch,
-    ): SnapshotResult {
-        val owner = composerOwner ?: error(L10n.text("输入来源尚未恢复"))
-        val source = FirstTurnComposer(
-            inputId = input.id,
-            ownerId = owner,
-            choices = creationChoices,
-            sourceDraftId = destination.target.draftId?.let(::draftConversationId),
-        )
-        return creation.create(destination, source, next, turn, dispatch)
+    fun stageForDelivery(id: String): ComposerInputContent? {
+        if (creation.pending != null) return null
+        val source = draft.input ?: return null
+        val owner = composerOwner ?: return null
+        return draft.stageForDelivery(content())?.also {
+            submissionChecks.begin(ComposerSubmissionRegistration(id, targetContext(owner), source.id, source.revision, it))
+        }
     }
 
-    fun stageForDelivery(): ComposerInputContent? {
-        if (creation.pending != null || submittingInput != null) return null
-        return content().also { submittingInput = it }
-    }
-
-    suspend fun prepareDelivery(): ComposerInput? {
-        flushComposer()
-        return checkNotNull(draft.input) { L10n.text("输入来源尚未恢复") }
+    suspend fun prepareDelivery(id: String, original: ComposerInputContent): ComposerInput = draft.registering(::content) {
+        composerLock.withLock {
+            saveComposer()
+            val source = checkNotNull(draft.input) { L10n.text("输入来源尚未恢复") }
+            val owner = checkNotNull(composerOwner)
+            val registration = ComposerSubmissionRegistration(id, targetContext(owner), source.id, source.revision, original)
+            submissionChecks.record(registration)
+            cacheComposer()
+            hub.drafts.awaitSaved()
+            val update = conversation.io(NativeOperation.CONVERSATION_WRITE) {
+                it.manageComposerInputs(ComposerInputOperation.RegisterSubmission(registration))
+            }
+            val saved = checkNotNull(update.state?.inputs?.firstOrNull { it.id == source.id })
+            draft.adopt(saved, draft.bindingRevision, content())
+            draft.endDelivery()
+            cacheComposer()
+            source
+        }
     }
 
     fun reportDeliveryFailure(error: Exception) {
         if (error.isPermissionUnavailable()) reportComposerSyncFailure(error)
     }
 
-    suspend fun finishDelivery() {
-        submittingInput = null
-        composerChanged()
-        flushComposer()
+    suspend fun beginHistoryDelivery(id: String) {
+        submissionChecks.beginHistory(id)
+        cacheComposer()
+        hub.drafts.awaitSaved()
     }
 
-    fun restoreFailedInput(submitted: ComposerInputContent, failure: DeliveryFailure) {
-        submittingInput = null
-        state.update { it.recoverFailedDelivery(submitted, failure) }
-        composerChanged()
+    fun completeSubmissionAttempt(id: String) = submissionChecks.finish(id)
+
+    suspend fun querySubmission(id: String): ComposerSubmissionReceipt? {
+        val update = submissionChecks.query(id) ?: return null
+        val directory = update.state
+        val context = composerOwner?.let(::targetContext)
+        if (context != null && directory != null && directory.revision >= (composerRevision ?: 0uL)) {
+            draft.acceptReceipt(directory.draftFor(context))?.let { saved ->
+                state.updateComposer { it.copy(draft = saved.text, attachments = saved.attachments) }
+            }
+            state.updateComposer { it.copy(drafts = composerDraftsForContext(directory.drafts, context, draft.input?.id)) }
+        }
+        update.submission?.let { receipt -> state.update { it.settleOutgoing(id, receipt.status) } }
+        cacheComposer()
+        return update.submission
     }
 }

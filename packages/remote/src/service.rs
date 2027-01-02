@@ -494,7 +494,7 @@ impl RemoteAccessService {
             network.revoke_member(id);
         }
         self.state.store.touch();
-        Ok(())
+        self.state.store.outbox.revoke(&self.state.store, id)
     }
     pub fn set_device_enabled(self: &Arc<Self>, id: &str, enabled: bool) -> Result<()> {
         crate::store::parse_peer(id)?;

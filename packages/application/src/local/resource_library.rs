@@ -4,7 +4,9 @@ mod application;
 mod assembly;
 mod distribution;
 mod git;
+mod observations;
 mod overlay;
+pub(super) use observations::ResourceObservations;
 mod sync;
 mod templates;
 use crate::{

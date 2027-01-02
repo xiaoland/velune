@@ -1,117 +1,118 @@
 package app.velune.android
 
-import app.velune.bindings.application.ComposerCatalog
 import app.velune.bindings.application.RuntimeModel
 import app.velune.bindings.application.RuntimeModelCatalog
+import app.velune.bindings.application.RuntimeModelReadMode
+import app.velune.bindings.application.retainRuntimeModelObservation
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 
-internal data class ComposerCatalogTarget(val runtimeId: String, val conversationId: String?, val projectId: String?)
+internal data class ComposerCatalogTarget(val runtimeId: String, val conversationId: String?, val projectId: String?, val modelId: String? = null)
 
+/** A view's copy of the host observation; only the host decides freshness and settlement. */
 internal class ComposerModelCatalog(
     private val scope: CoroutineScope,
-    private val fetch: suspend (ComposerCatalogTarget) -> RuntimeModelCatalog,
+    private val fetch: suspend (ComposerCatalogTarget, RuntimeModelReadMode) -> RuntimeModelCatalog,
 ) {
-    private class Request(val target: ComposerCatalogTarget)
-    private var current: Request? = null
-    private var loaded: Pair<ComposerCatalogTarget, RuntimeModelCatalog>? = null
-    private var failed: Pair<ComposerCatalogTarget, String>? = null
-    /** An announcement came while a read was on its way: that read may have missed the end of the refresh. */
-    private var announcedDuringRead = false
+    private var target: ComposerCatalogTarget? = null
+    private var shown: RuntimeModelCatalog? = null
+    private var read: Job? = null
+    private var generation = 0L
+    private var pendingMode: RuntimeModelReadMode? = null
+    private var transportFailure: String? = null
 
-    fun models(target: ComposerCatalogTarget): List<RuntimeModel>? = loaded?.takeIf { it.first == target }?.second?.models
-    fun failure(target: ComposerCatalogTarget): String? = failed?.takeIf { it.first == target }?.second
-    /** Reading, or showing a list the host is still refreshing: the picker says so instead of looking final. */
-    fun loading(target: ComposerCatalogTarget): Boolean =
-        current?.target == target || loaded?.takeIf { it.first == target }?.second?.refreshing == true
-    /** The list is the last one read: the latest refresh failed. Secondary information, not an error. */
-    fun staleNote(target: ComposerCatalogTarget): String? {
-        val shown = loaded?.takeIf { it.first == target }?.second ?: return null
-        val at = shown.observedAtMs
-        if (shown.refreshing || shown.refreshFailure == null || at == null) return null
-        val time = java.text.DateFormat.getDateTimeInstance(java.text.DateFormat.MEDIUM, java.text.DateFormat.SHORT)
-            .format(java.util.Date(at.toLong()))
-        return L10n.text("上次更新于 {0}，刷新失败", time)
-    }
-    fun observation(target: ComposerCatalogTarget): ComposerCatalog = when {
-        loading(target) -> ComposerCatalog.Loading(models(target))
-        failure(target) != null || loaded?.takeIf { it.first == target }?.second?.refreshFailure != null -> ComposerCatalog.Failed(models(target))
-        else -> models(target)?.let { ComposerCatalog.Ready(it) } ?: ComposerCatalog.Unrequested
-    }
+    fun observation(target: ComposerCatalogTarget): RuntimeModelCatalog? = shown.takeIf { this.target == target }
+    fun planningObservation(target: ComposerCatalogTarget): RuntimeModelCatalog? =
+        if (this.target == target && transportFailure != null) retainRuntimeModelObservation(shown) else observation(target)
+    fun models(target: ComposerCatalogTarget): List<RuntimeModel>? = observation(target)?.lastGood?.models
+    fun loading(target: ComposerCatalogTarget): Boolean = transportFailure == null && observation(target)?.attempt != null
+    fun failure(target: ComposerCatalogTarget): String? = if (this.target == target) {
+        transportFailure ?: observation(target)?.failure?.cause?.message
+    } else null
+    fun staleNote(target: ComposerCatalogTarget): String? = if (this.target == target && transportFailure != null) transportFailure else observation(target).catalogCaption()
 
     fun invalidateModels() {
-        current = null
-        loaded = null
-        failed = null
-    }
-
-    /**
-     * The host announced a different list for some runtime: read it again and swap it in
-     * place. The old list stays visible meanwhile and a failed read keeps it.
-     */
-    fun refresh(
-        currentRequest: () -> ComposerCatalogTarget,
-        changed: () -> Unit,
-    ) {
-        val target = currentRequest()
-        if (current != null) announcedDuringRead = true
-        if (loaded?.first != target || current != null) return
-        scope.launch {
-            val observed = try {
-                fetch(target)
-            } catch (error: CancellationException) {
-                throw error
-            } catch (error: Exception) {
-                // The host is out of reach: keep the list, stop saying a refresh is under way.
-                val shown = loaded?.takeIf { it.first == target }
-                if (shown != null && target == currentRequest() && current == null) {
-                    loaded = target to shown.second.copy(refreshing = false)
-                    changed()
-                }
-                return@launch
-            }
-            if (loaded?.first == target && target == currentRequest() && current == null) {
-                loaded = target to observed
-                changed()
-            }
-        }
+        generation++
+        read?.cancel()
+        read = null
+        pendingMode = null
+        target = null
+        shown = null
+        transportFailure = null
     }
 
     fun load(
         target: ComposerCatalogTarget,
         currentRequest: () -> ComposerCatalogTarget,
+        mode: RuntimeModelReadMode = RuntimeModelReadMode.AUTOMATIC,
         changed: () -> Unit,
     ) {
-        if (loading(target)) return
-        if (models(target) != null) return
-        invalidateModels()
-        announcedDuringRead = false
-        val request = Request(target)
-        current = request
-        changed()
-        scope.launch {
+        if (this.target != target) {
+            invalidateModels()
+            this.target = target
+        } else if (read?.isActive == true) {
+            if (mode == RuntimeModelReadMode.REFRESH ||
+                mode == RuntimeModelReadMode.OBSERVE && pendingMode != RuntimeModelReadMode.REFRESH) pendingMode = mode
+            return
+        }
+        val requestedGeneration = generation
+        read = scope.launch {
             try {
-                val observed = fetch(target)
-                if (current === request && target == currentRequest()) {
-                    loaded = target to observed
+                val observation = fetch(target, mode)
+                if (requestedGeneration == generation && target == currentRequest() && target == this@ComposerModelCatalog.target) {
+                    shown = observation
+                    transportFailure = null
+                    changed()
                 }
             } catch (error: CancellationException) {
                 throw error
             } catch (error: Exception) {
-                if (current === request && target == currentRequest()) failed = target to error.describe()
+                if (requestedGeneration == generation && target == currentRequest() && target == this@ComposerModelCatalog.target) {
+                    transportFailure = error.describe()
+                    changed()
+                }
             } finally {
-                if (current === request) {
-                    current = null
-                    if (target == currentRequest()) changed()
-                    if (announcedDuringRead && loaded?.second?.refreshing == true) refresh(currentRequest, changed)
+                if (requestedGeneration == generation && target == this@ComposerModelCatalog.target) {
+                    val pending = pendingMode
+                    pendingMode = null
+                    read = null
+                    if (pending != null && target == currentRequest()) load(target, currentRequest, pending, changed)
                 }
             }
         }
     }
+
+    fun refresh(currentRequest: () -> ComposerCatalogTarget, changed: () -> Unit) {
+        val current = currentRequest()
+        if (target == current) load(current, currentRequest, RuntimeModelReadMode.OBSERVE, changed)
+    }
+}
+
+/** Display only. The observation itself is passed to the Rust execution planner. */
+internal fun RuntimeModelCatalog?.catalogCaption(): String? {
+    val known = this?.lastGood
+    val issue = this?.failure
+    return when {
+        this?.attempt != null -> L10n.text("正在读取模型…")
+        issue != null -> {
+            val reason = L10n.diagnostic(issue.cause.message)
+            if (known != null) {
+                val time = java.text.DateFormat.getDateTimeInstance(java.text.DateFormat.MEDIUM, java.text.DateFormat.SHORT)
+                    .format(java.util.Date(known.observedAtMs))
+                L10n.text("{0}：{1}", L10n.text("上次更新于 {0}，刷新失败", time), reason)
+            } else reason
+        }
+        known == null -> L10n.text("尚未读取模型目录")
+        !known.fresh -> L10n.text("显示上次读取的模型")
+        known.models.isEmpty() -> L10n.text("代理未提供可选模型。")
+        else -> null
+    }
 }
 
 internal fun TurnExecutionState.showing(catalog: ComposerModelCatalog, target: ComposerCatalogTarget) = copy(
+    modelObservation = catalog.observation(target),
     catalogModels = catalog.models(target).orEmpty(),
     loadingModelCatalog = catalog.loading(target),
     modelCatalogFailure = catalog.failure(target),

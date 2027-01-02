@@ -428,6 +428,11 @@ fn cage_account_activity_moves_a_shared_history_between_review_and_running() {
     assert_eq!(snapshot.run_state, RunState::Elsewhere);
     assert!(!snapshot.actions.can_send);
 
+    let phone = core.snapshot_result().unwrap().snapshot.unwrap();
+    assert_eq!(
+        phone.actions.input_access,
+        crate::conversation::InputAccess::ExternalExecution
+    );
     let offline = root.join("proc/offline");
     fs::write(&offline, "").unwrap();
     status(&record, 51, &session_id, "idle", "100");
@@ -442,6 +447,24 @@ fn cage_account_activity_moves_a_shared_history_between_review_and_running() {
     core.observe_cage_activity(true);
     wait_for_scan(core);
     assert!(core.conversation_activity(0).sessions.is_empty());
+    // No new message or draft write will wake an open phone. Its existing
+    // transcript subscription must deliver the restored send permission.
+    let runtime = core
+        .publish_retained_transcript(&harness.id, &id)
+        .unwrap()
+        .unwrap();
+    let Some(crate::SnapshotUpdate::Changed { snapshot }) =
+        core.published_transcript_update(&runtime, &id, phone.cursor)
+    else {
+        panic!("a phone still showing external execution cannot send after Claude returns idle");
+    };
+    assert_eq!(snapshot.message_ids, phone.message_ids);
+    assert_eq!(snapshot.run_state, RunState::Idle);
+    assert_eq!(
+        snapshot.actions.input_access,
+        crate::conversation::InputAccess::Editable
+    );
+    assert!(snapshot.actions.can_send);
     assert_eq!(core.delivery_snapshot().unwrap().run_state, RunState::Idle);
     assert_eq!(
         group(core),
@@ -507,7 +530,7 @@ fn cage_failure_dismissal_survives_replay_and_restart() {
         append(json!({
             "type":"assistant", "uuid":event, "parentUuid":parent, "isApiErrorMessage":true,
             "timestamp":format!("2099-01-01T00:00:{second:02}Z"), "error":"authentication_failed",
-            "message":{"stop_reason":"stop_sequence","content":[{"type":"text","text":"synthetic error"}]},
+            "message":{"stop_reason":"stop_sequence","content":[{"type":"text","text":"synthetic error Authorization: Bearer cage-secret"}]},
         }))
     };
     let row = |core: &mut CoreRuntime| {
@@ -540,6 +563,17 @@ fn cage_failure_dismissal_survives_replay_and_restart() {
     assert!(failure.failed && failure.unread);
     let first = reread(core).follow_up.failure_notice.unwrap();
     assert_eq!(first.message_id.as_deref(), Some("failure-1"));
+    assert_eq!(
+        first.failure,
+        crate::conversation::RuntimeFailureKind::Unauthorized
+    );
+    let detail = first.detail.as_deref().unwrap();
+    assert!(detail.contains("synthetic error"), "{detail}");
+    assert!(
+        detail.contains("Authorization: Bearer [redacted]"),
+        "{detail}"
+    );
+    assert!(!detail.contains("cage-secret"), "{detail}");
     let recorded = problems()
         .into_iter()
         .find(|problem| problem.id == first.id)

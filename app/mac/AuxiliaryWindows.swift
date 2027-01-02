@@ -7,7 +7,7 @@ extension NSWindow.CollectionBehavior {
 }
 
 @MainActor final class ProblemSelection: ObservableObject {
-    @Published var id: UUID?
+    @Published var id: String?
 }
 
 @MainActor final class AuxiliaryWindows {
@@ -108,7 +108,7 @@ extension NSWindow.CollectionBehavior {
         page.revealStatusLine()
     }
 
-    @discardableResult func showProblems(selection: UUID? = nil) -> NSWindowController? {
+    @discardableResult func showProblems(selection: String? = nil) -> NSWindowController? {
         if let selection { problems.id = selection }
         return show(.problems)
     }
@@ -131,6 +131,7 @@ extension NSWindow.CollectionBehavior {
     }
 
     @discardableResult func show(_ kind: Kind) -> NSWindowController? {
+        if kind == .problems { store?.problemLog.load() }
         let controller = controller(for: kind)
         if NSApp.activationPolicy() != .prohibited { controller?.showWindow(nil) }
         return controller

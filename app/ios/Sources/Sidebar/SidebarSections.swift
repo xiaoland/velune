@@ -153,11 +153,12 @@ struct ForkConnectors: View {
 
 /// What a group holds that the user should notice, shown on its folded header.
 enum GroupSignal: CaseIterable, Hashable {
-    case waiting, running, failed, unread
+    case waiting, running, background, failed, unread
     func description(_ count: Int) -> String {
         switch self {
         case .waiting: L10n.text("{value} 个会话等待你处理", count)
         case .running: L10n.text("{value} 个正在运行", count)
+        case .background: L10n.text("{value} 个会话后台仍在运行", count)
         case .failed: L10n.text("{value} 个未读的失败会话", count)
         case .unread: L10n.text("{value} 个未读", count)
         }
@@ -166,6 +167,7 @@ enum GroupSignal: CaseIterable, Hashable {
         switch self {
         case .waiting: L10n.text("有会话等待你处理")
         case .running: L10n.text("有会话正在运行")
+        case .background: L10n.text("后台仍在运行")
         case .failed: L10n.text("有未读的失败会话")
         case .unread: L10n.text("有未读会话")
         }
@@ -174,6 +176,7 @@ enum GroupSignal: CaseIterable, Hashable {
         switch self {
         case .waiting: Image(systemName: "hand.raised.fill").foregroundStyle(.orange).imageScale(.small)
         case .running: ProgressView().controlSize(.mini)
+        case .background: Image(systemName: "terminal").foregroundStyle(.secondary).imageScale(.small)
         case .failed: Image(systemName: "exclamationmark.circle.fill").foregroundStyle(.red).imageScale(.small)
         case .unread: Circle().fill(.tint).frame(width: 6, height: 6)
         }
@@ -182,13 +185,12 @@ enum GroupSignal: CaseIterable, Hashable {
 
 struct GroupSummary: Equatable {
     var counts: [GroupSignal: Int] = [:]
-    var loadedOnly: Int?
-
-    var present: [GroupSignal] { GroupSignal.allCases.filter { counts[$0, default: 0] > 0 } }
+    var loadedOnly: UInt32?
     var scope: String? {
         guard let loadedOnly else { return nil }
         return loadedOnly == 0 ? L10n.text("未加载会话，状态未知") : L10n.text("状态仅统计已加载的 {value} 个会话", loadedOnly)
     }
+    var present: [GroupSignal] { GroupSignal.allCases.filter { counts[$0, default: 0] > 0 } }
 }
 
 @MainActor extension ListSection {
@@ -196,23 +198,16 @@ struct GroupSummary: Equatable {
 
     var summary: GroupSummary {
         guard collapsed, !key.isStatus, browser.preferences?.grouping != .status else { return GroupSummary() }
-        // Non-status groups belong to one device. Its counts cover even pages
-        // that were never sent, including a collapsed group with zero rows.
-        if let signals = sources[0].group.signals {
-            return GroupSummary(counts: [.waiting: Int(signals.waiting), .running: Int(signals.running),
-                                         .failed: Int(signals.failed), .unread: Int(signals.unread)])
+        // The core distinguishes complete host counts from temporary loaded-row counts.
+        guard let signals = sources[0].group.signals else {
+            return GroupSummary()
         }
-        // Older peers: count before local fork folding, using the same
-        // per-conversation priority as the execution device.
-        let loaded = sources[0].projectedRows
-        var result = GroupSummary(loadedOnly: loaded.count)
-        for listed in loaded {
-            let activity = browser.activity(listed.conversation.id)
-            if activity.waiting { result.counts[.waiting, default: 0] += 1 }
-            else if activity.running { result.counts[.running, default: 0] += 1 }
-            else if listed.status == .unread { result.counts[listed.failed ? .failed : .unread, default: 0] += 1 }
-        }
-        return result
+        let run = conversationGroupRunIndicator(signals: signals)
+        return GroupSummary(counts: [.waiting: Int(signals.waiting),
+                                     .running: run == .running ? Int(signals.running) : 0,
+                                     .background: run == .background ? Int(signals.backgroundRunning) : 0,
+                                     .failed: Int(signals.failed), .unread: Int(signals.unread)],
+                            loadedOnly: sources[0].signalsLoadedOnly)
     }
 }
 

@@ -66,9 +66,9 @@ extension Transport {
         try waitForChanges(list: token).list
     }
 
-    func waitForChanges(list: UInt64? = nil, composer: UInt64? = nil, conversations: [ConversationWatch] = [], topics: [DataCursor] = []) throws -> ChangeNotice {
+    func waitForChanges(list: UInt64? = nil, composer: UInt64? = nil, conversations: [ConversationWatch] = [], topics: [DataCursor] = [], waitMs: UInt32? = nil) throws -> ChangeNotice {
         try withApplication("waitForChanges", .reads, .configurationRead) { application in
-            let wait: UInt32 = list == 0 ? 0 : 2_500
+            let wait: UInt32 = waitMs ?? (list == 0 ? 0 : 2_500)
             if topics.isEmpty {
                 return try application.awaitChanges(list: list, composer: composer, conversations: conversations, waitMs: wait)
             }

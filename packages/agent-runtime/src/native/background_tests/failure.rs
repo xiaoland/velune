@@ -94,7 +94,7 @@ fn claude_api_failure_preserves_reason_and_settles_on_native_idle() {
         assert_eq!(
             snapshot.messages.last().unwrap().blocks,
             vec![MessageBlock::RuntimeFailure {
-                failure: RuntimeFailureKind::Other,
+                failure: RuntimeFailureKind::Unauthorized,
                 detail:
                     "Login expired · Please run /login\nClaude Code 错误类型：authentication_failed"
                         .into(),
@@ -247,7 +247,7 @@ fn claude_resume_recovers_limit_on_model_progress_in_live_and_cold_transcripts()
         let mut f = Fixture::new();
         f.session.settle(RunState::Idle);
         f.session
-            .claude_replay_user_input("u", &json!("original question"));
+            .claude_replay_user_input("u", &json!("original question"), None);
         f.event(failure.clone());
         f.event(json!({"type":"system","subtype":"session_state_changed","state":"idle"}));
         let view = f.session.snapshot().unwrap();
@@ -377,7 +377,7 @@ fn claude_api_failure_cold_history_deserializes_and_stays_in_failed_work() {
     assert_eq!(
         error.blocks,
         vec![MessageBlock::RuntimeFailure {
-            failure: RuntimeFailureKind::Other,
+            failure: RuntimeFailureKind::Unauthorized,
             detail:
                 "Login expired · Please run /login\nClaude Code 错误类型：authentication_failed"
                     .into(),

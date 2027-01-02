@@ -27,6 +27,7 @@ mod receipts;
 mod resources;
 mod resources_mcp;
 mod responsiveness;
+mod tracked_submission;
 mod window_requests;
 
 struct Fixture(TempRoot);

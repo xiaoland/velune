@@ -19,6 +19,28 @@ def timestamp(value):
     except ValueError:
         return None
 
+def tool_output(content):
+    """Readable tool output. Inline image bytes stay in the provider's file: nobody can read
+    base64, yet screenshots used to be most of what every re-read carried across the bridge.
+    Mirrors `tool_output` in native/claude/blocks.rs; both pass resources/claude_tool_output.json."""
+    if content is None or isinstance(content, str):
+        return content
+    if not isinstance(content, list):
+        return json.dumps(content, ensure_ascii=False)
+    parts = []
+    for item in content:
+        kind = item.get("type") if isinstance(item, dict) else None
+        source = (item.get("source") or {}) if kind == "image" else {}
+        if kind == "text" and isinstance(item.get("text"), str):
+            parts.append(item["text"])
+        elif isinstance(source, dict) and isinstance(source.get("data"), str):
+            kilobytes = max(1, (len(source["data"]) * 3 // 4 + 1023) // 1024)
+            parts.append("[图片 %s，%d KB]" % (source.get("media_type") or "image", kilobytes))
+        else:
+            parts.append(json.dumps(item, ensure_ascii=False, separators=(",", ":")))
+    return "\n".join(parts)
+
+
 def blocks(content, agent=None):
     if isinstance(content, str):
         return [{"kind": "text", "text": content}] if content.strip() else []
@@ -39,7 +61,7 @@ def blocks(content, agent=None):
             result.append({"kind": "tool", "tool_id": block.get("id", block.get("tool_use_id")),
                            "title": block.get("name", "工具结果"),
                            "state": "failed" if block.get("is_error") else ("completed" if kind == "tool_result" else "running"),
-                           "output": output if isinstance(output, str) or output is None else json.dumps(output, ensure_ascii=False),
+                           "output": tool_output(output),
                            "conversation_id": agent if kind == "tool_result" else None})
     return result
 
@@ -302,8 +324,12 @@ def history(path, native_id, runtime_id, sidechain=False, records=None, summary_
             details = [block["text"] for block in content if block["kind"] == "text"]
             if isinstance(entry.get("error"), str):
                 details.append("Claude Code 错误类型：" + entry["error"])
-            content = [{"kind": "runtimeFailure", "failure": "other", "retry": None,
-                        "detail": "\n".join(details) or "Claude Code 执行失败（上游未提供错误详情）。"}]
+            failure = {"kind": "runtimeFailure", "retry": None,
+                       "detail": "\n".join(details) or "Claude Code 执行失败（上游未提供错误详情）。"}
+            status = entry.get("api_error_status", entry.get("error_status"))
+            if isinstance(status, int):
+                failure["apiErrorStatus"] = status
+            content = [failure]
             api_failures.extend(content)
         if role == "assistant" and turn is not None and "model" not in turn and isinstance(model, str) and not model.startswith("<"):
             turn["model"] = model

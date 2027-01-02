@@ -45,12 +45,12 @@ pub fn codex_models_for_provider(
                 .as_str()
                 .ok_or_else(|| Error::new("Codex 模型缺少身份"))?;
             let name = model["displayName"].as_str().unwrap_or(id).to_owned();
-            let efforts = model["supportedReasoningEfforts"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|effort| effort["reasoningEffort"].as_str().map(str::to_owned))
-                .collect::<Vec<_>>();
+            let efforts = model["supportedReasoningEfforts"].as_array().map(|levels| {
+                levels
+                    .iter()
+                    .filter_map(|effort| effort["reasoningEffort"].as_str().map(str::to_owned))
+                    .collect::<Vec<_>>()
+            });
             options.push(ModelOption {
                 model: RuntimeModel {
                     provider_id: Some(provider.to_owned()),

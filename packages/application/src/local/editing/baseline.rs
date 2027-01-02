@@ -120,15 +120,19 @@ pub(super) fn same_edit_messages(before: &[Message], fresh: &[Message]) -> bool 
     same_user_versions(&user_versions(before), &user_versions(fresh), &[])
 }
 
+pub(super) fn same_visible_edit_history(current: &ConversationSnapshot, fresh: &[Message]) -> bool {
+    let before = user_versions(&current.messages);
+    let after = user_versions(fresh);
+    ends_with_users(&before, &after, &current.message_identity_confirmations)
+}
+
 impl CoreRuntime {
     pub(super) fn same_visible_edit_history(
         &self,
         current: &ConversationSnapshot,
         fresh: &[Message],
     ) -> bool {
-        let before = user_versions(&current.messages);
-        let after = user_versions(fresh);
-        ends_with_users(&before, &after, &current.message_identity_confirmations)
+        same_visible_edit_history(current, fresh)
     }
 
     pub(super) fn same_visible_fork_history(

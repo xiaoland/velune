@@ -28,7 +28,7 @@ extension PreviewData {
 
         let native = RuntimeModel(selection: .native(providerId: "preview", modelId: "native"),
                                   name: "Preview Native", reasoningEfforts: ["low", "high"])
-        model.composer.catalog.models = [native] + models
+        model.composer.catalog.installPreview([native] + models, for: model.composer.catalogTarget)
         let text = "正文中可 /model 切换模型"
         let file = ComposerAttachment(id: "preview-notes", name: "composer-preview-notes.txt", bytes: 40)
         var state = model.composerState
@@ -253,6 +253,47 @@ extension PreviewData {
         switched.composer.chooseRuntime("sample", suggestedDirectories: [])
         assert(switched.runtimeID == "claude" && !switched.composer.canChooseAgent)
 
+        var external = locked
+        external.cursor.sequence += 1
+        external.actions.inputAccess = .externalQueue
+        external.followUp.canQueue = true
+        let availability = TakeoverAvailability(ownerToken: "fixture-owner", method: .session,
+                                                unavailableReason: nil, confirmation: nil)
+        let externalOwner = ExternalController(name: "Codex", usesOwnerSettings: true, takeover: availability)
+        external.followUp.externalController = externalOwner
+        switched.merge(external)
+        precondition(!switched.composer.canEditExecution && !switched.composer.canChooseAgent)
+        precondition(switched.composer.primaryMode == .queue && switched.composerStatus(in: nil)?.recovery == .takeover)
+        precondition(switched.controlMenuAction == L10n.text("接管会话"))
+        let input = SubmittedInput(id: "fixture-input", generation: 0, content: .init(text: "fixture", attachments: []))
+        let submission = switched.composer.turnSubmission(.queue, input: input, next: switched.composer.nextTurn)
+        precondition(submission.runtime == external.contextRuntimeId && submission.selection == nil
+                     && submission.turn.effort == nil && submission.turn.permissionMode == nil,
+                     "External queue submissions must use the holder's execution settings")
+        switched.takeoverFailure = (external.contextRuntimeId, external.conversation.id, externalOwner, "fixture failure")
+        precondition(switched.currentTakeoverFailure == "fixture failure")
+        external.cursor.sequence += 1
+        external.followUp.externalController?.takeover.ownerToken = "different-owner"
+        switched.merge(external)
+        precondition(switched.currentTakeoverFailure == nil, "A new owner must not inherit the previous failure")
+        external.cursor.sequence += 1
+        external.followUp.externalController = externalOwner
+        switched.merge(external)
+        switched.takeoverFailure = (external.contextRuntimeId, external.conversation.id, externalOwner, "fixture failure")
+        external.cursor.sequence += 1
+        external.followUp.externalController?.takeover.unavailableReason = "changed"
+        switched.merge(external)
+        precondition(switched.currentTakeoverFailure == nil, "A changed reason must clear the previous failure")
+        switched.activeTakeover = externalOwner
+        external.cursor.sequence += 1
+        external.followUp.externalController = nil
+        switched.merge(external)
+        precondition(switched.composerStatus(in: nil)?.recovery == .takeover,
+                     "The takeover button remains present while the operation settles")
+        switched.activeTakeover = nil
+        precondition(switched.currentTakeoverFailure == nil)
+        precondition(switched.composer.draft == "保留已有会话的输入")
+
         let projectBrowser = ConversationBrowserModel(client: model.client, peer: model.peer)
         projectBrowser.harnesses = harnesses
         let website = workingDirectoryProjects["claude"]![0]
@@ -327,6 +368,15 @@ extension PreviewData {
         }
         precondition(reconcile(in: snapshot, justAcknowledged: false) == outgoing,
                      "An unacknowledged send must stay visible instead of waiting for the network response")
+        var unanswered = [outgoing]
+        unanswered.markUnconfirmed(outgoing.id)
+        unanswered.settleUnconfirmed(outgoing.id, .unknown)
+        precondition(unanswered.previews.first?.unconfirmed == true, "A send without an answer must stay visible and marked")
+        var refused = unanswered
+        refused.settleUnconfirmed(outgoing.id, .notSent)
+        precondition(refused.isEmpty, "A send proved undelivered must leave the transcript")
+        unanswered.settleUnconfirmed(outgoing.id, .accepted)
+        precondition(unanswered.first?.acknowledged == true, "A confirmed send must wait for its echo")
         outgoing.receiptSettled = true
         precondition(reconcile(in: snapshot, justAcknowledged: true) == outgoing,
                      "A just-accepted send may wait for its echo while the runtime catches up")
@@ -341,11 +391,15 @@ extension PreviewData {
         delivered.transcriptItems.append(.message(id: "echo-row", messageId: echo.id))
         delivered.transcriptOutline.append(.init(id: "echo-row", messageId: echo.id))
         let messages = Dictionary(uniqueKeysWithValues: delivered.messages.map { ($0.id, $0) })
+        precondition(outgoing.reconciled(in: delivered, justAcknowledged: true) { messages[$0] } != nil,
+                     "A filename cannot establish attachment identity")
+        outgoing.submittedMessageId = echo.id
         precondition(outgoing.reconciled(in: delivered, justAcknowledged: true) { messages[$0] } == nil,
-                     "The exact user echo, including attachment identity, replaces the optimistic row")
+                     "A confirmed identity replaces the optimistic row")
 
         var early = OutgoingMessage(id: "submission:early", content: .init(text: "立即进正文", attachments: [attachment]),
                                     snapshot: snapshot, showsInTranscript: true)
+        early.submittedMessageId = echo.id
         var ledger = [early]
         ledger.reconcile(in: delivered, justAcknowledged: false) { messages[$0] }
         precondition(ledger.count == 1 && ledger[0].echoVisible && ledger.previews.isEmpty,

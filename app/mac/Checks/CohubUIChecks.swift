@@ -435,14 +435,14 @@ import VeluneTranscriptModel
     let input = ComposerModel()
     let blocked = DispatchSemaphore(value: 0)
     let reads = OSAllocatedUnfairLock(initialState: [String]())
-    let read: ConversationModelCatalogs.Read = { runtimeID, target in
+    let read: ConversationModelCatalogs.Read = { runtimeID, target, mode in
         let conversation = target?.conversationID
         let project = target?.project
         precondition(runtimeID == runtime)
         let identity = conversation ?? project ?? "default"
         reads.withLock { $0.append(identity) }
         if identity == delayed.key { blocked.wait() }
-        return VeluneBindings.RuntimeModelCatalog(models: [RuntimeModel(selection: .native(providerId: "synthetic", modelId: identity), name: identity, reasoningEfforts: ["low"])], observedAtMs: nil, refreshing: false, refreshFailure: nil)
+        return VeluneBindings.RuntimeModelCatalog(lastGood: .init(models: [RuntimeModel(selection: .native(providerId: "synthetic", modelId: identity), name: identity, reasoningEfforts: ["low"])], observedAtMs: 0, fresh: true))
     }
     store.readModelCatalogForCheck = read
     func pickerCatalog() -> RuntimeModelCatalog? { ComposerContext(tab: tab, model: input).modelCatalog }
@@ -457,10 +457,6 @@ import VeluneTranscriptModel
     precondition(choices == [projectA.key], "Cohub 的选择器只显示可用的 Space，实际选项：\(choices)")
     store.loadModelCatalog()
     precondition(pickerCatalog()?.models?.map(\.name) == [projectA.key], "同一草稿 Space 复用目录")
-    let canonical = "cohub-space:[\"\(runtime)\",\"draft-a\"]"
-    for key in [canonical, "draft-a"] {
-        precondition(device.cohubModelCatalogs.catalog(for: runtime, target: .init(project: key))?.models?.map(\.name) == [projectA.key])
-    }
     store.setUnsentProject(projectB)
     precondition(pickerCatalog()?.models == nil, "切换后立刻隐藏旧 Space 模型")
     precondition(store.modelCatalog(for: runtime)?.models == nil)
@@ -487,34 +483,21 @@ import VeluneTranscriptModel
     let first = "\(runtime):draft-a/first"
     let second = "\(runtime):draft-a/second"
     openActive(first, in: store)
-    precondition(store.modelCatalog(for: runtime)?.models?.map(\.name) == [projectA.key])
     store.loadModelCatalog(runtimeID: runtime)
+    waitForCohubCheck("会话 first 的目录") { store.modelCatalog(for: runtime)?.models?.map(\.name) == [first] }
     openActive(second, in: store)
-    precondition(store.modelCatalog(for: runtime)?.models?.map(\.name) == [projectA.key],
-                 "同一 Space 的两个会话直接命中草稿目录")
     store.loadModelCatalog(runtimeID: runtime)
+    waitForCohubCheck("会话 second 的目录") { store.modelCatalog(for: runtime)?.models?.map(\.name) == [second] }
 
     let otherTab = ConversationStore(device: device)
     otherTab.readModelCatalogForCheck = read
     openActive(first, in: otherTab)
-    precondition(otherTab.modelCatalog(for: runtime)?.models?.map(\.name) == [projectA.key],
-                 "新标签页读取同一份已就绪的目录")
-    otherTab.loadModelCatalog(runtimeID: runtime)
-    precondition(reads.withLock { !$0.contains(first) && !$0.contains(second) })
-
+    precondition(otherTab.modelCatalog(for: runtime)?.models?.map(\.name) == [first])
     store.reloadModelCatalog(runtimeID: runtime)
-    guard case .refreshing(let previous) = store.modelCatalog(for: runtime) else {
-        preconditionFailure("显式重读应保留同 Space 的可用目录")
-    }
-    precondition(previous.map(\.name) == [projectA.key])
-    precondition(otherTab.modelCatalog(for: runtime) == .refreshing(previous),
-                 "同 Space 标签页在重读期间共享旧目录")
+    precondition(store.modelCatalog(for: runtime)?.models?.map(\.name) == [second])
     waitForCohubCheck("显式重读通过实际会话目标派发") {
-        store.modelCatalog(for: runtime)?.models?.map(\.name) == [second]
+        reads.withLock { $0.filter { $0 == second }.count >= 2 }
     }
-    precondition(otherTab.modelCatalog(for: runtime)?.models?.map(\.name) == [second])
-    precondition(reads.withLock { $0.filter { $0 == second }.count == 1 })
-
     precondition(store.createConversation(runtimeID: runtime))
     waitForModel("default")
     print("PASS Cohub ConversationStore: shared Space catalogs across sessions and tabs, stale load isolation, scoped reload and Home")

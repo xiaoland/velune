@@ -260,7 +260,7 @@ def registered_worktrees(repo):
 
 def main():
     parser = argparse.ArgumentParser(description="列出或回收 Velune 内置盘数据或链接工作树的开发资源")
-    parser.add_argument("--build-disk", action="store_true", help="预览 WorkSSD 构建缓存预算")
+    parser.add_argument("--build-disk", action="store_true", help="预览构建卷缓存预算")
     parser.add_argument("worktree", type=Path, nargs="?", help="链接工作树根目录，省略时扫描内置盘")
     parser.add_argument("--apply", action="store_true", help="执行回收，默认只列出")
     for option, default, label in (("--development-days", 30, "开发 home 天数"),

@@ -179,28 +179,45 @@ internal fun LibraryModel.loadImports(peer: String, runtimeId: String) {
     val device = device(peer) ?: return
     val epoch = device.connection.onlineEpoch ?: return
     val catalog = device.catalog ?: return
-    val entries = catalog.unmanaged(runtimeId)
-    update(peer) { it.copy(imports = it.imports + (runtimeId to ImportListing())) }
+    val entries = catalog.entries(runtimeId)
+    val previous = device.imports[runtimeId]
+    if (previous != null && previous.entries == entries && previous.candidates == null && previous.failure == null) return
+    update(peer) { it.copy(imports = it.imports + (runtimeId to ImportListing(result = previous?.result, entries = entries))) }
     scope.launch {
         val listing = try {
             gate(peer).withLock {
-                val candidates = entries.map { entry ->
-                    val imported = remote.preview(peer, runtimeId, entry.kind, entry.path)
-                    ImportCandidate(
-                        entry.kind, entry.path, imported.template.name, imported.notes,
-                        clashes = catalog.summary(imported.template.name, entry.kind) != null,
-                    )
+                val skipped = mutableListOf<String>()
+                val candidates = entries.mapNotNull { entry ->
+                    try {
+                        val imported = remote.preview(peer, runtimeId, entry.kind, entry.path)
+                        ImportCandidate(entry.kind, entry.path, imported.template.name, imported.notes,
+                            clashes = catalog.summary(imported.template.name, entry.kind) != null)
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (error: Exception) {
+                        skipped += L10n.text("{0}：{1}", entry.path, error.describe())
+                        null
+                    }
                 }
-                ImportListing(candidates, candidates.filter { it.selectable && it.notes.isEmpty() }.mapTo(mutableSetOf()) { it.id })
+                ImportListing(candidates, candidates.filter { it.selectable && it.notes.isEmpty() }.mapTo(mutableSetOf()) { it.id },
+                    result = previous?.result, skipped = skipped, entries = entries)
             }
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (error: Exception) {
-            ImportListing(failure = L10n.text("无法读取代理内容：{value}", error.describe()))
+            ImportListing(failure = L10n.text("无法读取代理内容：{value}", error.describe()), entries = entries)
         }
         update(peer) { current ->
-            if (current.connection.onlineEpoch != epoch) current else current.copy(imports = current.imports + (runtimeId to listing))
+            if (current.connection.onlineEpoch != epoch || current.imports[runtimeId]?.entries != entries) current
+            else current.copy(imports = current.imports + (runtimeId to listing))
         }
+    }
+}
+
+internal fun LibraryModel.retryImports(peer: String, runtimeId: String) {
+    scope.launch {
+        refresh(peer)
+        loadImports(peer, runtimeId)
     }
 }
 
@@ -211,7 +228,9 @@ internal fun LibraryModel.chooseImport(peer: String, runtimeId: String, chosen: 
 
 /** Adopts the chosen files one by one; each failure is listed with its path and the others still go through. */
 internal fun LibraryModel.adoptChosen(peer: String, runtimeId: String) {
-    val listing = device(peer)?.imports?.get(runtimeId) ?: return
+    val device = device(peer) ?: return
+    val listing = device.imports[runtimeId] ?: return
+    if (listing.entries != device.catalog?.entries(runtimeId)) return
     val picked = listing.candidates.orEmpty().filter { it.id in listing.chosen }
     if (picked.isEmpty()) return
     perform(peer, L10n.text("导入")) {

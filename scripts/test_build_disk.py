@@ -76,19 +76,20 @@ class DiskTests(unittest.TestCase):
         daily = self.primary / "build-output/ios-daily/Build/Products"
         daily.mkdir(parents=True)
         self.used.return_value = {self.primary: time.time()}
-        for lock in (self.root / "agent-build.priority.lock", self.primary / ".git/reinstall-ipad.lock",
-                     self.primary / ".git/reinstall-rt3.lock"):
-            with FileLock(lock):
-                self.run_reclaim(apply=True)
-                self.assertTrue(cache.exists())
-        self.run_reclaim(apply=True)
-        self.assertFalse(cache.exists())
-        self.assertTrue(daily.exists())
+        with patch.dict(os.environ, {"VELUNE_REINSTALL_LOCK_NAMES": "reinstall-device-a.lock,reinstall-device-b.lock"}):
+            for lock in (self.root / "agent-build.priority.lock", self.primary / ".git/reinstall-device-a.lock",
+                         self.primary / ".git/reinstall-device-b.lock"):
+                with FileLock(lock):
+                    self.run_reclaim(apply=True)
+                    self.assertTrue(cache.exists())
+            self.run_reclaim(apply=True)
+            self.assertFalse(cache.exists())
+            self.assertTrue(daily.exists())
 
     def test_cold_merged_products_dependencies_and_files(self):
         relatives = ("build-output/macos-dev/Velune Dev.app", "build-output/ios/Build/Products",
                      "build-output/ios/SourcePackages", ".build/repositories", ".build/checkouts",
-                     "build-output/remote-source", "build-output/native-reuse")
+                     "build-output/remote-source", "build-output/native-reuse", "build-output/apple-native")
         for relative in relatives:
             path = self.worktree / relative
             path.mkdir(parents=True)
@@ -393,7 +394,7 @@ class DiskTests(unittest.TestCase):
         self.assertTrue(cache.exists())
 
     def test_opt_in_required_before_scanning(self):
-        with patch.dict(os.environ, {disk.SETTING: "0"}), \
+        with patch.dict(os.environ, {disk.SETTING: "0", disk.VOLUME_SETTING: ""}), \
                 patch.object(disk.os.path, "ismount", return_value=True), \
                 patch("host_admission.state_dir", return_value=self.root / "state"), \
                 patch("host_admission.log_dir", return_value=self.root / "logs"), \
@@ -402,6 +403,9 @@ class DiskTests(unittest.TestCase):
             disk.automatic(self.worktree)
             scan.assert_not_called()
             os.environ[disk.SETTING] = "1"
+            disk.automatic(self.worktree)
+            scan.assert_not_called()
+            os.environ[disk.VOLUME_SETTING] = str(self.root)
             disk.automatic(self.worktree)
             disk.automatic(self.worktree)
             scan.assert_called_once()

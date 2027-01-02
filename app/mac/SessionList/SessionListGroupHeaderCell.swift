@@ -10,7 +10,7 @@ import AppKit
     private let readSlot = NSView()
     private let actionSlot = NSView()
     private var actionWidth: NSLayoutConstraint!
-    private var tracking: NSTrackingArea?
+    private lazy var hover = HoverTracking(self, active: .activeInKeyWindow) { [weak self] in self?.setHovered($0) }
     private var hovering = false
     private var presentation: SessionListSnapshot.GroupPresentation?
     private let badges = NSStackView()
@@ -40,6 +40,7 @@ import AppKit
         let symbols: [(ConversationListGroupStatus, String, NSColor)] = [
             (.listProblem, "exclamationmark.triangle.fill", .systemOrange),
             (.waiting, "hand.raised.fill", .systemOrange),
+            (.background, "terminal", .secondaryLabelColor),
             (.failed, "exclamationmark.circle.fill", .systemRed), (.unread, "circle.fill", .controlAccentColor),
         ]
         for (signal, symbol, color) in symbols {
@@ -120,15 +121,8 @@ import AppKit
 
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
-        if let tracking { removeTrackingArea(tracking) }
-        let area = NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
-                                  owner: self, userInfo: nil)
-        addTrackingArea(area)
-        tracking = area
+        hover.update()
     }
-
-    override func mouseEntered(with event: NSEvent) { setHovered(true) }
-    override func mouseExited(with event: NSEvent) { setHovered(false) }
 
     func setHovered(_ value: Bool) {
         hovering = value

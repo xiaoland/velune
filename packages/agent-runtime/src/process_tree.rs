@@ -6,7 +6,7 @@ use std::{
 use velune_process::Group;
 
 #[cfg(feature = "receive-budget-test-support")]
-type ReapGate = (std::time::Duration, std::sync::mpsc::Sender<()>);
+type ReapGate = (Box<dyn FnOnce() + Send>, std::sync::mpsc::Sender<()>);
 
 #[cfg(feature = "receive-budget-test-support")]
 static REAP_GATES: std::sync::Mutex<std::collections::BTreeMap<u32, ReapGate>> =
@@ -17,8 +17,30 @@ pub fn hold_process_reap_for_test(
     pid: u32,
     delay: std::time::Duration,
 ) -> std::sync::mpsc::Receiver<()> {
+    register_reap_gate(pid, move || std::thread::sleep(delay))
+}
+
+#[cfg(feature = "receive-budget-test-support")]
+pub fn gate_process_reap_for_test(
+    pid: u32,
+) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
+    let (release, released) = std::sync::mpsc::channel();
+    let entered = register_reap_gate(pid, move || {
+        let _ = released.recv();
+    });
+    (entered, release)
+}
+
+#[cfg(feature = "receive-budget-test-support")]
+fn register_reap_gate(
+    pid: u32,
+    wait: impl FnOnce() + Send + 'static,
+) -> std::sync::mpsc::Receiver<()> {
     let (entered, receive) = std::sync::mpsc::channel();
-    REAP_GATES.lock().unwrap().insert(pid, (delay, entered));
+    REAP_GATES
+        .lock()
+        .unwrap()
+        .insert(pid, (Box::new(wait), entered));
     receive
 }
 
@@ -169,9 +191,9 @@ impl ProcessTree {
                 #[cfg(feature = "receive-budget-test-support")]
                 {
                     let gate = REAP_GATES.lock().unwrap().remove(&child.id());
-                    if let Some((delay, entered)) = gate {
+                    if let Some((wait, entered)) = gate {
                         let _ = entered.send(());
-                        std::thread::sleep(delay);
+                        wait();
                     }
                 }
                 group.terminate(STOP_GRACE, sweep);

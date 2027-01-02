@@ -113,7 +113,7 @@ fn hung_git_does_not_block_the_owner_and_same_directory_reads_share_a_deadline()
             queued_at: Instant::now(),
             dispatch: tracing::dispatcher::get_default(Clone::clone),
             span: tracing::Span::none(),
-            reply,
+            reply: reply.into(),
         }))
         .unwrap();
     app.close(false).unwrap();
@@ -282,7 +282,7 @@ fn hung_remote_helpers_leave_owner_available() {
             queued_at: Instant::now(),
             dispatch: tracing::dispatcher::get_default(Clone::clone),
             span: tracing::Span::current(),
-            reply,
+            reply: reply.into(),
         }))
         .unwrap();
     let independent =

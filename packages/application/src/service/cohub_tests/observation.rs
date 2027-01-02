@@ -262,6 +262,7 @@ fn change_feed_delivers_only_current_sources_without_replacing_watch_addresses()
                     topics: Vec::new(),
                     wait_ms: 500,
                     conversations: vec![velune_application_api::ConversationWatch {
+                        observation_cursor: 0,
                         runtime_id: address.into(),
                         conversation_id: conversation.into(),
                         since: crate::TranscriptCursor {
@@ -287,9 +288,21 @@ fn change_feed_delivers_only_current_sources_without_replacing_watch_addresses()
             assert_eq!(snapshot.conversation.runtime_id, "cohub-1");
             assert_eq!(snapshot.message_ids, ["cohub-user:address-fixture"]);
         } else {
+            let [change] = notice.conversations.as_slice() else {
+                panic!("invalid watch must report its own failure for {address}");
+            };
+            assert_eq!(change.runtime_id, address);
+            assert_eq!(change.conversation_id, conversation);
             assert!(
-                notice.conversations.is_empty(),
+                matches!(change.update, crate::SnapshotUpdate::Unchanged),
                 "invalid watch delivered a transcript for {address}"
+            );
+            assert!(
+                change
+                    .observation
+                    .as_ref()
+                    .is_some_and(|status| status.failure.is_some()),
+                "invalid watch must report a failure without substituting another address"
             );
         }
     }
@@ -335,6 +348,7 @@ fn a_change_wait_keeps_cohub_observation_alive() {
             topics: vec![],
             wait_ms: 200,
             conversations: vec![velune_application_api::ConversationWatch {
+                observation_cursor: 0,
                 runtime_id,
                 conversation_id,
                 since: snapshot.cursor,
@@ -472,6 +486,7 @@ fn settled_cohub_controls_distinguish_source_errors_from_operation_errors() {
             ),
             (
                 Command::SteerTurn {
+                    submission_id: None,
                     runtime_id: id(),
                     conversation_id: thread(),
                     turn: turn(),
@@ -503,6 +518,7 @@ fn settled_cohub_controls_distinguish_source_errors_from_operation_errors() {
             ),
             (
                 Command::EditMessage {
+                    submission_id: None,
                     runtime_id: id(),
                     conversation_id: thread(),
                     message_id: message(),
@@ -512,7 +528,7 @@ fn settled_cohub_controls_distinguish_source_errors_from_operation_errors() {
                     selection: None,
                     turn: turn(),
                 },
-                "这条消息当前不能编辑",
+                "此会话包含 Cohub 历史，不能编辑消息",
             ),
             (
                 Command::DeleteUserMessage {
@@ -522,7 +538,7 @@ fn settled_cohub_controls_distinguish_source_errors_from_operation_errors() {
                     truncate: false,
                     expected_revision: ":".into(),
                 },
-                "会话已在编辑期间改变",
+                "此会话包含 Cohub 历史，不能编辑消息",
             ),
             (
                 Command::ForkConversation {

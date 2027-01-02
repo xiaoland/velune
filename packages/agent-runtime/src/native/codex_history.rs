@@ -261,6 +261,7 @@ fn history_projection(
     let (messages, executions) = project_history(items, native_turns, turns, runtime_id)?;
     Ok(History {
         native_id: id.into(),
+        legacy_codex: thread["historyMode"] == "legacy",
         title: thread_title(thread),
         cwd: thread["cwd"].as_str().map(str::to_owned),
         messages,

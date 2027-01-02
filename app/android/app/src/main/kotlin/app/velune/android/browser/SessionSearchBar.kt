@@ -13,6 +13,7 @@ import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.outlined.Archive
 import androidx.compose.material.icons.outlined.Devices
 import androidx.compose.material.icons.outlined.Inventory2
+import androidx.compose.material.icons.outlined.Outbox
 import androidx.compose.material.icons.outlined.Schedule
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material3.DropdownMenu
@@ -67,6 +68,10 @@ internal fun OverflowMenu(devicesReady: Boolean, actions: SessionsActions, listO
             listOptions?.let { entry(L10n.text("列表显示"), Icons.AutoMirrored.Outlined.Sort, run = it) }
             actions.archive?.let { entry(L10n.text("已归档"), Icons.Outlined.Archive, devicesReady, it) }
             if (listOptions != null || actions.archive != null) HorizontalDivider()
+            actions.outbox?.let {
+                val label = if (actions.outboxCount == 0) L10n.text("待执行操作") else L10n.text("待执行操作（{value}）", actions.outboxCount)
+                entry(label, Icons.Outlined.Outbox, run = it)
+            }
             actions.scheduledTasks?.let { entry(L10n.text("定时任务"), Icons.Outlined.Schedule, run = it) }
             actions.library?.let { entry(L10n.text("资源库"), Icons.Outlined.Inventory2, run = it) }
             entry(L10n.text("设备"), Icons.Outlined.Devices, devicesReady, actions.devices)

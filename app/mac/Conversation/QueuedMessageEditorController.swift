@@ -8,7 +8,7 @@ import Combine
     private let notice = NSTextField(wrappingLabelWithString: "")
     private lazy var restore = ConversationActionButton(L10n.text("恢复原配置")) { [weak self] in self?.session.restoreOriginalConfiguration() }
     private var observation: AnyCancellable?
-    private var footer: NSStackView?
+    private var footer: NSView?
     private var composerHeight: NSLayoutConstraint?
 
     init(session: QueuedMessageEditingSession, window: ConversationWindowModel, tab: ConversationTab, onClose: @escaping () -> Void = {}) {
@@ -34,9 +34,25 @@ import Combine
         notice.textColor = .secondaryLabelColor
         notice.isSelectable = true
         notice.maximumNumberOfLines = 3
+        notice.setAccessibilityIdentifier("queued-editor-notice")
+        notice.preferredMaxLayoutWidth = 560 - 32
         notice.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        let footer = NSStackView(views: [notice, restore])
-        footer.edgeInsets = NSEdgeInsets(top: 0, left: 16, bottom: 14, right: 16)
+        notice.setContentCompressionResistancePriority(.required, for: .vertical)
+        let row = NSStackView(views: [notice, restore])
+        row.alignment = .centerY
+        row.distribution = .fill
+        restore.setContentHuggingPriority(.required, for: .horizontal)
+        let footer = NSView()
+        row.translatesAutoresizingMaskIntoConstraints = false
+        footer.addSubview(row)
+        // Include the bottom space in the required fitting constraints, even with the restore action hidden.
+        NSLayoutConstraint.activate([
+            row.leadingAnchor.constraint(equalTo: footer.leadingAnchor, constant: 16),
+            row.trailingAnchor.constraint(equalTo: footer.trailingAnchor, constant: -16),
+            row.topAnchor.constraint(equalTo: footer.topAnchor),
+            row.bottomAnchor.constraint(equalTo: footer.bottomAnchor, constant: -14),
+            row.heightAnchor.constraint(greaterThanOrEqualTo: notice.heightAnchor),
+        ])
         self.footer = footer
         view = conversationStack([heading, composer.view, footer], top: 16)
         composerHeight = composer.view.heightAnchor.constraint(equalToConstant: composer.preferredHeight)
@@ -57,8 +73,16 @@ import Combine
         editor.window?.makeFirstResponder(editor)
     }
 
+    override func viewDidLayout() {
+        super.viewDidLayout()
+        guard footer?.isHidden == false, notice.bounds.width > 0,
+              abs(notice.preferredMaxLayoutWidth - notice.bounds.width) > 0.5 else { return }
+        notice.preferredMaxLayoutWidth = notice.bounds.width
+        DispatchQueue.main.async { [weak self] in self?.resizeSheet() }
+    }
+
     private func refresh() {
-        let status = session.failure ?? session.issue ?? (session.executionLocked ? L10n.text("执行配置已用于准备上下文，仍可修改正文和附件。") : nil)
+        let status = session.noticeText
         notice.stringValue = status ?? ""
         notice.toolTip = status
         restore.isHidden = !session.needsOriginalConfiguration
@@ -69,6 +93,7 @@ import Combine
 
     private func resizeSheet() {
         guard let window = view.window, window.sheetParent != nil else { return }
+        view.layoutSubtreeIfNeeded()
         let size = NSSize(width: view.bounds.width, height: view.fittingSize.height)
         if size.height > 0, abs(size.height - view.bounds.height) > 1 { window.setContentSize(size) }
     }

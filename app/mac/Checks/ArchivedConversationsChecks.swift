@@ -139,6 +139,7 @@ import VeluneBindings
         wait("设备队列繁忙时仍可打开归档", { model.ready && !model.isLoading })
     }
     precondition(model.conversations.count == 2 && model.conversations.allSatisfy(\.archived))
+    let previewed = model.conversations.first!.id
     do {
         let browser = ArchivedConversationsWindowController(model: model)
         let host = AuxiliaryWindowController(kind: .archivedConversations, content: browser, onClose: {})
@@ -171,8 +172,10 @@ import VeluneBindings
     let group = model.groups.first { $0.loaded < $0.total }!
     model.loadMore(group.key); wait("分页", { !model.isLoading })
     precondition(model.conversations.count > 2 && firstPage.isSubset(of: Set(model.conversations.map(\.id))))
-    precondition(device.conversations.isEmpty && !device.directory.showsArchived && device.directory.preferences == originalPreferences,
-                 "独立归档的模式、筛选、搜索和分页不能污染主列表")
+    // The core always sends the conversation open in a window; the shared list projection hides it while it is archived.
+    precondition(device.conversations.allSatisfy { $0.archived && $0.id == previewed } && device.directory.groups.allSatisfy { $0.total == 0 }
+                 && !device.directory.showsArchived && device.directory.preferences == originalPreferences,
+                 "独立归档的模式、筛选、搜索和分页不能污染主列表：会话 \(device.conversations.map { ($0.id, $0.title, $0.archived) })，预览过 \(previewed)，搜索过 \(cold.id)，归档模式 \(device.directory.showsArchived)，筛选 \(String(describing: device.directory.preferences))，原筛选 \(String(describing: originalPreferences))")
 
     let cancelled = model.conversations[0]
     let blocked = DispatchSemaphore(value: 0), release = DispatchSemaphore(value: 0)

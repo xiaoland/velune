@@ -11,6 +11,7 @@ import VeluneBindings
     private let create = WorkspaceActionButton(symbol: "plus", label: L10n.text("新建资源"))
     private var selections: [String: (LibraryNode, LibrarySelection)] = [:]
     private var kind: RuntimeResourceKind?
+    private var retries: [String: ResourceLibraryModel] = [:]
 
     init(network: NetworkResources, navigator: ResourceLibraryNavigator) {
         self.network = network
@@ -46,6 +47,26 @@ import VeluneBindings
             guard let self, let id = table.selection.first, let (source, selected) = selections[id] else { return }
             navigator.select(selected, on: source.peer)
         }
+        table.customCell = { [weak self] row in
+            guard let library = self?.retries[row.id] else { return nil }
+            let title = ToolUI.label(row.title)
+            let reason = ToolUI.label(row.detail ?? "", secondary: true, lines: 2)
+            reason.cell?.truncatesLastVisibleLine = true
+            var labels = [title, reason]
+            if let footnote = row.footnote { labels.append(ToolUI.label(footnote, secondary: true)) }
+            let text = ToolUI.column(labels, spacing: 1)
+            text.toolTip = row.help
+            for label in labels {
+                label.toolTip = row.help
+                ToolUI.width(label, in: text)
+            }
+            let retry = ToolButton(L10n.text("重试")) { library.reload(manual: true) }
+            retry.isEnabled = !library.isRefreshing
+            retry.setContentCompressionResistancePriority(.required, for: .horizontal)
+            return ToolUI.row(text, retry, spacing: 4)
+        }
+        table.activate = { [weak self] id in self?.retries[id]?.reload(manual: true) }
+        table.returnActivates = true
         table.contextMenu = { [weak self] in self?.menu($0) }
         render()
     }
@@ -65,16 +86,27 @@ import VeluneBindings
         let resources = network.resources.filter {
             $0.item.kind == navigator.kind && (matches($0.item.name) || matches($0.item.displayName) || matches($0.sourceName))
         }
-        let others = network.nodes.flatMap { node in
-            (node.catalog.unmanaged[navigator.kind] ?? []).compactMap { entry -> (LibraryNode, UnmanagedRuntimeResource)? in
-                let agent = network.directory.agent(NetworkAgentID(peer: node.peer, id: entry.runtimeId))
-                guard matches(entry.path) || matches(agent?.searchText ?? node.name) else { return nil }
-                return (node, entry)
-            }
+        let sources = network.nodes.flatMap { node in
+            node.catalog.sources.filter { $0.kind == navigator.kind }.map { (node, $0) }
         }
+        func agentName(_ node: LibraryNode, _ runtimeID: String) -> String {
+            let key = NetworkAgentID(peer: node.peer, id: runtimeID)
+            return network.directory.agent(key)?.title ?? L10n.text("{0}，{1}", node.catalog.runtimeName(runtimeID), node.name)
+        }
+        func matchesSource(_ node: LibraryNode, _ source: ResourceSourceObservation) -> Bool {
+            matches(agentName(node, source.runtimeId)) || matches(node.name)
+        }
+        let others = sources.flatMap { node, source in
+            source.items.filter { matches($0.path) || matchesSource(node, source) }.map { (node, $0) }
+        }
+        // An agent with nothing to import is not worth a row here; the import sheet says so when asked.
+        let displayedSources = sources.filter { node, source in
+            (source.failure != nil && matchesSource(node, source)) || source.items.contains { matches($0.path) || matchesSource(node, source) }
+        }
+        retries.removeAll(keepingCapacity: true)
         selections.removeAll(keepingCapacity: true)
         var rows: [ToolTable.Row] = []
-        if !others.isEmpty && !resources.isEmpty { rows.append(.init(id: "library", title: L10n.text("资源库"), group: true)) }
+        if !displayedSources.isEmpty && !resources.isEmpty { rows.append(.init(id: "library", title: L10n.text("资源库"), group: true)) }
         let nameCounts = Dictionary(grouping: resources, by: { $0.item.displayName }).mapValues(\.count)
         for resource in resources {
             let source = resource.owner
@@ -97,24 +129,37 @@ import VeluneBindings
             let name = source.library.drafts[draft]?.name ?? ""
             rows.append(.init(id: id, title: name.isEmpty ? L10n.text("未命名") : name, detail: drafts.count > 1 ? source.name : nil, trailing: L10n.text("草稿"), help: source.name))
         }
-        if !others.isEmpty { rows.append(.init(id: "native", title: L10n.text("代理中的其他内容"), group: true)) }
+        if !displayedSources.isEmpty { rows.append(.init(id: "native", title: L10n.text("代理中的其他内容"), group: true)) }
         let shortPaths = Dictionary(grouping: others, by: { TargetPathDisplay.path($0.1.path) })
-        for (source, entry) in others {
-            let key = NetworkAgentID(peer: source.peer, id: entry.runtimeId)
-            let id = "native:" + key.rowID + "\n" + entry.path
-            selections[id] = (source, .native(runtimeID: entry.runtimeId, path: entry.path))
-            let short = TargetPathDisplay.path(entry.path)
-            let unique = shortPaths[short]?.count == 1
-            let title = unique && (matches(short) || !matches(entry.path)) ? short : entry.path
-            let agent = network.directory.agent(key)
-            let detail = agent.map { L10n.text("{0}，{1}", $0.instance.name, $0.location) } ?? source.name
-            rows.append(.init(id: id, title: title, detail: detail, help: (agent?.title ?? source.name) + "\n" + entry.path))
+        for (node, source) in displayedSources {
+            let key = NetworkAgentID(peer: node.peer, id: source.runtimeId)
+            let name = agentName(node, source.runtimeId)
+            for entry in source.items where matches(entry.path) || matchesSource(node, source) {
+                let id = "native:" + key.rowID + "\n" + entry.path
+                selections[id] = (node, .native(runtimeID: entry.runtimeId, path: entry.path))
+                let short = TargetPathDisplay.path(entry.path)
+                let unique = shortPaths[short]?.count == 1
+                let title = unique && (matches(short) || !matches(entry.path)) ? short : entry.path
+                rows.append(.init(id: id, title: title, detail: name, help: name + "\n" + entry.path))
+            }
+            if let failure = source.failure {
+                let id = "source:" + key.rowID
+                retries[id] = node.library
+                let previous = ResourceReadFailure.lastSuccessCaption(source.lastGood?.observedAtMs)
+                rows.append(.init(id: id, title: name, detail: failure.message(lastSuccess: nil), footnote: previous, muted: true,
+                                  help: L10n.text("{0}：{1}", name, failure.message(lastSuccess: source.lastGood?.observedAtMs)),
+                                  height: previous == nil ? 54 : 72))
+            }
         }
         let selected = selections.first { $0.value.0.peer == navigator.owner && $0.value.1 == navigator.selection }
         table.apply(rows, selection: selected.map { [$0.key] } ?? [])
+        // A retry button tracks the library’s current read state even when its text is unchanged.
+        let retryRows = IndexSet(rows.indices.filter { retries[rows[$0].id] != nil })
+        if !retryRows.isEmpty { table.reloadData(forRowIndexes: retryRows, columnIndexes: IndexSet(integer: 0)) }
         let loading = network.nodes.contains { $0.library.isRefreshing && !$0.library.isLoaded }
         let problems = network.nodes.filter { $0.issue != nil }
         status.stringValue = if rows.isEmpty && loading { L10n.text("正在读取资源库…") }
+            else if rows.isEmpty && !problems.isEmpty { "" }
             else if rows.isEmpty && query.isEmpty { L10n.text("此分类还没有资源") }
             else if rows.isEmpty { L10n.text("没有匹配项") } else { "" }
         status.isHidden = status.stringValue.isEmpty

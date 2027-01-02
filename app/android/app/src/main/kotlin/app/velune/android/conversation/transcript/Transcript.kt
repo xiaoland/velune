@@ -189,7 +189,7 @@ internal fun Transcript(
             if (workStatus != null) item(key = "work-status") { Box(Modifier.padding(top = 16.dp * spacing)) { TranscriptWorkStatus(workStatus) } }
             state.outgoing?.let { message -> item(key = message.id) {
                 Box(Modifier.fillMaxWidth().padding(top = 16.dp * spacing), contentAlignment = Alignment.CenterEnd) {
-                    UserBubble(message.blocks, bubbleWidth, pending = !message.acknowledged)
+                    UserBubble(message.blocks, bubbleWidth, pending = !message.acknowledged, unconfirmed = message.unconfirmed)
                 }
             } }
             itemsIndexed(rows, key = { _, row -> row.key }) { index, row ->

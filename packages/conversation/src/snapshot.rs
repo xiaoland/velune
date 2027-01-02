@@ -133,6 +133,10 @@ impl ConversationSnapshot {
             .iter()
             .rfind(|turn| turn.is_running)
             .map(|turn| format!("observed:{phase}:turn:{}", turn.id))
+            .or_else(|| {
+                let operation = self.follow_up.queue.first()?.operation_id.as_deref()?;
+                Some(format!("observed:{phase}:queue:{operation}"))
+            })
     }
 }
 

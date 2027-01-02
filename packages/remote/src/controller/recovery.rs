@@ -28,6 +28,9 @@ pub struct ControllerStatus {
     pub via_device_ids: Vec<String>,
     pub error_code: Option<String>,
     pub error_detail: Option<String>,
+    #[serde(default)]
+    #[uniffi(default = None)]
+    pub failure_class: Option<velune_application_api::FailureClass>,
 }
 struct Intent {
     selected: bool,
@@ -124,6 +127,7 @@ impl Controller {
             via_device_ids,
             error_code: intent.error.map(|error| error.code().into()),
             error_detail: intent.error.map(|error| error.to_string()),
+            failure_class: intent.error.map(|error| error.class(false)),
         })
     }
     pub async fn connect(self: &Arc<Self>) -> Result<()> {
@@ -176,6 +180,7 @@ impl Controller {
                     _ = wake.changed() => {}
                     result = self.connect_revision(revision) => {
                         if !wake.has_changed().unwrap_or(false) {
+                            if result.is_ok() { self.schedule_outbox(); }
                             return result;
                         }
                     }
@@ -555,7 +560,7 @@ async fn recover(controller: Weak<Controller>, mut wake: watch::Receiver<u64>) {
             let result = tokio::select! {
                 biased;
                 changed=wake.changed()=>{ if changed.is_err(){return;} continue; },
-                result=async { current.connect_revision(revision).await?; current.reconcile_pending().await }=>result,
+                result=async { current.connect_revision(revision).await?; current.schedule_outbox(); current.reconcile_pending().await }=>result,
             };
             match result {
                 Ok(()) => failures = 0,

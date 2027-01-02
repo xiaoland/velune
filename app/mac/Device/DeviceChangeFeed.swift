@@ -87,8 +87,20 @@ import VeluneBindings
                         // A concurrent refresh owns the list until it finishes.
                         if device.shouldReadObservedConfiguration {
                             let configurationRevision = device.configurationRevision
-                            let (snapshot, includesDirectory) = try await Self.readConfiguration(
-                                transport, includeDirectory: !device.directory.showsArchived)
+                            let read = await Self.readConfiguration(transport, includeDirectory: !device.directory.showsArchived)
+                            if read.actualList {
+                                ProblemWork.$current.withValue(read.work) {
+                                    switch read.result {
+                                    case .success(let snapshot):
+                                        device.problemLog.reconcileListProblems(snapshot)
+                                        device.clearActivityProblem("configuration-list")
+                                    case .failure(let error):
+                                        device.recordProblem(error, source: L10n.text("无法更新会话列表"), activityKey: "configuration-list")
+                                    }
+                                }
+                            }
+                            let snapshot = try read.result.get()
+                            let includesDirectory = read.includesDirectory
                             guard !Task.isCancelled, !device.isShuttingDown, device.shouldReadObservedConfiguration,
                                   device.listRevision == revision, device.configurationRevision == configurationRevision else { continue }
                             if includesDirectory && !device.directory.showsArchived { device.applyObservedList(snapshot) }
@@ -114,16 +126,30 @@ import VeluneBindings
         connection.send(.observing(cursor.topics.filter { $0.value != 0 }))
     }
 
-    private static func readConfiguration(_ transport: Transport, includeDirectory: Bool) async throws -> (ConfigurationSnapshot, Bool) {
-        try await withCheckedThrowingContinuation { continuation in
+    private struct ConfigurationRead: Sendable {
+        let result: Result<ConfigurationSnapshot, Error>
+        let includesDirectory: Bool
+        let actualList: Bool
+        let work: ProblemWork?
+    }
+
+    private static func readConfiguration(_ transport: Transport, includeDirectory: Bool) async -> ConfigurationRead {
+        await withCheckedContinuation { continuation in
             DispatchQueue.global(qos: .utility).async {
-                continuation.resume(with: Result {
+                let work = ProblemWork.begin(transport: transport)
+                let read: ConfigurationRead
+                do {
                     if includeDirectory, let snapshot = try transport.indexedConversationList().visibleSnapshot {
-                        return (snapshot, true)
+                        read = ConfigurationRead(result: .success(snapshot), includesDirectory: true, actualList: false, work: work)
+                    } else if transport.isRemote {
+                        read = ConfigurationRead(result: Result { try transport.configurationEditor().configuration }, includesDirectory: false, actualList: false, work: work)
+                    } else {
+                        read = ConfigurationRead(result: Result { try transport.list() }, includesDirectory: false, actualList: true, work: work)
                     }
-                    if transport.isRemote { return (try transport.configurationEditor().configuration, false) }
-                    return (try transport.list(), false)
-                })
+                } catch {
+                    read = ConfigurationRead(result: .failure(error), includesDirectory: false, actualList: false, work: work)
+                }
+                continuation.resume(returning: read)
             }
         }
     }

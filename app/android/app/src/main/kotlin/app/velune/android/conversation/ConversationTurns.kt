@@ -1,5 +1,6 @@
 package app.velune.android
 
+import app.velune.bindings.application.Command
 import app.velune.bindings.conversation.ControlHandoff
 import app.velune.bindings.conversation.RuntimeInteractionReply
 import kotlinx.coroutines.CancellationException
@@ -24,7 +25,7 @@ internal fun ConversationModel.stopSubAgents() {
         try {
             val current = snapshot ?: return@act
             if (!current.followUp.canStopSubAgents) return@act
-            receiveTranscript { io(NativeOperation.CANCEL) { it.stopSubAgents(current.contextRuntimeId, current.conversation.id) } }
+            receiveTranscript { io(NativeOperation.CANCEL, "subagents:${current.contextRuntimeId}") { it.stopSubAgents(current.contextRuntimeId, current.conversation.id) } }
         } finally {
             mutableState.update { it.copy(collaboration = it.collaboration.copy(stoppingSubAgents = false)) }
         }
@@ -47,7 +48,7 @@ internal fun ConversationModel.resumeTurn() {
     val choice = state.execution.explicitTurnChoice
     act(submittingFollowUp = FollowUpSubmission.RESUME, turnSubmission = true) {
         receiveTranscript {
-            io(NativeOperation.SEND) {
+            io(NativeOperation.SEND, "resume:${current.contextRuntimeId}") {
                 it.resumeTurn(current.contextRuntimeId, current.conversation.id, next.deliveryModel, choice?.effort, choice?.permissionMode)
             }
         }
@@ -61,7 +62,7 @@ internal fun ConversationModel.compact() {
     // A stop or interaction reply can release the work blocking compaction.
     scope.launch {
         try {
-            receiveTranscript { io(NativeOperation.COMPACT) { it.compactConversation(current.contextRuntimeId, current.conversation.id, selection) } }
+            receiveTranscript { io(NativeOperation.COMPACT, "compact:${current.contextRuntimeId}") { it.compactConversation(current.contextRuntimeId, current.conversation.id, selection) } }
         } catch (error: CancellationException) {
             throw error
         } catch (error: Exception) {
@@ -75,11 +76,15 @@ internal fun ConversationModel.compact() {
 internal fun ConversationModel.stop(target: String) {
     val current = snapshot ?: return
     if (current.stopTarget != target || mutableState.value.pendingStop == target) return
+    if (deferSubmission()) {
+        enqueueLocal(Command.CancelObservedTurn(current.contextRuntimeId, current.conversation.id, target), stop = target)
+        return
+    }
     mutableState.update { it.copy(pendingStop = target) }
     act {
         try {
             receiveTranscript {
-                io(NativeOperation.CANCEL) { it.cancelObservedTurn(current.contextRuntimeId, current.conversation.id, target) }
+                io(NativeOperation.CANCEL, "turn:${current.contextRuntimeId}:$target") { it.cancelObservedTurn(current.contextRuntimeId, current.conversation.id, target) }
             }
         } finally {
             mutableState.update { if (it.pendingStop == target) it.copy(pendingStop = null) else it }
@@ -97,11 +102,12 @@ internal fun ConversationModel.setConversationHandoff(release: Boolean) = act {
 
 internal fun ConversationModel.reply(interactionId: String, reply: RuntimeInteractionReply) {
     val current = snapshot ?: return
-    if (mutableState.value.replyingInteractionId == interactionId) return
+    if (mutableState.value.replyingInteractionId == interactionId ||
+        current.followUp.interactionReplies.none { it.interactionId == interactionId && it.allowed }) return
     mutableState.update { it.copy(replyingInteractionId = interactionId) }
     act(submittingFollowUp = FollowUpSubmission.REPLY) {
         try {
-            receiveTranscript { io(NativeOperation.REPLY) { it.replyRuntimeInteraction(current.contextRuntimeId, current.conversation.id, interactionId, reply) } }
+            receiveTranscript { io(NativeOperation.REPLY, "interaction:$interactionId") { it.replyRuntimeInteraction(current.contextRuntimeId, current.conversation.id, interactionId, reply) } }
         } finally {
             mutableState.update { state ->
                 if (state.replyingInteractionId == interactionId) state.copy(replyingInteractionId = null) else state

@@ -122,7 +122,7 @@ extension ConversationWindowModel {
             let tab = makeTab(opening: nil)
             replaceEditors([tab], layout: WorkspaceLayout(tab: tab.id))
             focused.activate()
-            application.recordProblem(L10n.text("此窗口的内容未能恢复，已打开空白标签页。"), source: L10n.text("窗口恢复"), presentWindow: false)
+            application.presentOperationNotice(L10n.text("此窗口的内容未能恢复，已打开空白标签页。"), source: L10n.text("窗口恢复"), presentWindow: false)
         case .initial:
             focused.activate()
         }

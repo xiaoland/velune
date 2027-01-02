@@ -33,6 +33,12 @@ extension ResourceSyncState {
     }
 }
 
+extension Optional where Wrapped == ResourceSyncState {
+    var isEnabled: Bool { self?.isEnabled == true }
+    var needsAttention: Bool { self?.needsAttention == true }
+    var title: String { self?.title ?? L10n.text("尚未读取同步状态") }
+}
+
 @MainActor final class ResourceLibraryModel: ObservableObject {
     private static var libraries: [String?: ResourceLibraryModel] = [:]
 
@@ -44,9 +50,8 @@ extension ResourceSyncState {
             model.transport = store.transport
             model.editor = nil
             model.reloadGeneration += 1
-            model.queuedRead = nil
+            model.queuedRead = false
             model.loadedCatalog = nil
-            model.statuses = nil
             model.isRefreshing = false
             model.readFailure = nil
             model.failure = nil
@@ -62,9 +67,7 @@ extension ResourceSyncState {
     }
 
     @Published private var loadedCatalog: ResourceCatalog?
-    @Published private var statuses: ResourceCatalog?
-    var catalog: ResourceCatalog { loadedCatalog ?? statuses ?? ResourceCatalog() }
-    var hasStatuses: Bool { isLoaded || statuses != nil }
+    var catalog: ResourceCatalog { loadedCatalog ?? ResourceCatalog() }
     var isLoaded: Bool { loadedCatalog != nil }
     @Published private var pendingOperations = 0
     var isWorking: Bool { pendingOperations > 0 }
@@ -84,8 +87,7 @@ extension ResourceSyncState {
     private var editor: Transport?
     private var editVersions: [LibrarySelection: String] = [:]
     private let queue = DispatchQueue(label: "local.velune.resource-library", qos: .userInitiated)
-    private enum ReadScope { case statuses, inventory }
-    private var queuedRead: ReadScope?
+    private var queuedRead = false
     private var reloadGeneration = 0
 
     init(transport: Transport?) { self.transport = transport }
@@ -116,17 +118,11 @@ extension ResourceSyncState {
 
     let reloadFeedback = ReloadFeedback()
 
-    func reload(manual: Bool = false, statusesOnly: Bool = false) {
+    func reload(manual: Bool = false) {
         if manual && reloadFeedback.phase == .reading { return }
-        // A write notification can arrive during a read. Coalesce bursts, but
-        // always read once more after the latest notice. The library needs
-        // the inventory even if the agent page first requested only statuses.
-        let brief = statusesOnly && !isLoaded
-        if isRefreshing && !manual {
-            if queuedRead != .inventory { queuedRead = brief ? .statuses : .inventory }
-            return
-        }
-        queuedRead = nil
+        // A write notice during a read still needs one subsequent catalog read.
+        if isRefreshing && !manual { queuedRead = true; return }
+        queuedRead = false
         guard let transport else { readFailure = L10n.text("本地核心未配置。"); return }
         if manual { reloadFeedback.begin() }
         reloadGeneration += 1
@@ -135,27 +131,27 @@ extension ResourceSyncState {
         isRefreshing = true
         queue.async { [weak self] in
             if manual { transport.retryOpen() }
-            let result = Result {
-                if brief {
-                    return ResourceCatalog(summaries: try editor.listResourceTemplates(),
-                                           statuses: try editor.resourceSyncStatus(), rules: try editor.assemblyRules())
-                }
-                return try ResourceCatalog.read(from: editor)
-            }
+            let result = Result { try ResourceCatalog.read(from: editor) }
             DispatchQueue.main.async {
                 guard let self, self.reloadGeneration == generation else { return }
                 self.isRefreshing = false
-                self.reloadFeedback.finish(succeeded: (try? result.get()) != nil)
-                switch result {
-                case .success(let catalog):
-                    self.editor = editor
-                    if brief { self.statuses = catalog }
-                    else { self.loadedCatalog = catalog; self.statuses = nil }
-                    self.readFailure = nil
-                case .failure(let error): self.readFailure = ResourceFailure(error).message
-                }
-                if let next = self.queuedRead { self.reload(statusesOnly: next == .statuses) }
+                if case .success = result { self.editor = editor }
+                self.settleCatalog(result)
+                if self.queuedRead { self.reload() }
             }
+        }
+    }
+
+    // Both complete and partial reads install the host's observation snapshot.
+    func settleCatalog(_ result: Result<ResourceCatalog, Error>) {
+        switch result {
+        case .success(let catalog):
+            loadedCatalog = catalog
+            readFailure = nil
+            reloadFeedback.finish(succeeded: !catalog.hasFailures)
+        case .failure(let error):
+            readFailure = ResourceFailure(error).message
+            reloadFeedback.finish(succeeded: false)
         }
     }
 

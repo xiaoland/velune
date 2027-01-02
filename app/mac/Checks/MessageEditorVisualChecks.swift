@@ -319,7 +319,8 @@ import ObjectiveC
     let unreadableURL = unreadable.editor.attachments[0]
     wait { unreadable.target.issue?.hasPrefix("无法保留原附件") == true }
     precondition(!unreadable.canSubmit && !FileManager.default.fileExists(atPath: unreadableURL.path))
-    _ = capture(historicalEditor(unreadable, window: workspace, source: source), name: "sheet-unreadable-image", width: 560)
+    let unreadableHost = capture(historicalEditor(unreadable, window: workspace, source: source), name: "sheet-unreadable-image", width: 560)
+    checkEditorNotice(in: unreadableHost, identifier: "message-editor-notice", expected: unreadable.noticeText, state: "unreadable-image")
     unreadable.target.retryAttachment?(unreadableURL)
     precondition(unreadable.target.issue?.hasPrefix("正在保留原附件") == true)
     wait { unreadable.target.issue?.hasPrefix("无法保留原附件") == true }
@@ -473,9 +474,11 @@ import ObjectiveC
         precondition(state == "empty" || !expected.isEmpty, "\(state) 的原编辑内容不能丢失")
         let sheet = capture(historicalEditor(session, window: workspace, source: workspace.focused),
                     name: "sheet-model-\(state)", width: 560)
+        checkEditorNotice(in: sheet, identifier: "message-editor-notice", expected: session.noticeText, state: "sheet-\(state)")
         let textView = session.editor.textView
         let floating = capture(historicalEditor(session, window: workspace, source: workspace.focused, floating: true),
                     name: "floating-model-\(state)", width: 480, height: 180)
+        checkEditorNotice(in: floating, identifier: "message-editor-notice", expected: session.noticeText, state: "floating-\(state)")
         precondition(session.editor.textView === textView && sheet === floating, "切换编辑窗口必须保留同一原生视图")
         for host in [sheet, floating] {
             let actual = descendants(host).compactMap { $0 as? ComposerTextView }.first?.string
@@ -582,6 +585,7 @@ import ObjectiveC
             }
             if matrix {
                 settle(); capture("initial")
+                checkEditorNotice(in: host, identifier: "message-editor-notice", expected: session.noticeText, state: state)
                 let before = session.editor.textView.map { host.convert($0.bounds, from: $0) }
                 if let editor = session.editor.textView, editor.isEditable { precondition(window.makeFirstResponder(editor)) }
                 settle(); capture("focus")

@@ -110,6 +110,8 @@ final class DevicesViewController: DeviceSettingsListController {
         if !agents.isEmpty { sections.append((L10n.text("代理"), agents)) }
         sections.append((L10n.text("连接"), [
             Row(id: "network", title: L10n.text("自动连接"), detail: summary, symbol: "network", disclosure: true),
+            Row(id: "outbox", title: L10n.text("待执行操作"), detail: windowStore.directory.state.map { String($0.outbox.count) },
+                symbol: "tray.full", enabled: live, disclosure: true),
             Row(id: "ports", title: L10n.text("端口转发"),
                 detail: windowStore.directory.state.map { $0.portForwards.isEmpty ? L10n.text("在两台设备间访问本地服务") : L10n.text("正在转发 {value} 个端口", $0.portForwards.count) },
                 symbol: "arrow.left.arrow.right", enabled: live, disclosure: true),
@@ -207,6 +209,8 @@ final class DevicesViewController: DeviceSettingsListController {
             present(share, animated: true)
         case "add":
             present(UINavigationController(rootViewController: AddDeviceViewController(windowStore: windowStore)), animated: true)
+        case "outbox":
+            navigationController?.pushViewController(OutboxViewController(directory: windowStore.directory), animated: true)
         case "ports":
             navigationController?.pushViewController(PortForwardViewController(store: windowStore), animated: true)
         case "network":

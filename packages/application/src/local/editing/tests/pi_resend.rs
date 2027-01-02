@@ -31,7 +31,12 @@ fn pi_resend_chain_across_success_failure_and_core_restart() {
                 .find(|choice| choice.message_id == user.id)
                 .unwrap();
             assert!(choice.in_place);
-            core.edit_message_with_revision(
+            assert_eq!(
+                core.mcp_editing_runtime(&before, &user.id, EditPlacement::InPlace)
+                    .unwrap(),
+                "pi"
+            );
+            core.edit_message_for_test(
                 "pi",
                 &id,
                 &user.id,

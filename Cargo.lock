@@ -5680,6 +5680,7 @@ dependencies = [
  "tracing",
  "uuid",
  "velune-ai",
+ "velune-conversation",
  "velune-process",
 ]
 
@@ -5781,6 +5782,7 @@ name = "velune-conversation"
 version = "0.1.0"
 dependencies = [
  "base64 0.23.1",
+ "regex",
  "schemars 1.2.2",
  "serde",
  "serde_json",
@@ -5804,6 +5806,7 @@ dependencies = [
  "tracing",
  "velune-ai",
  "velune-ai-provider",
+ "velune-conversation",
  "velune-telemetry",
 ]
 

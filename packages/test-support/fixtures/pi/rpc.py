@@ -1,4 +1,4 @@
-import json,pathlib,sys,time,os,base64
+import json,pathlib,sys,time,os,base64,socket,threading
 if '--validate' in sys.argv: sys.exit(0)
 # Follow the same explicit sessionDir override as the history reader; HOME and
 # PI_CODING_AGENT_DIR remain the production-selected managed native config root.
@@ -11,8 +11,29 @@ history=json.loads(root.joinpath(name+'-history.json').read_text()); branched=Fa
 (root/(name+'-pid')).write_text(str(os.getpid()))
 (root/(name+'-home')).write_text(os.environ.get('HOME',''))
 mode=(root/'gate').read_text(); reject=(root/'reject').read_text()=='yes'
-def emit(value): print(json.dumps(value),flush=True)
+emit_lock=threading.Lock()
+def emit(value):
+ with emit_lock: print(json.dumps(value),flush=True)
 def status(key,value): emit({'type':'extension_ui_request','method':'setStatus','statusKey':key,'statusText':json.dumps(value)})
+def held_reply(marker):
+ with socket.create_connection(('127.0.0.1', int((root/marker).read_text()))) as fence:
+  fence.recv(1)
+def projection_sync(request, held=False, live_fork=False, held_title=None):
+ messages=history['messages']
+ name_file=root/'name-written'
+ title=held_title if held_title is not None else (name_file.read_text() if name_file.exists() else 'Synthetic')
+ session_id=json.loads(source.read_text().splitlines()[0])['id']
+ if held: held_reply('hold-fork-sync')
+ status('velune.session-metadata',{'requestId':request['id'],'snapshotVersion':1,'messages':messages,'messageIds':[m['id'] for m in messages],'identityConfirmations':[],'sessionFile':str(source),'sessionId':session_id,'name':title,'cwd':str(root),'createdUnixMs':123456789 if held else None})
+ emit({'type':'response','id':request['id'],'command':request['type'],'success':True,'data':{'disposition':'handled'}})
+ if live_fork: (root/'fork-sync-replied').touch()
+def fork_name(request, held=False):
+ if held: held_reply('hold-fork-name')
+ rejected=(root/'reject-fork-name').exists()
+ if not rejected: (root/'name-written').write_text(request['name'])
+ emit({'type':'response','id':request['id'],'command':request['type'],'success':not rejected,'error':'synthetic rename refused' if rejected else None,'data':{}})
+ (root/'fork-name-replied').touch()
+
 def gate(phase):
  if name!='edit' or phase!=mode: return False
  (root/('entered-'+phase)).touch()
@@ -61,12 +82,16 @@ for line in requests():
     emit({'type':'response','id':r['id'],'command':command,'success':False,'error':'synthetic source rejection'}); continue
    if branched and gate('snapshot'):
     emit({'type':'response','id':r['id'],'command':command,'success':False,'error':'synthetic snapshot rejection'}); continue
-   messages=history['messages']
-   name_file=root/'name-written'
-   title=name_file.read_text() if name_file.exists() else 'Synthetic'
-   session_id=json.loads(source.read_text().splitlines()[0])['id']
-   status('velune.session-metadata',{'requestId':r['id'],'snapshotVersion':1,'messages':messages,'messageIds':[m['id'] for m in messages],'identityConfirmations':[],'sessionFile':str(source),'sessionId':session_id,'name':title,'cwd':str(root)})
-   data={'disposition':'handled'}
+   live_fork=name=='fork' and r['id'].startswith('velune-pi-')
+   if live_fork and (root/'hold-fork-sync').exists() and not (root/'fork-sync-started').exists():
+    # Startup reads identity synchronously. Hold the first live snapshot after capturing its title.
+    (root/'fork-sync-started').touch()
+    name_file=root/'name-written'
+    title=name_file.read_text() if name_file.exists() else 'Synthetic'
+    threading.Thread(target=projection_sync,args=(r,True,True,title),daemon=True).start()
+   else:
+    projection_sync(r,live_fork=live_fork)
+   continue
   elif text.startswith('/velune-background-work '):
    if mode=='mcp-management' or live_model:
     encoded=text.split(' ',1)[1]; request=json.loads(base64.urlsafe_b64decode(encoded+'='*((-len(encoded))%4)))
@@ -125,7 +150,9 @@ for line in requests():
     elif text=='hold parent for tasks':
      tasks=[{'id':task,'kind':'shell','description':task,'status':'running','canStop':task=='one','canReadOutput':True} for task in ('one','two')]
      status('velune.background-work-v1',{'version':1,'kind':'snapshot','tasks':tasks,'parentSessionFile':str(source)})
-    elif live_model: (root/'next-model').write_text(f'{provider}/{model}')
+    elif live_model:
+     (root/'next-model').write_text(f'{provider}/{model}')
+     (root/'next-model-written').touch()
     if live_model:
      reply={'role':'assistant','content':[{'type':'text','text':'finished'}],'stopReason':'stop','provider':provider,'model':model}
      emit({'type':'message_start','message':reply}); emit({'type':'message_end','message':reply})
@@ -195,6 +222,7 @@ for line in requests():
     emit({'type':'response','id':r['id'],'command':command,'success':True,'data':{'provider':provider,'id':model}}); continue
    if mode=='live-model-timeout': continue
   provider=r['provider']; model=r['modelId']; data={'provider':provider,'id':model}
+  if mode=='live-model': data['reasoning']=model!='alpha'
   if name=='fork' and mode!='mcp-management':
    (root/'entered-fallback-model').touch()
    while not (root/'release-model').exists(): time.sleep(.005)
@@ -213,8 +241,14 @@ for line in requests():
    sys.exit(0)
   compact_request=r; (root/'entered-compact').touch(); continue
  elif command=='set_session_name':
+  if name=='fork':
+   if (root/'hold-fork-name').exists(): threading.Thread(target=fork_name,args=(r,True),daemon=True).start()
+   else: fork_name(r)
+   continue
   (root/'name-written').write_text(r['name'])
- elif command=='get_state': data={'sessionFile':str(source),'sessionName':'Synthetic','model':{'provider':provider,'id':model}}
+ elif command=='get_state':
+  data={'sessionFile':str(source),'sessionName':'Synthetic','model':{'provider':provider,'id':model}}
+  if mode=='live-model': data['model']['reasoning']=model!='alpha'
  elif command=='get_messages': data={'messages':history['messages']}
  elif command=='extension_ui_response':
   if mode=='primary-controls' and name=='edit':

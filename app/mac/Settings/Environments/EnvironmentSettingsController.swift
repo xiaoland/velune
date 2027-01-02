@@ -267,13 +267,14 @@ final class EnvironmentSettingsController: NSViewController {
         guard !runtime.builtIn || EnvironmentHealth.supportsGovernance(runtime.capabilities) else { return }
         detailTask = Task { [weak self] in
             guard let self else { return }
+            let problemWork = await ProblemWork.beginAsync(transport: store.transport)
             do {
                 let result = try await store.readAgentRuntimeConfiguration(id: runtime.id)
                 guard !Task.isCancelled else { return }
                 configuration = .success(result)
             } catch {
                 guard !Task.isCancelled else { return }
-                store.recordProblem(error, source: "readAgentRuntime", presentWindow: false)
+                store.recordProblem(error, source: "readAgentRuntime", presentWindow: false, work: problemWork)
                 configuration = .failure(error)
             }
             renderDetail()
@@ -292,6 +293,7 @@ final class EnvironmentSettingsController: NSViewController {
         if crossCatalog.value == nil && !manual { crossCatalog = .loading }
         catalogTask = Task { [weak self] in
             guard let self else { return }
+            let problemWork = await ProblemWork.beginAsync(transport: store.transport)
             do {
                 let catalog = try await store.listWorkspaces()
                 guard !Task.isCancelled else { return }
@@ -300,7 +302,7 @@ final class EnvironmentSettingsController: NSViewController {
             } catch {
                 guard !Task.isCancelled else { return }
                 crossCatalogFeedback.finish(succeeded: false)
-                crossCatalog = .failed(store.recordProblem(error, source: "listWorkspaces", presentWindow: false)?.localizedDetail
+                crossCatalog = .failed(store.recordProblem(error, source: "listWorkspaces", presentWindow: false, work: problemWork)?.localizedDetail
                                        ?? L10n.diagnostic(error.localizedDescription))
             }
             renderDetail()

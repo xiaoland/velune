@@ -80,7 +80,7 @@ args = ["mcp"]
 
 ```json
 {
-  "target": {"runtime_ref": "运行时引用", "cwd": "/Users/me/Development/project"},
+  "target": {"runtime_ref": "运行时引用", "cwd": "/path/to/project"},
   "input": {"text": "检查测试失败的原因，先给出复现步骤。"},
   "idempotency_key": "c070482a-0c32-465b-bb71-810fe47cddbb"
 }
@@ -91,6 +91,8 @@ args = ["mcp"]
 1. 保存回执里的 `conversation_ref` 和 `turn_ref`。用 `velune_track({"turn_refs":["轮次引用"],"max_wait_secs":30})` 等待变化，核对 `ready` 里的引用和 `turns` 中的状态。
 2. 若轮次有 `interactions`，仅对 `recipient` 为 `initiator` 的业务问题使用 `velune_answer`。按原问题字段和选项回答，例如 `{"interaction_ref":"交互引用","answers":{"color":["Blue"]}}`。审批、登录和秘密输入交给用户。答复后继续跟进同一轮。
 3. 完成后可从 `latest_assistant_message` 看该轮最新回复摘要，`turn_settings` 只展示该轮消息中有记录的设置。若会话已卸载或需要更多内容，用 `message_refs` 读取单条消息，或用 `velune_read({"ref":"会话引用","view":"messages"})` 分页读历史。
+
+活跃会话恢复连接或新建分叉时，消息读取包括此前已确认的历史，即使原生运行时仍在同步实时投影。若已知会话的正文快照尚未准备完成，读取返回 `unavailable`。
 
 `velune_track` 一次可等 1 至 32 个不同轮次。任一轮结束、有待答交互、排队暂停或投递结果未知时返回。默认等 30 秒，最长 600 秒，传 0 立即查询。客户端可能更早超时。取消等待或收到 `timed_out: true` 后，可以继续查询。
 
@@ -129,7 +131,7 @@ args = ["mcp"]
 | 停止执行或撤回排队消息 | `velune_stop({"ref":"要停止的轮次引用"})`。仅作用于该轮，停止请求发出后可继续查询终态 |
 | 补读通知 | `velune_read({"ref":"velune://me/inbox"})`，用 `next_cursor` 继续。用 `velune_watch` 管理订阅 |
 
-排队回执表示消息已进入 Velune 的发送队列。用户移除、改写或将排队消息插入当前轮时，原排队轮次标为取消。宿主重启后不会自动重发这些 MCP 排队消息。补充消息始终校验原轮次，遇到已结束的轮次请重新读取状态。
+排队回执表示消息已进入 Velune 的发送队列。目前 Claude Code 的 MCP 跟进由 Velune 等待前一轮结束后派发，排队回执确认的是 Velune 接纳，原生接纳在后续派发时确认。用户移除、改写或将排队消息插入当前轮时，原排队轮次标为取消。宿主重启后不会自动重发这些 MCP 排队消息。补充消息始终校验原轮次，遇到已结束的轮次请重新读取状态。
 
 ## 按环境派工
 

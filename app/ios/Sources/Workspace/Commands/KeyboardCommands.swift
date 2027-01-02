@@ -5,7 +5,7 @@ enum WorkspaceCommand: String, CaseIterable, Identifiable {
     case find, searchConversations, selectSidebarRows, sidebarActions
     case settings
     case newConversationWindow, allTabs, archivedConversations, focusTranscript, attach, connectionSettings, diagnosticsSettings, telemetrySettings
-    case submit, stop, stopSubAgents, continueTurn, compactContext, steer, sideChat, chooseRuntime, chooseModel, chooseEffort, choosePermission, nextAttention, reload
+    case submit, stop, stopSubAgents, continueTurn, compactContext, sessionControl, steer, sideChat, chooseRuntime, chooseModel, chooseEffort, choosePermission, nextAttention, reload
     case executionSettings, composerStatus, composerQuota, retainedInputs, previousInput, nextInput
     case splitRight, splitDown, closeSplit, back, forward, nextPane, previousPane, nextTab, previousTab, moveTabToNewWindow
     case selectTab1, selectTab2, selectTab3, selectTab4, selectTab5, selectTab6, selectTab7, selectTab8, selectTab9
@@ -32,6 +32,7 @@ enum WorkspaceCommand: String, CaseIterable, Identifiable {
         switch self {
         case .submit: model?.composer.primaryMode == .queue ? L10n.text("排队") : title
         case .stop: model?.stopTitle ?? title
+        case .sessionControl: model?.controlMenuAction ?? title
         case .inlineOutline: model?.inlineOutline == true ? L10n.text("返回完整转录") : title
         default: title
         }
@@ -105,6 +106,8 @@ enum WorkspaceCommand: String, CaseIterable, Identifiable {
             .init(.conversation, L10n.text("停止全部后台工作"), "Stop All Background Work", keywords: ["subagent", "cancel"])
         case .continueTurn:
             .init(.conversation, L10n.text("继续"), "Continue", keywords: ["resume", "retry", "重试"])
+        case .sessionControl:
+            .init(.conversation, L10n.text("接管会话"), "Take Over Conversation", keywords: ["release", "control"])
         case .compactContext:
             .init(.conversation, L10n.text("压缩上下文"), "Compact context", keywords: ["compact", "压缩"])
         case .steer:

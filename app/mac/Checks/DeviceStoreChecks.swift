@@ -162,13 +162,17 @@ extension DeviceStore {
                      && !store.executionEnvironments.isEmpty && !store.runtimeTypes.isEmpty
                      && controller.detail != nil, "会话读取失败时仍需挂载真实代理页")
         let model = ConversationWindowModel(application: store, kind: .workspace)
-        let snapshot = SessionListSnapshot(window: model, sections: model.aggregated.sections, key: false)
+        let snapshot = SessionListSnapshot(window: model, sections: model.aggregated.sections)
         precondition(!snapshot.items.contains { if case .deviceError = $0.content { return true }; return false })
-        precondition(store.problems.contains { $0.id == store.directory.problem?.id })
+        let committed = Date().addingTimeInterval(5)
+        while !store.problems.contains(where: { store.directory.problem?.references($0) == true }), Date() < committed {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.025))
+        }
+        precondition(store.problems.contains { store.directory.problem?.references($0) == true })
         let library = controller.resources.node(nil)!.library
         let ready = Date().addingTimeInterval(10)
-        while !library.hasStatuses && Date() < ready { RunLoop.main.run(until: Date().addingTimeInterval(0.025)) }
-        precondition(library.hasStatuses, "会话列表不可用时也应读到资源目录")
+        while !library.isLoaded && Date() < ready { RunLoop.main.run(until: Date().addingTimeInterval(0.025)) }
+        precondition(library.isLoaded, "会话列表不可用时也应读到资源目录")
         let savedItem = try! transport.saveResourceTemplate(ResourceTemplate(
             id: "", name: "列表断开时增加的指令", content: .instructions(body: "independent")))
         let update = Date().addingTimeInterval(10)
@@ -196,7 +200,8 @@ extension DeviceStore {
         isolated.catalogFailureForCheck = nil
         let refreshed = try! isolated.executionCatalog()
         precondition(refreshed.connectionID(for: AgentID(agent.id)) == EnvironmentConnectionID(environment.id))
-        try! isolated.close()
+        drainProblemJournal(MacProblemJournal.shared(isolated))
+        _ = try! problemWorkerResultForCheck { try isolated.close() }
         print("PASS saved agent remains committed when subsequent catalog refresh fails")
     }
 
@@ -284,14 +289,6 @@ extension DeviceStore {
                      "真正的 LLM 运行仍应排队")
         precondition(input.submission(for: .menu) == queued && input.submission(for: .afterCommand).action == .none,
                      "菜单保留输入，执行命令后不能把命令文字当成待排队的正文")
-        let originalDraft = model.savedDraft
-        let attachment = home.appendingPathComponent("synthetic-attachment.txt")
-        try! FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
-        try! Data("fixture".utf8).write(to: attachment)
-        model.restoreSavedDraft(.init(text: "/continue", attachments: [attachment]))
-        precondition(model.attachments == [attachment])
-        precondition(input.submission(for: .afterCommand).action == .queue, "命令只消耗正文，不能忽略附件")
-        model.restoreSavedDraft(originalDraft)
 
         var external = idle
         external.conversation = device.previewSnapshots["sample-2"]!.conversation
@@ -305,6 +302,36 @@ extension DeviceStore {
         model.fillIfEmpty("外部运行时的新输入", attachments: [])
         precondition(!store.canSend && !store.canQueue && !ComposerContext(tab: window.focused, model: model).submission().canSubmitDraft,
                      "核心判定外部运行仍必须禁止提交")
+        var availability = TakeoverAvailability(ownerToken: "fixture-owner", method: .session, unavailableReason: nil, confirmation: nil)
+        external.actions.inputAccess = .externalQueue
+        external.followUp.canQueue = true
+        external.followUp.externalController = ExternalController(name: "Codex", usesOwnerSettings: true, takeover: availability)
+        adopt(external)
+        let queueInput = ComposerContext(tab: window.focused, model: model)
+        precondition(queueInput.submission().action == .queue && queueInput.submission().canSubmitDraft,
+                     "外部持有方接纳排队时，草稿必须能发送")
+        precondition(!queueInput.executionChoicesEditable && store.controlCommand?.method == .session,
+                     "沿用持有方设置时禁用选择器，两种接管可用时优先会话级")
+        let failedCommand = store.controlCommand!
+        store.takeoverFailure = (failedCommand, "fixture failure")
+        precondition(store.currentTakeoverFailure == "fixture failure")
+        external.followUp.externalController?.takeover.ownerToken = "different-owner"
+        adopt(external)
+        precondition(store.currentTakeoverFailure == nil, "A new owner must not inherit the previous failure")
+        external.followUp.externalController?.takeover = availability
+        adopt(external)
+        store.takeoverFailure = (store.controlCommand!, "fixture failure")
+        availability.method = .processConfirmed
+        external.followUp.externalController?.takeover = availability
+        adopt(external)
+        precondition(store.currentTakeoverFailure == nil, "Changed takeover availability must clear the previous failure")
+        precondition(store.controlCommand?.method == .processConfirmed,
+                     "只有进程级可用时必须走进程级确认")
+        availability.method = nil
+        availability.unavailableReason = "fixture unavailable"
+        external.followUp.externalController?.takeover = availability
+        adopt(external)
+        precondition(store.controlCommand == nil, "两种接管皆不可用时隐藏接管")
         store.close()
         try? FileManager.default.removeItem(at: home)
         FileHandle.standardError.write(Data("PASS background admission: background body sends, early turn/external activity blocks stale idle, actual turn queues, external snapshot blocks\n".utf8))

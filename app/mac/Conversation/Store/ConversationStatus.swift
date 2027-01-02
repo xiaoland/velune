@@ -38,7 +38,12 @@ extension ConversationStore {
         }
         return device.conversations.first { $0.id == id } ?? searchedConversation?(id) ?? offListConversations.first { $0.id == id }
     }
-    var selectedConversationTitle: String? { selectedConversationID.flatMap { conversation(id: $0) }?.title ?? (snapshot?.conversation.id == selectedConversationID ? snapshot?.conversation.title : nil) }
+    var selectedConversationTitle: String? {
+        // A side chat carries its main conversation's title; only the label is localized here.
+        if let sideChatContext { return L10n.text("侧聊：{value}", sideChatContext.title) }
+        return selectedConversationID.flatMap { conversation(id: $0) }?.title
+            ?? (snapshot?.conversation.id == selectedConversationID ? snapshot?.conversation.title : nil)
+    }
     var isGenerating: Bool { snapshot?.runState == .running || snapshot?.runState == .stopping }
     var workStatus: TranscriptWorkStatus? {
         guard let snapshot else { return nil }
@@ -76,7 +81,18 @@ extension ConversationStore {
     }
     var tabIsRunning: Bool {
         if isSideChat { return executionStarting || isGenerating }
-        return executionStarting || selectedConversationID.map(device.isConversationRunning) == true
+        return executionStarting || selectedConversationID.flatMap { device.activityFacts[$0] }?.ownRunning == true
+    }
+    func tabListIndicator(status: ConversationActivityStatus) -> ConversationListIndicator {
+        let fact = isSideChat ? nil : selectedConversationID.flatMap { device.activityFacts[$0] }
+        var indicator = conversationListIndicator(activity: fact, status: status)
+        if isSideChat {
+            if tabIsWaiting { indicator.activity = .waiting }
+            else if tabIsRunning { indicator.activity = .running }
+        } else if executionStarting && indicator.activity != .waiting {
+            indicator.activity = .running
+        }
+        return indicator
     }
     var tabIsWaiting: Bool {
         if isSideChat { return !pendingInteractions.isEmpty }
@@ -87,7 +103,7 @@ extension ConversationStore {
         loadedConversationID.map(device.isIdleSubmissionBusy) == true
     }
     var inputAccess: InputAccess { snapshot?.actions.inputAccess ?? .editable }
-    var inputSubmissionAllowed: Bool { inputAccess == .editable }
+    var inputSubmissionAllowed: Bool { inputAccess == .editable || inputAccess == .externalQueue }
     var draftEditable: Bool { loadedParentConversationID == nil && !isShuttingDown }
     var inputLockMessage: String? {
         if inputAccess == .readOnly && loadedParentConversationID != nil {
@@ -115,11 +131,22 @@ extension ConversationStore {
     var pendingQueuedMessages: [QueuedMessage] { outgoing.queued }
     var hasQueuedMessages: Bool { !followUp.queue.isEmpty || !pendingQueuedMessages.isEmpty }
     var followUp: FollowUp { snapshot?.followUp ?? FollowUp() }
+    var currentTakeoverFailure: String? {
+        guard let failure = takeoverFailure, failure.command.address == loadedAddress,
+              failure.command.runtimeID == projectionRuntimeID,
+              failure.command.external == followUp.externalController else { return nil }
+        return failure.message
+    }
     var controlCommand: ConversationControlCommand? {
-        guard !isOpeningConversation, !isSideChat, let state = followUp.controlHandoff,
+        guard !isOpeningConversation, !isSideChat,
               let address = loadedAddress, let runtimeID = projectionRuntimeID else { return nil }
-        return ConversationControlCommand(state, address: address, runtimeID: runtimeID,
-            enabled: pendingOperations[.handoff] == nil && !isShuttingDown && !isPreview && transport != nil)
+        if let activeTakeover, activeTakeover.address == address { return activeTakeover }
+        let enabled = pendingOperations[.handoff] == nil && !isShuttingDown && !isPreview && transport != nil
+        if let external = followUp.externalController {
+            return ConversationControlCommand(external: external, address: address, runtimeID: runtimeID, enabled: enabled)
+        }
+        guard let state = followUp.controlHandoff else { return nil }
+        return ConversationControlCommand(state, address: address, runtimeID: runtimeID, enabled: enabled)
     }
     var subAgents: [SubAgent] { pendingConversationID == nil ? snapshot?.subAgents ?? [] : [] }
     var collaborators: [Collaborator] { pendingConversationID == nil ? snapshot?.collaborators ?? [] : [] }

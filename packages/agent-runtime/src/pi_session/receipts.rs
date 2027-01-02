@@ -81,7 +81,7 @@ impl PiSession {
                 wait.result = Some(Err(match &receipt.phase {
                     PiReceiptPhase::NotSent => Error::Sdk("Pi 操作尚未发送；连接需要清理".into()),
                     PiReceiptPhase::DependencyFailed(error) => Error::CommandFailed(error.clone()),
-                    PiReceiptPhase::Rejected(response) => Error::CommandFailed(
+                    PiReceiptPhase::Rejected(response) => Error::CommandRejected(
                         response["error"]
                             .as_str()
                             .unwrap_or("Pi command rejected")
@@ -122,7 +122,7 @@ impl PiSession {
                 ) {
                     self.background.pending_sync = true;
                 }
-                Err(Error::CommandFailed(
+                Err(Error::CommandRejected(
                     response["error"]
                         .as_str()
                         .unwrap_or("Pi command rejected")
@@ -170,7 +170,7 @@ impl PiSession {
         if let Err(error) = &result
             && !send_setting
         {
-            if prompt && let Error::CommandFailed(detail) = error {
+            if prompt && let Error::CommandFailed(detail) | Error::CommandRejected(detail) = error {
                 let running = self.running.as_mut().unwrap();
                 running.projection.reject_prompt(detail);
             }
@@ -181,17 +181,14 @@ impl PiSession {
                     .client
                     .release_pi_transition(receipt.ticket);
             }
-            if let Some(running) = &mut self.running {
-                if !rename_action && !background_action {
+            if rename_action {
+                self.report_rename_failure(error);
+            } else if let Some(running) = &mut self.running {
+                if !background_action {
                     running.history_pending = false;
                 }
-                let event = if rename_action {
-                    "Pi session rename"
-                } else {
-                    "Pi operation"
-                };
                 running.projection.apply_event(
-                    &json!({"type":"extension_error","event":event,"error":error.to_string()}),
+                    &json!({"type":"extension_error","event":"Pi operation","error":error.to_string()}),
                 );
             }
             if background_action {
@@ -275,6 +272,7 @@ impl PiSession {
                 if response["command"] == "set_model" =>
             {
                 let model = &response["data"];
+                self.running()?.client.observe_model(model);
                 self.running()?.confirmed_model = model["provider"]
                     .as_str()
                     .zip(model["id"].as_str())
@@ -349,10 +347,18 @@ impl PiSession {
                 self.invalidate_history();
             }
             PendingAction::Rename(name) => {
-                if let Some(snapshot) = self.running()?.projection.snapshot.as_mut() {
+                let running = self.running()?;
+                if let Some(snapshot) = running.projection.snapshot.as_mut() {
                     snapshot.conversation.title =
                         crate::conversation::conversation_title(Some(&name), None);
                     snapshot.revision = snapshot.revision.saturating_add(1);
+                }
+                // The already outstanding snapshot may have captured a title
+                // before this proven rename, even if its receipt arrives later.
+                for action in running.pending.values_mut() {
+                    if let PendingAction::HistoryMetadata(request) = action {
+                        request.preserve_title = true;
+                    }
                 }
                 self.invalidate_history();
             }

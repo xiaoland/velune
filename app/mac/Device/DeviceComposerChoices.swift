@@ -86,7 +86,7 @@ extension DeviceStore {
         defaultsState.pending[runtimeID] = pending
         performOnQueue { [weak self] in
             let result = Result { try transport.setRuntimeComposerChoices(choices) }
-            DispatchQueue.main.async {
+            ProblemWork.complete {
                 guard let self else { return }
                 if self.defaultsState.pending[runtimeID]?.id == pending.id {
                     self.defaultsState.pending.removeValue(forKey: runtimeID)
@@ -114,7 +114,7 @@ extension DeviceStore {
     func loadComposerChoices(_ transport: Transport) {
         performOnQueue { [weak self] in
             let result = Result { try transport.composerChoices() }
-            DispatchQueue.main.async {
+            ProblemWork.complete {
                 guard let self else { return }
                 switch result {
                 case .success(let value):

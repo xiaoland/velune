@@ -89,12 +89,9 @@ struct NetworkEnvironment: Equatable {
 
     private weak var library: NetworkResources?
 
-    func resources(includeNative: Bool) -> NetworkResources {
-        if let library {
-            if includeNative { library.includeNativeInventory() }
-            return library
-        }
-        let resources = NetworkResources(directory: self, includeNative: includeNative)
+    func resources() -> NetworkResources {
+        if let library { return library }
+        let resources = NetworkResources(directory: self)
         library = resources
         return resources
     }

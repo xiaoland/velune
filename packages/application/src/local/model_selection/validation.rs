@@ -7,20 +7,7 @@ impl CoreRuntime {
         selection: Option<&ModelSelection>,
         effort: &str,
     ) -> Result<(), RuntimeError> {
-        let accepted = match selection {
-            Some(ModelSelection::Managed { model_record_key }) => self
-                .reasoning_efforts(runtime, model_record_key)?
-                .iter()
-                .any(|level| level == effort),
-            Some(ModelSelection::Native { .. }) | None => accepts_effort(runtime.type_id, effort),
-        };
-        if !accepted {
-            return Err(RuntimeError::classified_invalid(
-                "所选模型或运行时不支持此推理强度".into(),
-                velune_application_api::FailureClass::Unsupported,
-            ));
-        }
-        Ok(())
+        self.validate_target_effort(runtime, None, None, selection, effort)
     }
 
     pub(in crate::local) fn validate_target_effort(
@@ -31,11 +18,8 @@ impl CoreRuntime {
         selection: Option<&ModelSelection>,
         effort: &str,
     ) -> Result<(), RuntimeError> {
-        self.validate_effort(runtime, selection, effort)?;
-        if self
-            .known_effort_levels(runtime, agent, conversation_id, selection)
-            .is_some_and(|levels| !levels.iter().any(|level| level == effort))
-        {
+        let evidence = self.effort_observation(runtime, agent, conversation_id, selection);
+        if !evidence.allows(Some(runtime.type_id), effort) {
             return Err(RuntimeError::classified_invalid(
                 "所选模型或运行时不支持此推理强度".into(),
                 velune_application_api::FailureClass::Unsupported,

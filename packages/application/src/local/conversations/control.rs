@@ -141,6 +141,10 @@ impl CoreRuntime {
         if self.start_native_control(velune_agent_runtime::native::CodexCommand::Cancel)? {
             return self.snapshot_result();
         }
+        if matches!(&self.session.active_state, ActiveState::Native(native) if native.claude_later_pending())
+        {
+            self.session.send_queue.pause_after_stop();
+        }
         self.start_live_operation_with_outcome(LiveOperation::Cancel, Self::cancel_live_turn)?;
         if !matches!(self.session.active_state, ActiveState::Pending(_)) {
             self.sync_projection()?;
@@ -174,6 +178,7 @@ impl CoreRuntime {
         runtime_id: &str,
     ) -> Result<SnapshotResult, RuntimeError> {
         self.ensure_active(runtime_id)?;
+        self.require_input_access()?;
         if !self
             .session
             .active_state

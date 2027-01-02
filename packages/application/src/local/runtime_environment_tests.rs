@@ -403,3 +403,6 @@ fn legacy_metadata_save_preserves_ssh_and_execution_edit_respects_governance() {
     assert_eq!(new.spec, governed_destination.spec);
     assert!(new.environment_settings.is_empty());
 }
+
+#[cfg(unix)]
+mod watch_cost;

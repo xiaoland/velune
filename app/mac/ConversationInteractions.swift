@@ -42,20 +42,22 @@ final class ConversationInteractions: ObservableObject {
         }
     }
 
-    func reconcile(conversationID: String, pending: [RuntimeInteraction]) {
-        for (key, draft) in interactionDrafts where key.conversationID == conversationID && !pending.contains(where: { $0.id == key.interactionID }) {
+    func reconcile(conversationID: String, pending: [RuntimeInteraction], retainedIDs: Set<String> = []) {
+        let ids = Set(pending.map(\.id)).union(retainedIDs)
+        for (key, draft) in interactionDrafts where key.conversationID == conversationID && !ids.contains(key.interactionID) {
             draft.clear()
         }
         interactionDrafts = interactionDrafts.filter { key, _ in
-            key.conversationID != conversationID || pending.contains { $0.id == key.interactionID }
+            key.conversationID != conversationID || ids.contains(key.interactionID)
         }
         interactionReplyFailures = interactionReplyFailures.filter { key, _ in
-            key.conversationID != conversationID || pending.contains { $0.id == key.interactionID }
+            key.conversationID != conversationID || ids.contains(key.interactionID)
         }
     }
 
     func reply(to interaction: RuntimeInteraction, reply: RuntimeInteractionReply,
                runtimeID: String, conversationID: String, transport: Transport,
+               settled: @escaping (Result<SnapshotResult, Error>) -> Void,
                completed: @escaping (Result<SnapshotResult, Error>, InteractionDraftKey) -> Void) {
         let attempt = UUID()
         let key = InteractionDraftKey(conversationID: conversationID, interactionID: interaction.id)
@@ -69,10 +71,13 @@ final class ConversationInteractions: ObservableObject {
         replyAttempt = attempt
         interactionReplyInFlight = (key, title, attempt, interaction)
         replyQueue.async { [weak self] in
-            let result = Result { try transport.replyRuntimeInteraction(runtimeID: runtimeID, conversationID: conversationID, interactionID: interaction.id, reply: reply) }
-            DispatchQueue.main.async {
-                guard let self, self.finish(attempt: attempt) else { return }
-                completed(result, key)
+            ProblemWork.run(transport: transport) {
+                let result = Result { try transport.replyRuntimeInteraction(runtimeID: runtimeID, conversationID: conversationID, interactionID: interaction.id, reply: reply) }
+                ProblemWork.complete {
+                    settled(result)
+                    guard let self, self.finish(attempt: attempt) else { return }
+                    completed(result, key)
+                }
             }
         }
     }

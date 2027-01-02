@@ -34,12 +34,14 @@ from admission_state import alive, leases, publish_lease, remove_lease, tickets
 from build_inputs import managed_snapshot
 from build_lock import FileLock
 from build_source import snapshot_identity
+from remote_build import local_setting
 
 GIB = policy.GIB
 RESERVE = float(os.environ.get("VELUNE_ADMISSION_RESERVE_GIB", "1.5")) * GIB
 RECHECK_SECONDS = 2.0
 SAMPLE_SECONDS = 5.0
-WORK_SSD = Path("/Volumes/WorkSSD")
+
+WORK_VOLUME = local_setting("VELUNE_BUILD_VOLUME")
 WORKTREE = Path(__file__).resolve().parents[1]
 
 
@@ -47,17 +49,18 @@ def command_environment() -> dict[str, str]:
     environment = dict(os.environ)
     if platform.system() != "Darwin":
         return environment
-    if os.path.ismount(WORK_SSD):
+    volume = Path(WORK_VOLUME) if WORK_VOLUME else None
+    if volume is not None and volume.is_absolute() and os.path.ismount(volume):
         parts = ("tmp", "velune", WORKTREE.name)
         flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
         # Anchor creation to the open volume, including if it becomes unavailable
         # between the mount check and the first mkdir.
         with contextlib.ExitStack() as opened:
-            parent = os.open(WORK_SSD, flags)
+            parent = os.open(volume, flags)
             opened.callback(os.close, parent)
             device = os.fstat(parent).st_dev
-            if not os.path.ismount(WORK_SSD) or device != WORK_SSD.stat().st_dev:
-                raise OSError("WorkSSD 挂载已改变，未创建临时目录")
+            if not os.path.ismount(volume) or device != volume.stat().st_dev:
+                raise OSError("构建卷挂载已改变，未创建临时目录")
             for name in parts:
                 try:
                     os.mkdir(name, mode=0o700, dir_fd=parent)
@@ -66,13 +69,14 @@ def command_environment() -> dict[str, str]:
                 parent = os.open(name, flags, dir_fd=parent)
                 opened.callback(os.close, parent)
                 if os.fstat(parent).st_dev != device:
-                    raise OSError("WorkSSD 临时目录已切换到其它卷")
-        temporary = WORK_SSD.joinpath(*parts)
+                    raise OSError("构建卷临时目录已切换到其它卷")
+        temporary = volume.joinpath(*parts)
         environment["PATH"] = str(WORKTREE / "scripts/admission-bin") + os.pathsep + environment.get("PATH", os.defpath)
     else:
         temporary = Path(subprocess.check_output(
             ["/usr/bin/getconf", "DARWIN_USER_TEMP_DIR"], text=True).strip()).resolve()
-        print("host-admission: WorkSSD 未挂载，使用系统临时目录", file=sys.stderr, flush=True)
+        if WORK_VOLUME:
+            print("host-admission: 构建卷未挂载，使用系统临时目录", file=sys.stderr, flush=True)
     environment.update(TMPDIR=str(temporary), TMP=str(temporary), TEMP=str(temporary))
     return environment
 
@@ -93,6 +97,15 @@ def log_dir() -> Path:
         return Path.home() / "Library/Logs/velune-dev"
     return Path.home() / ".local/state/velune-dev"
 
+
+
+def user_idle_seconds() -> float | None:
+    try:
+        text = subprocess.check_output(["/usr/sbin/ioreg", "-c", "IOHIDSystem", "-r", "-d", "1", "-k", "HIDIdleTime"],
+                                       text=True, timeout=5)
+        return int(re.search(r'"HIDIdleTime" = (\d+)', text)[1]) / 1e9
+    except (OSError, TypeError, subprocess.SubprocessError):
+        return None
 
 
 def memory() -> dict:
@@ -241,6 +254,8 @@ def admit(label: str, cost: float, directory: Path, *, gated=False, shared_lock=
                 waiting = tickets(directory, reap=True, identities=identities)
                 try:
                     mem = memory()
+                    if darwin and gated and (idle := user_idle_seconds()) is not None:
+                        mem["user_idle_s"] = idle
                     now = time.monotonic()
                     measured = policy.rates(mem, previous, now - previous_at if previous_at is not None else 0)
                     previous, previous_at = mem, now
@@ -431,8 +446,6 @@ def run(args) -> int:
         args.force_gate = True
     direct = (direct_command(args.command) if not args.user_priority and args.cost is None and args.label is None
               and not args.force_gate else None)
-    if not args.user_priority and not direct and build_gate.agent_build_banned(" ".join(args.command[:2])):
-        return build_gate.BANNED
     if not args.user_priority and not os.environ.get("VELUNE_BUILD_QUEUE_ID"):
         _queue_record, merged = register_velune_build(args.command)
         if merged is not None:
@@ -450,9 +463,13 @@ def run(args) -> int:
     shared_lock = path if needs_lock and not legacy_owner else None
     args.label = args.label or " ".join(Path(part).name if i == 0 else part for i, part in enumerate(args.command[:3]))
     if args.cost is None:
+        from apple_builder import admission_label
+        args.label = admission_label(args.command, args.label)
         daemon = not gated and UNMEASURED.search(" ".join(args.command))
         measured = None if daemon else observed_peak(args.label)
-        args.cost = measured if measured is not None else estimate(args.command)
+        # External jobs pay for transfer and packaging here. Learn their peaks separately.
+        initial = 2 if args.label.endswith(" (external)") else estimate(args.command)
+        args.cost = measured if measured is not None else initial
     if not math.isfinite(args.cost) or args.cost < 0:
         raise ValueError("构建内存预估必须为有限非负数")
     return run_admitted(args, gated=gated or priority, shared_lock=shared_lock, priority=priority, legacy_owner=legacy_owner)

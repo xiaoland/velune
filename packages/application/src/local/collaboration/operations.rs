@@ -172,29 +172,7 @@ pub(crate) fn failure(error: RuntimeError) -> Error {
 
 /// Use the public failure contract. In-process diagnostics and backtraces stay local.
 pub(crate) fn diagnostic(failure: crate::Failure) -> Error {
-    use crate::FailureClass as Class;
-    let code = match (
-        failure.class(),
-        failure.phase.as_str(),
-        failure.code.as_str(),
-    ) {
-        (Class::OutcomeUnknown, _, _) => Code::OutcomeUnknown,
-        (_, _, "edit_history_changed") => Code::RevisionConflict,
-        (Class::NotFound, _, _) => Code::NotFound,
-        (Class::Busy, _, _) => Code::Busy,
-        (Class::Closed, _, _) | (_, _, "stale_interaction") => Code::Closed,
-        (Class::Stale, _, _) if failure.current_revision.is_some() => Code::RevisionConflict,
-        (Class::Stale, _, _) => Code::Busy,
-        (Class::RejectedInput, _, _) | (_, "application", "invalid") => Code::InvalidArgument,
-        (Class::Unsupported, _, _) => Code::Unsupported,
-        _ => Code::Unavailable,
-    };
-    let message = if code == Code::OutcomeUnknown {
-        format!("请求可能已受理，结果未确认。{}", failure.message)
-    } else {
-        failure.message.clone()
-    };
-    Error::new(code, message).with_details(json!({"cause":failure}))
+    velune_mcp::diagnostic(failure)
 }
 
 fn digest(value: &impl Serialize) -> Result<[u8; 32]> {
@@ -442,6 +420,7 @@ enum SubmissionData {
 
 pub(super) struct McpSubmissionRead {
     worker: crate::local::owner_events::Background<SubmissionData>,
+    interrupted: Option<model_selection::LoadedRuntimeCatalog>,
     caller: McpCaller,
     reply: Reply,
     device: String,

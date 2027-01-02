@@ -29,21 +29,27 @@ from build_inputs import (
 )
 from build_lock import FileLock
 from build_source import digest, snapshot_identity, source_provenance
+from remote_build import ROOT, local_setting
 
 SCHEMA = 1
-DEFAULT_CACHE = Path("/Volumes/WorkSSD/.dev-cache/velune-macos-native")
 DEFAULT_BUDGET_GIB = 10.0
 LIBRARY = "libvelune_bindings.dylib"
 HELPER = "velune"
 
 
-def cache_root(environment, cache=None):
+def configured_cache_root(environment, cache, root, setting, directory):
     if cache is not None:
         return Path(cache)
-    if configured := environment.get("VELUNE_MACOS_NATIVE_CACHE"):
+    if configured := local_setting(setting, root, environment):
         path = Path(configured)
         return path if path.is_absolute() else None
-    return DEFAULT_CACHE if os.path.ismount("/Volumes/WorkSSD") else None
+    configured_volume = local_setting("VELUNE_BUILD_VOLUME", root, environment)
+    volume = Path(configured_volume) if configured_volume else None
+    return volume / ".dev-cache" / directory if volume and volume.is_absolute() and os.path.ismount(volume) else None
+
+
+def cache_root(environment, cache=None, root=ROOT):
+    return configured_cache_root(environment, cache, root, "VELUNE_MACOS_NATIVE_CACHE", "velune-macos-native")
 
 
 def budget_bytes(environment):
@@ -625,9 +631,9 @@ def cleanup_extractions(root, keep):
 def prepare(root, profile, purpose, environment=None, cache=None):
     root = Path(root).resolve()
     environment = dict(os.environ if environment is None else environment)
-    cache = cache_root(environment, cache)
+    cache = cache_root(environment, cache, root)
     if cache is None:
-        return disabled_plan(root, "WorkSSD 未挂载或缓存路径不是绝对路径")
+        return disabled_plan(root, "未配置共享缓存或缓存路径不是绝对路径")
     if problem := macos_native_environment_problem(environment):
         return disabled_plan(root, problem)
     try:
@@ -669,9 +675,9 @@ def prepare(root, profile, purpose, environment=None, cache=None):
 def publish(root, profile, purpose, key, volatile, library, helper, bindings, licenses, environment=None, cache=None):
     root = Path(root).resolve()
     environment = dict(os.environ if environment is None else environment)
-    cache = cache_root(environment, cache)
+    cache = cache_root(environment, cache, root)
     if cache is None:
-        return {"status": "skipped", "reason": "WorkSSD 未挂载或缓存路径不是绝对路径"}
+        return {"status": "skipped", "reason": "未配置共享缓存或缓存路径不是绝对路径"}
     try:
         identity = input_identities(native_inputs(root, profile, purpose, environment))
     except (OSError, ValueError, subprocess.SubprocessError) as error:
@@ -775,7 +781,8 @@ def main(argv=None):
             result = publish(args.root, args.profile, args.purpose, args.key, args.volatile, args.library, args.helper,
                              args.bindings, args.licenses, environment, args.cache)
         else:
-            result = report(args.cache or cache_root(environment) or DEFAULT_CACHE)
+            cache = args.cache or cache_root(environment)
+            result = report(cache) if cache is not None else {"status": "disabled", "reason": "未配置共享缓存"}
         data = (json.dumps(result, ensure_ascii=False, sort_keys=True) + "\n").encode()
         if args.action == "prepare" and args.plan_out:
             write(args.plan_out, data)

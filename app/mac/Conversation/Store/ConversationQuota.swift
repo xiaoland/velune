@@ -1,10 +1,19 @@
 import VeluneBindings
 
 extension ConversationStore {
+    var recordedQuotaFacts: [ComposerQuotaRecord] {
+        guard let snapshot else { return [] }
+        return snapshot.transcriptTurns.compactMap { turn in
+            guard let limits = turn.usage?.rateLimits, !limits.isEmpty else { return nil }
+            return ComposerQuotaRecord(id: turn.id, contextRuntimeID: snapshot.contextRuntimeID,
+                runtimeID: turn.settings?.runtimeId, modelSelection: turn.settings?.modelSelection, limits: limits)
+        }
+    }
+
     func quotaRequest(next: NextTurn?) -> ComposerQuotaRequest {
         let runtimeID = next?.runtimeId ?? ""
         return ComposerQuotaRequest(runtimeID: runtimeID, selection: next?.model,
-            conversationID: isDraft ? nil : snapshot?.conversation.id, conversationCursor: snapshot?.cursor,
+            conversationID: isDraft ? nil : snapshot?.conversation.id, recordedQuota: recordedQuotaFacts,
             binding: device.quotaStore.composerBinding(runtimeID: runtimeID),
             configurationRevision: device.configurationRevision, providerReportRevision: device.providerReportRevision)
     }

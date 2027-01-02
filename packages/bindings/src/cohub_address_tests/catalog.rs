@@ -358,9 +358,16 @@ fn cohub_side_chat_bindings_validate_targets_before_using_an_open_side_chat() {
                     None,
                     turn,
                     VeluneSendCancellation::new(),
+                    None,
                 )
             } else {
-                app.send_side_chat(side.conversation.id.clone(), address.into(), None, turn)
+                app.send_side_chat(
+                    side.conversation.id.clone(),
+                    address.into(),
+                    None,
+                    turn,
+                    None,
+                )
             };
             if address == native {
                 let sent = send.unwrap().snapshot.unwrap();

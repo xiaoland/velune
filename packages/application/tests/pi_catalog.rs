@@ -28,6 +28,7 @@ impl Fixture {
             conversation_id: None,
             project: None,
             model_id: None,
+            mode: Default::default(),
         })
     }
 }
@@ -94,13 +95,19 @@ fn pi_catalog_prepares_the_remote_home_once_and_answers_later_reads_from_the_hos
         let Response::ReadRuntimeModels(models) = fixture.read_catalog().unwrap() else {
             panic!("expected a runtime model catalog");
         };
-        assert!(models.iter().any(|model| {
-            model.selection
-                == ModelSelection::Native {
-                    provider_id: Some("synthetic".into()),
-                    model_id: "example".into(),
-                }
-        }));
+        assert!(
+            models
+                .retained_models()
+                .unwrap_or_default()
+                .iter()
+                .any(|model| {
+                    model.selection
+                        == ModelSelection::Native {
+                            provider_id: Some("synthetic".into()),
+                            model_id: "example".into(),
+                        }
+                })
+        );
     }
 
     let operations = fixture.root.read("ssh-operations.jsonl");

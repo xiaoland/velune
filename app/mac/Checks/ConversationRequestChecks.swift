@@ -309,7 +309,7 @@ for line in sys.stdin:
     }
     let catalog = [RuntimeModel(selection: model, name: "Synthetic", reasoningEfforts: [])]
     let next = resolveNextTurn(input: NextTurnInput(runtimeId: runtime,
-        runtimeType: device.runtimeTypes.first { $0.id == .codex166 }, providers: [], catalog: catalog, turnSettings: [],
+        runtimeType: device.runtimeTypes.first { $0.id == .codex166 }, providers: [], catalog: RuntimeModelCatalog.preview(catalog).observation, turnSettings: [],
         conversationRuntimeId: runtime, modelRecordKey: nil, kept: .init(model: model), runtimeChoices: nil,
         newConversation: .chosen(choice: .init(model: model))))
     store.checkAccess.started = true

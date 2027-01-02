@@ -47,12 +47,32 @@ pub(super) fn apply_promotion(
         input_id: input_id.clone(),
         owner_id: owner_id.clone(),
         runtime_id: runtime_id.clone(),
-        conversation_id,
+        conversation_id: conversation_id.clone(),
         revision,
-        submission_id,
+        submission_id: submission_id.clone(),
     });
     if !next.state.inputs.iter().any(|input| input.id == input_id) {
         return Err(Error::invalid("composer input does not exist"));
+    }
+    let new_context = ComposerContextKey::NewConversation;
+    if let Some(source) = source.as_ref().or_else(|| {
+        let bound_to_new = next
+            .state
+            .bindings
+            .iter()
+            .any(|binding| binding.context == new_context && binding.input_id == input_id);
+        let recorded_in_new =
+            next.recorded_draft_context(&input_id, None).as_ref() == Some(&new_context);
+        let submitted_from_new = submission_id
+            .as_ref()
+            .and_then(|id| next.drafts.submissions.get(id))
+            .is_some_and(|record| record.context() == Some(&new_context));
+        (bound_to_new || recorded_in_new || submitted_from_new).then_some(&new_context)
+    }) {
+        next.move_drafts(source, &context);
+    }
+    if let Some(submission_id) = submission_id {
+        next.promote_submission(&submission_id, context.clone());
     }
     if let Some(seed) = choices.map(normalize_composer_target_choices) {
         next.ensure_target(context.clone(), seed, revision);

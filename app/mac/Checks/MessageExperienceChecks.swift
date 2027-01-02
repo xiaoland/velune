@@ -161,7 +161,6 @@ import VeluneTranscriptRendering
 
 @MainActor private func forkExperienceChecks(home: URL) {
     ConversationStore.checkConcurrentForkDispatch(home: home)
-    checkWorkspaceWindowLifecycle(home: home)
     let local = DeviceStore.preview()
     let source = DeviceStore.preview(peerID: "synthetic-fork-peer")
     let window = ConversationWindowModel(application: local, kind: .workspace)
@@ -214,8 +213,10 @@ import VeluneTranscriptRendering
     store.selectComposerRuntime("sample-review")
     precondition(store.nextTurnAgentID == "sample-review", "新分支可立即更改执行运行时")
     store.selectComposerRuntime("sample-instance")
+    store.changeComposerChoice(.model(selection: .native(providerId: "sample", modelId: "sample-native")))
     store.changeComposerChoice(.effort(level: "high"))
-    precondition(store.nextTurn?.choice.effort == "high", "新分支可立即更改推理配置")
+    precondition(store.nextTurn?.choice.effort == "high",
+                 "新分支可立即更改推理配置：计划 \(String(describing: store.nextTurn))，保留选择 \(store.keptComposerChoices)")
 
     let split = ConversationWindowModel(application: local, kind: .workspace)
     let originalPane = split.focusedPaneID

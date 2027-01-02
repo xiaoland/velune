@@ -41,7 +41,7 @@ android {
     ndkVersion = "30.0.14904198"
     defaultConfig {
         applicationId = providers.gradleProperty("veluneApplicationId").getOrElse("app.velune.android")
-        manifestPlaceholders["veluneAppLabel"] = if (applicationId == "app.velune.rt3eval") "Velune RT3 Eval" else "Velune"
+        manifestPlaceholders["veluneAppLabel"] = if (applicationId == "app.velune.eval") "Velune Eval" else "Velune"
         minSdk = providers.gradleProperty("veluneMinSdk").get().toInt()
         targetSdk = 36
         versionCode = veluneBuildNumber

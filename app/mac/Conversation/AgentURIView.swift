@@ -30,7 +30,7 @@ final class AgentURIResolution: ObservableObject {
                     open(match.id)
                     return
                 }
-                for failure in value.failures { device.recordProblem(TransportError.observation(failure.failure), source: L10n.text("打开会话：{value}", failure.runtimeId)) }
+                for failure in value.failures { device.recordProblem(TransportError.observation(failure.failure), source: L10n.text("打开会话：{value}", failure.runtimeId), activityKey: "uri-resolution:\(uri.utf8.count):\(uri):\(failure.runtimeId)", presentWindow: true) }
                 if !value.failures.isEmpty { agentURIFailure = L10n.text("部分代理无法读取，详见问题。") }
                 else if agentURIMatches.isEmpty { agentURIFailure = L10n.text("当前设备的已配置实例中找不到该会话。") }
             case .failure(let error):

@@ -366,12 +366,12 @@ impl NativeSession {
         self.ensure_no_pending_commands()?;
         // A detached Claude gets the same interrupt first; terminating is the timeout fallback.
         let interruptible = self.config.kind == NativeKind::ClaudeCode
-            && self.turn_running()
+            && (self.turn_running() || self.claude_later_pending())
             && !self.process_ended;
         if self.detached_handle().is_some() && !interruptible {
             return self.cancel_detached_process();
         }
-        if !self.turn_running() {
+        if !self.turn_running() && !self.claude_later_pending() {
             return Ok(());
         }
         if matches!(self.config.kind, NativeKind::Codex166) && !self.compacting {
@@ -389,8 +389,14 @@ impl NativeSession {
         match self.config.kind {
             NativeKind::Codex166 => self.codex_cancel_recovery(),
             NativeKind::ClaudeCode => {
-                self.rpc.enqueue_claude_interrupt(deadline)?;
-                if let Some(snapshot) = &mut self.snapshot {
+                if self.claude_later_pending() {
+                    self.claude_start_interrupt_async(deadline)?;
+                } else {
+                    self.rpc.enqueue_claude_interrupt(deadline)?;
+                }
+                if (!self.claude_later_pending() || self.turn_running())
+                    && let Some(snapshot) = &mut self.snapshot
+                {
                     snapshot.run_state = RunState::Stopping;
                     snapshot.revision += 1;
                 }

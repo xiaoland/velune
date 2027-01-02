@@ -7,6 +7,7 @@ mod background;
 mod compaction;
 mod composed;
 mod failure;
+mod native_queue;
 mod recovery;
 
 struct Fixture {
@@ -37,6 +38,13 @@ for line in sys.stdin:
   if method=='initialize':
    assert os.environ['CLAUDE_CODE_BG_TASKS_REPORT_RUNNING']=='0'
    response={'session_state':'idle'}
+  elif method=='test_emit':
+   for record in control['records']: print(json.dumps(record),flush=True)
+  elif method=='cancel_async_message':
+   marker=os.path.join(os.path.dirname(__file__),'cancel-true')
+   if os.path.exists(marker) and open(marker).read()==control.get('message_uuid'):
+    response={'cancelled':True,'message_uuid':control['message_uuid']}
+   else: response={'cancelled':False}
   elif method=='set_model':
    response={'model':control['model']}
    if control['model']=='reject': status='error'
@@ -225,6 +233,7 @@ fn claude_composed_rejects_a_write_the_transport_proves_was_skipped() {
             id: "skipped".into(),
             role: MessageRole::User,
             timestamp_unix_ms: None,
+            timestamp_is_observed: false,
             blocks: vec![],
         },
         receipt,

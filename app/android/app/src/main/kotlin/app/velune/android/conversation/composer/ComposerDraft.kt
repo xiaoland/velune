@@ -46,7 +46,45 @@ internal class ComposerDraft {
     private var restored = false
     private var openingBlank = true
 
-    fun snapshot(visible: ComposerInputContent, submitting: ComposerInputContent?): SavedDraft? {
+    // From the tap until the host registers the submission, the editor belongs to the NEXT draft.
+    // A directory read already in flight still describes the submitted input.
+    var submitting: ComposerInputContent? = null
+        private set
+
+    fun stageForDelivery(content: ComposerInputContent): ComposerInputContent? {
+        if (submitting != null) return null
+        submitting = content
+        return content
+    }
+
+    fun endDelivery() {
+        submitting = null
+    }
+
+    // Cancellation while waiting for the composer lock is also a failed registration.
+    // The original stays with SubmissionChecks until the host resolves its receipt.
+    inline fun <T> registering(visible: () -> ComposerInputContent, register: () -> T): T =
+        try {
+            register()
+        } catch (error: Throwable) {
+            registrationFailed(visible())
+            throw error
+        }
+
+    fun registrationFailed(visible: ComposerInputContent) {
+        if (submitting == null) return
+        endDelivery()
+        if (visible.text.isNotEmpty() || visible.attachments.isNotEmpty()) edit(visible)
+    }
+
+    fun acceptReceipt(version: SharedDraftVersion): ComposerInputContent? {
+        if (submitting != null || pending) return null
+        val saved = version.input ?: return null
+        adopt(saved, version.binding?.revision)
+        return saved.content
+    }
+
+    fun snapshot(visible: ComposerInputContent): SavedDraft? {
         val current = input ?: return null
         return SavedDraft(
             input = current.copy(content = submitting ?: visible),
@@ -58,10 +96,11 @@ internal class ComposerDraft {
         )
     }
 
-    fun restore(saved: SavedDraft) {
+    fun restore(saved: SavedDraft, checkingSubmission: Boolean = false) {
         input = saved.input
-        val hasFollowingInput = saved.nextInputDuringSubmission != null
-        pending = saved.pending || hasFollowingInput
+        val following = saved.nextInputDuringSubmission
+        val hasFollowingInput = following != null && (!checkingSubmission || following.text.isNotEmpty() || following.attachments.isNotEmpty())
+        pending = (saved.pending && (!checkingSubmission || following == null)) || hasFollowingInput
         baseline = saved.baseline ?: saved.input.revision.takeIf { hasFollowingInput }
         unbound = saved.binding.unbound
         bindingRevision = saved.binding.revision
@@ -71,7 +110,16 @@ internal class ComposerDraft {
         openingBlank = !pending && !unbound && input?.content == ComposerInputContent("", emptyList())
     }
 
+    // A delayed enqueue must not clear a replacement draft, even if its text is identical.
+    private var edits = 0L
+    fun pendingClear(): () -> Boolean {
+        val original = input?.id
+        val generation = edits
+        return { generation == edits && original == input?.id }
+    }
+
     fun edit(content: ComposerInputContent) {
+        edits++
         if (!pending) baseline = input?.revision
         pending = true
         if (input != null) return
@@ -95,7 +143,7 @@ internal class ComposerDraft {
     }
 
     private fun adoptClean(shared: ComposerInput, binding: ULong?): ComposerInputContent? {
-        if (pending || unbound || outstanding != null) return null
+        if (submitting != null || pending || unbound || outstanding != null) return null
         input?.let { if (it.id != shared.id || it.revision >= shared.revision) return null }
         openingBlank = false
         adopt(shared, binding)
@@ -108,6 +156,7 @@ internal class ComposerDraft {
         scopedDraft: Boolean,
         visible: ComposerInputContent,
     ): DraftObservation {
+        if (submitting != null) return DraftObservation.KeepLocal
         val editedDuringOpen = openingBlank && pending
         openingBlank = false
         bindingRevision = version.binding?.revision

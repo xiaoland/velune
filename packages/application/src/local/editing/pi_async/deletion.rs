@@ -66,25 +66,14 @@ impl CoreRuntime {
         let preparation = self.execution_preparation(&edit.runtime)?.1;
         let runtime_id = edit.runtime.id.clone();
         let reference = edit.native_id.clone();
-        let id = edit.message_id.clone();
-        let EditAction::Delete { truncate } = edit.action else {
-            return Err(RuntimeError::invalid("Pi 编辑操作与删除阶段不匹配"));
-        };
+        let point = edit.point.clone();
         let backup = self.options.home_directory.join("conversation-edits");
         let read = self.prepare_history_read(&edit.runtime.id, &edit.native_id)?;
         edit.phase = Phase::DeleteComplete(self.pi_edit_io(edit.application, move |_| {
             preparation.prepare()?;
             let location =
                 pi_location::PiLocation::resolve_reference(&config, &runtime_id, &reference)?;
-            velune_agent_runtime::history::delete_pi_message(
-                &config,
-                location.path(),
-                &id,
-                truncate,
-                &expected_digest,
-                &backup,
-            )
-            .map_err(|error| RuntimeError::context("删除 Pi 消息", error))?;
+            point.delete_pi(&config, location.path(), &expected_digest, &backup)?;
             Ok(PiEditIoValue::Deleted(read.load().map(Box::new)))
         })?);
         Ok(EditProgress::Waiting)

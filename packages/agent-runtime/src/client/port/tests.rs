@@ -56,6 +56,49 @@ fn phases(items: Vec<PiPortItem>) -> Vec<PiReceiptPhase> {
 }
 
 #[test]
+fn pi_wait_does_not_sleep_for_a_reply_when_rename_can_be_dispatched() {
+    let mut fixture = Fixture::new();
+    let sender = fixture.incoming();
+    let sync = fixture
+        .client
+        .enqueue_pi(PiOperation::ProjectionSync, None)
+        .unwrap();
+    fixture.client.poll_pi();
+    // The sync write completes without its response. The last poll can settle
+    // this write while processing another event, after skipping queued name.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let port = fixture.client.port.as_mut().unwrap();
+        port.settle();
+        if port.operations[&sync.sequence].written {
+            // The owner has already received the write evidence.
+            port.evidence.clear();
+            break;
+        }
+        assert!(Instant::now() < deadline);
+        thread::yield_now();
+    }
+    let name = fixture
+        .client
+        .enqueue_pi(PiOperation::SetName("copy".into()), None)
+        .unwrap();
+    sender
+        .send(Incoming::Record(json!({"type":"unrelated_event"})))
+        .unwrap();
+    fixture.client.wait_pi_progress(deadline);
+    assert!(
+        matches!(fixture.client.incoming.try_recv(), Ok(Incoming::Record(_))),
+        "wait consumed an unrelated event while rename was eligible for dispatch"
+    );
+    fixture.client.poll_pi();
+    assert!(
+        fixture.client.port.as_ref().unwrap().operations[&name.sequence]
+            .bytes
+            .is_none()
+    );
+}
+
+#[test]
 fn pi_metadata_timeout_does_not_poison_an_active_compaction() {
     for operation in [
         PiOperation::SetName("new title".into()),

@@ -478,7 +478,7 @@ function billingDetail(billing, fallback) {
 function runtimeFailure(detail) {
   return {
     kind: "runtimeFailure",
-    failure: /rate limit/i.test(detail) ? "rateLimited" : "other",
+    failure: "other",
     detail,
     retry: null,
   };

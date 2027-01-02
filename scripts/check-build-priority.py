@@ -78,7 +78,7 @@ class BuildPriorityTest(unittest.TestCase):
         return [sys.executable, "-c", '''import pathlib,sys,time
 import os
 p=pathlib.Path(sys.argv[1]); p.with_suffix('.started').write_text(str(os.getpid()))
-while not p.with_suffix('.release').exists(): time.sleep(.05)
+while p.parent.exists() and not p.with_suffix('.release').exists(): time.sleep(.05)
 ''', str(self.root / name)]
 
     def admission(self, command, cost=1, priority=False, memory_only=False):

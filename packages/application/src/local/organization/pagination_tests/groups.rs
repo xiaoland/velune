@@ -487,7 +487,7 @@ fn attention_precedes_pins_and_survives_a_folded_project() {
     );
     let Response::OrganizeConversations(displayed) = organize(
         reference(&row.conversation, Some(at)),
-        ConversationOrganizationChange::NoteDisplayed,
+        ConversationOrganizationChange::NoteDisplayed { viewing_ms: 0 },
     )
     .unwrap() else {
         panic!("organization response")
@@ -517,6 +517,37 @@ fn attention_precedes_pins_and_survives_a_folded_project() {
             .conversation_groups
             .iter()
             .all(|group| group.key != attention)
+    );
+
+    let unread_after = |activity, change| {
+        organize(reference(&row.conversation, activity), change).unwrap();
+        // The folded project hides the row, so ask for the conversation itself.
+        let Response::FindConversation(Some(found)) = app
+            .execute(
+                ClientViewId("view".into()),
+                Command::FindConversation {
+                    conversation_id: id.clone(),
+                },
+            )
+            .unwrap()
+        else {
+            panic!("conversation response")
+        };
+        found.unread
+    };
+    let displayed = |viewing_ms| ConversationOrganizationChange::NoteDisplayed { viewing_ms };
+    assert!(
+        unread_after(Some(at - 1), ConversationOrganizationChange::MarkUnread),
+        "a newer reply cannot stop the user from marking unread"
+    );
+    assert!(
+        unread_after(Some(at), displayed(60_000)),
+        "the visit it was marked from does not turn it read"
+    );
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    assert!(
+        !unread_after(Some(at), displayed(0)),
+        "opening it again does"
     );
 
     organize(
@@ -656,7 +687,7 @@ fn an_open_read_conversation_keeps_its_status_group_until_the_user_switches_away
                     native_read_state: None,
                     displayed_activity_unix_ms: opened.conversation.updated_at_unix_ms,
                 }],
-                change: ConversationOrganizationChange::NoteDisplayed,
+                change: ConversationOrganizationChange::NoteDisplayed { viewing_ms: 0 },
             },
         )
         .unwrap()

@@ -160,6 +160,7 @@ async fn device_control_sends_saved_settings_and_manages_history_through_the_own
         .unwrap_or_else(|| panic!("missing edit revision: {}", snapshot["followUp"]))
         .to_owned();
     call(Command::EditMessage {
+        submission_id: None,
         runtime_id,
         conversation_id: conversation_id.clone(),
         message_id,

@@ -195,7 +195,7 @@ import VeluneBindings
         #if VELUNE_DEV_CHECKS
         let started = ListIntentEvalTiming.collect ? ProcessInfo.processInfo.systemUptime : nil
         #endif
-        let next = SessionListSnapshot(window: model, sections: orderedSections, key: tableView.window?.isKeyWindow == true)
+        let next = SessionListSnapshot(window: model, sections: orderedSections)
         #if VELUNE_DEV_CHECKS
         let built = started.map { _ in ProcessInfo.processInfo.systemUptime }
         #endif

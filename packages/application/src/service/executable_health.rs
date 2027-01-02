@@ -152,7 +152,7 @@ impl Owner {
             for (view, created, remote) in std::mem::take(&mut self.pending_search_views) {
                 if self.views.is_current(&view, created) {
                     let (reply, _) = mpsc::channel();
-                    self.start_list_refresh(view, remote, reply, self.owner_sender.clone());
+                    self.start_list_refresh(view, remote, reply.into(), self.owner_sender.clone());
                 }
             }
         }

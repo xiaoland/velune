@@ -10,6 +10,7 @@ pub enum HandoffRequirements {
     Ready,
     PortableSummaryRequired {
         summary_basis: Box<NextTurnInput>,
+        model_observation: crate::RuntimeModelCatalog,
         default_model_issue: Option<String>,
     },
     Failed {

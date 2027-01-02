@@ -10,6 +10,7 @@ import app.velune.bindings.application.ConversationMenuBlock
 import app.velune.bindings.application.ConversationMenuSurface
 import app.velune.bindings.application.ConversationMenuProjects
 import app.velune.bindings.application.ConversationMenuTarget
+import app.velune.bindings.application.conversationListIndicator
 import app.velune.bindings.application.conversationMenuOperations
 import app.velune.bindings.application.conversationMenuProjectDestinations
 import app.velune.bindings.application.conversationMenuSections
@@ -23,8 +24,6 @@ import app.velune.bindings.conversation.ConversationTitle
 
 internal val ConversationTitle.localizedText: String
     get() = if (this == ConversationTitle.Untitled) L10n.text("未命名会话") else displayText()
-
-internal enum class SessionIndicator { WAITING, RUNNING, UNREAD, NONE }
 
 data class SessionRow(
     val peer: String,
@@ -43,14 +42,8 @@ data class SessionRow(
     val waiting: Boolean get() = active?.needsAttention == true
     val running: Boolean get() = active?.running == true
     internal val stoppableActivity get() = active?.takeIf { it.stopTarget != null }
-    /** 行尾指示：运行中或等待回应优先于未读（与 Mac、iPad 一致）。 */
-    internal val trailingIndicator: SessionIndicator
-        get() = when {
-            waiting -> SessionIndicator.WAITING
-            running -> SessionIndicator.RUNNING
-            listed.status == app.velune.bindings.application.ConversationActivityStatus.UNREAD -> SessionIndicator.UNREAD
-            else -> SessionIndicator.NONE
-        }
+    internal val trailingIndicator
+        get() = conversationListIndicator(active, listed.status)
     internal val unreadStateDescription: String?
         get() = when {
             listed.status != app.velune.bindings.application.ConversationActivityStatus.UNREAD -> null
@@ -109,7 +102,7 @@ internal data class SessionSection(
 
     val signals: ConversationGroupSignals?
         get() = pages.mapNotNull { it.group.signals }.reduceOrNull { a, b ->
-            ConversationGroupSignals(a.waiting + b.waiting, a.running + b.running, a.failed + b.failed, a.unread + b.unread)
+            ConversationGroupSignals(a.waiting + b.waiting, a.running + b.running, a.failed + b.failed, a.unread + b.unread, a.backgroundRunning + b.backgroundRunning)
         }
 }
 
@@ -221,6 +214,7 @@ internal enum class SessionManagementAction(
     val change: ConversationOrganizationChange? = null,
 ) {
     Stop(ConversationMenuAction.STOP, "停止"),
+    StopBackground(ConversationMenuAction.STOP_BACKGROUND, "停止全部后台工作…"),
     Resume(ConversationMenuAction.RESUME, "继续"),
     Pin(ConversationMenuAction.PIN, "置顶", ConversationOrganizationChange.Pin),
     Unpin(ConversationMenuAction.UNPIN, "取消置顶", ConversationOrganizationChange.Unpin),

@@ -425,16 +425,11 @@ import VeluneBindings
     }
 
     func move(_ section: Section, before target: Section?) {
-        guard filter == .all, section.id != target?.id else { return }
-        let shown = sections.filter { ConversationBrowser.orderable($0.key) }
-        guard shown.contains(where: { $0.id == section.id }) else { return }
-        var moved = shown.filter { $0.id != section.id }
-        moved.insert(section, at: target.flatMap { target in moved.firstIndex { $0.id == target.id } } ?? moved.count)
-        guard moved.map(\.id) != shown.map(\.id) else { return }
-        let shownIDs = Set(shown.map(\.id))
-        let order = groupOrder + shown.map(\.id).filter { !groupOrder.contains($0) }
-        var next = moved.map(\.id).makeIterator()
-        groupOrder = order.map { shownIDs.contains($0) ? next.next()! : $0 }
+        guard filter == .all else { return }
+        let shown = sections.filter { ConversationBrowser.orderable($0.key) }.map(\.id)
+        guard let order = aggregatedGroupOrderAfterMove(stored: groupOrder, shown: shown, moving: section.id,
+                                                        before: target?.id) else { return }
+        groupOrder = order
         persist()
         rebuildSections()
     }

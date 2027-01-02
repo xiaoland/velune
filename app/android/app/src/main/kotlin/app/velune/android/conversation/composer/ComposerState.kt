@@ -7,7 +7,6 @@ import app.velune.bindings.application.ComposerInputContent
 data class ComposerState(
     val draft: String = "",
     val attachments: List<ComposerAttachment> = emptyList(),
-    val retainedInputs: List<RetainedComposerInput> = emptyList(),
     val drafts: List<ComposerDraftEntry> = emptyList(),
     val followsCodex: Boolean = false,
     val ready: Boolean = false,

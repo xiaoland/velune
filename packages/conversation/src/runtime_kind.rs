@@ -21,6 +21,10 @@ pub enum RuntimeKind {
     Devin,
 }
 
+pub const PI_THINKING_LEVELS: [&str; 7] =
+    ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+pub const CLAUDE_EFFORT_LEVELS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
+
 impl RuntimeKind {
     pub const ALL: [Self; 7] = [
         Self::Acp,
@@ -31,6 +35,17 @@ impl RuntimeKind {
         Self::Devin,
         Self::Cohub,
     ];
+
+    pub fn accepts_effort(self, effort: &str) -> bool {
+        match self {
+            Self::Codex166 | Self::Cohub | Self::Devin => {
+                !effort.trim().is_empty() && !effort.chars().any(char::is_control)
+            }
+            Self::ClaudeCode => CLAUDE_EFFORT_LEVELS.contains(&effort),
+            Self::Pi => PI_THINKING_LEVELS.contains(&effort),
+            Self::DeepSeek | Self::Acp => false,
+        }
+    }
 
     pub fn uses_acp_client(self) -> bool {
         matches!(self, Self::Acp | Self::Devin)

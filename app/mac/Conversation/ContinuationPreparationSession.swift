@@ -19,10 +19,10 @@ import VeluneBindings
     private let operations: ContinuationPreparationOperations
     private let send: (ContinuationPreparationSession) -> Void
     private let finish: (UUID) -> Void
-    private let retainInput: (ComposerModel) -> Void
     private let receivedQueue: (SnapshotResult) -> Void
-    private var recoveryInput: ComposerModel.CapturedDraft?
     private var submissionAccepted: Bool
+    private var submissionOwnedByCore = false
+    var matchesCapturedInput: Bool { submitted?.isCurrent != false }
     private var requirementsRequestID: String?
     private var queueAfterRequirements = false
     private var hasConfirmed = false
@@ -33,19 +33,19 @@ import VeluneBindings
     @Published private(set) var isPresented = false
     @Published private(set) var summaryChoice = TurnChoice()
     @Published private(set) var summaryBasis: NextTurnInput?
+    @Published private(set) var summaryObservation: VeluneBindings.RuntimeModelCatalog?
+    private var modelChanges: Task<Void, Never>?
     @Published private(set) var defaultModelIssue: String?
 
     init(source: ConversationStore, origin: ContinuationOrigin, target: NextTurn, input: Input,
          operations: ContinuationPreparationOperations,
          send: @escaping (ContinuationPreparationSession) -> Void,
          finish: @escaping (UUID) -> Void,
-         retainInput: @escaping (ComposerModel) -> Void = { _ in },
          receivedQueue: @escaping (SnapshotResult) -> Void = { _ in }) {
         self.source = source
         self.operations = operations
         self.send = send
         self.finish = finish
-        self.retainInput = retainInput
         self.receivedQueue = receivedQueue
         let message: ContinuationPlan.Message
         switch input {
@@ -55,7 +55,7 @@ import VeluneBindings
                                            attachments: captured.draft.attachments.map(\.path), runtimeID: target.runtimeId,
                                            choice: choice)
             turn.ignoreDailyLimit = ignoreDailyLimit
-            message = .draft(turn: turn, choice: choice, submissionID: OutgoingSubmissions.makeID())
+            message = .draft(turn: turn, choice: choice, submissionID: composerSubmissionId(nonce: UUID().uuidString.lowercased()))
             submitted = captured
             submissionAccepted = false
         case .retry(let id):
@@ -69,17 +69,24 @@ import VeluneBindings
     var next: NextTurn? {
         guard var basis = summaryBasis else { return nil }
         basis.kept = summaryChoice
-        return resolveNextTurn(input: basis)
+        return resolveObservedNextTurn(input: basis, observation: summaryObservation)
     }
     var targetName: String { source?.device.runtimeInstances.first { $0.id == plan.target.runtimeId }?.name ?? L10n.text("目标代理") }
     var modelTitle: String {
         if summaryChoice.model == nil, defaultModelIssue != nil { return L10n.text("请选择摘要模型") }
         if summaryChoice.model == nil { return next?.modelName.map { L10n.text("{value}（默认速度）", $0) } ?? L10n.text("源模型（默认速度）") }
         if next?.chosenModelUnavailable == true { return L10n.text("所选摘要模型不可用") }
-        return next?.modelName ?? L10n.text("所选摘要模型不可用")
+        return next?.modelName ?? L10n.text("已选模型，尚未确认")
+    }
+    /// Encrypted history can only be summarized by the source thread's own provider.
+    var summaryProviderName: String? {
+        summaryBasis?.turnSettings.lazy.compactMap { item -> String? in
+            guard case .native(let id?, _)? = item.modelSelection else { return nil }
+            return id == "openai" ? L10n.text("OpenAI（Codex 登录账户）") : id
+        }.first
     }
     var summaryEffortTitle: String {
-        if let effort = summaryChoice.effort, next?.efforts.contains(effort) != true { return L10n.text("{value}（不可用）", effort) }
+        if let effort = summaryChoice.effort, next?.chosenEffortUnavailable == true { return L10n.text("{value}（不可用）", effort) }
         return next?.effectiveEffort ?? L10n.text("选择推理强度")
     }
     var modelIssue: String? {
@@ -136,15 +143,39 @@ import VeluneBindings
         guard let update = changeNextTurn(next: next, runtimeChoices: nil, change: change) else { return }
         summaryChoiceEdited = true; summaryChoice = update.choice
     }
+    var modelCaption: String? { RuntimeModelCatalog(summaryObservation).caption }
+    func refreshModels() {
+        guard let source, let basis = summaryBasis else { return }
+        source.reloadModelCatalog(runtimeID: basis.runtimeId)
+    }
+    private func watchModels() {
+        guard modelChanges == nil, let source else { return }
+        let changes = source.device.dataChanges([.runtimeModels])
+        modelChanges = Task { [weak self] in
+            for await _ in changes {
+                guard let self, !closed else { return }
+                guard let requestID = requirementsRequestID else { continue }
+                perform({ [operations, plan] in try operations.requirements(plan, requestID) }) { [weak self] result in
+                    guard let self, !closed, case .success(.summary(let basis, let observation, let issue)) = result else { return }
+                    summaryBasis = basis; summaryObservation = observation; defaultModelIssue = issue
+                }
+            }
+        }
+    }
+    deinit { modelChanges?.cancel() }
+
     private var sourceStillMatches: Bool {
         guard let source, !source.isShuttingDown else { return false }
         return ContinuationOrigin(source) == plan.origin
     }
     private func perform<T: Sendable>(_ operation: @escaping @Sendable () throws -> T,
                                      then: @escaping @MainActor (Result<T, Error>) -> Void) {
+        let transport = source?.transport
         DispatchQueue.global(qos: .userInitiated).async {
-            let result = Result { try operation() }
-            DispatchQueue.main.async { then(result) }
+            ProblemWork.run(transport: transport) {
+                let result = Result { try operation() }
+                ProblemWork.complete { then(result) }
+            }
         }
     }
     func start() {
@@ -160,13 +191,19 @@ import VeluneBindings
             case .success(.ready):
                 queueAfterRequirements = false; requirementsRequestID = nil
                 isPresented = false; phase = .sending; send(self)
-            case .success(.summary(let basis, let issue)):
-                requirementsRequestID = nil; summaryBasis = basis; defaultModelIssue = issue
+            case .success(.summary(let basis, let observation, let issue)):
+                summaryBasis = basis; summaryObservation = observation; defaultModelIssue = issue
+                watchModels()
                 let effort: String? = if case .draft(_, let choice, _) = plan.message { choice.effort } else { nil }
+                // A native model name does not prove the target uses the source thread's account.
                 if !summaryChoiceEdited, let selected = plan.target.model, case .managed = selected,
-                   let candidate = basis.catalog?.first(where: { $0.selection == selected }),
-                   effort.map({ candidate.reasoningEfforts.contains($0) }) ?? true {
-                    summaryChoice.model = selected; summaryChoice.effort = effort
+                   let candidate = runtimeModelEntry(selection: selected, models: observation.lastGood?.models ?? []) {
+                    var candidateInput = basis
+                    candidateInput.kept = TurnChoice(model: candidate.selection, effort: effort)
+                    let resolved = resolveObservedNextTurn(input: candidateInput, observation: observation)
+                    if !resolved.chosenEffortUnavailable {
+                        summaryChoice.model = candidate.selection; summaryChoice.effort = effort
+                    }
                 }
                 let confirmed = queueAfterRequirements; queueAfterRequirements = false
                 failure = nil; phase = .ready
@@ -187,9 +224,46 @@ import VeluneBindings
     }
     private func acceptQueue() {
         guard modelIssue == nil else { return }
+        var request = plan
+        var registration: (@Sendable () throws -> Void)?
+        var submissionID: String?
+        let inputs = source?.device.composerInputs
+        if let submitted, case .draft(let turn, let choice, _) = plan.message {
+            guard submitted.isCurrent else { close(); return }
+            let id = composerSubmissionId(nonce: UUID().uuidString.lowercased())
+            if let prepare = inputs?.prepareSubmission(id, model: submitted.model, in: plan.origin.conversationID) {
+                registration = prepare
+                submissionID = id
+                submissionOwnedByCore = true
+                request = .init(origin: plan.origin, target: plan.target, message: .draft(turn: turn, choice: choice, submissionID: id))
+            }
+        }
         phase = .queueing
-        let summary = SummarySelection(model: summaryChoice.model, effort: summaryChoice.effort)
-        perform({ [operations, plan] in try operations.queue(plan, summary) }) { [self] result in
+        let summary = SummarySelection(model: identifyRuntimeModel(selection: summaryChoice.model, models: summaryObservation?.lastGood?.models ?? []), effort: summaryChoice.effort)
+        perform({ [operations, request, registration] in
+            try registration?()
+            return try operations.queue(request, summary)
+        }) { [self] result in
+            if let submissionID {
+                let work = ProblemWork.current
+                inputs?.observeSubmission(submissionID) { [weak source = source, weak device = source?.device] receipt in
+                    guard let device, case .failure(let error) = result else { return }
+                    switch receipt.status {
+                    case .accepted:
+                        device.clearActivityProblem("submission:\(submissionID)", work: work)
+                        source?.requestProjectionResync()
+                    case .notSent: device.recordProblem(error, source: L10n.text("发送消息"), activityKey: "submission:\(submissionID)", presentWindow: false, work: work)
+                    case .unknown:
+                        device.recordProblem(error, source: L10n.text("发送结果未知"), activityKey: "submission:\(submissionID)", presentWindow: false, work: work)
+                    case .registered, .dispatching: break
+                    }
+                }
+                if case .failure(let error) = result {
+                    source?.device.recordProblem(error, source: L10n.text("发送结果未知"), activityKey: "submission:\(submissionID)", presentWindow: false, work: work)
+                    close()
+                    return
+                }
+            }
             switch result {
             case .success(let accepted):
                 consumeAcceptedInput()
@@ -201,24 +275,27 @@ import VeluneBindings
         }
     }
     private func preserveCapturedInput() {
-        guard let submitted, !submissionAccepted, recoveryInput == nil, !submitted.isCurrent else { return }
-        let model = ComposerModel()
-        model.restoreSavedDraft(submitted.draft)
-        if let source { model.attach(source) }
-        recoveryInput = model.captureDraft()
-        retainInput(model)
+        guard let submitted, !submissionOwnedByCore, !submissionAccepted, !submitted.isCurrent,
+              case .draft(_, _, let id) = plan.message else { return }
+        submissionOwnedByCore = true
+        source?.device.composerInputs.settleUnsent(id, input: submitted.model.id, draft: submitted.draft,
+                                                 in: plan.origin.conversationID)
     }
     private func consumeAcceptedInput() {
         guard let submitted, !submissionAccepted else { return }
-        submitted.clearIfUnchanged()
-        recoveryInput?.clearIfUnchanged()
+        if !submissionOwnedByCore { submitted.clearIfUnchanged() }
         submissionAccepted = true
     }
     func beganQueueing() { phase = .queueing }
+    func handedOffSubmission() { submissionOwnedByCore = true }
     func finishSubmission(_ outcome: MessageSubmission.Outcome) {
         switch outcome {
         case .accepted: accepted()
-        case .interrupted(_, .cancelled): close()
+        case .interrupted(_, .cancelled), .interrupted(_, .receiptPending): close()
+        case .interrupted(_, .deliveryUnknown(let error)):
+            submissionAccepted = true
+            failure = error.localizedDescription
+            close()
         case .interrupted(_, let reason): fail(reason.error)
         }
     }
@@ -236,6 +313,7 @@ import VeluneBindings
         close()
     }
     func close() {
+        modelChanges?.cancel(); modelChanges = nil
         guard !closed else { return }
         preserveCapturedInput(); closed = true; queueAfterRequirements = false; isPresented = false
         phase = .closed; finish(id)

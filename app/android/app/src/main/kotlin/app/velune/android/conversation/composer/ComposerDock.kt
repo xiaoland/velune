@@ -98,6 +98,14 @@ internal class ComposerDock(
         return (current.toFloat() / height).coerceAtMost(1f)
     }
 
+    // Keep controls aligned to the resting card as the editor expands to the IME edges.
+    fun Modifier.controlPadding(): Modifier = layout { measurable, constraints ->
+        val inset = composerDockFrame(0f).horizontalInsetDp.dp.roundToPx() -
+            composerDockFrame(progress(this)).horizontalInsetDp.dp.roundToPx()
+        val child = measurable.measure(constraints.offset(horizontal = -2 * inset))
+        layout(child.width + 2 * inset, child.height) { child.placeRelative(inset, 0) }
+    }
+
     fun outerPadding(): Modifier = Modifier.layout { measurable, constraints ->
         val frame = composerDockFrame(progress(this))
         val horizontal = frame.horizontalInsetDp.dp.roundToPx()

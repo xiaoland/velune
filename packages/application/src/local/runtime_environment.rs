@@ -578,6 +578,7 @@ impl CoreRuntime {
         self.store_environment_bearer(&environment, token)?;
         self.invalidate_environment_probes();
         self.environment_health.borrow_mut().remove(id);
+        self.invalidate_environment_resource_sources(id);
         self.refresh_environment_execution(&BTreeSet::from([id.to_owned()]))
     }
 
@@ -591,7 +592,17 @@ impl CoreRuntime {
         self.remove_environment_bearer(id)?;
         self.invalidate_environment_probes();
         self.environment_health.borrow_mut().remove(id);
+        self.invalidate_environment_resource_sources(id);
         self.refresh_environment_execution(&BTreeSet::from([id.to_owned()]))
+    }
+
+    fn invalidate_environment_resource_sources(&self, id: &str) {
+        for harness in &self.agent_harnesses {
+            if bound_runtime_id(harness) == Some(id) {
+                self.invalidate_resource_sources(&harness.id);
+                self.invalidate_model_catalog(&harness.id);
+            }
+        }
     }
 
     pub(super) fn lifecycle_environment_ids(

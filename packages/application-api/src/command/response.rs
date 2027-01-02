@@ -7,6 +7,7 @@ macro_rules! responses {
     ($($(#[$binding:meta])* $variant:ident $(($value:ty))?,)*) => {
         #[derive(Clone, Serialize, Deserialize)]
         #[serde(tag = "response", content = "value", rename_all = "camelCase")]
+        #[allow(clippy::large_enum_variant, reason = "The by-value response shape is shared with the generated bindings")]
         pub enum Response {
             $($variant $(($value))?,)*
             ReadRemoteSnapshotUpdate(crate::transcript_wire::WireUpdate),
@@ -16,6 +17,7 @@ macro_rules! responses {
         #[derive(uniffi::Enum)]
         #[uniffi(name = "Response")]
         #[allow(dead_code)]
+        #[allow(clippy::large_enum_variant, reason = "The by-value response shape is shared with the generated bindings")]
         enum BindingResponse {
             $($(#[$binding])* $variant $(($value))?,)*
         }
@@ -128,7 +130,7 @@ responses! {
     ReadHandoffSummary(crate::HandoffSummaryStatus),
     CancelHandoffSummary(crate::HandoffSummaryStatus),
     SendPreparedHandoff(SnapshotResult),
-    ReadReasoningEfforts(Vec<String>),
+    ReadReasoningEfforts(crate::ModelEfforts),
     EditSendQueue(SnapshotResult),
     SteerTurn(SnapshotResult),
     ResumeTurn(SnapshotResult),
@@ -145,6 +147,7 @@ responses! {
     ReadBackgroundTaskOutput(crate::BackgroundTaskOutput),
     StopBackgroundTask(crate::BackgroundTaskList),
     SetConversationHandoff(SnapshotResult),
+    TakeoverConversation(SnapshotResult),
     RecoverContinuationAssociation(crate::ContinuationReceipt),
     OpenSideChat(SnapshotResult),
     SendSideChat(SnapshotResult),

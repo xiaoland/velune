@@ -37,22 +37,34 @@ impl Owner {
             first_turn,
         };
         let owner = self.owner_sender.clone();
+        let caller_reply = reply.clone();
+        let submission_id = steps.first_turn.submission_id.clone();
         let spawned = std::thread::Builder::new()
             .name("velune-first-turn".into())
             .spawn(move || {
                 let mut revision = None;
                 let result = run_first_turn(&steps, cohub, |command, send, composer| {
+                    let internal_settlement = matches!(
+                        &command,
+                        Command::ManageComposerInputs {
+                            operation: velune_application_api::ComposerInputOperation::ResolveSubmission { .. }
+                        }
+                    );
                     let (step_reply, step_result) = mpsc::channel();
                     let request = CommandRequest {
                         view: view.clone(),
-                        context: context.clone(),
+                        context: if internal_settlement {
+                            None
+                        } else {
+                            context.clone()
+                        },
                         command: Box::new(command),
                         cancellation: cancellation.clone().filter(|_| send),
                         queued_at: Instant::now(),
                         history_completion: history_completion.clone(),
                         dispatch: dispatch.clone(),
                         span: span.clone(),
-                        reply: step_reply,
+                        reply: step_reply.into(),
                     };
                     let job = if let Some(composer) = composer {
                         Job::ExecutableContinuation(Box::new(move |owner| {
@@ -75,8 +87,50 @@ impl Owner {
             });
         if let Err(error) = spawned {
             tracing::warn!(target: "velune_application", event = "first_turn_thread_failed", detail = %error);
+            if let Some(submission_id) = submission_id {
+                let _ = self.execute(
+                    crate::ClientViewId("first-turn-thread-failure".into()),
+                    None,
+                    Command::ManageComposerInputs {
+                        operation:
+                            velune_application_api::ComposerInputOperation::ResolveSubmission {
+                                submission_id,
+                                status: velune_application_api::ComposerSubmissionStatus::NotSent,
+                                conversation_id: None,
+                                queued: Some(false),
+                            },
+                    },
+                );
+            }
+            let _ = caller_reply.send(Err(Failure::new(
+                FailureClass::Unavailable,
+                "无法开始首轮发送，输入尚未派发",
+            )
+            .with_code("submission_not_dispatched")));
         }
     }
+}
+
+fn settle_before_dispatch(
+    steps: &FirstTurnRequest,
+    conversation_id: Option<String>,
+    execute: &mut impl FnMut(Command, bool, Option<DeferredCohubComposer>) -> Result<Response, Failure>,
+) {
+    let Some(submission_id) = steps.first_turn.submission_id.clone() else {
+        return;
+    };
+    let _ = execute(
+        Command::ManageComposerInputs {
+            operation: velune_application_api::ComposerInputOperation::ResolveSubmission {
+                submission_id,
+                status: velune_application_api::ComposerSubmissionStatus::NotSent,
+                conversation_id,
+                queued: Some(false),
+            },
+        },
+        false,
+        None,
+    );
 }
 
 fn run_first_turn(
@@ -84,10 +138,20 @@ fn run_first_turn(
     cohub: bool,
     mut execute: impl FnMut(Command, bool, Option<DeferredCohubComposer>) -> Result<Response, Failure>,
 ) -> Result<CreatedConversationTurn, Failure> {
-    let Response::CreateConversation(mut created) = execute(steps.create(), false, None)? else {
-        return Err(Failure::invalid("执行端返回了不匹配的创建结果"));
+    let created = match execute(steps.create(), false, None) {
+        Ok(Response::CreateConversation(created)) => created,
+        Ok(_) => {
+            settle_before_dispatch(steps, None, &mut execute);
+            return Err(Failure::invalid("执行端返回了不匹配的创建结果"));
+        }
+        Err(failure) => {
+            settle_before_dispatch(steps, None, &mut execute);
+            return Err(failure);
+        }
     };
+    let mut created = created;
     let Some(snapshot) = created.snapshot.as_ref() else {
+        settle_before_dispatch(steps, None, &mut execute);
         return Err(Failure::invalid("执行端没有返回新会话"));
     };
     let awaiting_identity = cohub && snapshot.resource_id.is_none();
@@ -118,20 +182,23 @@ fn run_first_turn(
             Err(failure) => Some(failure),
         };
         if let Some(failure) = failure {
+            settle_before_dispatch(steps, Some(snapshot.conversation.id.clone()), &mut execute);
             return Ok(CreatedConversationTurn {
                 created,
                 composer: None,
-                turn: FirstTurnOutcome::NotSent { failure },
+                turn: FirstTurnOutcome::NotSent {
+                    failure,
+                    result: None,
+                },
             });
         }
     }
     let turn = match execute(steps.send(snapshot), true, deferred) {
-        Ok(Response::SendTurn(result)) => FirstTurnOutcome::Sent {
-            result: Box::new(result),
-        },
+        Ok(Response::SendTurn(result)) => FirstTurnOutcome::of_result(result),
         Ok(_) => FirstTurnOutcome::Unknown {
             failure: Failure::new(FailureClass::OutcomeUnknown, "执行端返回了不匹配的发送结果")
                 .with_code("contract"),
+            result: None,
         },
         Err(failure) => FirstTurnOutcome::of_failure(failure),
     };

@@ -74,7 +74,13 @@ extension Transport {
     }
 
     func changeControl(_ command: ConversationControlCommand) throws -> SnapshotResult {
-        try withApplication("setConversationHandoff", .writes, .conversationWrite) {
+        if let external = command.external, let method = command.method {
+            return try withApplication("takeoverConversation", .writes, .conversationWrite) {
+                try $0.takeoverConversation(runtimeId: command.runtimeID, conversationId: command.address.conversationID,
+                                            ownerToken: external.takeover.ownerToken, method: method)
+            }
+        }
+        return try withApplication("setConversationHandoff", .writes, .conversationWrite) {
             try $0.setConversationHandoff(runtimeId: command.runtimeID, conversationId: command.address.conversationID,
                                           release: command.action == .release)
         }

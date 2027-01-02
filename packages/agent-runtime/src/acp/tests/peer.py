@@ -150,7 +150,7 @@ for line in sys.stdin:
             emit(id=rpc_id, result={"stopReason": "end_turn"})
         elif mode == "prompt-error":
             chunk("output before error")
-            emit(id=rpc_id, error={"code": -32603, "message": "after execution", "data": {"toolRan": True}})
+            emit(id=rpc_id, error={"code": -32603, "message": "after execution Authorization: Bearer acp-secret", "data": {"toolRan": True}})
         elif mode == "bad-update":
             emit(method="session/update", params={"sessionId": session, "update": {
                 "sessionUpdate": "tool_call", "toolCallId": "t"}})

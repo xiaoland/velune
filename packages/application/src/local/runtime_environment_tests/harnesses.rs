@@ -7,27 +7,6 @@ fn a_project_is_offered_only_in_the_environment_that_holds_its_directory() {
     let core = &mut app.runtime;
     let project = root.dir("local-project").display().to_string();
     core.bind_projects("mac").unwrap();
-    let mut library_project =
-        crate::local::project_library::new_project("Local project".into()).unwrap();
-    library_project
-        .locations
-        .push(velune_application_api::ProjectLocation::Directory {
-            site: velune_application_api::ProjectSite {
-                host_id: "mac".into(),
-                filesystem: velune_agent_runtime::execution::ExecutionTarget::Local
-                    .target_identity_key(),
-            },
-            path: project.clone(),
-            canonical_path: project.clone(),
-        });
-    let revision = core.project_library().revision;
-    core.projects
-        .update(revision, |library| {
-            library.projects.push(library_project);
-            Ok(())
-        })
-        .unwrap();
-
     let remote = ssh_environment(&root, "ssh");
     core.upsert_agent_runtime(remote.clone()).unwrap();
     let program = root.path().join("claude").display().to_string();
@@ -44,7 +23,53 @@ fn a_project_is_offered_only_in_the_environment_that_holds_its_directory() {
         .unwrap();
     }
 
+    use velune_application_api::{
+        ProjectLibraryEdit, ProjectLibraryOperation as Op, ProjectLibraryResult as Reply,
+        ProjectLocationInput,
+    };
+    let Reply::Folders { children, .. } = core
+        .manage_project_library(Op::BrowseFolders {
+            environment_id: LOCAL_RUNTIME_ID.into(),
+            path: Some(root.path().display().to_string()),
+        })
+        .unwrap()
+    else {
+        panic!("expected folder listing")
+    };
+    let selected = children.into_iter().find(|path| path == &project).unwrap();
+    let Reply::ConfirmedLocation { location } = core
+        .manage_project_library(Op::ConfirmLocation {
+            input: ProjectLocationInput::Directory {
+                runtime_id: "local-agent".into(),
+                path: selected,
+            },
+        })
+        .unwrap()
+    else {
+        panic!("expected confirmed directory")
+    };
+    let Reply::Library {
+        selected_project_id,
+        ..
+    } = core
+        .manage_project_library(Op::Edit {
+            revision: core.project_library().revision,
+            edit: ProjectLibraryEdit::Create {
+                name: "Local project".into(),
+                location: Some(location),
+                match_clues: false,
+            },
+        })
+        .unwrap()
+    else {
+        panic!("expected project library")
+    };
+
     let suggestions = core.working_directory_projects();
+    assert_eq!(
+        suggestions["local-agent"][0].project,
+        selected_project_id.unwrap()
+    );
     assert!(suggestions["ssh-agent"].is_empty());
     assert_eq!(suggestions["local-agent"][0].directories, [project]);
 }

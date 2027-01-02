@@ -20,7 +20,11 @@ impl CoreRuntime {
             }
         }
         self.repository.store_conversation_links(&links)?;
+        let changed = self.changed_history_sources(&links);
         self.conversation_links = links;
+        for id in changed {
+            self.advance_history_source(&id);
+        }
         self.signal_owner(OwnerEvent::Changes);
         Ok(())
     }

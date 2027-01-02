@@ -362,7 +362,7 @@ import VeluneBindings
         $0.accessibilityIdentifier() == "runtime-health-resolution-fixture"
     }
     let recheck = EnvironmentCheckUI.button("runtime-health-redetect-resolution-fixture", in: settingsView)
-    guard let problem = device.problems.first(where: { $0.activityKey == "executable:\(runtime.id)" && $0.resolvedAt == nil }) else {
+    guard let problem = device.problems.first(where: { $0.activityKey?.hasPrefix("executable:") == true && $0.subject?.contains(runtime.name) == true && $0.resolvedAt == nil }) else {
         fail("missing device executable problem")
     }
     guard case .unavailable(.pinnedPathMissing(.binary, _), _, _, _, _)? = device.executableHealth[runtime.id],

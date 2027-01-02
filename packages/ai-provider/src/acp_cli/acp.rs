@@ -6,7 +6,10 @@ use tokio::{
     process::{ChildStdin, ChildStdout},
     sync::{mpsc, watch},
 };
-use velune_ai::NativeErrorKind as Error;
+use velune_ai::{NativeErrorKind as Error, NativeFailure, Payload};
+use velune_conversation::{
+    RuntimeFailureKind, classify_upstream_failure_text, sanitize_upstream_explanation,
+};
 
 const MAX_LINE: u64 = 8 * 1024 * 1024;
 
@@ -53,8 +56,14 @@ pub async fn probe_selection(process: Process, selected: &[String]) -> Result<Ve
     }
     let params = json!({"cwd": cwd, "mcpServers": []});
     let mut connection = Connection::open(process).await?;
-    let init = connection.initialize().await?;
-    let (id, session) = connection.new_session(params).await?;
+    let init = connection
+        .initialize()
+        .await
+        .map_err(|failure| failure.kind)?;
+    let (id, session) = connection
+        .new_session(params)
+        .await
+        .map_err(|failure| failure.kind)?;
     let mut models = catalog(&session);
     let mut seen = std::collections::HashSet::new();
     models.retain(|m| !m.id.trim().is_empty() && seen.insert(m.id.clone()));
@@ -75,7 +84,10 @@ pub async fn probe_selection(process: Process, selected: &[String]) -> Result<Ve
                     model.needs_selection = true;
                     continue;
                 }
-                settings = connection.select_model(&id, &model.id, settings).await?;
+                settings = connection
+                    .select_model(&id, &model.id, settings)
+                    .await
+                    .map_err(|failure| failure.kind)?;
             }
             if let Some(option) = config_option(&settings, effort_id) {
                 let mut levels = Vec::new();
@@ -116,7 +128,7 @@ impl Run {
         model: &str,
         effort: Option<&str>,
         has_images: bool,
-    ) -> Result<Self, Error> {
+    ) -> Result<Self, NativeFailure> {
         // A text-only turn also works on hosts without TCP forwarding.
         let bridge = if tools.is_empty() {
             None
@@ -141,7 +153,7 @@ impl Run {
                         && url.fragment().is_none()
                 }))
         {
-            return Err(Error::InvalidInput);
+            return Err(Error::InvalidInput.into());
         }
         let mut params = json!({"cwd": process.cwd, "mcpServers": []});
         let endpoint = process.mcp_endpoint.clone();
@@ -152,7 +164,7 @@ impl Run {
             || (bridge.is_some()
                 && init["agentCapabilities"]["mcpCapabilities"]["http"].as_bool() == Some(false))
         {
-            return Err(Error::Unsupported);
+            return Err(Error::Unsupported.into());
         }
         if let Some(bridge) = &bridge {
             params["mcpServers"] = json!([{
@@ -196,7 +208,7 @@ impl Run {
                 .ok_or(Error::Unsupported)?;
             let option = config_option(&settings, id).ok_or(Error::Unsupported)?;
             if !contains_option(&option["options"], effort) {
-                return Err(Error::Unsupported);
+                return Err(Error::Unsupported.into());
             }
             if option["currentValue"] != effort {
                 let result = run
@@ -209,7 +221,7 @@ impl Run {
                 if config_option(&result, id).is_none_or(|o| o["currentValue"] != effort)
                     || model_option(&result).is_none_or(|o| o["currentValue"] != model)
                 {
-                    return Err(Error::ProviderFailure);
+                    return Err(Error::ProviderFailure.into());
                 }
             }
         }
@@ -245,14 +257,14 @@ impl Run {
         .await;
     }
 
-    pub async fn event(&mut self, prompt_id: u64) -> Result<Event, Error> {
+    pub async fn event(&mut self, prompt_id: u64) -> Result<Event, NativeFailure> {
         loop {
             let msg = if let Some(bridge) = &mut self.bridge {
                 tokio::select! {
                     biased;
                     msg = self.connection.messages.recv() => msg,
                     call = bridge.calls.recv() => {
-                        return call.map(Event::Tool).ok_or(Error::Transport);
+                        return call.map(Event::Tool).ok_or_else(|| Error::Transport.into());
                     }
                 }
             } else {
@@ -280,7 +292,7 @@ impl Run {
                         if model_option(update)
                             .is_some_and(|option| option["currentValue"] != self.model) =>
                     {
-                        return Err(Error::ProviderFailure);
+                        return Err(Error::ProviderFailure.into());
                     }
                     _ => {}
                 }
@@ -292,7 +304,7 @@ impl Run {
                 if id == prompt_id {
                     let result = self.connection.profile.result(msg)?;
                     if !self.pending_steering.is_empty() {
-                        return Err(Error::ProviderFailure);
+                        return Err(Error::ProviderFailure.into());
                     }
                     self.original_stop = Some(
                         result["stopReason"]
@@ -304,7 +316,7 @@ impl Run {
                 {
                     let result = self.connection.profile.result(msg)?;
                     if result["stopReason"] != "end_turn" {
-                        return Err(Error::ProviderFailure);
+                        return Err(Error::ProviderFailure.into());
                     }
                     self.steering_ids.swap_remove(index);
                 }
@@ -352,7 +364,7 @@ impl Connection {
         Ok(connection)
     }
 
-    async fn initialize(&mut self) -> Result<Value, Error> {
+    async fn initialize(&mut self) -> Result<Value, NativeFailure> {
         let init = self
             .rpc(
                 "initialize",
@@ -364,12 +376,12 @@ impl Connection {
             )
             .await?;
         if init["protocolVersion"].as_u64() != Some(1) {
-            return Err(Error::Unsupported);
+            return Err(Error::Unsupported.into());
         }
         Ok(init)
     }
 
-    async fn new_session(&mut self, params: Value) -> Result<(String, Value), Error> {
+    async fn new_session(&mut self, params: Value) -> Result<(String, Value), NativeFailure> {
         let session = self.rpc("session/new", params).await?;
         let id = session["sessionId"]
             .as_str()
@@ -379,7 +391,7 @@ impl Connection {
         Ok((id, session))
     }
 
-    async fn rpc(&mut self, method: &str, params: Value) -> Result<Value, Error> {
+    async fn rpc(&mut self, method: &str, params: Value) -> Result<Value, NativeFailure> {
         let id = self.request(method, params).await?;
         loop {
             let msg = self.messages.recv().await.ok_or(Error::Transport)?;
@@ -435,10 +447,10 @@ impl Connection {
         session_id: &str,
         model: &str,
         session: Value,
-    ) -> Result<Value, Error> {
+    ) -> Result<Value, NativeFailure> {
         if let Some(option) = model_option(&session) {
             if !contains_option(&option["options"], model) {
-                return Err(Error::Unsupported);
+                return Err(Error::Unsupported.into());
             }
             if option["currentValue"] != model {
                 let id = option["id"].as_str().ok_or(Error::ProviderFailure)?;
@@ -451,7 +463,7 @@ impl Connection {
                 if model_option(&result)
                     .is_none_or(|option| option["id"] != id || option["currentValue"] != model)
                 {
-                    return Err(Error::ProviderFailure);
+                    return Err(Error::ProviderFailure.into());
                 }
                 return Ok(result);
             }
@@ -462,7 +474,7 @@ impl Connection {
             .as_array()
             .ok_or(Error::Unsupported)?;
         if !available.iter().any(|entry| entry["modelId"] == model) {
-            return Err(Error::Unsupported);
+            return Err(Error::Unsupported.into());
         }
         if models["currentModelId"] != model {
             self.rpc(
@@ -538,25 +550,41 @@ fn catalog_entry(id: &Value, name: &Value) -> Option<Model> {
 }
 
 impl SessionProfile {
-    fn result(&self, mut message: Value) -> Result<Value, Error> {
+    fn result(&self, mut message: Value) -> Result<Value, NativeFailure> {
         if let Some(code) = message["error"]["code"].as_i64() {
-            if let Some(kind) = self
+            let error = &message["error"];
+            let explanation = error["message"]
+                .as_str()
+                .map(sanitize_upstream_explanation)
+                .unwrap_or_default();
+            let kind = self
                 .classify_error
-                .and_then(|classify| classify(&message["error"]))
-            {
-                return Err(kind);
-            }
-            return Err(match code {
-                -32000 => Error::Authentication,
-                -32601 => Error::Unsupported,
-                -32800 => Error::Cancelled,
-                _ => Error::ProviderFailure,
-            });
+                .and_then(|classify| classify(error))
+                .unwrap_or_else(|| match classify_upstream_failure_text(&explanation) {
+                    RuntimeFailureKind::QuotaExceeded => Error::QuotaExhausted,
+                    RuntimeFailureKind::RateLimited => Error::RateLimited,
+                    RuntimeFailureKind::ServerOverloaded => Error::Overloaded,
+                    RuntimeFailureKind::Unauthorized => Error::Authentication,
+                    _ => match code {
+                        -32000 => Error::Authentication,
+                        -32601 => Error::Unsupported,
+                        -32602 => Error::InvalidInput,
+                        -32800 => Error::Cancelled,
+                        _ => Error::ProviderFailure,
+                    },
+                });
+            let mut failure = NativeFailure::unsent(kind);
+            failure.body = Some(Payload::new(
+                json!({"error": {"code":code,"message":error["message"].as_str()}})
+                    .to_string()
+                    .into_bytes(),
+            ));
+            return Err(failure);
         }
         message
             .get_mut("result")
             .map(Value::take)
-            .ok_or(Error::ProviderFailure)
+            .ok_or_else(|| Error::ProviderFailure.into())
     }
 }
 

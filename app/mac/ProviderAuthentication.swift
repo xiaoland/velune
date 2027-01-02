@@ -9,6 +9,8 @@ final class ProviderAuthentication: ObservableObject {
     private let applyConfiguration: (AuthenticationProgress) -> Void
     private var authenticationPollPending = false
     private var nextPoll: Task<Void, Never>?
+    private var loginWork: ProblemWork?
+    private var loginActivity: String?
 
     init(device: DeviceStore, applyConfiguration: @escaping (AuthenticationProgress) -> Void) {
         self.device = device
@@ -21,7 +23,9 @@ final class ProviderAuthentication: ObservableObject {
     @Published private(set) var authenticationResult: String?
     @Published var showsAuthentication = false
 
-    func present(_ progress: AuthenticationProgress) {
+    func present(_ progress: AuthenticationProgress, gatewayID: String, providerID: String) {
+        loginWork = ProblemWork.current
+        loginActivity = "login:\(gatewayID.utf8.count):\(gatewayID):\(providerID)"
         authenticationPrompt = nil
         authenticationNotifications = []
         authenticationResult = nil
@@ -39,7 +43,7 @@ final class ProviderAuthentication: ObservableObject {
         authenticationPollPending = true
         device.performOnQueue { [weak self] in
             let result = Result { try transport.authenticationPoll() }
-            DispatchQueue.main.async {
+            ProblemWork.complete {
                 guard let self, let device = self.device else { return }
                 self.authenticationPollPending = false
                 switch result {
@@ -53,7 +57,6 @@ final class ProviderAuthentication: ObservableObject {
     }
     func applyAuthentication(_ data: AuthenticationProgress) {
         guard let device else { return }
-        if !data.running { device.clearActivityProblem("authentication") }
         authenticationRunning = data.running
         schedulePoll()
         applyConfiguration(data)
@@ -70,7 +73,13 @@ final class ProviderAuthentication: ObservableObject {
                 if ok { device.invalidateProviderReports() }
                 authenticationPrompt = nil
                 authenticationResult = ok ? L10n.text("登录完成。") : cancelled ? L10n.text("登录已取消。") : nil
-                if !ok && !cancelled { device.recordProblem(error ?? L10n.text("登录未完成。"), source: L10n.text("登录")) }
+                if let loginActivity, let loginWork {
+                    if ok { device.clearActivityProblem(loginActivity, work: loginWork) }
+                    else if !cancelled {
+                        device.recordProblem(TransportError.rejected(error ?? L10n.text("登录未完成。")), source: L10n.text("登录"),
+                                             activityKey: loginActivity, presentWindow: true, work: loginWork)
+                    }
+                }
             }
         }
     }

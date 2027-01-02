@@ -31,6 +31,7 @@ impl Fixture {
         let snapshot: crate::conversation::ConversationSnapshot=serde_json::from_value(json!({"revision":1,"conversation":{"id":"source:one","runtimeId":"source","title":{"source":"untitled"}},"contextRuntimeId":"source","resourceId":null,"modelRecordKey":null,"runState":"idle","messages":[],"transcriptTurns":[],"transcriptItems":[],"transcriptOutline":[],"transcriptMessageIdentities":[],"actions":{"canSend":true,"canCancel":false,"canSwitch":true}})).unwrap();
         application.runtime.session.set_history(snapshot);
         let request = TurnRequest {
+            question_id: None,
             submission_id: None,
             cohub_source: velune_agent_runtime::cohub::CohubPromptSource::Human,
             source_runtime_id: "source".into(),
@@ -59,6 +60,7 @@ impl Fixture {
             state: PreparationState::Running,
             dispatching: false,
             request_bound: false,
+            failure: None,
         });
         Self { root, application }
     }
@@ -619,4 +621,131 @@ fn discarding_unknown_prepared_send_keeps_the_tail_stopped() {
     assert_eq!(follow_up.paused, Some(QueuePause::TurnStopped));
     assert_eq!(follow_up.queue.len(), 1);
     assert_eq!(follow_up.queue[0].text, "tail");
+}
+
+#[test]
+fn queued_question_reappears_on_rejection_or_withdrawal_and_resolves_on_delivery() {
+    use crate::conversation::{AsyncQuestionDelivery, InteractionKind, RuntimeInteraction};
+    for result in ["rejected", "withdrawn", "accepted"] {
+        let mut fixture = Fixture::new();
+        let core = &mut fixture.application.runtime;
+        let mut request = core.session.send_queue.turns[0].request.clone();
+        request.question_id = Some("question".into());
+        let conversation_id = request.conversation_id.clone();
+        let question = RuntimeInteraction {
+            id: "question".into(),
+            tool_id: None,
+            source: None,
+            kind: InteractionKind::AsyncUserInput {
+                questions: vec![],
+                delivery: AsyncQuestionDelivery::ConversationInput,
+            },
+        };
+        let queue_id = core.queue_after_work(request, None);
+        assert!(!core.interaction_is_visible(&conversation_id, &question));
+        match result {
+            "rejected" => core.settle_queued_delivery(
+                &queue_id,
+                None,
+                Err(&RuntimeError::invalid("synthetic rejection")),
+            ),
+            "withdrawn" => {
+                let index = core.session.send_queue.position(&queue_id).unwrap();
+                core.session.send_queue.turns.remove(index);
+            }
+            _ => core.settle_queued_delivery(&queue_id, None, Ok(())),
+        }
+        assert_eq!(
+            core.interaction_is_visible(&conversation_id, &question),
+            result != "accepted"
+        );
+        assert!(
+            core.session
+                .send_queue
+                .turns
+                .iter()
+                .all(|turn| turn.id != queue_id)
+        );
+    }
+}
+
+#[test]
+fn native_queue_not_written_releases_the_original_head_without_reordering() {
+    use velune_agent_runtime::native::ClaudeLaterState;
+    let mut fixture = Fixture::new();
+    let core = &mut fixture.application.runtime;
+    core.session.send_queue.preparation = None;
+    core.session.send_queue.turns[0].delivery = QueueDelivery::Native {
+        operation_id: "native-attempt".into(),
+        state: ClaudeLaterState::Unknown,
+    };
+    core.apply_native_later_fact("native-attempt", ClaudeLaterState::Unknown)
+        .unwrap();
+    assert!(core.session.send_queue.delivery_locked());
+    core.apply_native_later_fact("native-attempt", ClaudeLaterState::NotWritten)
+        .unwrap();
+    let queue = &core.session.send_queue;
+    assert_eq!(
+        queue
+            .turns
+            .iter()
+            .map(|turn| turn.id.as_str())
+            .collect::<Vec<_>>(),
+        ["head", "tail"]
+    );
+    assert!(matches!(queue.turns[0].delivery, QueueDelivery::Ready));
+    assert!(!queue.delivery_locked());
+    assert_eq!(queue.turns[0].request.turn.text, "first");
+}
+
+#[test]
+fn native_queue_replayed_cancellation_keeps_queue_paused() {
+    use velune_agent_runtime::native::ClaudeLaterState;
+    let mut fixture = Fixture::new();
+    let core = &mut fixture.application.runtime;
+    core.session.send_queue.preparation = None;
+    core.session.send_queue.paused = Some(QueuePause::DeliveryUnknown);
+    core.session.send_queue.turns[0].delivery = QueueDelivery::Native {
+        operation_id: "native-attempt".into(),
+        state: ClaudeLaterState::Unknown,
+    };
+    core.apply_native_later_fact("native-attempt", ClaudeLaterState::Cancelled)
+        .unwrap();
+    let queue = &core.session.send_queue;
+    assert_eq!(queue.paused, Some(QueuePause::TurnStopped));
+    assert!(matches!(queue.turns[0].delivery, QueueDelivery::Ready));
+    assert_eq!(queue.turns.len(), 2);
+}
+
+#[test]
+fn native_queue_question_is_resolved_only_when_consumed() {
+    use crate::conversation::{AsyncQuestionDelivery, InteractionKind, RuntimeInteraction};
+    let mut fixture = Fixture::new();
+    let core = &mut fixture.application.runtime;
+    core.session.send_queue.preparation = None;
+    let question = RuntimeInteraction {
+        id: "question".into(),
+        tool_id: None,
+        source: None,
+        kind: InteractionKind::AsyncUserInput {
+            questions: vec![],
+            delivery: AsyncQuestionDelivery::ConversationInput,
+        },
+    };
+    let head = &mut core.session.send_queue.turns[0];
+    head.request.question_id = Some(question.id.clone());
+    let conversation = head.request.conversation_id.clone();
+    head.delivery = QueueDelivery::Native {
+        operation_id: "native-attempt".into(),
+        state: ClaudeLaterState::Queued,
+    };
+    assert!(!core.interaction_is_visible(&conversation, &question));
+    core.apply_native_later_fact("native-attempt", ClaudeLaterState::Unknown)
+        .unwrap();
+    assert!(core.interaction_is_visible(&conversation, &question));
+    assert!(core.question_delivery_unknown(&conversation, &question.id));
+    core.apply_native_later_fact("native-attempt", ClaudeLaterState::Started)
+        .unwrap();
+    assert!(!core.question_delivery_unknown(&conversation, &question.id));
+    assert!(!core.interaction_is_visible(&conversation, &question));
 }

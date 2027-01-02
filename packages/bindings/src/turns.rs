@@ -129,6 +129,7 @@ impl VeluneApplication {
         )
     }
 
+    #[uniffi::method(default(submission_id = None))]
     pub fn send_side_chat_cancellable(
         &self,
         side_chat_id: String,
@@ -136,11 +137,13 @@ impl VeluneApplication {
         selection: Option<ModelSelection>,
         turn: ComposedTurn,
         cancellation: Arc<VeluneSendCancellation>,
+        submission_id: Option<String>,
     ) -> Result<SnapshotResult, BindingError> {
         request!(
             self,
             "send_side_chat",
             SendSideChat {
+                submission_id,
                 side_chat_id,
                 target_runtime_id,
                 selection,
@@ -170,17 +173,20 @@ impl VeluneApplication {
         )
     }
 
+    #[uniffi::method(default(submission_id = None))]
     pub fn steer_turn(
         &self,
         runtime_id: String,
         conversation_id: String,
         turn: ComposedTurn,
         target_runtime_id: Option<String>,
+        submission_id: Option<String>,
     ) -> Result<SnapshotResult, BindingError> {
         request!(
             self,
             "steer_turn",
             SteerTurn {
+                submission_id,
                 runtime_id,
                 conversation_id,
                 turn,
@@ -310,6 +316,25 @@ impl VeluneApplication {
                 runtime_id,
                 conversation_id,
                 recovery_id
+            }
+        )
+    }
+
+    pub fn takeover_conversation(
+        &self,
+        runtime_id: String,
+        conversation_id: String,
+        owner_token: String,
+        method: velune_application_api::conversation::TakeoverMethod,
+    ) -> Result<SnapshotResult, BindingError> {
+        request!(
+            self,
+            "takeover_conversation",
+            TakeoverConversation {
+                runtime_id,
+                conversation_id,
+                owner_token,
+                method
             }
         )
     }

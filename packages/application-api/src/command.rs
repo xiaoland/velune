@@ -253,6 +253,8 @@ domains::command_domains! {
             project: Option<String>,
             #[serde(default, skip_serializing_if = "Option::is_none")]
             model_id: Option<String>,
+            #[serde(default, skip_serializing_if = "crate::RuntimeModelReadMode::is_automatic")]
+            mode: crate::RuntimeModelReadMode,
         },
         ReadComposerQuota {
             context: ComposerQuotaContext,
@@ -394,6 +396,9 @@ domains::command_domains! {
             operation: crate::SendQueueOperation,
         },
         SteerTurn {
+            #[serde(default, rename = "submissionId", skip_serializing_if = "Option::is_none")]
+            #[uniffi(default = None)]
+            submission_id: Option<String>,
             runtime_id: String,
             conversation_id: String,
             turn: ComposedTurn,
@@ -421,6 +426,8 @@ domains::command_domains! {
             expected_revision: String,
         },
         EditMessage {
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            submission_id: Option<String>,
             runtime_id: String,
             conversation_id: String,
             message_id: String,
@@ -486,6 +493,12 @@ domains::command_domains! {
             conversation_id: String,
             recovery_id: String,
         },
+        TakeoverConversation {
+            runtime_id: String,
+            conversation_id: String,
+            owner_token: String,
+            method: velune_conversation::TakeoverMethod,
+        },
         SetConversationHandoff {
             runtime_id: String,
             conversation_id: String,
@@ -499,6 +512,13 @@ domains::command_domains! {
             permission_mode: Option<String>,
         },
         SendSideChat {
+            #[serde(
+                default,
+                rename = "submissionId",
+                skip_serializing_if = "Option::is_none"
+            )]
+            #[uniffi(default = None)]
+            submission_id: Option<String>,
             side_chat_id: String,
             target_runtime_id: String,
             selection: Option<ModelSelection>,

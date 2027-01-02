@@ -33,7 +33,7 @@ extension ConversationStore {
     }
     func withdrawQueued(_ message: QueuedMessage) {
         guard let revision = message.actions.withdraw.expectedRevision else {
-            recordProblem(L10n.text("此操作当前不可用"), source: L10n.text("撤回")); return
+            presentOperationNotice(L10n.text("此操作当前不可用"), source: L10n.text("撤回")); return
         }
         let inputs = device.composerInputs
         changeQueue(.withdraw(id: message.id, expectedRevision: revision), completion: { _ in inputs.poll(force: true) })
@@ -44,7 +44,7 @@ extension ConversationStore {
     func resolveQueuedDelivery(_ message: QueuedMessage, by resolution: QueuedDeliveryResolution) {
         let review = resolution == .retry ? message.actions.retryUnknown : message.actions.discardUnknown
         guard let operation = review.operationId else {
-            recordProblem(L10n.text("此操作当前不可用"), source: L10n.text("核对发送结果")); return
+            presentOperationNotice(L10n.text("此操作当前不可用"), source: L10n.text("核对发送结果")); return
         }
         switch resolution {
         case .retry:
@@ -53,24 +53,28 @@ extension ConversationStore {
             changeQueue(.discardUnknown(id: message.id, operationId: operation))
         }
     }
-    func resumeQueue() { guard inputSubmissionAllowed else { return }; changeQueue(.resume) }
+    func resumeQueue() { guard inputAccess == .editable else { return }; changeQueue(.resume) }
     @discardableResult
-    func changeQueue(_ operation: SendQueueOperation, submissionId: String? = nil, prepare: () -> Void = {},
-                             completion: ((Result<SnapshotResult, Error>) -> Void)? = nil) -> Bool {
+    func changeQueue(_ operation: SendQueueOperation, submissionId: String? = nil,
+                             beforeDispatch: (@Sendable () throws -> Void)? = nil, prepare: () -> Void = {},
+                             reportsFailure: Bool = true, completion: ((Result<SnapshotResult, Error>) -> Void)? = nil) -> Bool {
         guard !isPreview else { return false }
         guard let runtimeID = projectionRuntimeID, let conversationID = loadedConversationID else {
-            recordProblem(L10n.text("请选择会话"), source: L10n.text(Operation.changeQueue.rawValue)); return false
+            presentOperationNotice(L10n.text("请选择会话"), source: L10n.text(Operation.changeQueue.rawValue)); return false
         }
         guard let transport else {
             recordProblem(L10n.text("本地核心未配置"), source: L10n.text(Operation.changeQueue.rawValue)); return false
         }
         let scope = projectionScope()
-        return enqueueSnapshot(.changeQueue, { try transport.sendQueue(runtimeID: runtimeID, conversationID: conversationID, operation: operation, submissionId: submissionId) }, scope: scope, prepare: prepare, consumeReceipt: { [weak self] result in
+        return enqueueSnapshot(.changeQueue, {
+            try beforeDispatch?()
+            return try transport.sendQueue(runtimeID: runtimeID, conversationID: conversationID, operation: operation, submissionId: submissionId)
+        }, scope: scope, prepare: prepare, consumeReceipt: { [weak self] result in
             if case .failure(let error) = result, let self, generation == scope.storeGeneration,
                case .add(_, let target, _, _) = operation, target == nextTurnAgentID {
                 applyComposerTargetFailure(AppProblem.failure(error), permissionOnly: true)
             }
             completion?(result)
-        })
+        }, reportsFailure: reportsFailure)
     }
 }

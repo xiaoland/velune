@@ -67,6 +67,34 @@ impl Error {
     }
 }
 
+/// Convert the application's typed failure once at the MCP boundary. The MCP
+/// code is only a transport category; the serialized failure remains the full cause.
+pub fn diagnostic(failure: velune_application_api::Failure) -> Error {
+    use velune_application_api::FailureClass;
+    let details = failure.into_details();
+    let code = match details.class() {
+        FailureClass::RejectedInput => Code::InvalidArgument,
+        FailureClass::NotFound => Code::NotFound,
+        FailureClass::Stale => Code::RevisionConflict,
+        FailureClass::Busy => Code::Busy,
+        FailureClass::Unsupported => Code::Unsupported,
+        FailureClass::NeedsAuth => Code::Unauthorized,
+        FailureClass::Unavailable | FailureClass::Io => Code::Unavailable,
+        FailureClass::OutcomeUnknown => Code::OutcomeUnknown,
+        FailureClass::Closed => Code::Closed,
+        FailureClass::Defect => Code::Unavailable,
+    };
+    let cause = serde_json::to_value(&details).expect("failure details serialize");
+    let revision = details
+        .current_revision
+        .map(|revision| revision.0.to_string());
+    let mut transport = serde_json::json!({"cause": cause});
+    if let Some(revision) = revision {
+        transport["revision"] = revision.into();
+    }
+    Error::new(code, details.message).with_details(transport)
+}
+
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.message)
@@ -394,5 +422,33 @@ pub fn page_limit(limit: Option<usize>) -> Result<usize> {
             Code::InvalidArgument,
             "limit 须在 1 到 100 之间",
         )),
+    }
+}
+
+#[cfg(test)]
+mod failure_contract_tests {
+    use velune_application_api::{Failure, ManagedModelUnavailableReason};
+
+    #[test]
+    fn diagnostic_preserves_the_same_failure_across_wire_and_mcp() {
+        for reason in [
+            ManagedModelUnavailableReason::Missing,
+            ManagedModelUnavailableReason::ProviderDisabled,
+            ManagedModelUnavailableReason::RouteDisabled,
+            ManagedModelUnavailableReason::NoAvailableMembers,
+        ] {
+            let local: Failure = reason.failure();
+            let wire = serde_json::to_value(&local).unwrap();
+            let remote: Failure = serde_json::from_value(wire).unwrap();
+            let error = crate::diagnostic(remote);
+            assert_eq!(error.code, crate::Code::InvalidArgument, "{reason:?}");
+            assert_eq!(error.message, local.message, "{reason:?}");
+            let cause = &error.details.as_ref().unwrap()["cause"];
+            assert_eq!(cause["message"], local.message, "{reason:?}");
+            assert_eq!(cause["code"], local.code, "{reason:?}");
+            assert_eq!(cause["phase"], "managed_model_selection", "{reason:?}");
+            assert_eq!(cause["class"], "rejected_input", "{reason:?}");
+            assert_eq!(cause["rejected_field"], "模型", "{reason:?}");
+        }
     }
 }

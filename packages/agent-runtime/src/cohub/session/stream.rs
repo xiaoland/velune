@@ -1,5 +1,19 @@
 use super::*;
 
+fn normalize_stream_update(update: &mut StreamUpdate) {
+    for message in [
+        update.user_message.as_mut(),
+        update.live_assistant_message.as_mut(),
+        update.turn_error_message.as_mut(),
+        update.transient_error_message.as_mut(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        super::super::failures::normalize_message(message);
+    }
+}
+
 impl CohubSession {
     pub fn update_resume_basis(&self, basis: &mut super::super::history::CohubResumeBasis) {
         basis.head_sequence = self.head_sequence.or(basis.head_sequence);
@@ -55,8 +69,10 @@ impl CohubSession {
         }
         match record["event"].as_str() {
             Some("snapshot") => {
-                let parsed: RpcSnapshot = serde_json::from_value(record["snapshot"].take())
+                let mut parsed: RpcSnapshot = serde_json::from_value(record["snapshot"].take())
                     .map_err(|error| Error::new(format!("Cohub 快照格式无效：{error}")))?;
+                super::super::failures::normalize_messages(&mut parsed.messages);
+                normalize_stream_update(&mut parsed.update);
                 self.base_messages = parsed.messages;
                 self.base_executions = parsed.executions;
                 self.dirty_message = 0;
@@ -64,8 +80,9 @@ impl CohubSession {
                 self.apply_stream_update(parsed.update);
             }
             Some("stream_update") => {
-                let update = serde_json::from_value(record["update"].take())
+                let mut update = serde_json::from_value(record["update"].take())
                     .map_err(|error| Error::new(format!("Cohub 流式更新格式无效：{error}")))?;
+                normalize_stream_update(&mut update);
                 self.apply_stream_update(update);
             }
             _ => {}
@@ -90,6 +107,7 @@ impl CohubSession {
             self.native_id = Some(native_id);
         }
         self.turn_running = parsed.turn_running;
+        let message_identity_confirmations = parsed.message_identity_confirmations;
         let run_state = match (parsed.turn_running, parsed.active_turn_status.as_deref()) {
             (true, Some("abort_requested")) => RunState::Stopping,
             (true, _) => RunState::Running,
@@ -97,6 +115,13 @@ impl CohubSession {
         };
 
         let previous = self.snapshot.take();
+        if previous.is_none() {
+            self.historical_active_turn.clone_from(&parsed.turn_id);
+        }
+        // The generation subscription can recover an existing active turn
+        // after the initial snapshot, including its user and assistant content.
+        let live =
+            previous.is_some() && parsed.turn_id.as_ref() != self.historical_active_turn.as_ref();
         let (mut messages, mut executions) = previous
             .map(|snapshot| (snapshot.messages, snapshot.executions))
             .unwrap_or_default();
@@ -117,12 +142,30 @@ impl CohubSession {
             })
             .unwrap_or(self.base_messages.len());
         let dirty_execution = execution_index.unwrap_or(self.base_executions.records.len());
-        let message_prefix = self.dirty_message.min(dirty_message);
+        let message_prefix = self.dirty_message.min(dirty_message).min(messages.len());
         let execution_prefix = self.dirty_execution.min(dirty_execution);
         self.dirty_message = dirty_message;
         self.dirty_execution = dirty_execution;
 
-        messages.truncate(message_prefix);
+        let previous_tail = messages.split_off(message_prefix);
+        let mut previous_by_id: std::collections::HashMap<_, _> = previous_tail
+            .iter()
+            .map(|message| (message.id.clone(), message))
+            .collect();
+        for confirmation in &message_identity_confirmations {
+            if let Some(previous) = previous_by_id.get(&confirmation.previous_id).copied() {
+                previous_by_id
+                    .entry(confirmation.current_id.clone())
+                    .or_insert(previous);
+            }
+        }
+        for previous in &previous_tail {
+            if let Some(turn) = previous.id.strip_prefix("cohub-live:") {
+                previous_by_id
+                    .entry(format!("cohub-assistant:{turn}"))
+                    .or_insert(previous);
+            }
+        }
         messages.extend(
             self.base_messages[message_prefix..]
                 .iter()
@@ -149,7 +192,7 @@ impl CohubSession {
                         .any(|message| &message.id == id)
                 });
             }
-            for message in [
+            for mut message in [
                 parsed.user_message,
                 parsed.live_assistant_message,
                 parsed.turn_error_message,
@@ -157,9 +200,19 @@ impl CohubSession {
             .into_iter()
             .flatten()
             {
+                if let Some(previous) = previous_by_id.get(message.id.as_str()) {
+                    message.inherit_metadata(previous);
+                } else if live {
+                    message.observe_time(crate::creation::unix_ms_now());
+                }
                 if !members.contains(&message.id) {
                     members.push(message.id.clone());
                     messages.push(message);
+                } else if let Some(existing) = messages[message_prefix..]
+                    .iter_mut()
+                    .find(|existing| existing.id == message.id)
+                {
+                    existing.inherit_metadata(&message);
                 }
             }
             if !members.is_empty() {
@@ -194,6 +247,11 @@ impl CohubSession {
             messages.push(message);
         }
 
+        for message in &mut messages[message_prefix..] {
+            if let Some(previous) = previous_by_id.get(message.id.as_str()) {
+                message.inherit_metadata(previous);
+            }
+        }
         self.projection
             .replace_tail(&messages, &executions, message_prefix, execution_prefix);
         self.projection
@@ -264,7 +322,7 @@ impl CohubSession {
             transcript_items,
             transcript_outline,
             transcript_message_identities,
-            message_identity_confirmations: Vec::new(),
+            message_identity_confirmations,
             pending_interactions: parsed.pending_interactions,
             actions: ConversationActions {
                 input_access: Default::default(),

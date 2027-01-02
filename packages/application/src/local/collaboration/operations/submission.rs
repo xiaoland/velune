@@ -33,6 +33,13 @@ impl CoreRuntime {
                 submit,
                 keys,
             }) => {
+                let interrupted = match &request {
+                    SubmissionRead::Models(read) => Some(read.fail(crate::Failure::new(
+                        crate::FailureClass::Unavailable,
+                        "派工准备已中断",
+                    ))),
+                    SubmissionRead::History(_) => None,
+                };
                 let worker = crate::local::owner_events::Background::spawn(
                     "velune-mcp-submission",
                     self.owner_waker(OwnerEvent::Mcp),
@@ -48,6 +55,7 @@ impl CoreRuntime {
                 match worker {
                     Ok(worker) => self.collaboration.submission_reads.push(McpSubmissionRead {
                         worker,
+                        interrupted,
                         caller,
                         reply,
                         device,
@@ -55,6 +63,9 @@ impl CoreRuntime {
                         keys,
                     }),
                     Err(error) => {
+                        if let Some(loaded) = interrupted {
+                            let _ = self.finish_observed_catalog(loaded);
+                        }
                         let error = Error::new(Code::Unavailable, format!("派工准备失败：{error}"));
                         let _ = reply.send(self.settle_mcp_receipt(
                             &caller.principal,
@@ -154,7 +165,13 @@ impl CoreRuntime {
                         keys,
                     });
                 }
-                Ok(model_selection::RuntimeCatalog::Load(_)) => Err(busy()),
+                Ok(model_selection::RuntimeCatalog::Load(read)) => {
+                    let _ = self.finish_observed_catalog(read.fail(crate::Failure::new(
+                        crate::FailureClass::Unavailable,
+                        "派工准备队列已满",
+                    )));
+                    Err(busy())
+                }
                 Ok(model_selection::RuntimeCatalog::Ready(models)) => {
                     let (models, _retention) = models.into_parts();
                     self.match_mcp_model(&id, named, &models)

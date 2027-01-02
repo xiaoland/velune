@@ -1,14 +1,14 @@
+mod configuration;
+mod journal;
+mod legacy;
+mod reducer;
+mod runtime;
+pub(crate) use runtime::ProblemRuntime;
+
 use crate::{ClientTelemetry, Error, Result};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
-use std::{
-    collections::{BTreeMap, HashMap},
-    io::{BufRead, Read},
-    path::{Path, PathBuf},
-    rc::Rc,
-};
 use velune_application_api::{
-    FailureClass, LocalizedText, RecoveryAction, RecoveryContext, UserFacing,
+    FailureClass, FailureDetails, LocalizedText, RecoveryAction, UserFacing,
 };
 
 #[derive(Clone, Debug, Serialize, Deserialize, uniffi::Record)]
@@ -56,349 +56,197 @@ impl DiagnosticProblem {
     }
 }
 
+/// Stable identity and readable context supplied by the activity owner.
+#[derive(Clone, Debug, Serialize, Deserialize, uniffi::Record)]
+pub struct ProblemActivity {
+    pub id: String,
+    pub operation: LocalizedText,
+    pub subject: String,
+    pub conversation_id: Option<String>,
+    pub peer_id: Option<String>,
+}
+
+/// Attempts are positive, monotonically increasing within an activity.
+/// Allocate once when the attempt starts, and reuse for every delivery.
+#[derive(Clone, Debug, Serialize, Deserialize, uniffi::Enum)]
+pub enum ProblemEvent {
+    Failed {
+        activity: ProblemActivity,
+        attempt: u64,
+        failure: FailureDetails,
+        occurred_at_unix_ms: i64,
+        operation_id: Option<String>,
+        #[serde(default)]
+        user_facing: Option<UserFacing>,
+    },
+    /// A host status returned by an actual read. The opaque status identity is
+    /// used only for replay detection, never as an attempt watermark.
+    Observed {
+        activity: ProblemActivity,
+        attempt: u64,
+        observation_id: String,
+        failure: Option<FailureDetails>,
+        occurred_at_unix_ms: i64,
+    },
+    Recovered {
+        activity_id: String,
+        through_attempt: u64,
+        occurred_at_unix_ms: i64,
+    },
+    Dismissed {
+        record_id: String,
+        through_attempt: u64,
+        occurred_at_unix_ms: i64,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, uniffi::Enum)]
+pub enum ProblemStatus {
+    Open,
+    Recovered,
+    Superseded,
+    Dismissed,
+}
+
+/// The core supplies the entire lifecycle and presentation context.
+#[derive(Clone, Debug, Serialize, Deserialize, uniffi::Record)]
+pub struct ProblemRecord {
+    pub id: String,
+    pub activity: ProblemActivity,
+    pub attempt: u64,
+    pub failure: FailureDetails,
+    pub user_facing: UserFacing,
+    pub first_occurred_at_unix_ms: i64,
+    pub last_occurred_at_unix_ms: i64,
+    pub occurrences: u64,
+    pub status: ProblemStatus,
+    pub ended_at_unix_ms: Option<i64>,
+    pub operation_id: Option<String>,
+}
+
+/// A committed read boundary. Install snapshots in revision order even if
+/// asynchronous reads complete out of order.
+#[derive(Clone, Debug, Serialize, Deserialize, uniffi::Record)]
+pub struct ProblemSnapshot {
+    pub revision: u64,
+    pub records: Vec<ProblemRecord>,
+}
+
 impl ClientTelemetry {
+    /// Allocate a scope-wide watermark from a durably reserved range at operation start.
+    pub fn begin_problem_attempt(&self, scope: &str) -> Result<u64> {
+        self.allocate_problem_attempt(scope)
+    }
+
+    /// Atomically commit one problem event and return the resulting visible records.
+    pub fn apply_problem_event(&self, scope: &str, event: ProblemEvent) -> Result<ProblemSnapshot> {
+        event.validate()?;
+        let import_raw = !matches!(
+            &event,
+            ProblemEvent::Recovered { .. } | ProblemEvent::Observed { failure: None, .. }
+        );
+        self.problem_transaction_with_raw(scope, import_raw, |state| state.apply(event))
+    }
+
+    pub fn problem_records(&self, scope: &str) -> Result<ProblemSnapshot> {
+        self.problem_transaction(scope, |_| Ok(()))
+    }
+
+    // Transitional APIs. Remove after 7b moves all three clients to ProblemEvent.
     pub fn record_problem(&self, scope: &str, problem: DiagnosticProblem) -> Result<()> {
-        self.problem_event(scope, json!({"event":"problem_recorded","problem":problem}))
+        if problem.id.trim().is_empty() || problem.source.trim().is_empty() {
+            return Err(Error::InvalidProblemEvent);
+        }
+        if serde_json::to_vec(&problem)?.len() > journal::MAX_EVENT_BYTES {
+            return Err(Error::ProblemEventTooLarge);
+        }
+        self.problem_transaction(scope, |state| state.record_legacy(problem, None, None))?;
+        Ok(())
     }
 
     pub fn resolve_problems(&self, scope: &str, ids: Vec<String>) -> Result<()> {
-        self.problem_event(scope, json!({"event":"problems_resolved","ids":ids}))
+        self.problem_transaction(scope, |state| state.finish_legacy(ids, false, now()))?;
+        Ok(())
     }
 
     pub fn dismiss_problems(&self, scope: &str, ids: Vec<String>) -> Result<()> {
-        self.problem_event(scope, json!({"event":"problems_dismissed","ids":ids}))
-    }
-
-    fn problem_event(&self, scope: &str, mut fields: Value) -> Result<()> {
-        let writer = self.writer.as_ref().ok_or(Error::Unavailable)?;
-        fields["scope"] = json!(scope);
-        let entry = json!({"timestamp_unix_ms":now(),"level":"INFO","target":"velune_problems","fields":fields});
-        let mut line = serde_json::to_vec(&entry)?;
-        line.push(b'\n');
-        writer.persist(line)?;
+        self.problem_transaction(scope, |state| state.finish_legacy(ids, true, now()))?;
         Ok(())
     }
 
     pub fn problems(&self, scope: &str) -> Result<Vec<DiagnosticProblem>> {
-        let directory = self
-            .directory
-            .parent()
-            .ok_or(Error::StorageFormat)?
-            .join("logs");
-        if !directory.exists() {
-            return Ok(Vec::new());
-        }
-        self.replay(scope, committed_logs(&directory)?)
-    }
-
-    fn replay(
-        &self,
-        scope: &str,
-        files: Vec<(PathBuf, std::io::Take<std::fs::File>)>,
-    ) -> Result<Vec<DiagnosticProblem>> {
-        let mut problems = BTreeMap::<Rc<str>, DiagnosticProblem>::new();
-        let mut operations = HashMap::<String, Rc<str>>::new();
-        let mut repeated = HashMap::new();
-        let mut backfill_aliases = HashMap::<u128, Rc<str>>::new();
-        for (file, input) in files {
-            let name = file.file_name().unwrap_or_default().to_string_lossy();
-            let mut input = std::io::BufReader::new(input);
-            let mut index = 0;
-            let mut line = Vec::new();
-            loop {
-                line.clear();
-                if input.read_until(b'\n', &mut line)? == 0 || !line.ends_with(b"\n") {
-                    break;
-                }
-                let line_index = index;
-                index += 1;
-                let Ok(entry) = serde_json::from_slice::<LogEntry>(&line) else {
-                    continue;
-                };
-                if entry.target == "velune_problems" {
-                    if entry.fields.get("scope").and_then(Value::as_str) != Some(scope) {
-                        continue;
-                    }
-                    match entry.fields.get("event").and_then(Value::as_str) {
-                        Some("problem_recorded") => {
-                            let Some(value) = entry.fields.get("problem") else {
-                                continue;
-                            };
-                            let Ok(mut problem) =
-                                serde_json::from_value::<DiagnosticProblem>(value.clone())
-                            else {
-                                continue;
-                            };
-                            problem.id = problem.id.to_ascii_uppercase();
-                            problem.operation_id = problem.operation_id.filter(|id| !id.is_empty());
-                            let key = Rc::<str>::from(problem.id.as_str());
-                            if let Some(operation) = &problem.operation_id
-                                && let Some(previous) =
-                                    operations.insert(operation.clone(), Rc::clone(&key))
-                                && let Some(prior) = problems.get(&previous)
-                            {
-                                let same_operation = prior.operation_id.as_ref() == Some(operation);
-                                problem.inherit_context(prior);
-                                if same_operation {
-                                    problems.remove(&previous);
-                                }
-                            }
-                            if let Some(prior) = problems.get(&key) {
-                                problem.inherit_context(prior);
-                            }
-                            problems.insert(key, problem);
-                        }
-                        Some(event @ ("problems_resolved" | "problems_dismissed")) => {
-                            let Some(ids) = entry.fields.get("ids") else {
-                                continue;
-                            };
-                            let Ok(ids) = serde_json::from_value::<Vec<String>>(ids.clone()) else {
-                                continue;
-                            };
-                            for id in ids {
-                                let id = id.to_ascii_uppercase();
-                                let key = if problems.contains_key(id.as_str()) {
-                                    id.as_str()
-                                } else if let Some(origin) =
-                                    parse_backfill_id(&id).and_then(|id| backfill_aliases.get(&id))
-                                {
-                                    origin.as_ref()
-                                } else {
-                                    continue;
-                                };
-                                if event == "problems_dismissed" {
-                                    problems.remove(key);
-                                } else if let Some(problem) = problems.get_mut(key) {
-                                    problem.resolved_at_unix_ms = Some(entry.timestamp_unix_ms);
-                                }
-                            }
-                        }
-                        _ => {}
-                    }
-                    continue;
-                }
-                if entry.level != "ERROR"
-                    && !(entry.level == "WARN" && entry.fields.get("detail").is_some())
-                {
-                    continue;
-                }
-                if !entry.target.starts_with("velune_") {
-                    continue;
-                }
-                let span = entry.span.as_ref().or_else(|| entry.spans.last());
-                let string = |name: &str| entry.fields.get(name).and_then(Value::as_str);
-                let field = |name: &str| string(name).map(str::to_owned);
-                let span_string = |name: &str| {
-                    span.and_then(|fields| fields.get(name))
-                        .and_then(Value::as_str)
-                };
-                let operation_id = string("velune.operation.id")
-                    .or_else(|| span_string("velune.operation.id"))
-                    .filter(|id| !id.is_empty())
-                    .map(str::to_owned);
-                let class = entry
-                    .fields
-                    .get("error.type")
-                    .or_else(|| span.and_then(|fields| fields.get("error.type")))
-                    .and_then(|value| serde_json::from_value::<FailureClass>(value.clone()).ok())
-                    .unwrap_or_default();
-                let copy = string("velune.problem.user_facing")
-                    .and_then(|raw| serde_json::from_str::<UserFacing>(raw).ok());
-                let source = string("velune.operation")
-                    .or_else(|| span_string("velune.operation"))
-                    .or_else(|| string("event"))
-                    .unwrap_or(&entry.target)
-                    .to_owned();
-                let occurred = entry
-                    .timestamp
-                    .as_deref()
-                    .and_then(|s| {
-                        time::OffsetDateTime::parse(
-                            s,
-                            &time::format_description::well_known::Rfc3339,
-                        )
-                        .ok()
-                    })
-                    .map(|t| (t.unix_timestamp_nanos() / 1_000_000) as i64)
-                    .unwrap_or(entry.timestamp_unix_ms);
-                let detail = field("detail")
-                    .or_else(|| field("message"))
-                    .unwrap_or_else(|| "操作失败；当时的日志未记录原始详情".into());
-                let repeat = (
-                    source.clone(),
-                    field("code"),
-                    field("phase"),
-                    detail.clone(),
-                    class.as_str(),
-                );
-                let occurrence_id = backfill_id(&name, line_index);
-                let id = format_backfill_id(occurrence_id);
-                let origin = Rc::<str>::from(id.as_str());
-                let problem = DiagnosticProblem {
-                    id,
-                    occurred_at_unix_ms: occurred,
-                    source,
-                    detail,
-                    code: field("code"),
-                    phase: field("phase"),
-                    operation_id: operation_id.clone(),
-                    peer_id: None,
-                    activity_key: if field("event").as_deref()
-                        == Some("runtime_history_read_failed")
-                    {
-                        field("runtime_id").map(|id| format!("history:{id}"))
-                    } else {
-                        None
-                    },
-                    resolved_at_unix_ms: None,
-                    failure_class: class,
-                    title: copy.as_ref().map(|copy| copy.title.clone()),
-                    explanation: copy.as_ref().map(|copy| copy.explanation.clone()),
-                    recovery: copy.map(|copy| copy.recovery),
-                    shutdown_work_ids: string("velune.problem.shutdown_work_ids")
-                        .and_then(|raw| serde_json::from_str(raw).ok())
-                        .unwrap_or_default(),
-                };
-                if let Some(operation) = &operation_id
-                    && let Some(key) = operations.get(operation)
-                {
-                    if let Some(previous) = problems.get_mut(key)
-                        && previous.operation_id.as_ref() == Some(operation)
-                    {
-                        previous.inherit_context(&problem);
-                    }
-                    continue;
-                }
-                if let Some(key) = repeated.get(&repeat)
-                    && let Some(open) = problems
-                        .get_mut(key)
-                        .filter(|problem| problem.resolved_at_unix_ms.is_none())
-                {
-                    open.id = problem.id;
-                    open.occurred_at_unix_ms = open.occurred_at_unix_ms.max(occurred);
-                    open.operation_id = problem.operation_id.clone();
-                    open.title = problem.title;
-                    open.explanation = problem.explanation;
-                    open.recovery = problem.recovery;
-                    open.shutdown_work_ids = problem.shutdown_work_ids;
-                    if let Some(operation) = operation_id {
-                        operations.insert(operation, Rc::clone(key));
-                    }
-                    backfill_aliases.insert(occurrence_id, Rc::clone(key));
-                    continue;
-                }
-                if let Some(operation) = operation_id {
-                    operations.insert(operation, Rc::clone(&origin));
-                }
-                repeated.insert(repeat, Rc::clone(&origin));
-                problems.insert(origin, problem);
+        self.with_problem_state(scope, |state| {
+            let mut result = state.diagnostics()?;
+            if let Some(health) = self
+                .local_log_health()
+                .filter(|health| health.dropped_records > 0 || health.failed_writes > 0)
+            {
+                result.push(legacy::storage_health(health));
             }
-        }
-        if let Some(health) = self
-            .local_log_health()
-            .filter(|health| health.dropped_records > 0 || health.failed_writes > 0)
-        {
-            let copy = UserFacing::for_class(
-                LocalizedText::plain("本地诊断存储"),
-                FailureClass::Io,
-                None,
-                RecoveryContext::default(),
-            );
-            problems.insert(
-                "local-log-health".into(),
-                DiagnosticProblem {
-                    id: "4F43414C-4C4F-4748-4541-4C5448000001".into(),
-                    occurred_at_unix_ms: now(),
-                    source: "本地诊断存储".into(),
-                    detail: format!(
-                        "本次进程拒绝或未确认 {} 条诊断记录，磁盘写入失败 {} 次；日志可能不完整。",
-                        health.dropped_records, health.failed_writes
-                    ),
-                    code: Some("local_log_incomplete".into()),
-                    phase: Some("local_log".into()),
-                    operation_id: None,
-                    peer_id: None,
-                    activity_key: Some("local-log-health".into()),
-                    resolved_at_unix_ms: None,
-                    failure_class: FailureClass::Io,
-                    title: Some(copy.title),
-                    explanation: Some(copy.explanation),
-                    recovery: Some(copy.recovery),
-                    shutdown_work_ids: Vec::new(),
-                },
-            );
-        }
-        let mut values = problems.into_values().collect::<Vec<_>>();
-        values.sort_by_key(|p| p.occurred_at_unix_ms);
-        Ok(values)
+            Ok(result)
+        })
     }
 }
 
-fn committed_logs(directory: &Path) -> Result<Vec<(PathBuf, std::io::Take<std::fs::File>)>> {
-    let _committed = crate::local_log::lock_directory(directory)?;
-    let mut shards = Vec::new();
-    for path in crate::local_log::ordered_logs(directory)? {
-        let file = crate::local_log::read_log(&path)?;
-        let length = file.metadata()?.len();
-        shards.push((path, file.take(length)));
-    }
-    Ok(shards)
-}
-
-fn backfill_id(name: &str, line_index: usize) -> u128 {
-    let key = format!("{name}:{line_index}");
-    let hash = |h: u64, b: u8| (h ^ u64::from(b)).wrapping_mul(0x100000001b3);
-    let first = key.bytes().fold(0xcbf29ce484222325u64, hash);
-    let second = key.bytes().rev().fold(0xcbf29ce484222325u64, hash);
-    (u128::from(first) << 64) | u128::from(second)
-}
-
-fn format_backfill_id(id: u128) -> String {
-    let hex = format!("{id:032X}");
-    format!(
-        "{}-{}-{}-{}-{}",
-        &hex[..8],
-        &hex[8..12],
-        &hex[12..16],
-        &hex[16..20],
-        &hex[20..]
-    )
-}
-
-fn parse_backfill_id(id: &str) -> Option<u128> {
-    let mut parts = id.split('-');
-    let mut value = 0;
-    for width in [8, 4, 4, 4, 12] {
-        let part = parts.next()?;
-        if part.len() != width || !part.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-            return None;
+impl ProblemEvent {
+    fn validate(&self) -> Result<()> {
+        let nonempty = |text: &str| !text.trim().is_empty();
+        let valid = match self {
+            Self::Failed {
+                activity,
+                attempt,
+                failure,
+                ..
+            } => {
+                *attempt > 0
+                    && nonempty(&activity.id)
+                    && nonempty(&activity.operation.template)
+                    && nonempty(&activity.subject)
+                    && nonempty(&failure.code)
+                    && nonempty(&failure.phase)
+                    && nonempty(&failure.message)
+            }
+            Self::Observed {
+                activity,
+                attempt,
+                observation_id,
+                failure,
+                ..
+            } => {
+                *attempt > 0
+                    && nonempty(&activity.id)
+                    && nonempty(&activity.operation.template)
+                    && nonempty(&activity.subject)
+                    && nonempty(observation_id)
+                    && failure.as_ref().is_none_or(|f| {
+                        nonempty(&f.code) && nonempty(&f.phase) && nonempty(&f.message)
+                    })
+            }
+            Self::Recovered {
+                activity_id,
+                through_attempt,
+                ..
+            } => *through_attempt > 0 && nonempty(activity_id),
+            Self::Dismissed {
+                record_id,
+                through_attempt,
+                ..
+            } => *through_attempt > 0 && nonempty(record_id),
+        };
+        if !valid {
+            return Err(Error::InvalidProblemEvent);
         }
-        value = (value << (width * 4)) | u128::from_str_radix(part, 16).ok()?;
+        if serde_json::to_vec(self)?.len() > journal::MAX_EVENT_BYTES {
+            return Err(Error::ProblemEventTooLarge);
+        }
+        Ok(())
     }
-    parts.next().is_none().then_some(value)
 }
 
 fn now() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_millis() as i64)
-}
-#[derive(Deserialize)]
-struct LogEntry {
-    #[serde(default)]
-    timestamp: Option<String>,
-    #[serde(default)]
-    timestamp_unix_ms: i64,
-    #[serde(default)]
-    level: String,
-    #[serde(default)]
-    target: String,
-    #[serde(default)]
-    fields: serde_json::Map<String, Value>,
-    #[serde(default)]
-    span: Option<serde_json::Map<String, Value>>,
-    #[serde(default)]
-    spans: Vec<serde_json::Map<String, Value>>,
 }
 
 #[cfg(test)]

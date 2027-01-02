@@ -221,6 +221,8 @@ def pi_request(record):
         if data['operation'] != 'snapshot':
             record['operation'] = data
             return 'gate'
+        if config.get('gateBackgroundSnapshot'):
+            return 'gate'
         if not (root / 'background').exists():
             return 'pass'
         native.emit({'type':'extension_ui_request','method':'setStatus','statusKey':'velune.background-work-v1',
@@ -240,12 +242,62 @@ def log_request(record):
         print(json.dumps(record), file=log)
 
 
+def probe_gateway(kind):
+    import urllib.request
+    import urllib.error
+    token = os.environ['VELUNE_GATEWAY_TOKEN']
+    model = 'upstream-model'
+    if kind == 'codex':
+        endpoint = next(json.loads(arg.split('=', 1)[1]) for arg in sys.argv if arg.startswith('model_providers.velune.base_url='))
+        url = endpoint + '/responses'
+        body = {'model': model, 'input': 'synthetic'}
+    elif kind == 'claude':
+        url = os.environ['ANTHROPIC_BASE_URL'] + '/v1/messages'
+        body = {'model': model, 'messages': [{'role': 'user', 'content': 'synthetic'}], 'max_tokens': 16}
+    else:
+        catalog = json.loads(Path(sys.argv[sys.argv.index('--models-path') + 1]).read_text())
+        provider = catalog['providers']['velune-gateway']
+        entry = next(m for m in provider['models'] if m['modelRecordKey'] == model)
+        url = entry.get('baseUrl', provider['baseUrl']).removesuffix('/v1') + '/v1/messages'
+        body = {'model': entry['id'], 'messages': [{'role': 'user', 'content': 'synthetic'}], 'max_tokens': 16}
+    assert url.startswith('http://127.0.0.1:'), url
+    request = urllib.request.Request(url, json.dumps(body).encode(), {'Authorization': 'Bearer ' + token, 'Content-Type': 'application/json', 'anthropic-version': '2023-06-01'})
+    try:
+        urllib.request.build_opener(urllib.request.ProxyHandler({})).open(request, timeout=8)
+    except urllib.error.HTTPError as error:
+        (root / 'gateway-probe-status').write_text(str(error.code))
+        (root / 'gateway-probe-body').write_bytes(error.read())
+        (root / 'gateway-probe-headers').write_text(json.dumps({key.lower(): value for key, value in error.headers.items()}))
+        if config.get('gatewayProbeCascade'):
+            # An ACP tool result whose active call has already disappeared.
+            assert kind == 'claude'
+            body['messages'].append({'role': 'user', 'content': [
+                {'type': 'tool_result', 'tool_use_id': 'toolu_vacp_stale_fixture', 'content': 'synthetic'}]})
+            follow_up = urllib.request.Request(url, json.dumps(body).encode(), request.headers)
+            try:
+                urllib.request.build_opener(urllib.request.ProxyHandler({})).open(follow_up, timeout=8)
+            except urllib.error.HTTPError as rejected:
+                (root / 'gateway-probe-conflict').write_text(str(rejected.code))
+                assert 'tool results have no matching CLI interaction' in rejected.read().decode()
+            else:
+                raise AssertionError('stale tool result unexpectedly accepted')
+        return
+    raise AssertionError('synthetic upstream unexpectedly succeeded')
+
+
 def ungated():
     global control
     for request in native.records():
         method = request.get('request', {}).get('subtype') or request.get('method') or request.get('type')
         record = dict(request, method=method, pid=os.getpid(), argv=sys.argv[1:])
+        if config.get('gatewayProbe') == 'pi' and method == 'set_model':
+            log_request(record)
+            native.emit({'type':'response', 'id':request['id'], 'command':method, 'success':True,
+                         'data':{'provider':request['provider'], 'id':request['modelId']}})
+            continue
         route = on_request and on_request(record)
+        if config.get('gatewayProbe') and method in ('turn/start', 'user', 'prompt') and 'synthetic upstream error' in json.dumps(request):
+            probe_gateway(config['gatewayProbe'])
         log_request(record)
         if route == 'handled':
             continue

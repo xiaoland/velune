@@ -92,7 +92,7 @@ import VeluneBindings
             let expected = history + previewIDs
             let expectedSet = Set(expected)
             let cells = descendants(host.view).compactMap { $0 as? TranscriptCellView }.filter { !$0.isHidden && $0.rowID != nil }
-            let sending = previews.filter(\.sending).map(\.id)
+            let sending = previews.filter { $0.status == .sending }.map(\.id)
             let nativeSending = cells.filter { cell in
                 descendants(cell).compactMap { $0 as? NSTextView }.contains { !$0.isHidden && $0.string == "发送中" }
             }.sorted { $0.frame.minY < $1.frame.minY }.compactMap(\.rowID)
