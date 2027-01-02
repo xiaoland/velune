@@ -42,6 +42,12 @@ scripts/admit cargo test --locked --workspace --doc
 
 改动发送、排队、停止、编辑、压缩、断线或重启恢复的执行语义时，交付前运行跨运行时[执行契约](../../packages/application/tests/runtime_contract.rs)。把客户端应看到的共同结果补到对应场景，原生事件的解码、落盘和重放由适配器测试覆盖。
 
+Mac 会话接管与释放的桌面验收由 `PR native consumers` 的 `session-control` 场景执行。GitHub macOS runner 使用独立的应用数据、固定版本 Codex 0.180.0 和本地假 Responses API，通过实际 Conversations 菜单操作会话。证据包含菜单截图、原生锁持有者前后对比和接管后的真实消息请求，释放时核对另一会话的锁未改变。该场景复用 `scripts/check-macos-composer.py` 入口，需要 runner 的桌面，禁止在日常使用的 Mac 上运行。
+
+同一工作流的 `remote-delivery` 场景在同一 runner 启动两个数据目录、开发版 bundle ID 和设备身份均独立的 Velune 实例。通过真实配对、打开远端会话，暂停宿主进程并确认控制端断线，再操作真实 composer。分别检查空闲会话的 `sendTurn` 和运行中会话的 `editSendQueue` 持久待发记录，恢复连接后核对待发记录清除、假 API 各收到一次完整消息及模型和推理强度，以及实际会话历史。证据包括截图、远程连接状态、待发命令和请求记录。
+
+同一工作流使用固定版本 DeepSeek Harness `@deepseek-ai/dsh@0.2.0-rc.2` 和本地假 Chat Completions API 执行 `scripts/check-deepseek-native-lock.py`。完整 ACP 轮次之后用应用包内的 Huihua locator 和核心锁探测核对外部写锁，关闭会话后核对锁已可用。DeepSeek 当前只支持外部写锁识别，没有主动接管方法。
+
 在[断线恢复 C12](../../packages/application/tests/runtime_contract/reconnect.rs) 中分别核对轮次结算、队列暂停和连接清理。Pi 回收任务还未返回时，轮次已经可以结束且结果保持未知，队列显示等待控制，直接发送仍不可用。使用通道卡住回收任务，核对这些中间状态，再释放并观察等待控制结束，核对原会话可继续发送和已接收输出仍在。竞态测试用回执或通道控制事件顺序，不依靠延时或重复运行制造窗口。
 
 [Pi 关闭与运行时删除测试](../../packages/application/tests/runtime_contract/reaping.rs) 要等后台元数据同步完成。退出影响中的 `stopping_work_count` 只统计需要停止的工作，Pi 启动与轮次结束后的元数据同步也会占用运行时。夹具拦住启动探测回执，验证此时删除会被拒绝；释放回执后验证关闭及历史落盘。轮次后的同步同时核对状态帧与原生回执。等待进程进入关闭时也检查命令结果，提前失败直接报告原错误。

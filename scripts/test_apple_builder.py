@@ -1,9 +1,9 @@
 """Check dispatch with an isolated repository, without launching the application or toolchain."""
+from pathlib import Path
 import subprocess
 import tempfile
-import unittest
-from pathlib import Path
 from types import SimpleNamespace
+import unittest
 
 from apple_builder import producer
 from remote_apple_worker import artifact_path

@@ -12,7 +12,16 @@ WORKFLOW_INPUTS = {
     ".github/workflows/pr-native-consumers.yml",
     "scripts/native-pr-inputs.py",
 }
-ACCEPTANCE_INPUTS = {"macos": {"scripts/check-macos-composer.py", "scripts/workspace-apng.py"}}
+ACCEPTANCE_INPUTS = {"macos": {
+    "scripts/check-macos-composer.py",
+    "scripts/check-macos-session-control.py",
+    "scripts/macos_session_control.py",
+    "scripts/macos_remote_delivery.py",
+    "scripts/macos-session-control-fixture.py",
+    "scripts/macos-session-control-ui.swift",
+    "scripts/check-deepseek-native-lock.py",
+    "scripts/workspace-apng.py",
+}}
 
 
 def changed_paths(base):

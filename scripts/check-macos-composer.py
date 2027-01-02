@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 import argparse
 import base64
-import hashlib
 import json
 import os
 import plistlib
@@ -21,13 +20,11 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 from build_lock import FileLock
+from build_source import digest
 from macos_identity import ROOT, app_bundle_path, require_gui_location, validate_bundle
+from macos_session_control import run_session_control
 from macos_signing import signing_identity
 
-
-def digest(path):
-    with path.open('rb') as stream:
-        return hashlib.file_digest(stream, 'sha256').hexdigest()
 
 def offline_command(root, executable, flags, hidden_paths=(), data_root=None):
     system_tmp = Path(subprocess.check_output(
@@ -392,7 +389,7 @@ WORKSPACE_CHECKS = {
 
 def main():
     parser = argparse.ArgumentParser(description='Run production native composer checks in an owned background-only copy.')
-    parser.add_argument('check', choices=['composer', 'editor', 'runtime-editor', 'runtime-workspaces', 'device-settings', 'wave4-settings', 'cohub-ui', 'usage-info', 'history-window', 'codex-window', 'model-auto-compaction', 'fork', 'fork-send', 'claude-compact-edit', 'queued-editor', 'queue-withdrawal', 'owner-events', 'archived', 'palette-ime', 'palette-search', 'pagination', 'restored-tab-titles', 'mark-read-evidence', 'mark-read-common', 'continuation', 'targets', 'tabs', 'ownership', 'geometry', 'controls', 'background', 'experience', 'appearance-zoom', 'aggregated-list', 'recovery', 'compaction', 'sidebar', 'provider-analytics', 'background-notifications', 'notification-navigation', 'sidebar-toolbar', 'pane-headers', 'outgoing-submissions', 'late-send-echo', 'mac-busy-gate', 'transcript', 'shell-motion', 'dock-focus', 'telemetry-shutdown', 'problem-journal', 'file-links', 'requests', 'interactions', 'drag-provider', 'typography', 'admission', 'navigation', 'group-creation', 'project-library', *WORKSPACE_CHECKS])
+    parser.add_argument('check', choices=['composer', 'editor', 'runtime-editor', 'runtime-workspaces', 'device-settings', 'wave4-settings', 'cohub-ui', 'usage-info', 'history-window', 'codex-window', 'model-auto-compaction', 'fork', 'fork-send', 'claude-compact-edit', 'queued-editor', 'queue-withdrawal', 'owner-events', 'archived', 'palette-ime', 'palette-search', 'pagination', 'restored-tab-titles', 'mark-read-evidence', 'mark-read-common', 'continuation', 'targets', 'tabs', 'ownership', 'geometry', 'controls', 'background', 'experience', 'appearance-zoom', 'aggregated-list', 'recovery', 'compaction', 'sidebar', 'provider-analytics', 'background-notifications', 'notification-navigation', 'sidebar-toolbar', 'pane-headers', 'outgoing-submissions', 'late-send-echo', 'mac-busy-gate', 'transcript', 'shell-motion', 'dock-focus', 'telemetry-shutdown', 'problem-journal', 'file-links', 'requests', 'interactions', 'drag-provider', 'typography', 'admission', 'navigation', 'group-creation', 'project-library', 'session-control', 'remote-delivery', *WORKSPACE_CHECKS])
     parser.add_argument('--app', type=Path, default=app_bundle_path(ROOT, 'dev'))
     parser.add_argument('--output', type=Path, help='create this new evidence directory exclusively')
     parser.add_argument('--dark', action='store_true')
@@ -459,6 +456,8 @@ def main():
 
 
 def run_check(args, app, output, receipt, started):
+    if args.check in ('session-control', 'remote-delivery'):
+        return run_session_control(app, output, receipt)
     with tempfile.TemporaryDirectory(prefix='velune-native-composer-', dir='/tmp') as temporary, ExitStack() as lifetime:
         root = Path(temporary)
         copied = root / 'Check.app'

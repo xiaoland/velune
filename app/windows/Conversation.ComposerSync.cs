@@ -218,8 +218,8 @@ sealed partial class Conversation
     {
         if (preparedComposerTarget is not { } prepared || prepared.Request != ComposerTargetRequest()
             || Snapshot is { } snapshot && prepared.DefaultRuntimeId != snapshot.ContextRuntimeId) return null;
-        return VeluneApplicationApiMethods.ResolveComposerTarget(prepared, ComposerTargetContent(),
-            NextCatalog is { Loading: false, Failure: "" } catalog ? catalog.Models : null);
+        return VeluneApplicationApiMethods.PrepareComposerPlan(prepared, ComposerTargetContent(),
+            NextCatalog is { Loading: false, Failure: "" } catalog ? catalog.Observation : null, false)?.Next;
     }
     bool ComposerChanged()
     {
