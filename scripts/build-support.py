@@ -21,6 +21,7 @@ import build_gate
 import build_queue
 import build_request
 import build_stages
+import apple_builder
 import macos_build
 import process_tree
 from build_files import copy, sync, write
@@ -340,7 +341,6 @@ def verify_ios_simulator_build():
 
 
 def verify_macos_build(profile):
-
     receipt_path = STATE / "results" / f"macos-{profile}-development-success.json"
     with FileLock(STATE / "locks/macos.lock"):
         source = source_identity(ROOT, "macos")
@@ -515,9 +515,7 @@ def run_locked(args, *, gated=False, reuse_only=False, remote_host=None, initial
         raise ValueError("--android-native-only 仅用于 Android 构建")
     if args.android_assemble_only and args.platform != "android":
         raise ValueError("--android-assemble-only 仅用于 Android 构建")
-    command = args.command
-    if command and command[0] == "--":
-        command = command[1:]
+    command = args.command[1:] if args.command[:1] == ["--"] else args.command
     if not command:
         raise ValueError("run需要构建命令")
     from remote_build import local_setting
@@ -540,12 +538,13 @@ def run_locked(args, *, gated=False, reuse_only=False, remote_host=None, initial
         else:
             environment.pop("VELUNE_BUILD_GATE", None)
         environment.setdefault("CARGO_BUILD_JOBS", "2")
-        if args.platform == "macos" and environment.get("VELUNE_APPLE_REMOTE_BUILD") == "1":
+        external = apple_builder.producer(ROOT, args, command, environment)
+        if not external and args.platform == "macos" and environment.get("VELUNE_APPLE_REMOTE_BUILD") == "1":
             from remote_apple import prepare_environment
             prepare_environment(ROOT, args.profile, args.purpose, environment)
         if args.platform == "macos" and args.reuse_macos_build:
             environment["VELUNE_MACOS_SIGNING_SELECTOR"] = signing_identity(environment)
-        if args.platform == "macos" and args.purpose == "development" and args.reuse_macos_build:
+        if not external and args.platform == "macos" and args.purpose == "development" and args.reuse_macos_build:
             swiftpm = macos_build.local_macos_swiftpm(environment)
             environment["VELUNE_MACOS_SWIFTPM_BIN"] = str(swiftpm) if swiftpm is not None else ""
         purpose_suffix = "-" + args.purpose if args.platform == "macos" else ""
@@ -570,9 +569,9 @@ def run_locked(args, *, gated=False, reuse_only=False, remote_host=None, initial
         path = STATE / "results" / f"{target}-{args.profile}{purpose_suffix}.json"
         success_path = path.with_name(path.stem + "-success.json")
         preparation = 0
-        if args.platform == "macos" and args.reuse_macos_build and not reuse_only:
+        if not external and args.platform == "macos" and args.reuse_macos_build and not reuse_only:
             preparation = macos_build.prepare_runtime_support(ROOT, environment)
-        extra_inputs = macos_build.macos_build_inputs(ROOT, args, environment) if preparation == 0 else None
+        extra_inputs = None if external or preparation else macos_build.macos_build_inputs(ROOT, args, environment)
         if extra_inputs is not None and not args.rebuild:
             old = macos_build.reusable_macos_build(ROOT, success_path, args, command, before, extra_inputs, environment)
             if (old is not None and source_identity(ROOT, args.platform) == before
@@ -608,7 +607,7 @@ def run_locked(args, *, gated=False, reuse_only=False, remote_host=None, initial
         elif preparation:
             producer_code = preparation
         else:
-            producer_code = run_monitored_producer(command, environment, watch)
+            producer_code = run_monitored_producer(external or command, environment, watch)
         if watch.changed:
             producer_code = 3
             print("构建输入已变化，已提前停止本次构建；产物不作为当前源码结果。", file=sys.stderr)
@@ -732,14 +731,14 @@ def main():
                 # Probe without installers or producers, release the worktree lock, then recheck inside the gate.
                 dev_mac = (args.action == "run" and args.platform == "macos"
                            and args.profile == "dev" and args.purpose == "development")
-                if dev_mac:
+                external = args.action == "run" and apple_builder.producer(ROOT, args, args.command, os.environ)
+                if dev_mac and not external:
                     import remote_apple
                     remote_apple.prefer_remote(gated)
-                if dev_mac and args.reuse_macos_build and not args.rebuild and not os.environ.get("CI"):
-                    probe = reuse_probe(args, gated=gated)
-                    if probe in (0, 3):
-                        return probe
-                if dev_mac:
+                    if args.reuse_macos_build and not args.rebuild and not os.environ.get("CI"):
+                        probe = reuse_probe(args, gated=gated)
+                        if probe in (0, 3):
+                            return probe
                     remote_apple.prefetch()
                 queue_record = None
                 if args.action == "run" and not os.environ.get("VELUNE_BUILD_QUEUE_ID"):
@@ -747,7 +746,8 @@ def main():
                     if merged is not None:
                         return merged
                 memory_only = args.action == "bindgen"
-                launcher = build_gate.admit(command, "build-macos" if dev_mac else label,
+                label = "build-macos" if dev_mac else label
+                launcher = build_gate.admit(command, label + " (external)" if external else label,
                                             cost=0.5 if memory_only else None, memory_only=memory_only)
                 if queue_record is not None:
                     return build_request.supervise_queued_launcher(launcher, queue_state_dir(), queue_record)

@@ -126,7 +126,10 @@ final class DeviceStore: ObservableObject {
         return model
     }
 
-    private(set) lazy var windowWorkspaceJournal = WindowWorkspaceJournal(directory: isPreview || !MacNativePersistenceGate.isEnabled ? nil : transport?.stateDirectory, problemTransport: transport) { [weak self] message in
+    private(set) lazy var windowWorkspaceJournal = WindowWorkspaceJournal(directory: isPreview || !MacNativePersistenceGate.isEnabled ? nil : transport?.stateDirectory,
+        problemTransport: transport, synchronousReport: { [weak self] message in
+            self?.problemLog.recordSynchronousProblem(TransportError.rejected(message), source: L10n.text("保存输入与窗口恢复点"), presentWindow: false)
+        }) { [weak self] message in
         ProblemWork.complete { self?.recordProblem(message, source: L10n.text("保存输入与窗口恢复点"), presentWindow: false) }
     }
 
@@ -135,11 +138,14 @@ final class DeviceStore: ObservableObject {
     let transport: Transport?
     var isPreview: Bool { transport == nil }
     let peerID: String?
-    private(set) lazy var rememberedList = AggregatedListPersistence(home: isPreview || !MacNativePersistenceGate.isEnabled ? nil : transport?.stateDirectory, problemTransport: transport) { [weak self] in
+    private(set) lazy var rememberedList = AggregatedListPersistence(home: isPreview || !MacNativePersistenceGate.isEnabled ? nil : transport?.stateDirectory,
+        problemTransport: transport, synchronousFailure: { [weak self] in
+            self?.problemLog.recordSynchronousProblem($0, source: L10n.text("保存聚合列表设置"))
+        }) { [weak self] in
         self?.recordProblem($0, source: L10n.text("保存聚合列表设置"))
     }
-    private(set) lazy var rememberedToolLayout = RememberedToolLayout(home: isPreview || !MacNativePersistenceGate.isEnabled ? nil : transport?.stateDirectory, problemTransport: transport) { [weak self] in
-        self?.recordProblem($0, source: L10n.text("保存布局"), presentWindow: false)
+    private(set) lazy var rememberedToolLayout = RememberedToolLayout(home: isPreview || !MacNativePersistenceGate.isEnabled ? nil : transport?.stateDirectory) { [weak self] in
+        self?.problemLog.recordSynchronousProblem($0, source: L10n.text("保存布局"), presentWindow: false)
     }
     private var subscriptions: Set<AnyCancellable> = []
     private lazy var conversationObservation = ConversationObservation(device: self)

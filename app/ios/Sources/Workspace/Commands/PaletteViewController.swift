@@ -159,6 +159,7 @@ final class PaletteViewController: UIViewController, UICollectionViewDelegate, U
         guard archived || !query.isEmpty else { requests = []; return }
         requests = remoteBrowsers.map { browser in
             Task { [weak self] in
+                let work = await ProblemStore.shared.begin()
                 do {
                     if !query.isEmpty { try await Task.sleep(for: .milliseconds(220)) }
                     if archived, !browser.loaded {
@@ -167,13 +168,14 @@ final class PaletteViewController: UIViewController, UICollectionViewDelegate, U
                         }
                         try Task.checkCancellation()
                         browser.apply(snapshot)
+                        ProblemStore.shared.recover(key: "archived-list", origin: .device(browser.peer), work: work)
                     }
                     if !query.isEmpty { await browser.runSearch() }
                 } catch {
                     guard !Task.isCancelled else { return }
                     self?.archiveFailures.insert(browser.peer)
                     self?.scheduleRefresh()
-                    browser.report(error, "已归档会话")
+                    browser.report(error, "已归档会话", work: work, key: "archived-list")
                 }
             }
         }

@@ -4,16 +4,19 @@ final class WindowWorkspaceJournal: @unchecked Sendable {
     private let directory: URL?
     private let problemTransport: Transport?
     private let report: @Sendable (String) -> Void
+    private let synchronousReport: @MainActor (String) -> Void
     private let queue = DispatchQueue(label: "local.velune.workspace-journal", qos: .utility)
     private let lock = NSLock()
     private var pending: [String: SavedWindowLayout] = [:]
     private var scheduled = false
     private var writePermission: [String: Bool] = [:]
 
-    init(directory: URL?, problemTransport: Transport? = nil, report: @escaping @Sendable (String) -> Void) {
+    init(directory: URL?, problemTransport: Transport? = nil, synchronousReport: (@MainActor (String) -> Void)? = nil,
+         report: @escaping @Sendable (String) -> Void) {
         self.problemTransport = problemTransport
         self.directory = directory?.appendingPathComponent("mac-window-workspaces", isDirectory: true)
         self.report = report
+        self.synchronousReport = synchronousReport ?? { report($0) }
     }
     func save(_ layout: SavedWindowLayout, id: String, named: Bool = false) {
         guard directory != nil, UUID(uuidString: id) != nil else { return }
@@ -50,7 +53,7 @@ final class WindowWorkspaceJournal: @unchecked Sendable {
         let target = directory.appendingPathComponent(id + ".json")
         do {
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-            guard prepareForWrite(at: target, id: id) else { return }
+            guard prepareForWrite(at: target, id: id, report: report) else { return }
             try JSONEncoder().encode(layout).write(to: target, options: .atomic)
         } catch {
             report(L10n.text("无法保存恢复点 {0}：{1}", target.lastPathComponent, error.localizedDescription))
@@ -58,9 +61,11 @@ final class WindowWorkspaceJournal: @unchecked Sendable {
     }
     func flush() { queue.sync {} }
 
-    private func readOperation<T>(_ operation: () -> T) -> T {
-        let attempt = ProblemWork.beforeSynchronousOperation(transport: problemTransport)
-        return queue.sync { ProblemWork.$current.withValue(attempt, operation: operation) }
+    @MainActor private func readOperation<T>(_ operation: ((String) -> Void) -> T) -> T {
+        var failures: [String] = []
+        let result = queue.sync { operation { failures.append($0) } }
+        for failure in failures { synchronousReport(failure) }
+        return result
     }
 
     enum Lookup {
@@ -74,7 +79,7 @@ final class WindowWorkspaceJournal: @unchecked Sendable {
         }
     }
 
-    func restore(_ lookup: Lookup, kind: ConversationWindowKind = .workspace, device: String? = nil,
+    @MainActor func restore(_ lookup: Lookup, kind: ConversationWindowKind = .workspace, device: String? = nil,
                  aggregatingDevices: Bool = false) -> SavedWindowLayout? {
         self.lookup(lookup, kind: kind, device: device, aggregatingDevices: aggregatingDevices)?.layout
     }
@@ -84,15 +89,15 @@ final class WindowWorkspaceJournal: @unchecked Sendable {
         let layoutOnly: Bool
     }
 
-    func lookup(_ lookup: Lookup, kind: ConversationWindowKind, device: String?, aggregatingDevices: Bool) -> Recovery? {
+    @MainActor func lookup(_ lookup: Lookup, kind: ConversationWindowKind, device: String?, aggregatingDevices: Bool) -> Recovery? {
         guard let directory else { return nil }
-        return readOperation {
+        return readOperation { report in
             let id = lookup.id
             let scope = SavedWindowLayout.ExecutionDevice(device)
             let aggregate = aggregatingDevices && kind == .workspace && device == nil
             let exact = directory.appendingPathComponent(id + ".json")
             if UUID(uuidString: id) != nil, FileManager.default.fileExists(atPath: exact.path),
-               let snapshot = readSnapshot(at: exact, aggregatingDevices: aggregate),
+               let snapshot = readSnapshot(at: exact, aggregatingDevices: aggregate, report: report),
                snapshot.layout.windowDevice == nil || snapshot.layout.windowDevice == scope,
                snapshot.layout.windowKind == nil || snapshot.layout.windowKind == kind {
                 return Recovery(layout: snapshot.layout, layoutOnly: false)
@@ -103,7 +108,7 @@ final class WindowWorkspaceJournal: @unchecked Sendable {
                 let snapshots = files.compactMap { url -> (date: Date, layout: SavedWindowLayout)? in
                     let fileID = url.deletingPathExtension().lastPathComponent
                     guard url.pathExtension == "json", fileID != id, UUID(uuidString: fileID) != nil else { return nil }
-                    return readSnapshot(at: url, aggregatingDevices: aggregate)
+                    return readSnapshot(at: url, aggregatingDevices: aggregate, report: report)
                 }.sorted { $0.date < $1.date }
                 return snapshots.last { $0.layout.namedWindow == nil
                     && $0.layout.windowDevice == scope && $0.layout.windowKind == kind }
@@ -112,41 +117,41 @@ final class WindowWorkspaceJournal: @unchecked Sendable {
         }
     }
 
-    func namedLayout(_ id: String) -> SavedWindowLayout? {
+    @MainActor func namedLayout(_ id: String) -> SavedWindowLayout? {
         guard let directory, UUID(uuidString: id) != nil else { return nil }
-        return readOperation { readNamedLayout(at: directory.appendingPathComponent("named-" + id + ".json")) }
+        return readOperation { report in readNamedLayout(at: directory.appendingPathComponent("named-" + id + ".json"), report: report) }
     }
 
-    func namedWindows() -> [NamedWorkspaceWindow] {
+    @MainActor func namedWindows() -> [NamedWorkspaceWindow] {
         guard let directory else { return [] }
-        return readOperation {
+        return readOperation { report in
             let files = (try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)) ?? []
-            return files.compactMap { readNamedLayout(at: $0)?.namedWindow }
+            return files.compactMap { readNamedLayout(at: $0, report: report)?.namedWindow }
                 .sorted { ($0.name, $0.id) < ($1.name, $1.id) }
         }
     }
 
-    func deleteNamedWindow(_ id: String) -> Bool {
+    @MainActor func deleteNamedWindow(_ id: String) -> Bool {
         guard let directory, UUID(uuidString: id) != nil else { return false }
         let key = "named-" + id
-        return readOperation {
+        return readOperation { report in
             let target = directory.appendingPathComponent(key + ".json")
-            guard readNamedLayout(at: target) != nil else { return false }
-            return removeSnapshot(at: target, key: key)
+            guard readNamedLayout(at: target, report: report) != nil else { return false }
+            return removeSnapshot(at: target, key: key, report: report)
         }
     }
 
-    func discardWindow(_ id: String) {
+    @MainActor func discardWindow(_ id: String) {
         guard let directory, UUID(uuidString: id) != nil else { return }
-        readOperation {
+        readOperation { report in
             let target = directory.appendingPathComponent(id + ".json")
-            guard FileManager.default.fileExists(atPath: target.path), prepareForWrite(at: target, id: id),
+            guard FileManager.default.fileExists(atPath: target.path), prepareForWrite(at: target, id: id, report: report),
                   FileManager.default.fileExists(atPath: target.path) else { return }
-            _ = removeSnapshot(at: target, key: id)
+            _ = removeSnapshot(at: target, key: id, report: report)
         }
     }
 
-    private func removeSnapshot(at target: URL, key: String) -> Bool {
+    private func removeSnapshot(at target: URL, key: String, report: (String) -> Void) -> Bool {
         do {
             try FileManager.default.removeItem(at: target)
             writePermission[key] = nil
@@ -157,16 +162,16 @@ final class WindowWorkspaceJournal: @unchecked Sendable {
         }
     }
 
-    private func readNamedLayout(at url: URL) -> SavedWindowLayout? {
+    private func readNamedLayout(at url: URL, report: (String) -> Void) -> SavedWindowLayout? {
         let key = url.deletingPathExtension().lastPathComponent
         guard url.pathExtension == "json", key.hasPrefix("named-"),
               FileManager.default.fileExists(atPath: url.path),
-              let layout = readSnapshot(at: url, aggregatingDevices: false)?.layout,
+              let layout = readSnapshot(at: url, aggregatingDevices: false, report: report)?.layout,
               layout.namedWindow?.id == String(key.dropFirst(6)) else { return nil }
         return layout
     }
 
-    private func readSnapshot(at url: URL, aggregatingDevices: Bool) -> (date: Date, layout: SavedWindowLayout)? {
+    private func readSnapshot(at url: URL, aggregatingDevices: Bool, report: (String) -> Void) -> (date: Date, layout: SavedWindowLayout)? {
         let id = url.deletingPathExtension().lastPathComponent
         do {
             var layout = try readLayout(at: url, id: id)
@@ -178,13 +183,13 @@ final class WindowWorkspaceJournal: @unchecked Sendable {
             if writePermission[id] == nil { writePermission[id] = true }
             return (date, layout)
         } catch {
-            setAside(url, id: id, reason: error)
+            setAside(url, id: id, reason: error, report: report)
             return nil
         }
     }
 
     /// Saving under this id continues once the unreadable original is out of the way.
-    private func setAside(_ url: URL, id: String, reason: Error) {
+    private func setAside(_ url: URL, id: String, reason: Error, report: (String) -> Void) {
         do {
             let kept = try UnreadableStateFile.setAside(url)
             writePermission[id] = true
@@ -195,13 +200,13 @@ final class WindowWorkspaceJournal: @unchecked Sendable {
         }
     }
 
-    private func prepareForWrite(at target: URL, id: String) -> Bool {
+    private func prepareForWrite(at target: URL, id: String, report: (String) -> Void) -> Bool {
         if let allowed = writePermission[id] { return allowed }
         do {
             if FileManager.default.fileExists(atPath: target.path) { _ = try readLayout(at: target, id: id) }
             writePermission[id] = true
         } catch {
-            setAside(target, id: id, reason: error)
+            setAside(target, id: id, reason: error, report: report)
         }
         return writePermission[id] == true
     }

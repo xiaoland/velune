@@ -107,7 +107,7 @@ def prefetched(root, directory, environment):
     return receipt.is_file() and receipt.read_text() == native_identity(root, environment)
 
 
-def fetch(root, host, target, destination, environment):
+def fetch(root, host, target, destination, environment, profile="dev"):
     destination = destination.absolute()
     allowed = (root / "build-output/apple-native", root / ".work")
     if (destination.resolve() != destination or
@@ -121,10 +121,14 @@ def fetch(root, host, target, destination, environment):
     prefetch_receipt(destination).unlink(missing_ok=True)
     before = shutil.disk_usage(destination).free
     before_directory = int(subprocess.check_output(["du", "-sk", destination], text=True).split()[0]) * 1024
-    with prepared_source(root, host, root, environment) as key:
-        if worker(host, "apple", key, root.name, target):
+    # Ship the driver and its worker together even when building an older source checkout.
+    tools = [Path(__file__).with_name(name) for name in (
+        "remote_apple_worker.py", "apple_link_inputs.py", "apple_cross_cc.py", "remote_build_worker.py", "build_tree.py"
+    )] if root != ROOT else []
+    with prepared_source(root, host, root, environment, tools=tools) as key:
+        if worker(host, "apple", key, root.name, target, profile):
             raise RemoteError(f"{host} Apple 交叉编译失败：{target}")
-        path = f"velune-remote/worktrees/{key}/target/{artifact_path(target)}"
+        path = f"velune-remote/worktrees/{key}/target/{artifact_path(target, profile)}"
         # The existing Linux mirror lock prevents prune or another producer while rsync reads.
         # Only the dedicated destination may be changed by --delete.
         command = ["rsync", "-rczpt", "--delete", "--exclude=/.velune-apple-fetch", "--exclude=/local-metrics.json",
@@ -155,7 +159,10 @@ def main():
     parser.add_argument("--target", default="aarch64-apple-darwin")
     parser.add_argument("--destination", type=Path)
     parser.add_argument("--host")
+    parser.add_argument("--profile", choices=("dev", "release"), default="dev")
     args = parser.parse_args()
+    if args.profile != "dev" and (args.operation != "fetch" or not args.destination):
+        parser.error("release 需要 fetch 和独立的 --destination")
     environment = dict(os.environ)
     if args.operation == "select":
         prepare_environment(ROOT, "dev", "development", environment)
@@ -179,7 +186,7 @@ def main():
         expected = environment.get(IDENTITY)
         if expected and toolchain_identity(ROOT, host) != expected:
             raise RemoteError("Apple 远端工具链已变化，请重新开始构建")
-        fetch(ROOT, host, target, directory, environment)
+        fetch(ROOT, host, target, directory, environment, args.profile)
     directory = directory.absolute()
     if args.operation == "macos":
         sdk = Path(subprocess.check_output(["xcrun", "--sdk", "macosx", "--show-sdk-path"], text=True).strip())

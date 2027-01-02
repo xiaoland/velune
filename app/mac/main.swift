@@ -116,7 +116,6 @@ enum VeluneEntry {
             let transport: Transport
             do { transport = try Transport.applicationDefault() }
             catch { MacExecutionContext.failAndExit(error) }
-            let startupWork = ProblemWork.beforeSynchronousOperation(transport: transport)
             var startupError: Error?
             do {
                 try transport.prepareForLaunch()
@@ -125,11 +124,11 @@ enum VeluneEntry {
                 startupError = error
             }
             applicationStore = DeviceStore(transport: transport)
-            if let startupError { applicationStore.recordProblem(startupError, source: L10n.text("初始化"), presentWindow: false, work: startupWork) }
+            if let startupError { applicationStore.problemLog.recordSynchronousProblem(startupError, source: L10n.text("初始化"), presentWindow: false) }
         }
         let nativeHome = MacNativePersistenceGate.isEnabled ? applicationStore.transport?.stateDirectory : nil
-        AppearancePreferences.shared.load(home: nativeHome, problemTransport: applicationStore.transport) { [weak applicationStore] detail in
-            applicationStore?.recordProblem(TransportError.rejected(detail), source: L10n.text("外观设置"))
+        AppearancePreferences.shared.load(home: nativeHome) { [weak applicationStore] detail in
+            applicationStore?.problemLog.recordSynchronousProblem(TransportError.rejected(detail), source: L10n.text("外观设置"))
         }
         let previewEmpty = CommandLine.arguments.contains("--preview-empty")
         let previewSettings = CommandLine.arguments.contains("--preview-settings")
@@ -138,8 +137,8 @@ enum VeluneEntry {
             hub.localStore = applicationStore
             hub.start()
         }
-        KeyboardShortcutSettings.shared.load(home: nativeHome, problemTransport: applicationStore.transport) { [weak applicationStore] in
-            applicationStore?.recordProblem($0, source: L10n.text("保存快捷键"))
+        KeyboardShortcutSettings.shared.load(home: nativeHome) { [weak applicationStore] in
+            applicationStore?.problemLog.recordSynchronousProblem($0, source: L10n.text("保存快捷键"))
         }
         let delegate = VeluneApplicationDelegate(store: applicationStore)
         app.delegate = delegate

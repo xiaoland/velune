@@ -248,11 +248,15 @@ final class WorkspaceController: ObservableObject {
         Task {
             var matches: [DeviceRow] = []
             for browser in browsers {
+                let work = await ProblemStore.shared.begin()
                 do {
                     let result = try await windowStore.client.application(browser.peer, operation: .conversationRead) { try $0.resolveAgentUri(uri: url.absoluteString, runtimeId: nil) }
                     matches += result.conversations.map { DeviceRow(browser: browser, listed: $0) }
-                    for failure in result.failures { ProblemStore.shared.record(failure.failure, source: "解析会话链接", context: windowStore.directory.deviceName(browser.peer)) }
-                } catch { browser.report(error, "打开会话链接") }
+                    for (index, failure) in result.failures.enumerated() {
+                        ProblemStore.shared.record(failure.failure, source: "解析会话链接", context: windowStore.directory.deviceName(browser.peer),
+                                                   origin: .device(browser.peer), work: work, key: work.map { "attempt:\($0.attempt):item:\(index)" })
+                    }
+                } catch { browser.report(error, "打开会话链接", work: work) }
             }
             if matches.count == 1 { open(matches[0]) } else { linkMatches = matches }
         }

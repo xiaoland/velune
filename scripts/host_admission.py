@@ -463,9 +463,13 @@ def run(args) -> int:
     shared_lock = path if needs_lock and not legacy_owner else None
     args.label = args.label or " ".join(Path(part).name if i == 0 else part for i, part in enumerate(args.command[:3]))
     if args.cost is None:
+        from apple_builder import admission_label
+        args.label = admission_label(args.command, args.label)
         daemon = not gated and UNMEASURED.search(" ".join(args.command))
         measured = None if daemon else observed_peak(args.label)
-        args.cost = measured if measured is not None else estimate(args.command)
+        # External jobs pay for transfer and packaging here. Learn their peaks separately.
+        initial = 2 if args.label.endswith(" (external)") else estimate(args.command)
+        args.cost = measured if measured is not None else initial
     if not math.isfinite(args.cost) or args.cost < 0:
         raise ValueError("构建内存预估必须为有限非负数")
     return run_admitted(args, gated=gated or priority, shared_lock=shared_lock, priority=priority, legacy_owner=legacy_owner)

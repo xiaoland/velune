@@ -6,8 +6,9 @@ struct PreviewWorkspace: View {
     @StateObject private var controller = PreviewData.controller()
     var body: some View {
         WorkspaceShell(controller: controller, windowStore: controller.windowStore, lists: controller.lists)
-            .onAppear {
-                ProblemStore.shared.record("无法启动 Pi：主机上的辅助程序不存在。\n路径：/sample/tools/pi\n操作：读取历史", source: "读取会话历史", context: "开发 Mac · Pi")
+            .task {
+                let work = await ProblemStore.shared.begin()
+                ProblemStore.shared.record("无法启动 Pi：主机上的辅助程序不存在。\n路径：/sample/tools/pi\n操作：读取历史", source: "读取会话历史", context: "开发 Mac · Pi", work: work)
             }
     }
 }
@@ -29,7 +30,10 @@ struct SideChatListPreview: UIViewControllerRepresentable {
         }
         browser.apply(.init(sideChats: chats, sessions: [], finished: [], cursor: 0))
         PreviewData.validateSidebar(controller, browser: browser, chats: chats)
-        Task { await PreviewData.validateSessionInfo() }
+        Task {
+            await PreviewData.validateSessionInfo()
+            await PreviewData.validateProblemJournal()
+        }
         if ProcessInfo.processInfo.arguments.contains("--preview-composer") {
             PreviewData.validateComposerInterface(controller)
         }

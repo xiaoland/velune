@@ -134,11 +134,7 @@ pub(super) fn claude_blocks(content: &Value, agent: Option<String>) -> Vec<Messa
                 } else {
                     ToolState::Completed
                 },
-                output: Some(if let Some(text) = block["content"].as_str() {
-                    text.into()
-                } else {
-                    block["content"].to_string()
-                }),
+                output: tool_output(&block["content"]),
                 conversation_id: agent.clone(),
             }),
             _ => None,
@@ -146,10 +142,57 @@ pub(super) fn claude_blocks(content: &Value, agent: Option<String>) -> Vec<Messa
         .collect()
 }
 
+/// Readable tool output. Inline image bytes stay in the provider's own file: nobody can
+/// read base64, and retaining screenshots here dominated the memory of long sessions.
+/// Mirrors `tool_output` in claude_history.py; both pass resources/claude_tool_output.json.
+fn tool_output(content: &Value) -> Option<String> {
+    let items = match content {
+        Value::Null => return None,
+        Value::String(text) => return Some(text.clone()),
+        Value::Array(items) => items,
+        other => return Some(other.to_string()),
+    };
+    let parts: Vec<String> = items
+        .iter()
+        .map(|item| {
+            let image = (item["type"] == "image")
+                .then(|| item["source"]["data"].as_str())
+                .flatten();
+            if let Some(data) = image {
+                let media = item["source"]["media_type"].as_str().unwrap_or("image");
+                let kilobytes = (data.len() * 3 / 4).div_ceil(1024).max(1);
+                format!("[图片 {media}，{kilobytes} KB]")
+            } else if let Some(text) = item["text"].as_str().filter(|_| item["type"] == "text") {
+                text.to_owned()
+            } else {
+                item.to_string()
+            }
+        })
+        .collect();
+    Some(parts.join("\n"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn tool_results_describe_screenshots_instead_of_retaining_their_base64() {
+        let cases: Value =
+            serde_json::from_str(include_str!("../../../resources/claude_tool_output.json"))
+                .unwrap();
+        for case in cases.as_array().unwrap() {
+            let blocks = claude_blocks(
+                &json!([{"type":"tool_result","tool_use_id":"t","content":case["content"]}]),
+                None,
+            );
+            let MessageBlock::Tool { output, .. } = &blocks[0] else {
+                panic!("tool result stays a tool block");
+            };
+            assert_eq!(output.as_deref(), case["output"].as_str());
+        }
+    }
 
     #[test]
     fn failure_blocks_prefer_structured_status_and_redact_credentials() {

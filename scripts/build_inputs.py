@@ -50,8 +50,8 @@ def source_inputs(platform):
               "scripts/android-licenses.py", "app/android/licenses", "scripts/version.py"]
     if platform in ("macos", "windows"):
         paths += ["THIRD_PARTY_NOTICES.md", "scripts/install-runtime-support.sh", "scripts/install-xurl.py"]
-    if platform == "macos":
-        paths += ["scripts/remote_apple.py", "scripts/remote_apple_worker.py", "scripts/apple_cross_cc.py",
+    if platform in ("macos", "ios"):
+        paths += ["scripts/apple_builder.py", "scripts/remote_apple.py", "scripts/remote_apple_worker.py", "scripts/apple_cross_cc.py",
                   "scripts/apple_link_inputs.py", "scripts/remote_build.py", "scripts/remote_build_worker.py"]
     if platform == "macos":
         paths = ["app/mac" if p == "app/macos" else p for p in paths]
@@ -62,7 +62,7 @@ def source_inputs(platform):
         paths += ["global.json", ".gitattributes", "assets", "app/mac/Licenses", "scripts/build-windows.ps1", "scripts/render-windows-icon.ps1",
                   "scripts/dotnet-licenses.py", "scripts/install-xurl.ps1"]
     elif platform == "ios":
-        paths += ["app/mac/Licenses", "app/mac/L10n.swift", "app/mac/ClientTelemetry.swift", "app/mac/TelemetryExporters.swift", "app/mac/RemoteNetworkSettings.swift", "app/mac/SideChatIcon.swift", "app/mac/WorkspaceModel/PaneLayout.swift", "scripts/build-ios.sh", "scripts/build-ios-native.sh"]
+        paths += ["app/mac/Licenses", "app/mac/L10n.swift", "app/mac/ClientTelemetry.swift", "app/mac/TelemetryExporters.swift", "app/mac/RemoteNetworkSettings.swift", "app/mac/SideChatIcon.swift", "app/mac/WorkspaceModel/PaneLayout.swift", "app/mac/TranscriptRendering/TranscriptMarkdownDocument.swift", "scripts/build-ios.sh", "scripts/build-ios-native.sh"]
     if platform == "android":
         paths += ["scripts/build-android.sh", "scripts/build-android-native.sh", "scripts/android_lint_metadata.py",
                   "scripts/remote_android.py", "scripts/remote-android-build.sh",

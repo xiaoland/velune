@@ -76,6 +76,13 @@ import VeluneBindings
         firstModel.entries.isEmpty && secondModel.entries.isEmpty &&
             ProblemDetailWindows.shared.windowsForCheck.isEmpty
     }
+    // Submitting two completed synchronous failures must preserve main-actor order.
+    first.problemLog.recordSynchronousProblem(TransportError.rejected("first completed save"), source: "synthetic synchronous save", presentWindow: false)
+    second.problemLog.recordSynchronousProblem(TransportError.rejected("second completed save"), source: "synthetic synchronous save", presentWindow: false)
+    drain()
+    let left = first.problems.first { $0.detail == "first completed save" }!
+    let right = first.problems.first { $0.detail == "second completed save" }!
+    precondition(left.attempt! < right.attempt! && first.problems == second.problems)
     withExtendedLifetime((leftWindow, rightWindow)) {}
     print("PASS problem journal attempt replay, count, recovery, dismissal, two windows and late startup read")
     exit(0)

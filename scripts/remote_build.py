@@ -192,10 +192,12 @@ def reuse_cached_file(source, target, cached):
     return True
 
 
-def stage_source(root, staging, environment):
+def stage_source(root, staging, environment, *, tools=()):
     # The allowlist is rebuilt even for a clean checkout: signing paths can
     # change without any Git changes. Never mutate a link to a working file.
     files = dict(source_files(root, environment))
+    for tool in tools:
+        files[Path("scripts") / tool.name] = tool
     folders = {parent for path in files for parent in path.parents}
     archive = Path("SOURCE-ARCHIVE.json")
 
@@ -311,13 +313,13 @@ def source_cache(workspace, key):
 
 
 @contextlib.contextmanager
-def prepared_source(root, host, workspace, environment):
+def prepared_source(root, host, workspace, environment, *, tools=()):
     key = worktree_key(workspace, host)
     with local_lock(root, key):
         print(f"远端构建主机 · {host} · {workspace.name}", file=sys.stderr)
         source = source_cache(workspace, key)
         source.mkdir(mode=0o700, parents=True, exist_ok=True)
-        stage_source(root, source, environment)
+        stage_source(root, source, environment, tools=tools)
         if code := worker(host, "prepare", key, *live_keys(host, root)):
             raise RemoteError(f"准备 {host} 的远端工作树失败（退出码 {code}）。")
         push_source(host, key, source)

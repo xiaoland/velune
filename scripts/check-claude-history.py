@@ -451,6 +451,16 @@ class ClaudeHistory(unittest.TestCase):
         self.assertEqual([(b['tool_id'], b['state'], b['output']) for b in tools],
                          [('t1', 'completed', 'result 1'), ('t2', 'completed', 'result 2')])
 
+    def test_tool_results_describe_screenshots_instead_of_carrying_their_base64(self):
+        for case in json.loads((RESOURCES / 'claude_tool_output.json').read_text()):
+            history = self.read([
+                message('u', None, 'question'),
+                message('a', 'u', [dict(type='tool_use', id='t', name='Shot', input={})], 'assistant'),
+                message('r', 'a', [dict(type='tool_result', tool_use_id='t', content=case['content'])]),
+            ])['history']
+            tools = [b for m in history['messages'] for b in m['blocks'] if b['kind'] == 'tool']
+            self.assertEqual([b['output'] for b in tools], [case['output']])
+
 
 if __name__ == '__main__':
     unittest.main()

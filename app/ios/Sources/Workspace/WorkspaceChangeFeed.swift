@@ -160,6 +160,7 @@ final class WorkspaceChangeFeed {
                     let watches = Array((uniqueWatches.dropFirst(watchOffset) + uniqueWatches.prefix(watchOffset)).prefix(8))
                     if !uniqueWatches.isEmpty { watchOffset = (watchOffset + watches.count) % uniqueWatches.count }
                     let repairing = watching.count < models.count
+                    let problemWork = await ProblemStore.shared.begin()
                     let notice = try await client.application(id, operation: .conversationRead) {
                         try $0.awaitChangesWithData(list: list, composer: composer, conversations: watches,
                                                     topics: [DataCursor(topic: .runtimeModels, cursor: runtimeModels)],
@@ -184,7 +185,7 @@ final class WorkspaceChangeFeed {
                         guard reads[key] == nil, let watch = model.watch else { continue }
                         if let change = notice.conversations.first(where: {
                             watch.runtimeId == $0.runtimeId && watch.conversationId == $0.conversationId && watch.since == $0.since
-                        }), let repair = model.applyChange(change.update, for: watch, observation: change.observation) {
+                        }), let repair = model.applyChange(change.update, for: watch, observation: change.observation, work: problemWork) {
                             refresh(key, repair)
                         }
                     }

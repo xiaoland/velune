@@ -34,15 +34,22 @@ struct ConversationWrites {
     func failure(_ id: String) -> Failure? { failures[id] }
 }
 
+struct ManagementProblemFact: Sendable {
+    let key: String
+    let failure: Failure?
+}
+
 struct ConversationManagementFeedback: Sendable {
     let listing: ConversationListing
     let issues: [String]
     let complete: Bool
+    var facts: [ManagementProblemFact] = []
+    var independentFailures: [Failure] = []
 }
 
 extension ConversationBrowserModel {
     func applyOrder(_ operation: ProjectLibraryOperation, moving row: ListedConversation) {
-        manage([row], source: "调整会话顺序") { app in
+        manage([row], source: "调整会话顺序", problemKey: "order") { app in
             _ = try app.manageProjectLibrary(operation: operation)
             // Read through the normal refresh path. A failed read after a
             // successful write must not offer to replay the move.
@@ -52,42 +59,59 @@ extension ConversationBrowserModel {
 
     func organize(_ rows: [ListedConversation], _ change: ConversationOrganizationChange, onDone: (() -> Void)? = nil) {
         let references = rows.map { $0.conversation.organizationReference(markingRead: change == .markRead) }
-        let source: String = switch change {
-        case .pin: "置顶"; case .unpin: "取消置顶"; case .archive: "归档"; case .unarchive: "取消归档"
-        case .markRead: "标为已读"; case .markUnread: "标为未读"; case .moveToProject: "移到项目"; case .noteDisplayed: "显示确认"
+        let (source, key): (String, String) = switch change {
+        case .pin: ("置顶", "pin")
+        case .unpin: ("取消置顶", "unpin")
+        case .archive: ("归档", "archive")
+        case .unarchive: ("取消归档", "unarchive")
+        case .markRead: ("标为已读", "mark-read")
+        case .markUnread: ("标为未读", "mark-unread")
+        case .moveToProject: ("移到项目", "move-project")
+        case .noteDisplayed: ("显示确认", "note-displayed")
         }
-        manage(rows, source: source) {
+        manage(rows, source: source, problemKey: key) {
             let receipt = try $0.organizeConversations(conversations: references, change: change)
             let titles = Dictionary(rows.map { ($0.conversation.id, $0.conversation.title.localizedText) }, uniquingKeysWith: { first, _ in first })
             return ConversationManagementFeedback(listing: receipt.listing, issues: receipt.items.compactMap { item in
                 item.status.managementDetail.map { L10n.text("{0}：{1}", titles[item.conversationId] ?? item.conversationId, $0) }
-            }, complete: receipt.items.allSatisfy { $0.status.managementDetail == nil })
+            }, complete: receipt.items.allSatisfy { $0.status.managementDetail == nil },
+               facts: receipt.items.compactMap { item in
+                   let key = "item:\(item.runtimeId.utf8.count):\(item.runtimeId):\(item.conversationId)"
+                   switch item.status {
+                   case .applied: return ManagementProblemFact(key: key, failure: nil)
+                   case .notAttempted: return nil
+                   case .partial(_, let failure), .rejected(let failure), .unknown(let failure):
+                       return ManagementProblemFact(key: key, failure: failure)
+                   }
+               })
         } done: { onDone?() }
     }
 
     func rename(_ row: ListedConversation, title: String) {
         let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
-        manage([row], source: "重命名会话") {
+        manage([row], source: "重命名会话", problemKey: "rename") {
             let receipt = try $0.renameConversation(runtimeId: row.conversation.runtimeId, conversationId: row.conversation.id, title: trimmed)
             switch receipt.effect {
-            case .applied: return ConversationManagementFeedback(listing: receipt.listing, issues: [], complete: true)
+            case .applied: return ConversationManagementFeedback(listing: receipt.listing, issues: [], complete: true, facts: [.init(key: "rename", failure: nil)])
             case .rejected(let failure), .unknown(let failure):
-                return ConversationManagementFeedback(listing: receipt.listing, issues: [failure.managementDetail], complete: false)
+                return ConversationManagementFeedback(listing: receipt.listing, issues: [failure.managementDetail], complete: false, facts: [.init(key: "rename", failure: failure)])
             }
         }
     }
 
     func delete(_ rows: [ListedConversation]) {
         for row in rows {
-            manage([row], source: "删除会话") {
+            manage([row], source: "删除会话", problemKey: "delete") {
                 let receipt = try $0.deleteConversation(runtimeId: row.conversation.runtimeId, conversationId: row.conversation.id)
+                var facts: [ManagementProblemFact] = []
                 var issues = receipt.segments.compactMap { segment -> String? in
                     let detail: String
+                    let key = "segment:\(segment.runtimeId.utf8.count):\(segment.runtimeId):\(segment.conversationId)"
                     switch segment.status {
-                    case .deleted: return nil
-                    case .partial(let pending): detail = L10n.text("{0}：{1}", L10n.text("删除已获回执，目录待确认"), pending.managementDetail)
-                    case .rejected(let failure), .unknown(let failure): detail = failure.managementDetail
+                    case .deleted: facts.append(.init(key: key, failure: nil)); return nil
+                    case .partial(let pending): facts.append(.init(key: key, failure: pending)); detail = L10n.text("{0}：{1}", L10n.text("删除已获回执，目录待确认"), pending.managementDetail)
+                    case .rejected(let failure), .unknown(let failure): facts.append(.init(key: key, failure: failure)); detail = failure.managementDetail
                     case .notAttempted: detail = L10n.text("此会话尚未处理")
                     }
                     return L10n.text("{0}：{1}", segment.conversationId, detail)
@@ -95,14 +119,17 @@ extension ConversationBrowserModel {
                 let complete: Bool
                 switch receipt.association {
                 case .notApplicable: complete = receipt.segments.count == 1 && issues.isEmpty
-                case .committed(let removed): complete = removed
+                case .committed(let removed):
+                    complete = removed
+                    facts.append(.init(key: "association", failure: nil))
                 case .retained: complete = false
                 case .pending(let failure):
                     complete = false
+                    facts.append(.init(key: "association", failure: failure))
                     issues.append(L10n.text("{0}：{1}", L10n.text("保存会话关联"), failure.managementDetail))
                 }
                 issues += receipt.cleanupFailures.map { L10n.text("{0}：{1}", L10n.text("清理已删除会话"), $0.managementDetail) }
-                return ConversationManagementFeedback(listing: receipt.listing, issues: issues, complete: complete)
+                return ConversationManagementFeedback(listing: receipt.listing, issues: issues, complete: complete, facts: facts, independentFailures: receipt.cleanupFailures)
             }
         }
     }
@@ -119,6 +146,7 @@ extension ConversationBrowserModel {
             self.stop(row, observed: observed)
         }
         Task {
+            let work = await ProblemStore.shared.begin()
             var writeFailure: String?
             defer {
                 finishWrites(ids)
@@ -128,10 +156,12 @@ extension ConversationBrowserModel {
                 _ = try await client.application(peer, operation: .cancel) {
                     try $0.cancelObservedTurn(runtimeId: observed.contextRuntimeId, conversationId: observed.conversationId, turnId: target)
                 }
+                let origin = AppProblem.Origin.conversation(ConversationTarget(row, peer: peer))
+                ProblemStore.shared.recover(key: "stop:" + target, origin: origin, work: work)
                 await refresh()
             } catch {
                 writeFailure = mobileError(error)
-                report(error, "停止会话", conversation: row.conversation)
+                report(error, "停止会话", conversation: row.conversation, work: work, key: "stop:" + target)
             }
         }
     }

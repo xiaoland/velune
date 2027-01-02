@@ -10,6 +10,18 @@
 | 运行 Rust 测试 | [准备依赖、全量测试和单独复现](../development/validation.md#rust-验证) |
 | 配置 Linux 主机 | [远端构建](#linux-远端构建) · [Cargo 路由](#cargo-路由) · [Android](#android) |
 
+## Apple 外部构建器
+
+`svc run build-macos`、`svc run build-macos-release`、`svc run build-ios-device` 和两个平台的日常版构建可以共用外部构建器。真机入口只构建，不安装。原有 `svc run build-ios` 仍以模拟器为目标。未配置时沿用内置构建流程。
+
+在任一工作树执行 `git config --local velune.appleBuilder /绝对路径/构建器`，此检出的所有关联工作树共享设置。用 `git config --local --unset velune.appleBuilder` 取消。单次覆盖用环境变量 `VELUNE_APPLE_BUILDER`，空值选择内置流程。CI、模拟器、仅原生库和自定义命令不转交。配置错误或外部构建失败会直接报错。
+
+项目在发起请求的工作树根目录执行下列命令，保留构建准入、工作树锁、输入校验和产物回执。外部程序自行负责工具链、缓存校验、编译和签名。个人设备配置、SDK、凭据和缓存留在仓库之外或本机忽略目录。
+
+- `构建器 macos dev|release development|daily [--rebuild]` 按 `macos_identity.app_bundle_path` 输出签名包，使用 `VELUNE_MACOS_SIGNING_SELECTOR` 指定的身份，保留来源清单与二进制摘要。
+- `构建器 ios dev|release iphoneos [Xcode 参数…]` 将真机包写入 `VELUNE_IOS_DERIVED_DATA`（默认 `build-output/ios`）内对应的 Products 目录。按 `ios_artifact_identity` 提供静态库，并向 `VELUNE_IOS_XCODE_PRODUCT` 写入以 NUL 分隔的 SDK、可执行文件绝对路径和可选调试库路径（无库时末字段为空）。
+- Linux 交叉编译可调用 `python3 -B scripts/remote_apple.py fetch --profile release --target aarch64-apple-ios --destination build-output/apple-native/ios-release`。Mac 目标为 `aarch64-apple-darwin`。每个目标和配置使用独立目录。
+
 ## 构建产物与缓存
 
 - **轻量检查**可直接运行 `cargo fmt --all --check`、`rustfmt`、`xcrun swiftc -frontend -parse 文件.swift` 或 `python3 -B scripts/check-client-i18n.py`。Swift 纯解析只传源文件列表。

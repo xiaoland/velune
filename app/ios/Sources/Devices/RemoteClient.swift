@@ -5,7 +5,23 @@ final class ClientResources: @unchecked Sendable {
     private let lock = NSLock()
     private var owner: ClientTelemetry?
     private var service: VeluneRemoteEndpoint?
-    func install(_ owner: ClientTelemetry, _ service: VeluneRemoteEndpoint) { lock.withLock { self.owner = owner; self.service = service } }
+    func install(_ service: VeluneRemoteEndpoint) { lock.withLock { self.service = service } }
+    func prepareTelemetry() throws -> ClientTelemetry {
+        try lock.withLock {
+            if let owner { return owner }
+            var home = try FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask,
+                                                    appropriateFor: nil, create: true).appendingPathComponent("client")
+            try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
+            var values = URLResourceValues()
+            values.isExcludedFromBackup = true
+            try home.setResourceValues(values)
+            let opened = try ClientTelemetry(home: home, platform: "ios", localLogs: true,
+                developmentProfile: ProcessInfo.processInfo.environment["VELUNE_TELEMETRY_PROFILE"],
+                runID: ProcessInfo.processInfo.environment["VELUNE_RUN_ID"])
+            owner = opened
+            return opened
+        }
+    }
     func telemetry() throws -> ClientTelemetry { try lock.withLock { guard let owner else { throw MobileError.unavailable }; return owner } }
     func endpoint() throws -> VeluneRemoteEndpoint { try lock.withLock { guard let service else { throw MobileError.unavailable }; return service } }
 }
@@ -29,23 +45,23 @@ actor RemoteService {
         var values = URLResourceValues()
         values.isExcludedFromBackup = true
         try directory.setResourceValues(values)
-        var clientHome = directory.deletingLastPathComponent().appendingPathComponent("client")
-        try FileManager.default.createDirectory(at: clientHome, withIntermediateDirectories: true)
-        try clientHome.setResourceValues(values)
-        let owner = try ClientTelemetry(home: clientHome, platform: "ios", localLogs: true,
-            developmentProfile: ProcessInfo.processInfo.environment["VELUNE_TELEMETRY_PROFILE"], runID: ProcessInfo.processInfo.environment["VELUNE_RUN_ID"])
+        let owner = try resources.prepareTelemetry()
         try owner.start()
         let opened = try VeluneRemoteEndpoint.openWithTelemetry(options: BindingRemoteOptions(
             identityFile: directory.appendingPathComponent("device-identity").path,
             stateFile: directory.appendingPathComponent("remote-state.json").path,
             deviceName: name, relay: RelayConfig(builtIn: true, urls: []), discovery: .developmentPublic,
             pathPolicy: .automatic, bindAddresses: [], requestTimeoutMs: 30_000), application: nil, telemetry: owner.binding)
-        endpoint = opened; resources.install(owner, opened)
+        endpoint = opened; resources.install(opened)
         for peer in windows.values.reduce(into: Set<String>(), { $0.formUnion($1.peers) }) { try updateActivity(peer) }
         monitor.pathUpdateHandler = { [weak self] path in
             Task {
-                do { try await self?.reportNetwork(path) }
-                catch { await ProblemStore.shared.record(error, source: "网络变化") }
+                let work = await ProblemStore.shared.begin()
+                do {
+                    try await self?.reportNetwork(path)
+                    await ProblemStore.shared.recover(key: "network-change", work: work)
+                }
+                catch { await ProblemStore.shared.record(error, source: "网络变化", work: work, key: "network-change") }
             }
         }
         monitor.start(queue: DispatchQueue(label: "app.velune.ios.network"))
@@ -98,20 +114,22 @@ actor RemoteService {
         try endpoint?.setControllerActivity(peerId: peer, selected: !views.isEmpty, foreground: views.contains { $0.foreground })
     }
 
-    func release(viewID: String) {
+    func release(viewID: String) async {
         for key in applications.keys.filter({ $0.view == viewID }) {
             if let app = applications.removeValue(forKey: key) { Self.release(app) }
         }
         for previous in windows.removeValue(forKey: viewID)?.peers ?? [] {
+            let work = await ProblemStore.shared.begin()
             do { try updateActivity(previous) }
-            catch { Task { @MainActor in ProblemStore.shared.record(error, source: "关闭窗口") } }
+            catch { await ProblemStore.shared.record(error, source: "关闭窗口", origin: .device(previous), work: work) }
         }
     }
 
     private static func release(_ app: VeluneApplication) {
         Task.detached {
+            let work = await ProblemStore.shared.begin()
             do { try app.releaseView() }
-            catch { await ProblemStore.shared.record(error, source: "关闭窗口") }
+            catch { await ProblemStore.shared.record(error, source: "关闭窗口", work: work) }
         }
     }
 

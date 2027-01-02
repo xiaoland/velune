@@ -51,133 +51,6 @@ func problemRecoveryButtons(_ recovery: [RecoveryAction], listRead: Bool, canUse
     return buttons
 }
 
-struct AppProblem: Identifiable {
-    enum Origin: Equatable {
-        case device(String)
-        case conversation(ConversationTarget)
-
-        var peer: String {
-            switch self {
-            case .device(let peer): peer
-            case .conversation(let target): target.peer
-            }
-        }
-    }
-
-    let id = UUID()
-    var occurredAt = Date()
-    /// How many times the same failure came back, merged into this entry.
-    var count = 1
-    let source: String
-    let origin: Origin?
-    let listRead: Bool
-    var recoveredAt: Date?
-    let context: String
-    /// Rendered on each read, so the diagnostic follows the interface
-    /// language chosen after the failure was recorded.
-    var describe: () -> String
-    var detail: String { describe() }
-    var userFacing: UserFacing? = nil
-    /// What makes two failures the same problem: everything but the
-    /// operation id, which is new on every attempt.
-    let signature: String
-    // The core names the operation; its generic fallback "操作" yields to the caller's label.
-    var title: String {
-        if let title = userFacing?.title, title.template != "操作" { return L10n.text(title) }
-        return L10n.text(source)
-    }
-    var explanation: String? { userFacing.map { L10n.text($0.explanation) } }
-    var subtitle: String {
-        let label = L10n.text(source)
-        return ([title.contains(label) ? nil : label, context.isEmpty ? nil : context] as [String?]).compactMap { $0 }.joined(separator: L10n.text("，"))
-    }
-    var diagnostic: String {
-        L10n.text("时间：{0}\n操作：{1}\n位置：{2}\n{3}", occurredAt.formatted(), title, context,
-                  ([explanation, detail] as [String?]).compactMap { $0 }.joined(separator: "\n"))
-    }
-}
-
-@MainActor
-final class ProblemStore: ObservableObject {
-    static let shared = ProblemStore()
-    @Published private(set) var items: [AppProblem] = []
-    private static let limit = 200
-    var pendingCount: Int { items.count { $0.recoveredAt == nil } }
-
-    func record(_ error: Error, source: String, context: String = "", origin: AppProblem.Origin? = nil, listRead: Bool = false) {
-        var copy: UserFacing?
-        var describe = { mobileError(error) }
-        if case .Diagnostic(_, let code, let phase, let operation, _, let failureClass, let userFacing)? = error as? BindingError {
-            describe = {
-                mobileError(error) + L10n.text("\n类别：{0}\n代码：{1}\n阶段：{2}\n操作编号：{3}", failureClass, code, phase, operation)
-            }
-            copy = userFacing
-        }
-        // Each retry carries a new operation id; the rest says whether it is the same failure.
-        let signature: String = switch error as? BindingError {
-        case .Diagnostic(let detail, let code, let phase, _, _, let failureClass, _)?: [detail, "\(failureClass)", code, phase].joined(separator: "\n")
-        default: String(describing: error)
-        }
-        record(describe, source: source, context: context, signature: signature, origin: origin, listRead: listRead, userFacing: copy)
-    }
-
-    @discardableResult
-    func record(_ failure: Failure, userFacing: UserFacing? = nil, source: String, context: String = "", origin: AppProblem.Origin? = nil,
-                listRead: Bool = false) -> AppProblem {
-        let failureClass = classifyFailure(failure: failure)
-        return record({
-            [
-                L10n.diagnostic(failure.message),
-                L10n.text("类别：{value}", failureClass),
-                L10n.text("代码：{value}", failure.code),
-                L10n.text("阶段：{value}", failure.phase),
-            ].joined(separator: "\n")
-        }, source: source, context: context, signature: [failure.message, "\(failureClass)", failure.code, failure.phase].joined(separator: "\n"),
-           origin: origin, listRead: listRead, userFacing: userFacing ?? failureUserFacing(failure: failure))
-    }
-
-    /// A failure that keeps coming back while a device is unreachable (each
-    /// retry carries a new operation id) stays one entry: it moves to the
-    /// top with its latest time and detail and counts the repeats, as the
-    /// Mac merges an unresolved problem of the same activity.
-    @discardableResult
-    func record(_ detail: String, source: String, context: String = "", origin: AppProblem.Origin? = nil, userFacing: UserFacing? = nil) -> AppProblem {
-        record({ detail }, source: source, context: context, signature: detail, origin: origin, listRead: false, userFacing: userFacing)
-    }
-
-    @discardableResult
-    private func record(_ describe: @escaping () -> String, source: String, context: String, signature: String, origin: AppProblem.Origin?,
-                        listRead: Bool, userFacing: UserFacing?) -> AppProblem {
-        let signature = source + "\n" + context + "\n" + signature
-        if let index = items.firstIndex(where: { $0.signature == signature && $0.origin == origin && $0.listRead == listRead && $0.recoveredAt == nil }) {
-            var problem = items.remove(at: index)
-            problem.count += 1
-            problem.occurredAt = .now
-            problem.describe = describe
-            problem.userFacing = userFacing ?? problem.userFacing
-            items.insert(problem, at: 0)
-            return problem
-        }
-        let problem = AppProblem(source: source, origin: origin, listRead: listRead, context: context, describe: describe, userFacing: userFacing, signature: signature)
-        items.insert(problem, at: 0)
-        if items.count > Self.limit { items.removeLast(items.count - Self.limit) }
-        return problem
-    }
-    func recover(source: String, origin: AppProblem.Origin?, through: Date, context: String? = nil) {
-        var next = items
-        var changed = false
-        for i in next.indices where next[i].source == source && next[i].origin == origin
-            && (context == nil || next[i].context == context)
-            && next[i].recoveredAt == nil && next[i].occurredAt <= through {
-            next[i].recoveredAt = .now
-            changed = true
-        }
-        if changed { items = next }
-    }
-    func clear(_ id: UUID) { items.removeAll { $0.id == id } }
-    func clearAll() { items.removeAll() }
-}
-
 @MainActor
 final class RecoveryProblems: ObservableObject {
     private let client = RemoteClient()
@@ -260,6 +133,7 @@ struct ProblemsView: View {
     var body: some View {
         NavigationStack {
             List {
+                if let failure = store.storageFailure { Text(failure).foregroundStyle(.secondary) }
                 if let failure = recoveryProblems.directoryFailure { Text(failure).foregroundStyle(.secondary) }
                 ForEach(recoveryProblems.devices, id: \.peerId) { device in
                     let entries = recoveryProblems.recoveries[device.peerId, default: []]
@@ -283,7 +157,7 @@ struct ProblemsView: View {
                 }
                 ForEach(store.items) { problem in
                     NavigationLink {
-                        ProblemDetailView(problem: problem)
+                        ProblemDetailView(id: problem.id)
                     } label: {
                         HStack(alignment: .top, spacing: 12) {
                             Image(systemName: "exclamationmark.triangle").foregroundStyle(.orange).padding(.top, 2)
@@ -294,22 +168,22 @@ struct ProblemsView: View {
                                     if problem.count > 1 { Text("×\(problem.count)").font(.caption.monospacedDigit()).foregroundStyle(.secondary) }
                                     Text(problem.occurredAt, format: .dateTime.hour().minute()).font(.caption).foregroundStyle(.secondary)
                                 }
-                                if let explanation = problem.explanation { Text(explanation).font(.callout).lineLimit(2) }
+                                if !problem.explanation.isEmpty { Text(problem.explanation).font(.callout).lineLimit(2) }
                                 if !problem.subtitle.isEmpty { Text(problem.subtitle).font(.callout).foregroundStyle(.secondary).lineLimit(2) }
                             }
                         }.padding(.vertical, 6)
                     }
-                    .swipeActions { Button(L10n.text("清除"), role: .destructive) { store.clear(problem.id) } }
+                    .swipeActions { Button(L10n.text("清除"), role: .destructive) { store.clear(problem) } }
                     .contextMenu { Button(L10n.text("复制诊断"), systemImage: "doc.on.doc") { UIPasteboard.general.string = problem.diagnostic } }
                 }
             }
             .overlay {
-                if store.items.isEmpty && recoveryProblems.recoveries.values.allSatisfy(\.isEmpty) && recoveryProblems.failures.isEmpty && recoveryProblems.directoryFailure == nil {
+                if store.items.isEmpty && store.storageFailure == nil && recoveryProblems.recoveries.values.allSatisfy(\.isEmpty) && recoveryProblems.failures.isEmpty && recoveryProblems.directoryFailure == nil {
                     ContentUnavailableView(L10n.text("没有问题"), systemImage: "checkmark.circle").allowsHitTesting(false)
                 }
             }
-            .task { await recoveryProblems.load() }
-            .refreshable { await recoveryProblems.load() }
+            .task { await store.reload(); await recoveryProblems.load() }
+            .refreshable { await store.reload(); await recoveryProblems.load() }
             .alert(L10n.text("放弃恢复？"), isPresented: Binding(
                 get: { pendingDiscard != nil },
                 set: { if !$0 { pendingDiscard = nil } }
@@ -330,31 +204,36 @@ struct ProblemsView: View {
 }
 
 private struct ProblemDetailView: View {
-    let problem: AppProblem
+    let id: String
+    @ObservedObject private var store = ProblemStore.shared
     @State private var copied = false
     @Environment(\.dismiss) private var dismiss
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 16) {
-                Text(problem.title).font(.title2.weight(.semibold))
-                if !problem.subtitle.isEmpty { Text(problem.subtitle).foregroundStyle(.secondary) }
-                Text(problem.count > 1 ? L10n.text("{0}，共 {1} 次", problem.occurredAt.formatted(), problem.count) : problem.occurredAt.formatted()).font(.caption).foregroundStyle(.secondary)
-                if let explanation = problem.explanation { Text(explanation) }
-                Divider()
-                if problem.explanation != nil { Text(L10n.text("诊断详情")).font(.caption.weight(.medium)).foregroundStyle(.secondary) }
-                Text(problem.detail).font(.callout.monospaced()).frame(maxWidth: .infinity, alignment: .leading)
-            }.textSelection(.enabled).padding(20)
-        }
-        .navigationTitle(L10n.text("问题详情")).navigationBarTitleDisplayMode(.inline)
-        .toolbar {
-            ToolbarItem(placement: .primaryAction) {
-                Button(copied ? L10n.text("已复制") : L10n.text("复制诊断")) {
-                    UIPasteboard.general.string = problem.diagnostic; copied = true
+        if let problem = store.items.first(where: { $0.id == id }) {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    Text(problem.title).font(.title2.weight(.semibold))
+                    if !problem.subtitle.isEmpty { Text(problem.subtitle).foregroundStyle(.secondary) }
+                    Text(problem.count > 1 ? L10n.text("{0}，共 {1} 次", problem.firstOccurredAt.formatted() + " – " + problem.occurredAt.formatted(), problem.count) : problem.occurredAt.formatted()).font(.caption).foregroundStyle(.secondary)
+                    if !problem.explanation.isEmpty { Text(problem.explanation) }
+                    Divider()
+                    if !problem.explanation.isEmpty { Text(L10n.text("诊断详情")).font(.caption.weight(.medium)).foregroundStyle(.secondary) }
+                    Text(problem.detail).font(.callout.monospaced()).frame(maxWidth: .infinity, alignment: .leading)
+                }.textSelection(.enabled).padding(20)
+            }
+            .navigationTitle(L10n.text("问题详情")).navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .primaryAction) {
+                    Button(copied ? L10n.text("已复制") : L10n.text("复制诊断")) {
+                        UIPasteboard.general.string = problem.diagnostic; copied = true
+                    }
+                }
+                ToolbarItem(placement: .bottomBar) {
+                    Button(L10n.text("清除此条问题"), role: .destructive) { ProblemStore.shared.clear(problem); dismiss() }
                 }
             }
-            ToolbarItem(placement: .bottomBar) {
-                Button(L10n.text("清除此条问题"), role: .destructive) { ProblemStore.shared.clear(problem.id); dismiss() }
-            }
+        } else {
+            ContentUnavailableView(L10n.text("此条问题已清除"), systemImage: "checkmark.circle")
         }
     }
 }

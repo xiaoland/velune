@@ -103,16 +103,18 @@ final class ConversationModel: ObservableObject {
 
     func dismissFailure(_ id: String) async {
         guard let shown = snapshot, shown.followUp.failureNotice?.id == id, peer != "preview" else { return }
+        let work = await ProblemStore.shared.begin()
         do {
             try await client.application(peer, operation: .conversationWrite) { app in
                 try app.dismissConversationFailure(runtimeId: shown.contextRuntimeId,
                     conversationId: shown.conversation.id, failureId: id)
             }
+            ProblemStore.shared.recover(key: "dismiss-notice:" + id, origin: .conversation(target), work: work)
             if snapshot?.conversation.id == shown.conversation.id { await reload() }
         } catch is CancellationError {
             return
         } catch {
-            report(error, source: "忽略此提示")
+            report(error, source: "忽略此提示", work: work, key: "dismiss-notice:" + id)
         }
     }
     var runtimeID: String { composer.runtimeID }
@@ -134,9 +136,9 @@ final class ConversationModel: ObservableObject {
         composer.restore(state)
     }
 
-    func report(_ error: Error, source: String) {
+    func report(_ error: Error, source: String, work: ProblemWork?, key: String? = nil) {
         failure = conversationFailure(error)
-        ProblemStore.shared.record(error, source: source, context: problemContext, origin: .conversation(target))
+        ProblemStore.shared.record(error, source: source, context: problemContext, origin: .conversation(target), work: work, key: key)
     }
     func resumeReading() { receipts.resume() }
     func beginVisit() { receipts.beginVisit() }
@@ -149,7 +151,7 @@ final class ConversationModel: ObservableObject {
         guard peer != "preview", !opening, snapshot == nil else { return }
         opening = true
         defer { opening = false }
-        let started = Date.now
+        let work = await ProblemStore.shared.begin()
         do {
             if let address = target.address {
                 let version = transcriptVersion
@@ -158,12 +160,12 @@ final class ConversationModel: ObservableObject {
                 guard installTranscript(next, requestedAt: version) else { throw MobileError.unavailable }
             }
             if snapshot != nil {
-                ProblemStore.shared.recover(source: "读取会话", origin: .conversation(target), through: started)
+                ProblemStore.shared.recover(key: "open-conversation", origin: .conversation(target), work: work)
             }
             failure = nil
         } catch {
             guard !Task.isCancelled else { return }
-            report(error, source: "读取会话")
+            report(error, source: "读取会话", work: work, key: "open-conversation")
         }
         loading = false
         await composer.pollComposer(recoverSubmission: true)
@@ -273,15 +275,17 @@ final class ConversationModel: ObservableObject {
             loadingOlderHistory = true
             defer { loadingOlderHistory = false }
             let requestedAt = transcript.requestVersion
+            let work = await ProblemStore.shared.begin()
             do {
                 let refreshed = try await client.application(peer, operation: .conversationRead) {
                     try $0.openConversation(runtimeId: current.conversation.runtimeId, conversationId: current.conversation.id)
                 }
                 if !Task.isCancelled, let next = refreshed.snapshot, installTranscript(next, requestedAt: requestedAt) {
+                    ProblemStore.shared.recover(key: "read-history", origin: .conversation(target), work: work)
                     historyNeedsRefresh = false; historyFailure = nil
                 }
             } catch {
-                if !Task.isCancelled { report(error, source: "重新读取历史") }
+                if !Task.isCancelled { report(error, source: "重新读取历史", work: work, key: "read-history") }
             }
         } else {
             await composer.pollComposer()
@@ -303,6 +307,7 @@ final class ConversationModel: ObservableObject {
             return
         }
         let requestedAt = transcript.requestVersion
+        let work = await ProblemStore.shared.begin()
         do {
             if transcript.needsFullSnapshot {
                 try await readFullTranscript(current, requestedAt: requestedAt)
@@ -321,19 +326,19 @@ final class ConversationModel: ObservableObject {
                     if !busy, clearFailureOnRead { recoverReadFailure() }
                 }
             }
+            ProblemStore.shared.recover(key: "poll-conversation", origin: .conversation(target), work: work)
             if !busy, clearFailureOnRead { failure = nil }
         } catch {
-            if !Task.isCancelled, requestedAt == transcript.requestVersion, !busy { reportReadFailure(error) }
+            if !Task.isCancelled, requestedAt == transcript.requestVersion, !busy { reportReadFailure(error, work: work) }
         }
     }
 
     private func recoverReadFailure() {
         failure = nil
-        ProblemStore.shared.recover(source: "更新会话", origin: .conversation(target), through: .now)
     }
 
-    private func reportReadFailure(_ error: Error) {
-        report(error, source: "更新会话")
+    private func reportReadFailure(_ error: Error, work: ProblemWork?) {
+        report(error, source: "更新会话", work: work, key: "poll-conversation")
         clearFailureOnRead = true
     }
 
@@ -344,19 +349,20 @@ final class ConversationModel: ObservableObject {
 
     // Install a delta before the next watch is built. Only a missing or unusable
     // delta needs a separate read, which the caller can schedule independently.
-    func applyChange(_ update: SnapshotUpdate, for watch: ConversationWatch, observation: ConversationObservation? = nil) -> (@MainActor () async -> Void)? {
+    func applyChange(_ update: SnapshotUpdate, for watch: ConversationWatch, observation: ConversationObservation? = nil, work: ProblemWork? = nil) -> (@MainActor () async -> Void)? {
         guard let current = snapshot, current.cursor == watch.since,
               current.contextRuntimeId == watch.runtimeId,
               current.conversation.id == watch.conversationId, !busy else { return nil }
+        if let observation {
+            ProblemStore.shared.observe(observation, source: "观察会话", context: problemContext, origin: .conversation(target), work: work)
+        }
+        ProblemStore.shared.recover(key: "poll-conversation", origin: .conversation(target), work: work)
         if let observation, observation.cursor != transcript.observationCursor {
             transcript.observationCursor = observation.cursor
-            let source = "观察会话"
             if let failure = observation.failure {
                 observationFailure = L10n.text("会话内容可能过期") + "\n" + L10n.diagnostic(failure.message)
-                ProblemStore.shared.record(failure, source: source, context: problemContext, origin: .conversation(target))
             } else {
                 observationFailure = nil
-                ProblemStore.shared.recover(source: source, origin: .conversation(target), through: .now)
             }
         }
         let requestedAt = transcript.requestVersion
@@ -371,9 +377,13 @@ final class ConversationModel: ObservableObject {
         }
         return { [self] in
             guard !Task.isCancelled, requestedAt == transcript.requestVersion else { return }
-            do { try await readFullTranscript(current, requestedAt: requestedAt) }
+            let work = await ProblemStore.shared.begin()
+            do {
+                try await readFullTranscript(current, requestedAt: requestedAt)
+                ProblemStore.shared.recover(key: "poll-conversation", origin: .conversation(target), work: work)
+            }
             catch {
-                if !Task.isCancelled, !busy, requestedAt == transcript.requestVersion { reportReadFailure(error) }
+                if !Task.isCancelled, !busy, requestedAt == transcript.requestVersion { reportReadFailure(error, work: work) }
             }
         }
     }
@@ -468,14 +478,16 @@ final class ConversationModel: ObservableObject {
 
     func loadPayload(_ id: String) async {
         guard let current = snapshot, transcript.message(id) != nil else { return }
+        let work = await ProblemStore.shared.begin()
         do {
             let loaded = try await client.application(peer, operation: .conversationRead) {
                 try $0.messagePayloads(runtimeId: current.contextRuntimeId, conversationId: current.conversation.id, messageIds: [id])
             }
+            ProblemStore.shared.recover(key: "message-payload:" + id, origin: .conversation(target), work: work)
             guard !Task.isCancelled, transcript.cachePayloads(loaded, for: current) else { return }
             objectWillChange.send()
         } catch {
-            if !Task.isCancelled, snapshot?.cursor == current.cursor { report(error, source: "读取完整内容") }
+            if !Task.isCancelled, snapshot?.cursor == current.cursor { report(error, source: "读取完整内容", work: work, key: "message-payload:" + id) }
         }
     }
 
@@ -498,9 +510,10 @@ final class ConversationModel: ObservableObject {
                 }
                 guard let created = result.snapshot else { throw MobileError.missingConversation }
                 opened(ConversationTarget(created.conversation, peer: self.peer))
+                ProblemStore.shared.recover(key: "fork:" + userMessageID, origin: .conversation(self.target), work: ProblemWork.current)
             } catch {
                 issue = conversationFailure(error)
-                self.report(error, source: "创建分叉会话")
+                self.report(error, source: "创建分叉会话", work: ProblemWork.current, key: "fork:" + userMessageID)
             }
         }
     }
@@ -518,11 +531,22 @@ final class ConversationModel: ObservableObject {
     func scrollToLatest() { following = true; scrollRequest = .init(item: nil) }
     func jump(to item: String) { following = false; scrollRequest = .init(item: item) }
 
-    func act(_ source: String, _ body: @escaping () async throws -> Void) {
+    func act(_ source: String, problemKey: String? = nil, problemOrigin: AppProblem.Origin? = nil, _ body: @escaping () async throws -> Void) {
         intents.submit {
             self.busy = true
             self.failure = nil
-            do { try await body() } catch { self.report(error, source: source) }
+            let work = await ProblemStore.shared.begin()
+            let origin = problemOrigin ?? .conversation(self.target)
+            await ProblemWork.$current.withValue(work) {
+                do {
+                    try await body()
+                    if let problemKey { ProblemStore.shared.recover(key: problemKey, origin: origin, work: work) }
+                } catch {
+                    self.failure = conversationFailure(error)
+                    ProblemStore.shared.record(error, source: source, context: self.problemContext,
+                                               origin: origin, work: work, key: problemKey)
+                }
+            }
             self.busy = false
             await self.composer.pollComposer(recoverSubmission: true)
         }

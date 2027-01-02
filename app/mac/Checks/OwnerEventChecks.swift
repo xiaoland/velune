@@ -271,10 +271,15 @@ private func awaitData(_ transport: Transport, _ cursor: inout DataCursor,
     defer { _ = try? transport.close() }
     let runtime = RuntimeInstance(enabled: true, id: "synthetic", name: "Synthetic Claude",
                                   typeId: .claudeCode, gatewayId: "default", settings: [:])
-    let legacy = DiagnosticProblem(id: UUID().uuidString, occurredAtUnixMs: 1, source: runtime.name, detail: "legacy journal item",
-        code: nil, phase: nil, operationId: nil, peerId: nil, activityKey: nil, resolvedAtUnixMs: nil, failureClass: .defect)
     try problemWorkerResultForCheck {
-        try transport.telemetryResult.get().binding.recordProblem(scope: transport.stateDirectory.path, problem: legacy)
+        let binding = try transport.telemetryResult.get().binding
+        let scope = transport.stateDirectory.path
+        let attempt = try binding.beginProblemAttempt(scope: scope)
+        let activity = ProblemActivity(id: "independent-check", operation: LocalizedText(template: runtime.name, args: []),
+                                       subject: "Synthetic check", conversationId: nil, peerId: nil)
+        _ = try binding.applyProblemEvent(scope: scope, event: .failed(activity: activity, attempt: attempt,
+            failure: Failure(message: "independent journal item", code: "synthetic", phase: "check", currentRevision: nil, failureClass: .defect),
+            occurredAtUnixMs: 1, operationId: nil, userFacing: nil))
     }
     let device = DeviceStore(transport: transport)
     var snapshot = try transport.list()
@@ -322,7 +327,7 @@ private func awaitData(_ transport: Transport, _ cursor: inout DataCursor,
     let records = replay.problems
     let activeHistory = records.filter { $0.code == "helper_refused" && $0.phase == "helper" && $0.resolvedAt == nil }
     guard records.count == 5,
-          records.contains(where: { $0.detail == "legacy journal item" }),
+          records.contains(where: { $0.detail == "independent journal item" }),
           activeHistory.count == 2, Set(activeHistory.map(\.title)).count == 2,
           activeHistory.allSatisfy({ $0.userFacing?.recovery == [.copyDiagnostics] }),
           records.contains(where: { $0.code == "list_refused" && $0.phase == "history_index" && $0.resolvedAt != nil }),
@@ -330,7 +335,7 @@ private func awaitData(_ transport: Transport, _ cursor: inout DataCursor,
               $0.code == "probe_timeout" && $0.phase == "executable_resolution" && $0.resolvedAt == nil &&
               $0.detail.contains("/synthetic/cage/claude") && !$0.detail.contains("ProbeTimeout")
           }),
-          records.filter({ $0.detail != "legacy journal item" }).allSatisfy({ $0.subject?.contains(runtime.name) == true }) else {
+          records.filter({ $0.detail != "independent journal item" }).allSatisfy({ $0.subject?.contains(runtime.name) == true }) else {
         throw TransportError.rejected("history problem replay lost a stage, cause, runtime, or recovery")
     }
     print("PASS history journal replay preserves independently resolved sources, stages and structured Cage probe timeout")

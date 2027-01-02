@@ -127,16 +127,18 @@ extension ConversationComposerSession {
 
     private func startImport(_ item: ComposerAttachmentImport) {
         Task {
+            let work = await ProblemStore.shared.begin()
             do {
                 let payload = try await item.read()
                 guard imports.beginUpload(item.id, payload: payload) else { return }
                 let attachment = try await client.application(peer, operation: .conversationWrite) { try payload.upload(to: $0) }
+                ProblemStore.shared.recover(key: "attachment-import:" + item.id, origin: .conversation(target), work: work)
                 guard imports.remove(item.id) else { return }
                 inputAttachments.append(attachment)
                 composerChanged()
             } catch {
                 guard imports.fail(item.id, issue: mobileError(error)) else { return }
-                report(error, source: "添加附件")
+                report(error, source: "添加附件", work: work, key: "attachment-import:" + item.id)
             }
         }
     }

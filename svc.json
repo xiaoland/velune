@@ -151,6 +151,10 @@
       "audience": "agent",
       "argv": ["python3", "scripts/host_admission.py", "run", "--label", "preview-macos", "--", "python3", "scripts/macos-preview.py"]
     },
+    "build-ios-device": {
+      "audience": "agent",
+      "argv": ["python3", "scripts/host_admission.py", "run", "--label", "build-ios-device", "--", "bash", "scripts/build-ios.sh", "iphoneos", "--profile", "dev"]
+    },
     "build-ios": {
       "audience": "agent",
       "argv": ["python3", "scripts/host_admission.py", "run", "--label", "build-ios", "--", "bash", "scripts/build-ios.sh", "--profile", "dev"],

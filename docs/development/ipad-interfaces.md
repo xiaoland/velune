@@ -23,3 +23,16 @@
 - 在 [Sources](../../app/ios/Sources) 下按业务新增 Swift 文件，Xcode 同步目录会自动收录。仅用于调试的文件放在 [Debug](../../app/ios/Sources/Debug)，并用 `#if DEBUG` 包住。目录名本身不会排除编译。
 - 横向用 `--preview-side-chat` 打开 UIKit 工作区。单独的 `--preview` 打开旧版 SwiftUI 工作区。见[额度与单栏导航](native-clients.md#检查-ipad-额度与-iphone-单栏导航)和[会话列表与标签栏](native-clients.md#检查-ipad-会话列表和标签栏)。
 - [验收步骤](../../app/ios/Sources/Debug/Acceptance/Acceptance.swift) 集中声明设备范围，再分派到不同操作。涉及远程设备、系统菜单和实体键盘时，按[真机验收](validation.md#ipad-与-iphone-真机验收)核对实际结果。
+
+## 问题记录的生命周期
+
+[ProblemStore](../../app/ios/Sources/Settings/ProblemStore.swift) 是进程内共享的界面投影。所有窗口与旧版 SwiftUI 设置共用 iPad scope，从 [Rust 问题入口](rust-interfaces.md#问题记录的生命周期) 读取记录 ID、发生次数、首末时间、结束状态与恢复选项。后台串行 worker 获取尝试、提交事件并读取快照；主线程按已提交 revision 安装，记录相同时保持原有界面状态。关闭使用选择时所见记录 ID 与尝试水位。
+
+问题事件使用两条提交路径。
+
+- 异步请求、后台任务、可能跨越其他操作的工作在真正开始前通过 `await ProblemStore.begin()` 取得 `ProblemWork`。失败回执和重放携带原尝试，已知成功提交相同活动的恢复。
+- 主线程上不挂起的短同步操作（窗口恢复解码、窗口状态编码和 UserDefaults 保存）结束后立即调用 `finishSynchronous`。调用直接向串行日志队列提交一个分配水位及应用事件的工作项，主线程继续执行，入队顺序就是同步操作结算顺序。稳定活动键的成功由核心归约为恢复；没有未结活动时快照 revision 不变、无问题事件写入及界面刷新。核心预留水位号段的持久化仍由后台负责。跨 await 或后台调度的操作使用开始前取号路径。
+
+会话操作的异步意图传递同一尝试，内部已处理的失败不再向外层重复报告。活动身份使用设备、会话、草稿、提交编号等业务键。整理、重命名和删除的回执按操作与会话或分段身份传递结构化失败及已确认的成功事实。真实完整列表读取调用 `reconcileConfigurationProblems`，分页、缓存及写操作附带的投影只用于显示。宿主会话状态通过 `Observed` 传递宿主游标以及读取水位。当场可修改的校验失败仍在原操作界面提示。
+
+问题页由 [DeviceProblemsViewController](../../app/ios/Sources/Settings/DeviceProblemsViewController.swift) 与 [Problems](../../app/ios/Sources/Settings/Problems.swift) 消费同一个共享投影。Journal 写入失败在问题页呈现，避免递归上报。[ProblemJournalChecks](../../app/ios/Sources/Debug/Checks/ProblemJournalChecks.swift) 使用隔离目录核对重复回放、两次失败、成功恢复、陈旧关闭、关闭重放、两窗口一致、启动迟到结果、重新打开日志，以及同步结算顺序与健康成功的 revision 不变。

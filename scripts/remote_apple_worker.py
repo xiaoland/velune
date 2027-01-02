@@ -79,10 +79,11 @@ def output(args):
     return subprocess.check_output(args, text=True).strip()
 
 
-def artifact_path(target):
+def artifact_path(target, profile="dev"):
     if target not in TARGETS:
         raise ValueError(f"不支持的 Apple target：{target}")
-    return Path(target) / "debug/deps/velune-apple-link"
+    directory = {"release": "release", "dev": "debug"}[profile]
+    return Path(target) / directory / "deps/velune-apple-link"
 
 
 def rust_channel(source):
@@ -164,11 +165,11 @@ def clean_inputs(directory):
             path.rmdir()
 
 
-def main(root, target):
+def main(root, target, profile="dev"):
     check_start_space(root)
     source = Path.cwd()
     target_dir = Path(os.environ["CARGO_TARGET_DIR"])
-    directory = target_dir / artifact_path(target)
+    directory = target_dir / artifact_path(target, profile)
     directory.mkdir(parents=True, exist_ok=True)
     initial_free = shutil.disk_usage(root).free
     initial_target = int(output(["du", "-sk", target_dir]).split()[0]) * 1024
@@ -199,7 +200,7 @@ def main(root, target):
                    deployment: version, f"CC_{suffix}": cc, f"AR_{suffix}": str(wrappers / "zigar"),
                    f"RANLIB_{suffix}": str(wrappers / "zigranlib"), "VELUNE_APPLE_RUST_SYSROOT": sysroot,
                    "VELUNE_APPLE_LINK_INPUTS": str(directory), "VELUNE_REMOTE_APPLE_BUILD": "1"}
-    command = ["cargo", "build", "--locked", "--target", target, "--profile", "dev"]
+    command = ["cargo", "build", "--locked", "--target", target, "--profile", profile]
     start = time.monotonic()
     setup_seconds = start - setup_started
     if target == "aarch64-apple-darwin":
@@ -241,4 +242,4 @@ def main(root, target):
 
 
 if __name__ == "__main__":
-    main(Path(sys.argv[1]), sys.argv[2])
+    main(Path(sys.argv[1]), *sys.argv[2:])

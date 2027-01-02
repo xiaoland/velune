@@ -2,10 +2,10 @@ import UIKit
 
 /// Also usable from Settings before a workspace exists.
 final class DeviceProblemsViewController: DeviceSettingsListController {
-    private let store = ProblemStore.shared
+    private let store: ProblemStore
     private let windowStore: WindowStore?
     private let browsers: DeviceLists?
-    private let selected: UUID?
+    private let selected: String?
     private let remoteSelection: RecoveryProblems.Selection?
     private let recovery: RecoveryProblems
     private var recoveryRows: [String: RecoveryProblems.Selection] = [:]
@@ -13,15 +13,18 @@ final class DeviceProblemsViewController: DeviceSettingsListController {
     private var readAction: String?
     private var retryFailure: String?
     private lazy var clearAllItem = UIBarButtonItem(title: L10n.text("全部清除"), primaryAction: UIAction { [weak self] _ in
-        self?.confirm(L10n.text("清除本机问题记录？"), message: L10n.text("将删除此设备上的诊断记录。"),
-                      action: L10n.text("全部清除")) { ProblemStore.shared.clearAll() }
+        guard let self else { return }
+        let seen = self.store.items
+        self.confirm(L10n.text("清除本机问题记录？"), message: L10n.text("将删除此设备上的诊断记录。"),
+                     action: L10n.text("全部清除")) { self.store.clearAll(seen) }
     })
 
     var openConversation: ((ConversationTarget) -> Void)?
     var openDevice: ((String) -> Void)?
 
-    init(windowStore: WindowStore? = nil, browsers: DeviceLists? = nil, selected: UUID? = nil, remote: RecoveryProblems.Selection? = nil,
-         recovery: RecoveryProblems? = nil) {
+    init(windowStore: WindowStore? = nil, browsers: DeviceLists? = nil, selected: String? = nil, remote: RecoveryProblems.Selection? = nil,
+         recovery: RecoveryProblems? = nil, store: ProblemStore? = nil) {
+        self.store = store ?? .shared
         self.windowStore = windowStore
         self.browsers = browsers
         self.selected = selected
@@ -53,6 +56,7 @@ final class DeviceProblemsViewController: DeviceSettingsListController {
     private func reload() {
         guard read == nil else { return }
         read = Task { [weak self, recovery] in
+            await self?.store.reload()
             await recovery.load()
             self?.read = nil
             self?.list.refreshControl?.endRefreshing()
@@ -68,6 +72,7 @@ final class DeviceProblemsViewController: DeviceSettingsListController {
         recoveryRows.removeAll(keepingCapacity: true)
         var remote: [Row] = []
         if let failure = recovery.directoryFailure { remote.append(Row(id: "directory", title: failure)) }
+        if let failure = store.storageFailure { remote.append(Row(id: "problem-storage", title: failure)) }
         for device in recovery.devices {
             let peer = device.peerId
             if let failure = recovery.failures[peer] {
@@ -79,8 +84,8 @@ final class DeviceProblemsViewController: DeviceSettingsListController {
                 remote.append(Row(id: id, title: L10n.text("无法恢复远端轮次"), detail: device.name, disclosure: true))
             }
         }
-        let pending = store.items.filter { $0.recoveredAt == nil }.map(recordRow)
-        let history = store.items.filter { $0.recoveredAt != nil }.map(recordRow)
+        let pending = store.items.filter { $0.isOpen }.map(recordRow)
+        let history = store.items.filter { !$0.isOpen }.map(recordRow)
         let empty = pending.isEmpty && remote.isEmpty && history.isEmpty
         return [(L10n.text("轮次恢复"), remote),
                 (L10n.text("待处理"), empty && !recovery.busy ? [Row(id: "empty", title: L10n.text("没有问题"))] : pending),
@@ -88,19 +93,19 @@ final class DeviceProblemsViewController: DeviceSettingsListController {
     }
 
     private func recordRow(_ problem: AppProblem) -> Row {
-        Row(id: problem.id.uuidString, title: problem.title,
-            detail: [problem.explanation ?? "", problem.subtitle, problem.occurredAt.formatted(), problem.count > 1 ? L10n.text("共 {value} 次", problem.count) : ""]
+        Row(id: problem.id, title: problem.title,
+            detail: [problem.explanation, problem.subtitle, problem.occurredAt.formatted(), problem.count > 1 ? L10n.text("共 {value} 次", problem.count) : ""]
                 .filter { !$0.isEmpty }.joined(separator: "\n"),
             disclosure: true, menu: true)
     }
 
     private func details() -> [(String, [Row])] {
         guard let problem else { return [("", [Row(id: "empty", title: L10n.text("此条问题已清除"))])] }
-        let status = problem.recoveredAt.map { L10n.text("已于 {value} 恢复", $0.formatted()) } ?? L10n.text("待处理")
+        let status = problem.record.status == .recovered ? (problem.recoveredAt.map { L10n.text("已于 {value} 恢复", $0.formatted()) } ?? problem.stateText) : problem.stateText
         let buttons = recoveryButtons(for: problem)
         var operations: [Row] = []
         switch problem.origin {
-        case .conversation(let target) where canOpen(target.peer) && target.conversation.map({ !buttons.contains(.conversation($0)) }) == true:
+        case .conversation(let peer, let id, _) where canOpen(peer) && !buttons.contains(.conversation(id)):
             operations.append(Row(id: "origin", title: L10n.text("打开来源会话"), action: true))
         case .device(let peer) where openDevice != nil && windowStore?.directory.state?.contacts.contains(where: { $0.peerId == peer && $0.hostsSessions }) == true:
             operations.append(Row(id: "origin", title: L10n.text("查看设备详情"), action: true))
@@ -118,7 +123,7 @@ final class DeviceProblemsViewController: DeviceSettingsListController {
         }
         if let retryFailure { operations.append(Row(id: "error", title: retryFailure)) }
         return [(status, [Row(id: "summary", title: problem.title,
-                              detail: [problem.explanation ?? "", problem.subtitle, problem.occurredAt.formatted()].filter { !$0.isEmpty }.joined(separator: "\n"))]),
+                              detail: [problem.explanation, problem.subtitle, problem.firstOccurredAt.formatted(), problem.count > 1 ? L10n.text("末次发生") + " " + problem.occurredAt.formatted() : ""].filter { !$0.isEmpty }.joined(separator: "\n"))]),
                 ("", operations),
                 (L10n.text("诊断"), [
                     Row(id: "diagnostic", title: problem.detail),
@@ -159,7 +164,7 @@ final class DeviceProblemsViewController: DeviceSettingsListController {
     }
 
     private func recoveryButtons(for problem: AppProblem) -> [ProblemRecoveryButton] {
-        guard problem.recoveredAt == nil, let peer = problem.origin?.peer, windowStore?.directory.isConnected(peer) == true else { return [] }
+        guard problem.isOpen, let peer = problem.origin?.peer, windowStore?.directory.isConnected(peer) == true else { return [] }
         let browser = browsers?.browser(peer)
         var settings: [String: Bool] = [:]
         if let browser, !browser.isPreview {
@@ -168,12 +173,13 @@ final class DeviceProblemsViewController: DeviceSettingsListController {
                 settings[runtime.id] = issue.field.map { browser.supportsExecutableDiscovery(runtime, field: $0) } ?? false
             }
         }
-        return problemRecoveryButtons(problem.userFacing?.recovery ?? [], listRead: problem.listRead, canUsePeer: true,
+        return problemRecoveryButtons(problem.userFacing.recovery, listRead: problem.listRead, canUsePeer: true,
                                       settings: settings).filter { button in
             switch button {
             case .conversation: canOpen(peer)
             case .settings: navigationController != nil
-            case .reloadList, .refresh: browser?.isPreview == false
+            case .reloadList: browser?.isPreview == false
+            case .refresh: browser?.isPreview == false && !conversationRead(problem)
             }
         }
     }
@@ -197,7 +203,7 @@ final class DeviceProblemsViewController: DeviceSettingsListController {
                 await browser.refresh()
                 if browser.failed {
                     self?.retryFailure = self?.store.items.first {
-                        $0.source == "刷新会话列表" && $0.origin == .device(peer) && $0.recoveredAt == nil
+                        $0.source == "刷新会话列表" && $0.origin == .device(peer) && $0.isOpen
                     }?.detail
                 }
             }
@@ -221,37 +227,48 @@ final class DeviceProblemsViewController: DeviceSettingsListController {
         refreshRows()
     }
 
+    private func conversationRead(_ problem: AppProblem) -> Bool {
+        let activity = problem.record.activity.id
+        return activity.hasSuffix(":open-conversation") || activity.hasSuffix(":poll-conversation")
+    }
+
     private func canRetry(_ problem: AppProblem) -> Bool {
-        guard problem.recoveredAt == nil, problem.userFacing == nil else { return false }
+        guard problem.isOpen else { return false }
+        let activity = problem.record.activity.id
         switch problem.origin {
-        case nil: return windowStore != nil && problem.source == "设备连接"
+        case nil: return windowStore != nil && activity.hasSuffix(":device-connection")
         case .device(let peer):
-            return problem.source == "刷新会话列表" && windowStore?.directory.isConnected(peer) == true
-        case .conversation(let target):
-            return ["读取会话", "更新会话"].contains(problem.source) && target.conversation != nil && windowStore?.directory.isConnected(target.peer) == true
+            return problem.listRead && browsers?.browser(peer) != nil &&
+                !recoveryButtons(for: problem).contains(.reloadList)
+        case .conversation(let peer, _, _):
+            return windowStore?.directory.isConnected(peer) == true &&
+                conversationRead(problem)
         }
     }
 
     private func retry(_ problem: AppProblem) {
         guard read == nil, canRetry(problem), let windowStore else { return }
         retryFailure = nil
-        let started = Date.now
         readAction = "retry"
         read = Task { [weak self] in
             defer { self?.read = nil; self?.readAction = nil; self?.scheduleRefresh() }
-            do {
-                switch problem.origin {
-                case nil:
-                    await windowStore.directory.refresh()
-                    return
-                case .device(let peer):
-                    _ = try await windowStore.client.application(peer, operation: .configurationRead) { try $0.list() }
-                case .conversation(let target):
-                    guard let address = target.address else { return }
-                    _ = try await windowStore.client.fullTranscript(address)
+            switch problem.origin {
+            case nil:
+                await windowStore.directory.refresh()
+            case .device(let peer):
+                await self?.browsers?.browser(peer)?.refresh()
+            case .conversation(let peer, let id, _):
+                let work = await ProblemStore.shared.begin()
+                do {
+                    let found = try await windowStore.client.application(peer, operation: .conversationRead) { try $0.findConversation(conversationId: id) }
+                    guard let found else { throw MobileError.missingConversation }
+                    _ = try await windowStore.client.fullTranscript(ConversationAddress(found.conversation, peer: peer))
+                    self?.store.recover(problem, work: work)
+                } catch {
+                    self?.retryFailure = mobileError(error)
+                    self?.store.retryFailed(problem, error: error, work: work)
                 }
-                ProblemStore.shared.recover(source: problem.source, origin: problem.origin, through: started)
-            } catch { self?.retryFailure = mobileError(error) }
+            }
         }
         refreshRows()
     }
@@ -260,12 +277,12 @@ final class DeviceProblemsViewController: DeviceSettingsListController {
         if let problem {
             switch id {
             case "copy": UIPasteboard.general.string = problem.diagnostic
-            case "clear": clear(problem.id)
+            case "clear": clear(problem)
             case "retry": retry(problem)
             case "origin":
                 switch problem.origin {
                 case .device(let peer): openDevice?(peer)
-                case .conversation(let target) where canOpen(target.peer): openConversation?(target)
+                case .conversation(let peer, let id, _) where canOpen(peer): openListedConversation(id, peer: peer)
                 default: break
                 }
             default:
@@ -289,13 +306,13 @@ final class DeviceProblemsViewController: DeviceSettingsListController {
             }
         } else if let remote = recoveryRows[id] {
             pushDetails(remote: remote)
-        } else if let uuid = UUID(uuidString: id) {
-            pushDetails(selected: uuid)
+        } else if store.items.contains(where: { $0.id == id }) {
+            pushDetails(selected: id)
         }
     }
 
-    private func pushDetails(selected: UUID? = nil, remote: RecoveryProblems.Selection? = nil) {
-        let page = DeviceProblemsViewController(windowStore: windowStore, browsers: browsers, selected: selected, remote: remote, recovery: recovery)
+    private func pushDetails(selected: String? = nil, remote: RecoveryProblems.Selection? = nil) {
+        let page = DeviceProblemsViewController(windowStore: windowStore, browsers: browsers, selected: selected, remote: remote, recovery: recovery, store: store)
         page.openConversation = openConversation
         page.openDevice = openDevice
         navigationController?.pushViewController(page, animated: true)
@@ -305,8 +322,8 @@ final class DeviceProblemsViewController: DeviceSettingsListController {
     func acceptanceProblemRow(source: String, peer: String?) -> String? {
         guard selected == nil, remoteSelection == nil, let peer else { return nil }
         return store.items.first {
-            $0.source == source && $0.recoveredAt == nil && $0.origin?.peer == peer
-        }?.id.uuidString
+            $0.source == source && $0.isOpen && $0.origin?.peer == peer
+        }?.id
     }
 
     func acceptanceRecoveryRow(label: String, peer: String?) -> String? {
@@ -318,23 +335,23 @@ final class DeviceProblemsViewController: DeviceSettingsListController {
     }
     #endif
 
-    private func clear(_ id: UUID) {
+    private func clear(_ problem: AppProblem) {
         confirm(L10n.text("清除此条问题？"), message: L10n.text("将删除此设备上的诊断记录。"), action: L10n.text("清除")) { [weak self] in
-            ProblemStore.shared.clear(id)
-            if self?.selected == id { self?.navigationController?.popViewController(animated: true) }
+            self?.store.clear(problem)
+            if self?.selected == problem.id { self?.navigationController?.popViewController(animated: true) }
         }
     }
 
     override func actions(_ id: String) -> [UIMenuElement] {
-        guard let problem = store.items.first(where: { $0.id.uuidString == id }) else { return [] }
+        guard let problem = store.items.first(where: { $0.id == id }) else { return [] }
         return [UIAction(title: L10n.text("复制诊断")) { _ in UIPasteboard.general.string = problem.diagnostic },
-                UIAction(title: L10n.text("清除"), attributes: .destructive) { [weak self] _ in self?.clear(problem.id) }]
+                UIAction(title: L10n.text("清除"), attributes: .destructive) { [weak self] _ in self?.clear(problem) }]
     }
 
     override func swipe(_ id: String) -> UISwipeActionsConfiguration? {
-        guard let uuid = UUID(uuidString: id) else { return nil }
+        guard let problem = store.items.first(where: { $0.id == id }) else { return nil }
         let swipe = UISwipeActionsConfiguration(actions: [UIContextualAction(style: .destructive, title: L10n.text("清除")) { [weak self] _, _, done in
-            self?.clear(uuid)
+            self?.clear(problem)
             done(true)
         }])
         swipe.performsFirstActionWithFullSwipe = false

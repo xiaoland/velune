@@ -275,9 +275,11 @@ final class TranscriptAttachmentButton: UIButton {
         render()
         let (index, name) = (index, name)
         Task { [weak self] in
+            let work = await ProblemStore.shared.begin()
             do {
                 let data = try await model.attachmentContent(message, index: index)
                 let preview = try await AttachmentPreviewController.make(name: name, data: data)
+                ProblemStore.shared.recover(key: "open-attachment:\(message.id):\(index)", origin: .conversation(model.target), work: work)
                 guard let self, self.identity == identity, window != nil else { return }
                 opening = false
                 render()
@@ -287,7 +289,7 @@ final class TranscriptAttachmentButton: UIButton {
                     opening = false
                     render()
                 }
-                model.report(error, source: L10n.text("打开附件“{value}”", name))
+                model.report(error, source: L10n.text("打开附件“{value}”", name), work: work, key: "open-attachment:\(message.id):\(index)")
             }
         }
     }
@@ -296,11 +298,13 @@ final class TranscriptAttachmentButton: UIButton {
         guard let model, let message else { return }
         let (index, name) = (index, name)
         Task {
+            let work = await ProblemStore.shared.begin()
             do {
                 let data = try await model.attachmentContent(message, index: index)
                 guard let image = UIImage(data: data) else { throw MobileError.rejected(L10n.text("图片数据无法解码")) }
                 UIPasteboard.general.image = image
-            } catch { model.report(error, source: L10n.text("拷贝图片“{value}”", name)) }
+                ProblemStore.shared.recover(key: "copy-image:\(message.id):\(index)", origin: .conversation(model.target), work: work)
+            } catch { model.report(error, source: L10n.text("拷贝图片“{value}”", name), work: work, key: "copy-image:\(message.id):\(index)") }
         }
     }
 

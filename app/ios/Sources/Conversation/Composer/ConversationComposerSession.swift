@@ -39,9 +39,9 @@ final class ConversationComposerSession: ObservableObject {
 
     // These errors have their own recovery action in the composer. A second
     // conversation-wide failure would survive even after a successful retry.
-    func report(_ error: Error, source: String) {
+    func report(_ error: Error, source: String, work: ProblemWork?, key: String? = nil) {
         ProblemStore.shared.record(error, source: source, context: L10n.text("{0}（{1}）", target.title, String(peer.prefix(8))),
-                                   origin: .conversation(target))
+                                   origin: .conversation(target), work: work, key: key)
     }
 
     var quotaSnapshot: ComposerQuotaSnapshot?
@@ -398,10 +398,15 @@ extension ConversationComposerSession {
         targetWriteFailed ? L10n.text("{value}；重新选择以采用当前配置", mobileError(error)) : mobileError(error)
     }
     func syncDraft() async -> Bool {
-        do { try await flushComposer(); return true }
+        let work = await ProblemStore.shared.begin()
+        do {
+            try await flushComposer()
+            ProblemStore.shared.recover(key: "composer-save", origin: .conversation(target), work: work)
+            return true
+        }
         catch {
             composerFailure = composerError(error)
-            report(error, source: "同步输入")
+            report(error, source: "同步输入", work: work, key: "composer-save")
             return false
         }
     }
@@ -437,13 +442,15 @@ extension ConversationComposerSession {
     private func scheduleComposerSave(source: String) {
         composerSaveTask?.cancel()
         composerSaveTask = Task { [weak self] in
+            do { try await Task.sleep(for: .milliseconds(250)) } catch { return }
+            guard let self else { return }
+            let work = await ProblemStore.shared.begin()
             do {
-                try await Task.sleep(for: .milliseconds(250))
-                guard let self else { return }
                 try await self.flushComposer()
+                ProblemStore.shared.recover(key: "composer-save", origin: .conversation(self.target), work: work)
                 if self.preparedComposerTarget?.basis.runtimeId != self.runtimeID { await self.pollComposer() }
             } catch is CancellationError { }
-            catch { self?.composerFailure = self?.composerError(error); self?.report(error, source: source) }
+            catch { self.composerFailure = self.composerError(error); self.report(error, source: source, work: work, key: "composer-save") }
         }
     }
     func receiveComposer(_ input: ComposerInput, needsBinding: Bool = false) {
@@ -541,6 +548,7 @@ extension ConversationComposerSession {
                 Task { await pollComposer(recoverSubmission: recoverAgain) }
             }
         }
+        let work = await ProblemStore.shared.begin()
         do {
             if composerOwner == nil {
                 composerOwner = try await client.application(peer, operation: .conversationRead) { try $0.composerOwnerId() }
@@ -594,12 +602,13 @@ extension ConversationComposerSession {
             observeTarget(prepared.target)
             resolveExecutionEdit()
             try await flushComposer()
+            ProblemStore.shared.recover(key: "composer-read", origin: .conversation(target), work: work)
             composerFailure = nil
         } catch is CancellationError { return }
         catch {
             applyPermissionFailure(error)
             composerFailure = composerError(error)
-            report(error, source: "接续输入")
+            report(error, source: "接续输入", work: work, key: "composer-read")
         }
     }
     func carry(_ text: String) {
@@ -698,6 +707,7 @@ extension ConversationComposerSession {
         switchingInput = true
         defer { switchingInput = false }
         composerSaveTask?.cancel()
+        let work = await ProblemStore.shared.begin()
         do {
             try await flushComposer()
             if selected == nil {
@@ -709,9 +719,10 @@ extension ConversationComposerSession {
             guard let input = inputSync.observe(state, in: context) else { throw MobileError.unavailable }
             receiveComposer(input)
             draftDirectoryEntries = state.drafts
+            ProblemStore.shared.recover(key: "switch-draft", origin: .conversation(target), work: work)
             return true
         } catch {
-            report(error, source: "切换草稿")
+            report(error, source: "切换草稿", work: work, key: "switch-draft")
             switchingInput = false
             await pollComposer()
             return false

@@ -56,24 +56,35 @@ final class ReadReceipts {
         guard markingRead.insert(reference).inserted else { return nil }
         defer { markingRead.remove(reference) }
         let visitStarted = visitStarted
+        let work = await ProblemStore.shared.begin()
+        let origin = AppProblem.Origin.conversation(model.currentTarget)
         do {
             let receipt = try await model.client.application(model.peer, operation: .conversationWrite) { app in
                 try app.organizeConversations(conversations: [reference], change: .noteDisplayed(
                     viewingMs: UInt64(max(0, visitStarted.duration(to: .now) / .milliseconds(1)))))
             }
-            if let status = receipt.items.first?.status, let detail = status.managementDetail {
+            if let status = receipt.items.first?.status, status.managementDetail != nil {
                 if case .unknown = status { conflict(identity, listRevision: listRevision) }
-                if case .rejected(let failure) = status, failure.code == "read_state_conflict" { conflict(identity, listRevision: listRevision) }
-                ProblemStore.shared.record(detail, source: "标为已读", context: model.problemContext)
+                if case .rejected(let failure) = status, failure.code == "read_state_conflict" {
+                    conflict(identity, listRevision: listRevision)
+                    return nil
+                }
+                switch status {
+                case .unknown(let failure), .rejected(let failure), .partial(_, let failure):
+                    ProblemStore.shared.record(failure, source: "标为已读", context: model.problemContext, origin: origin, work: work, key: "mark-read")
+                default:
+                    break
+                }
                 return nil
             }
+            ProblemStore.shared.recover(key: "mark-read", origin: origin, work: work)
             if model.snapshot?.cursor == shown.cursor { seenCursor = shown.cursor }
             if conflictedRead?.identity == identity { conflictedRead = nil }
             switch receipt.listing {
             case .refreshed(let snapshot): return snapshot
             case .failed(let failure):
                 ProblemStore.shared.record(failure, source: "刷新会话列表", context: model.problemContext,
-                                           origin: .device(model.peer), listRead: true)
+                                           origin: .device(model.peer), work: work, key: "configuration-list")
             case .notAttempted: break
             }
             return nil
@@ -84,7 +95,7 @@ final class ReadReceipts {
                 conflict(identity, listRevision: listRevision)
                 return nil
             }
-            ProblemStore.shared.record(error, source: "标为已读", context: model.problemContext)
+            ProblemStore.shared.record(error, source: "标为已读", context: model.problemContext, origin: origin, work: work, key: "mark-read")
             return nil
         }
     }

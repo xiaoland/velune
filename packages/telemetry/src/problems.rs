@@ -11,7 +11,7 @@ use velune_application_api::{
     FailureClass, FailureDetails, LocalizedText, RecoveryAction, UserFacing,
 };
 
-#[derive(Clone, Debug, Serialize, Deserialize, uniffi::Record)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DiagnosticProblem {
     pub id: String,
     pub occurred_at_unix_ms: i64,
@@ -26,16 +26,12 @@ pub struct DiagnosticProblem {
     #[serde(default, rename = "class")]
     pub failure_class: FailureClass,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[uniffi(default = None)]
     pub title: Option<LocalizedText>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[uniffi(default = None)]
     pub explanation: Option<LocalizedText>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[uniffi(default = None)]
     pub recovery: Option<Vec<RecoveryAction>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    #[uniffi(default = [])]
     pub shutdown_work_ids: Vec<String>,
 }
 
@@ -152,7 +148,7 @@ impl ClientTelemetry {
         self.problem_transaction(scope, |_| Ok(()))
     }
 
-    // Transitional APIs. Remove after 7b moves all three clients to ProblemEvent.
+    // Legacy host observations and compatibility readers. Native clients use ProblemEvent.
     pub fn record_problem(&self, scope: &str, problem: DiagnosticProblem) -> Result<()> {
         if problem.id.trim().is_empty() || problem.source.trim().is_empty() {
             return Err(Error::InvalidProblemEvent);

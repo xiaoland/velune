@@ -17,13 +17,13 @@ final class DeviceDirectory: ObservableObject {
         }
     }
     private func follow() async {
+        await ProblemStore.shared.reload()
         var retry = 250
         while !Task.isCancelled {
-            let started = Date.now
+            var work = await ProblemStore.shared.begin()
             do {
                 try await RemoteService.shared.start(name: UIDevice.current.name)
                 let observer = try await RemoteService.shared.service { $0.observeState() }
-                var first = true
                 try await withTaskCancellationHandler {
                     while !Task.isCancelled {
                         let snapshot = try await withCheckedThrowingContinuation { continuation in
@@ -33,29 +33,27 @@ final class DeviceDirectory: ObservableObject {
                         }
                         guard !Task.isCancelled else { return }
                         if snapshot != state { state = snapshot }
-                        if first {
-                            first = false
-                            ProblemStore.shared.recover(source: "设备连接", origin: nil, through: started)
-                        }
+                        ProblemStore.shared.recover(key: "device-connection", work: work)
                         retry = 250
+                        work = await ProblemStore.shared.begin()
                     }
                 } onCancel: { observer.cancel() }
             } catch {
                 guard !Task.isCancelled else { return }
-                ProblemStore.shared.record(error, source: "设备连接")
+                ProblemStore.shared.record(error, source: "设备连接", work: work, key: "device-connection")
                 do { try await Task.sleep(for: .milliseconds(retry)) } catch { return }
                 retry = min(retry * 2, 4_000)
             }
         }
     }
     func refresh() async {
-        let started = Date.now
+        let work = await ProblemStore.shared.begin()
         do {
             try await RemoteService.shared.start(name: UIDevice.current.name)
             let next = try await RemoteService.shared.service { try $0.readState() }
             if next != state { state = next }
-            ProblemStore.shared.recover(source: "设备连接", origin: nil, through: started)
-        } catch { ProblemStore.shared.record(error, source: "设备连接") }
+            ProblemStore.shared.recover(key: "device-connection", work: work)
+        } catch { ProblemStore.shared.record(error, source: "设备连接", work: work, key: "device-connection") }
     }
 }
 

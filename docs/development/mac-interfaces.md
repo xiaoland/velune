@@ -63,11 +63,13 @@
 
 [DeviceProblemLog 与 MacProblemJournal](../../app/mac/DeviceProblemLog.swift) 通过 [Rust 问题入口](rust-interfaces.md#问题记录的生命周期) 安装已提交的 `ProblemSnapshot`。同一 state directory 的本机、远端和多个窗口共用一个 journal，设备按 `activity.peerId` 选择自己的记录。AppKit 使用核心记录 ID 选择行、复用详情窗与复制诊断。发生次数、首次和末次发生时间、结束状态，以及关闭时所见的 attempt 均来自该记录。
 
-- 请求在其实际 worker 开始时通过 `ProblemWork` 取得 core attempt，回执携带相同值回到主线程。异步结算（例如发送回执查询）保留最初的尝试。明确的可重试读取按设备和业务目标定义活动，同一请求的多次回执不产生新的失败次数。外层请求已负责失败时，内层只交付 UI 状态。
+- 异步请求及后台工作在实际开始前通过 `ProblemWork.run`、`begin` 或挂起调用 `beginAsync` 取得 core attempt，回执携带相同值回到主线程。退出影响观察在注册等待前异步取号，等候取消后不处理陈旧回执。异步结算（例如发送回执查询）保留最初的尝试。明确的可重试读取按设备和业务目标定义活动，同一请求的多次回执不产生新的失败次数。外层请求已负责失败时，内层只交付 UI 状态。
+- 主线程不挂起的短同步操作（启动初始化、偏好配置读取与保存、窗口恢复读取、粘贴图片保存、代理新会话策略读取）结束后使用 `DeviceProblemLog.recordSynchronousProblem`。该入口直接把水位分配与失败事件作为一个工作项提交给同一 scope 的串行 journal。已有一次性诊断没有确定的成功恢复身份，成功无需向 journal 提交事件；具有稳定恢复键的同步操作可以在同一个工作项结算恢复，原则见 [iPad 接口](ipad-interfaces.md#问题记录的生命周期)。异步工作仍使用开始前的水位。
+- 窗口恢复文件由自身串行队列维护读写顺序，读取收集的失败在返回主线程后立即入队。此前已排队的后台保存属于异步工作，读取或显式 flush 可能等待其完成（包括其开始前的分配），这是保留读写顺序所需的依赖。该队列的直接文件操作与问题 journal 分开。
 - 实际会话列表读取调用 `reconcileConfigurationProblems`，缓存、预览、分页与管理回执只应用投影。会话观察携带宿主 cursor，并使用实际读取开始时的 attempt。压缩业务工作由后续 7c 接入宿主结算；现有客户端观察暂时携带 work ID。
 - 日志的读取、尝试分配及事件提交都在 worker 上进行。主线程只安装更大的 revision，相同记录不刷新视图。打开问题页时可显式读取新诊断。无法读取或提交日志时在现有问题页显示存储错误。
 - [问题详情](../../app/mac/Tools/Problems/ProblemDetailController.swift) 将多行诊断作为主要可滚动内容，首次与末次时间和次数共用一行。本机设备名、类别、代码和阶段不占常驻行，完整数据仍在复制诊断中。窗口检查覆盖默认与最小尺寸的诊断空间。见 [AgentRuntimeEnvironmentChecks](../../app/mac/Checks/AgentRuntimeEnvironmentChecks.swift)。
 - [关闭应用](../../app/mac/DeviceStore.swift) 时，在关闭 telemetry writer 前排空已接纳的问题日志写入。[TelemetryShutdownChecks](../../app/mac/Checks/TelemetryShutdownChecks.swift) 在原 owner 关闭后用新 owner 读取同一存储，验证恢复与清除确已落盘。
 - 可当场纠正的校验使用 `presentOperationNotice`，按原调用方式显示独立详情或在问题页显示暂存提示。提示无需持久生命周期，也不增加核心未恢复问题数。
 
-回归使用 [ProblemJournalChecks](../../app/mac/Checks/ProblemJournalChecks.swift)（`scripts/check-macos-composer.py problem-journal`），覆盖同尝试重放、同因重试、恢复、关闭后重放、两个窗口和迟到的启动读取。
+回归使用 [ProblemJournalChecks](../../app/mac/Checks/ProblemJournalChecks.swift)（`scripts/check-macos-composer.py problem-journal`），覆盖同尝试重放、同因重试、恢复、关闭后重放、两个窗口、迟到的启动读取和同步失败结算顺序。

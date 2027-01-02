@@ -84,7 +84,7 @@ final class DevicesViewController: DeviceSettingsListController {
             return row
         }
         if windowStore.directory.state == nil {
-            if !retrying, let problem = ProblemStore.shared.items.first(where: { $0.source == "设备连接" && $0.recoveredAt == nil }) {
+            if !retrying, let problem = ProblemStore.shared.items.first(where: { $0.source == "设备连接" && $0.isOpen }) {
                 rows = [Row(id: "error", title: L10n.text("无法连接设备服务"), detail: problem.detail),
                         Row(id: "retry", title: L10n.text("重试"), enabled: live, action: true)]
             } else {
@@ -316,15 +316,17 @@ extension DeviceSettingsListController {
         let feedback = self as? DeviceActionFeedbackController
         feedback?.deviceActionBegan(peer, operation: operation)
         Task {
+            let work = await ProblemStore.shared.begin()
             do {
                 try await action(windowStore.client)
+                ProblemStore.shared.recover(key: "device-action:" + operation, origin: .device(peer), work: work)
                 await windowStore.directory.refresh()
                 feedback?.deviceActionEnded(peer, operation: operation, failure: nil)
                 done?()
             } catch {
                 let message = mobileError(error)
                 feedback?.deviceActionEnded(peer, operation: operation, failure: message)
-                ProblemStore.shared.record(error, source: "设备操作", context: name, origin: .device(peer))
+                ProblemStore.shared.record(error, source: "设备操作", context: name, origin: .device(peer), work: work, key: "device-action:" + operation)
                 if feedback == nil {
                     let alert = UIAlertController(title: name, message: message, preferredStyle: .alert)
                     alert.addAction(UIAlertAction(title: L10n.text("完成"), style: .cancel))
@@ -471,12 +473,14 @@ final class DeviceDetailsController: DeviceSettingsListController {
         refreshRows()
         Task {
             defer { updating = false; refreshRows() }
+            let work = await ProblemStore.shared.begin()
             do {
                 try await windowStore.client.service { try $0.setDeviceEnabled(peerId: peer, enabled: on) }
+                ProblemStore.shared.recover(key: "device-enabled", origin: .device(peer), work: work)
                 await windowStore.directory.refresh()
             } catch {
                 updateFailure = mobileError(error)
-                ProblemStore.shared.record(error, source: "设备设置", context: windowStore.directory.deviceName(peer), origin: .device(peer))
+                ProblemStore.shared.record(error, source: "设备设置", context: windowStore.directory.deviceName(peer), origin: .device(peer), work: work, key: "device-enabled")
             }
         }
     }

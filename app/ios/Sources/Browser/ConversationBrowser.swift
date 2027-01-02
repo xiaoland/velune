@@ -247,7 +247,6 @@ final class ConversationBrowserModel: ObservableObject {
     func readListChange(readDirectory: Bool = true) async {
         let publication = listPublication
         let revision = viewRevision
-        let started = Date.now
         do {
             if readDirectory && viewWrite == nil {
                 let indexed = try await client.application(peer, operation: .configurationRead) {
@@ -267,7 +266,6 @@ final class ConversationBrowserModel: ObservableObject {
                     if let snapshot {
                         apply(snapshot)
                         update(\.failed, false)
-                        ProblemStore.shared.recover(source: "刷新会话列表", origin: .device(peer), through: started)
                         await runSearch()
                         await refreshHarnesses()
                     } else {
@@ -287,26 +285,33 @@ final class ConversationBrowserModel: ObservableObject {
     }
 
     private func readCompleteList() async {
-        let started = Date.now
         await viewWrite?.value
         let revision = viewRevision
         let intent = pendingIntent
+        let work = await ProblemStore.shared.begin()
         do {
             let snapshot = try await client.application(peer, operation: intent == nil ? .configurationRead : .configurationWrite) {
                 if let intent { return try intent.apply(to: $0) }
                 return try $0.list()
             }
+            if intent != nil {
+                ProblemStore.shared.recover(key: "browser-preferences:" + client.viewID, origin: .device(peer), work: work)
+            } else {
+                ProblemStore.shared.recover(key: "configuration-list", origin: .device(peer), work: work)
+                await ProblemStore.shared.reconcile(snapshot, peer: peer, name: context().isEmpty ? peer : context(), work: work)
+            }
             guard !Task.isCancelled, revision == viewRevision, viewWrite == nil else { return }
             pendingIntent = nil
             apply(snapshot); update(\.failed, false)
-            ProblemStore.shared.recover(source: "刷新会话列表", origin: .device(peer), through: started)
             await readListChange(readDirectory: false)
             await runSearch()
             await refreshHarnesses()
         } catch {
-            guard !Task.isCancelled, revision == viewRevision else { return }
+            guard !Task.isCancelled else { return }
+            ProblemStore.shared.record(error, source: "刷新会话列表", context: context(), origin: .device(peer),
+                                       work: work, key: intent == nil ? "configuration-list" : "browser-preferences:" + client.viewID)
+            guard revision == viewRevision else { return }
             update(\.failed, true)
-            ProblemStore.shared.record(error, source: "刷新会话列表", context: context(), origin: .device(peer), listRead: true)
         }
     }
     private var runtimesAtHarnessRead: [RuntimeInstance]?
@@ -316,17 +321,17 @@ final class ConversationBrowserModel: ObservableObject {
         let currentAvailability = runtimeAvailability
         if harnesses != nil, runtimesAtHarnessRead == currentRuntimes,
            availabilityAtHarnessRead == currentAvailability { return }
-        let started = Date.now
+        let work = await ProblemStore.shared.begin()
         do {
             let result = try await client.harnessCatalog(peer)
+            ProblemStore.shared.recover(key: "runtime-catalog", origin: .device(peer), work: work)
             guard !Task.isCancelled else { return }
             harnesses = result
             runtimesAtHarnessRead = currentRuntimes
             availabilityAtHarnessRead = currentAvailability
-            ProblemStore.shared.recover(source: "读取代理与运行环境", origin: .device(peer), through: started)
         } catch {
             guard !Task.isCancelled else { return }
-            report(error, "读取代理与运行环境")
+            report(error, "读取代理与运行环境", work: work, key: "runtime-catalog")
         }
     }
     /// Publishing an unchanged list resets open context menus and redraws every row.
@@ -338,37 +343,9 @@ final class ConversationBrowserModel: ObservableObject {
         update(\.conversations, snapshot.conversations); update(\.groups, snapshot.conversationGroups)
         update(\.runtimes, snapshot.runtimeInstances); update(\.projects, snapshot.conversationProjects)
         runtimeAvailability = snapshot.runtimeAvailability
-        let checkedAt = Date.now
-        let origin = AppProblem.Origin.device(peer)
-        let previousHistory = historyFailures
-        let nextHistory = snapshot.historyFailures
-        let nextHealth = snapshot.harnessExecutableHealth ?? [:]
-        update(\.historyFailures, nextHistory)
+        update(\.historyFailures, snapshot.historyFailures)
         update(\.listFailures, snapshot.listFailures)
-        for issue in previousHistory where !nextHistory.contains(where: {
-            $0.runtimeId == issue.runtimeId && $0.stage == issue.stage && $0.conversationId == issue.conversationId
-        }) {
-            ProblemStore.shared.recover(source: historySource(issue), origin: origin, through: checkedAt, context: historyContext(issue))
-        }
-        let enabled = snapshot.runtimeInstances.filter(\.enabled).map(\.id)
-        for runtime in enabled {
-            let location = L10n.text("{0}（{1}）", context(), runtimeName(runtime))
-            if let health = nextHealth[runtime], let failure = executableHealthFailure(health: health),
-               case .unavailable(_, _, _, _, let copy) = health {
-                ProblemStore.shared.record(failure, userFacing: copy, source: "检查代理入口", context: location, origin: origin, listRead: true)
-            }
-        }
-        for runtime in executableHealth.keys {
-            if enabled.contains(runtime), case .unavailable? = nextHealth[runtime] { continue }
-            let location = L10n.text("{0}（{1}）", context(), runtimeName(runtime))
-            ProblemStore.shared.recover(source: "检查代理入口", origin: origin, through: checkedAt, context: location)
-        }
-        // The core publishes the index failure before later read stages.
-        for issue in nextHistory {
-            ProblemStore.shared.record(issue.failure, userFacing: issue.userFacing, source: historySource(issue),
-                                       context: historyContext(issue), origin: origin, listRead: true)
-        }
-        update(\.executableHealth, nextHealth)
+        update(\.executableHealth, snapshot.harnessExecutableHealth ?? [:])
         runtimeTypes = snapshot.runtimeTypes
         update(\.workingDirectoryProjects, snapshot.workingDirectoryProjects)
         if preferences == nil {
@@ -379,15 +356,6 @@ final class ConversationBrowserModel: ObservableObject {
     private func update<Value: Equatable>(_ path: ReferenceWritableKeyPath<ConversationBrowserModel, Value>, _ value: Value) {
         if self[keyPath: path] != value { self[keyPath: path] = value }
     }
-    // The core titles each read stage, so the title also keeps the stages' records apart.
-    private func historySource(_ issue: HistoryFailure) -> String {
-        // A catalog key, localized where shown: a localized label would go stale and split one failure across languages.
-        issue.userFacing.flatMap { $0.title.args.isEmpty ? $0.title.template : nil } ?? "读取会话历史"
-    }
-    private func historyContext(_ issue: HistoryFailure) -> String {
-        ([context(), runtimeName(issue.runtimeId)] + [issue.conversationId].compactMap { $0 }).joined(separator: L10n.text("，"))
-    }
-
     func problem(_ runtime: String) -> HarnessExecutableHealth.UnavailableDetails? {
         let health: HarnessExecutableHealth?
         if case .unavailable? = executableHealth[runtime] { health = executableHealth[runtime] }
@@ -403,16 +371,18 @@ final class ConversationBrowserModel: ObservableObject {
         let requested = query, revision = viewRevision
         let previous = searchResults
         update(\.search, .pending(previous))
+        let work = await ProblemStore.shared.begin()
         do {
             let result = try await client.application(peer, operation: .conversationRead) { try $0.searchConversations(text: requested) }
             guard !Task.isCancelled, request == searchRequest, revision == viewRevision else { return }
+            ProblemStore.shared.recover(key: "conversation-search", origin: .device(peer), work: work)
             receivedSearchRevision = revision
             searchRowsRevision &+= 1
             update(\.search, .results(result))
         } catch {
             guard !Task.isCancelled, request == searchRequest, revision == viewRevision else { return }
             update(\.search, .failed(previous))
-            report(error, "搜索会话")
+            report(error, "搜索会话", work: work, key: "conversation-search")
         }
     }
     func pageError(_ group: ConversationGroupKey) -> String? {
@@ -426,20 +396,22 @@ final class ConversationBrowserModel: ObservableObject {
         loadingGroups.insert(group); pageErrors[group] = nil
         Task {
             defer { loadingGroups.remove(group) }
+            let work = await ProblemStore.shared.begin()
             do {
                 let page = try await client.application(peer, operation: .conversationRead) { try $0.loadMoreConversations(group: group) }
+                ProblemStore.shared.recover(key: "load-more:" + group.sidebarID, origin: .device(peer), work: work)
                 guard revision == viewRevision, publication == listPublication else { return }
                 apply(page)
                 await runSearch()
             } catch {
                 guard revision == viewRevision else { return }
                 pageErrors[group] = L10n.text("无法加载更多会话")
-                report(error, "加载会话")
+                report(error, "加载会话", work: work, key: "load-more:" + group.sidebarID)
             }
         }
     }
 
-    func manage(_ rows: [ListedConversation], source: String,
+    func manage(_ rows: [ListedConversation], source: String, problemKey: String,
                 _ body: @escaping (VeluneApplication) throws -> ConversationManagementFeedback, done: (() -> Void)? = nil) {
         guard !isPreview, !rows.isEmpty else { return }
         let ids = Set(rows.map(\.conversation.id))
@@ -447,14 +419,19 @@ final class ConversationBrowserModel: ObservableObject {
         let target = conversation.map { ConversationTarget($0, peer: peer) }
         let origin = target.map(AppProblem.Origin.conversation) ?? .device(peer)
         let location = [context(), target?.title].compactMap { $0 }.joined(separator: L10n.text("，"))
-        let started = Date.now
+        let selection = rows.map { row in
+            let runtime = row.conversation.runtimeId, id = row.conversation.id
+            return "\(runtime.utf8.count):\(runtime):\(id.utf8.count):\(id)"
+        }.sorted().joined()
+        let activity = "manage:" + problemKey + ":" + selection
         let revision = viewRevision
         beginWrites(ids)
         let retry = { [weak self] in
             guard let self else { return }
-            self.manage(rows, source: source, body, done: done)
+            self.manage(rows, source: source, problemKey: problemKey, body, done: done)
         }
         Task {
+            let work = await ProblemStore.shared.begin()
             var writeFailure: String?
             defer {
                 finishWrites(ids)
@@ -467,28 +444,39 @@ final class ConversationBrowserModel: ObservableObject {
                 case .refreshed(let snapshot):
                     if revision == viewRevision && viewWrite == nil { apply(snapshot) }
                     else { requestRefresh() }
-                case .failed(let failure): issues.append(L10n.text("{0}：{1}", L10n.text("刷新会话列表"), failure.managementDetail))
+                case .failed(let failure):
+                    ProblemStore.shared.record(failure, source: "刷新会话列表", context: location, origin: .device(peer),
+                                               work: work, key: "configuration-list")
+                    issues.append(L10n.text("{0}：{1}", L10n.text("刷新会话列表"), failure.managementDetail))
                 case .notAttempted: break
                 }
                 if !result.complete { writeFailure = issues.first ?? L10n.text("操作结果尚未确认") }
-                if issues.isEmpty {
-                    ProblemStore.shared.recover(source: source, origin: origin, through: started, context: location)
-                } else {
-                    ProblemStore.shared.record(issues.joined(separator: "\n"), source: source, context: location, origin: origin)
+                for fact in result.facts {
+                    let key = activity + ":" + fact.key
+                    if let failure = fact.failure {
+                        ProblemStore.shared.record(failure, source: source, context: location, origin: origin, work: work, key: key)
+                    } else {
+                        ProblemStore.shared.recover(key: key, origin: origin, work: work)
+                    }
                 }
+                for (index, failure) in result.independentFailures.enumerated() {
+                    ProblemStore.shared.record(failure, source: source, context: location, origin: origin,
+                                               work: work, key: work.map { "attempt:\($0.attempt):cleanup:\(index)" })
+                }
+                if result.complete { ProblemStore.shared.recover(key: activity, origin: origin, work: work) }
                 await runSearch()
                 if result.complete { done?() }
             } catch {
                 writeFailure = mobileError(error)
-                report(error, source, conversation: conversation)
+                report(error, source, conversation: conversation, work: work, key: activity)
                 if case .Diagnostic(_, _, _, _, _, .stale, _)? = error as? BindingError { await refresh() }
             }
         }
     }
 
-    func report(_ error: Error, _ source: String, conversation: ConversationSummary? = nil) {
+    func report(_ error: Error, _ source: String, conversation: ConversationSummary? = nil, work: ProblemWork?, key: String? = nil) {
         let target = conversation.map { ConversationTarget($0, peer: peer) }
         ProblemStore.shared.record(error, source: source, context: [context(), target?.title].compactMap { $0 }.joined(separator: L10n.text("，")),
-                                   origin: target.map(AppProblem.Origin.conversation) ?? .device(peer))
+                                   origin: target.map(AppProblem.Origin.conversation) ?? .device(peer), work: work, key: key)
     }
 }

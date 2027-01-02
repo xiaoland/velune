@@ -128,14 +128,15 @@ fn lease(runtime: &Runtime) {
             "C07 relaunch must wait for settlement"
         );
     };
-    // Finishing the turn can briefly leave its control request outstanding. Wait for
-    // that to clear so the assertion sees the lease, not the transition.
-    waiting(peer.snapshot_when("foreground settled", |s| {
+    // A frame is readable here before its writer records completion, and Claude reports
+    // Control for that moment. Both samples wait it out so they see the lease.
+    let settled = |s: &DeliveredSnapshot| {
         first_turn_ended(s) && s.follow_up.waiting != Some(QueueWait::Control)
-    }));
+    };
+    waiting(peer.snapshot_when("foreground settled", settled));
     (work.pending)(&mut peer);
     peer.fence();
-    waiting(peer.snapshot().unwrap());
+    waiting(peer.snapshot_when("partial background settlement", settled));
     assert_eq!(peer.requests(runtime.prompt).len(), 1);
     (work.release)(&mut peer);
     peer.expect_eof();
