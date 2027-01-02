@@ -1,0 +1,91 @@
+name: iPad end-to-end
+
+on:
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+  push:
+    branches: [ci/e2e-ios]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: e2e-ios-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  flow1:
+    runs-on: macos-15
+    timeout-minutes: 90
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
+      VELUNE_BUILD_JOBS: '2'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.11'
+          cache-dependency-path: packages/ai-provider/relaykit-bridge/go.sum
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.22.1'
+          cache: npm
+          cache-dependency-path: packages/agent-runtime/runtime-support/package-lock.json
+      - name: Check Xcode
+        id: xcode
+        run: |
+          xcodebuild -version
+          echo "build=$(xcodebuild -version | awk '/Build version/ {print $3}')" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+            build-output/build-tools
+            build-output/cross-rust
+            build-output/ios-compilation-cache.noindex
+          key: e2e-ios-v1-${{ runner.arch }}-${{ steps.xcode.outputs.build }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+      - name: Prepare real Codex and runtime support
+        run: |
+          set -euo pipefail
+          npm install --prefix "$RUNNER_TEMP/flow1-codex" --ignore-scripts --no-audit --no-fund @openai/codex@0.166.0
+          codex=$(find "$RUNNER_TEMP/flow1-codex/node_modules/@openai" -type f -name codex -perm -111 -print -quit)
+          test -n "$codex"
+          "$codex" --version | grep -Fx 'codex-cli 0.166.0'
+          echo "FLOW1_CODEX=$codex" >> "$GITHUB_ENV"
+          bash scripts/install-runtime-support.sh
+      - name: Build host bindings
+        run: python3 -B -c 'import sys; from pathlib import Path; sys.path.insert(0,"tests/acceptance"); from run import build; build(Path("build-output/acceptance/bindings").resolve())'
+      - name: Build simulator App
+        run: |
+          set -euo pipefail
+          rustup target add aarch64-apple-ios-sim
+          bash scripts/build-ios.sh iphonesimulator --profile dev -onlyUsePackageVersionsFromResolvedFile COMPILER_INDEX_STORE_ENABLE=NO INDEX_ENABLE_DATA_STORE=NO
+      - name: Run iPad conversation and negative controls
+        run: |
+          set -euo pipefail
+          python3 -B tests/acceptance/ios_flow1_ci.py \
+            --app "$PWD/build-output/ios/Build/Products/Debug-iphonesimulator/Velune.app" \
+            --bindings "$PWD/build-output/acceptance/bindings" --codex "$FLOW1_CODEX" \
+            --scratch "$RUNNER_TEMP/flow1-private" --output "$RUNNER_TEMP/flow1-evidence"
+      - uses: actions/upload-artifact@v4
+        if: ${{ always() && !cancelled() }}
+        with:
+          name: ipad-flow1-evidence
+          path: |
+            ${{ runner.temp }}/flow1-evidence/*/result.json
+            ${{ runner.temp }}/flow1-evidence/*/ipad.json
+            ${{ runner.temp }}/flow1-evidence/*/ipad.png
+            ${{ runner.temp }}/flow1-evidence/*/orchestration.json
+            ${{ runner.temp }}/flow1-evidence/*/screenshot.json
+          if-no-files-found: ignore
+          retention-days: 7

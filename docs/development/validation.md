@@ -208,3 +208,13 @@ Android 消息操作用[同一轮的控件树与原始截图](native-clients.md#
 - 用 `enable` 选择启用的配对设备，`group` 切换分组。对照 `ui.sidebarSections`、`listGroups` 和逐设备的 `listActivity` 检查分组、分叉和运行中数量。
 - `attach` 生成测试图片或文件，`attachments` 读取已加载消息中的附件。`find` 定位匹配项。`edit` 和 `fork` 可以直接提交修改或创建会话，只在隔离副本中执行。用 `selftest` 检查合成数据下的转录合并、草稿和布局恢复。
 - 用 `reads` 对比历史页和完整会话的读取耗时，`lists` 对比索引预览和完整列表，`publishes` 统计观察对象的更新次数。比较 Markdown 渲染时，用同一 Debug 构建分别带 `--markdown-lab=swiftui` 和 `--markdown-lab=uikit` 启动，在相同窗口宽度和文字大小下比较首次滚动与后续往返。
+
+### iPad 端到端流程
+
+[独立 macOS CI](../../.github/workflows/e2e-ios.yml) 在目标为 main 的 PR、手动触发和 `ci/e2e-ios` 分支推送时执行。使用真实 Debug iPad App、宿主 Python 绑定和 Codex 0.166.0，本机 Responses 服务回放[独立夹具](../../tests/acceptance/fixtures/ios_flow1.json)。当前夹具的短文本待真实脱敏样本替换。`exchanges` 可保存逐次 Responses SSE 的 `events` 数组，包含多段文本和工具调用；`reply_texts` 记录期望的完整文本块，当前仅有一次模型请求。
+
+CI 的单命令入口为 `python3 -B tests/acceptance/ios_flow1_ci.py --app <Debug 模拟器 App> --bindings <宿主 Python 绑定目录> --codex <真实 Codex 可执行文件> --scratch <私有目录> --output <公开证据目录>`。每个场景使用新模拟器和空宿主 HOME，分别验证完整回复、截断回复和拒不批准配对。公开产物仅包含经过字段筛选的状态、宿主诊断及 App 截图。原始状态、请求文件、邀请码和进程日志均留在私有临时目录。
+
+用 `scripts/ios-acceptance.py launch/run --simulator <UDID>` 选择已经启动的模拟器；真机的 `devices/deploy/launch/run` 调用方式照旧。`send` 步骤通过当前界面的发送按钮触发，`dump.model.transcript` 来自已安装的完整消息缓存，`dump.ui.panes` 记录可见行。通过状态、截图（macOS Vision OCR 核对完整输入与回复）、宿主快照和模型请求次数共同判定。
+
+对已部署并以 `--acceptance` 启动的专用空数据真机，可用 `tests/acceptance/ios_flow1.py --device <UDID> --app-id <独立 Bundle ID> --bind <宿主可达局域网 IP>:0`，另传同样的 `--bindings`、`--codex`、`--scratch` 与 `--output`。Linux 可用 `--binding-controller` 代替设备，验证宿主配对和真实 Codex 链路；该模式不验证 iPad 界面。`--fault partial` 和 `--fault unapproved` 分别要求流程以非零状态退出。

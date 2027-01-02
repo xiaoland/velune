@@ -35,10 +35,17 @@ actor RemoteService {
         let owner = try ClientTelemetry(home: clientHome, platform: "ios", localLogs: true,
             developmentProfile: ProcessInfo.processInfo.environment["VELUNE_TELEMETRY_PROFILE"], runID: ProcessInfo.processInfo.environment["VELUNE_RUN_ID"])
         try owner.start()
+        // Fresh acceptance simulators communicate with the isolated runner host directly.
+        #if DEBUG
+        let localAcceptance = ProcessInfo.processInfo.arguments.contains("--acceptance") &&
+            ProcessInfo.processInfo.arguments.contains("--acceptance-local-network")
+        #else
+        let localAcceptance = false
+        #endif
         let opened = try VeluneRemoteEndpoint.openWithTelemetry(options: BindingRemoteOptions(
             identityFile: directory.appendingPathComponent("device-identity").path,
             stateFile: directory.appendingPathComponent("remote-state.json").path,
-            deviceName: name, relay: RelayConfig(builtIn: true, urls: []), discovery: .developmentPublic,
+            deviceName: name, relay: RelayConfig(builtIn: !localAcceptance, urls: []), discovery: localAcceptance ? .none : .developmentPublic,
             pathPolicy: .automatic, bindAddresses: [], requestTimeoutMs: 30_000), application: nil, telemetry: owner.binding)
         endpoint = opened; resources.install(owner, opened)
         for peer in windows.values.reduce(into: Set<String>(), { $0.formUnion($1.peers) }) { try updateActivity(peer) }

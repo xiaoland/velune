@@ -1,0 +1,8 @@
+{
+  "status": "待真实样本替换",
+  "prompt": "Velune acceptance flow 1",
+  "reply_texts": ["Acceptance reply: complete."],
+  "exchanges": [
+    {"text": "Acceptance reply: complete."}
+  ]
+}
