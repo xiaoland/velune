@@ -530,7 +530,7 @@ print(json.dumps({"configured":False, "endpoint":request["apiBaseUrl"],
             .join()
             .unwrap()
             .expect_err("old endpoint result installed");
-        assert_eq!(crate::Failure::from(error).class(), FailureClass::Stale);
+        assert_eq!(error.class(), FailureClass::Stale);
         assert_eq!(
             read("slow", Some("cloud:slow/one")).unwrap(),
             "slow https://replacement.example"

@@ -1,4 +1,8 @@
 use super::*;
+#[allow(
+    clippy::single_component_path_imports,
+    reason = "the shared sequence below resolves the crate through super"
+)]
 use velune_telemetry;
 
 #[path = "../../../telemetry/src/problems/sequence.rs"]

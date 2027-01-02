@@ -220,14 +220,14 @@ struct ProblemWork: Sendable {
         guard let work = ProblemWork.current, work.scope == journal?.scope else { return }
         let key = "context-preparation:\(snapshot.conversation.id)"
         guard let preparation = snapshot.followUp.contextPreparation,
-              let detail = preparation.failure, let workID = preparation.workId else {
+              let detail = preparation.failure else {
             clearActivityProblem(key)
             return
         }
         let failure = Failure(message: detail, code: "context_preparation_failed", phase: "context_preparation",
                               currentRevision: nil, failureClass: .defect)
         let activity = activity(key, source: L10n.text("压缩上下文"), conversationID: snapshot.conversation.id)
-        let event = ProblemEvent.observed(activity: activity, attempt: work.attempt, observationId: workID,
+        let event = ProblemEvent.observed(activity: activity, attempt: work.attempt, observationId: preparation.workId,
                                           failure: failure, occurredAtUnixMs: ProblemWork.now)
         journal?.update({ try $0.applyProblemEvent(scope: $1, event: event) }) { [weak self] snapshot, previous in
             guard let self, let record = snapshot.records.first(where: { $0.activity.id == activity.id && $0.attempt == work.attempt }),

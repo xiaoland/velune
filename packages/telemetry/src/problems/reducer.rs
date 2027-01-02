@@ -38,6 +38,15 @@ struct StoredRecord {
     legacy: Option<DiagnosticProblem>,
 }
 
+/// One failed attempt of an activity.
+struct Occurrence {
+    attempt: u64,
+    failure: FailureDetails,
+    time: i64,
+    operation_id: Option<String>,
+    legacy: Option<DiagnosticProblem>,
+}
+
 impl Ledger {
     pub(super) fn apply(&mut self, event: ProblemEvent, new_id: String) -> Result<()> {
         match event {
@@ -54,11 +63,13 @@ impl Ledger {
                     key,
                     new_id,
                     activity,
-                    attempt,
-                    failure,
-                    occurred_at_unix_ms,
-                    operation_id.clone(),
-                    None,
+                    Occurrence {
+                        attempt,
+                        failure,
+                        time: occurred_at_unix_ms,
+                        operation_id: operation_id.clone(),
+                        legacy: None,
+                    },
                 )?;
                 if let Some(copy) = user_facing
                     && let Some(record) = reference
@@ -102,11 +113,13 @@ impl Ledger {
                             key.clone(),
                             new_id,
                             activity,
-                            attempt,
-                            failure,
-                            occurred_at_unix_ms,
-                            None,
-                            None,
+                            Occurrence {
+                                attempt,
+                                failure,
+                                time: occurred_at_unix_ms,
+                                operation_id: None,
+                                legacy: None,
+                            },
                         )?;
                     }
                     None => self.recover(&key, attempt, occurred_at_unix_ms),
@@ -139,13 +152,10 @@ impl Ledger {
         key: String,
         new_id: String,
         activity: ProblemActivity,
-        attempt: u64,
-        mut failure: FailureDetails,
-        time: i64,
-        operation_id: Option<String>,
-        legacy: Option<DiagnosticProblem>,
+        mut occurrence: Occurrence,
     ) -> Result<Option<ObservationRef>> {
-        failure.diagnostics = Default::default();
+        occurrence.failure.diagnostics = Default::default();
+        let attempt = occurrence.attempt;
         let progress = self.activities.entry(key.clone()).or_default();
         if attempt <= progress.through {
             return Ok(None);
@@ -153,7 +163,14 @@ impl Ledger {
 
         let id = if let Some(open_id) = progress.open.take() {
             let record = self.records.get_mut(&open_id).ok_or(Error::StorageFormat)?;
-            if same_cause(&record.view.failure, &failure) {
+            if same_cause(&record.view.failure, &occurrence.failure) {
+                let Occurrence {
+                    failure,
+                    time,
+                    operation_id,
+                    legacy,
+                    ..
+                } = occurrence;
                 record.view.attempt = attempt;
                 record.view.last_occurred_at_unix_ms = time;
                 record.view.occurrences += 1;
@@ -164,27 +181,11 @@ impl Ledger {
                 record.legacy = legacy;
                 open_id
             } else {
-                end(record, ProblemStatus::Superseded, time);
-                self.insert(
-                    new_id,
-                    activity,
-                    attempt,
-                    failure,
-                    time,
-                    operation_id,
-                    legacy,
-                )?
+                end(record, ProblemStatus::Superseded, occurrence.time);
+                self.insert(new_id, activity, occurrence)?
             }
         } else {
-            self.insert(
-                new_id,
-                activity,
-                attempt,
-                failure,
-                time,
-                operation_id,
-                legacy,
-            )?
+            self.insert(new_id, activity, occurrence)?
         };
         let progress = self.activities.get_mut(&key).ok_or(Error::StorageFormat)?;
         progress.through = attempt;
@@ -199,11 +200,13 @@ impl Ledger {
         &mut self,
         id: String,
         activity: ProblemActivity,
-        attempt: u64,
-        failure: FailureDetails,
-        time: i64,
-        operation_id: Option<String>,
-        legacy: Option<DiagnosticProblem>,
+        Occurrence {
+            attempt,
+            failure,
+            time,
+            operation_id,
+            legacy,
+        }: Occurrence,
     ) -> Result<String> {
         if self.records.contains_key(&id) {
             return Err(Error::StorageFormat);
@@ -474,11 +477,13 @@ impl Ledger {
             key,
             problem.id.clone(),
             activity,
-            attempt,
-            failure,
-            problem.occurred_at_unix_ms,
-            problem.operation_id.clone(),
-            Some(problem.clone()),
+            Occurrence {
+                attempt,
+                failure,
+                time: problem.occurred_at_unix_ms,
+                operation_id: problem.operation_id.clone(),
+                legacy: Some(problem.clone()),
+            },
         )?;
         if let Some(reference) = reference {
             if let Some(operation) = problem.operation_id {

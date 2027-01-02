@@ -425,7 +425,7 @@ fn pi_manual_compaction_native_history_replaces_the_live_operation() {
             assert_eq!(snapshot.executions.records.len(), index + 1);
             assert_eq!(
                 snapshot.executions.records[index].message_ids,
-                [native.clone()]
+                std::slice::from_ref(&native)
             );
             assert_eq!(snapshot.executions.records[index].outcome, Some(outcome));
             assert_eq!(snapshot.messages[index].blocks, live.blocks);

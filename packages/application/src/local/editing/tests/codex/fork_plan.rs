@@ -94,7 +94,7 @@ fn codex_fork_plan_agrees_with_submission_and_only_rebuilds_confirmed_rejections
             source
         );
         if outcome == "unknown" {
-            let failure = crate::Failure::from(result.err().expect("ambiguous copy must fail"));
+            let failure = crate::Failure::from(result.expect_err("ambiguous copy must fail"));
             assert_eq!(failure.class(), crate::FailureClass::OutcomeUnknown);
             assert!(!failure.message.contains('{'));
             assert!(!failure.message.chars().any(char::is_control));

@@ -1,5 +1,12 @@
 use super::*;
 
+/// What the catalog is read for; a conversation, project or explicit model narrows it.
+struct CatalogTarget<'a> {
+    conversation_id: Option<&'a str>,
+    project: Option<&'a str>,
+    model_id: Option<&'a str>,
+}
+
 impl CoreRuntime {
     pub(super) fn cohub_model_space(
         &self,
@@ -69,9 +76,11 @@ impl CoreRuntime {
         match self.prepare_target_catalog_with(
             runtime.instance().clone(),
             agent,
-            conversation_id,
-            project,
-            model_id,
+            CatalogTarget {
+                conversation_id,
+                project,
+                model_id,
+            },
             false,
             mode,
         )? {
@@ -116,9 +125,11 @@ impl CoreRuntime {
         match self.prepare_target_catalog_with(
             runtime,
             agent,
-            conversation_id,
-            project,
-            model_id,
+            CatalogTarget {
+                conversation_id,
+                project,
+                model_id,
+            },
             false,
             RuntimeModelReadMode::Automatic,
         )? {
@@ -158,9 +169,11 @@ impl CoreRuntime {
         self.prepare_target_catalog_with(
             runtime.instance().clone(),
             agent,
-            conversation_id,
-            project,
-            model_id,
+            CatalogTarget {
+                conversation_id,
+                project,
+                model_id,
+            },
             true,
             mode,
         )
@@ -212,9 +225,11 @@ impl CoreRuntime {
         &self,
         runtime: RuntimeInstance,
         agent: Option<CohubAgent>,
-        conversation_id: Option<&str>,
-        project: Option<&str>,
-        model_id: Option<&str>,
+        CatalogTarget {
+            conversation_id,
+            project,
+            model_id,
+        }: CatalogTarget<'_>,
         shared: bool,
         mode: RuntimeModelReadMode,
     ) -> Result<SharedRuntimeCatalog, RuntimeError> {
@@ -531,12 +546,11 @@ impl CoreRuntime {
             }
             Ok(runtime)
         })();
-        let runtime = current.map_err(|error| {
+        let runtime = current.inspect_err(|_| {
             self.model_catalogs
                 .borrow_mut()
                 .invalidate_matching(|id| *id == identity);
             self.publish_data_change(velune_application_api::DataTopic::RuntimeModels);
-            error
         })?;
         if let Some(key) = loaded.prepared_resources {
             self.prepared_remote_resources.borrow_mut().insert(key);

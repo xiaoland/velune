@@ -131,7 +131,7 @@ fn compaction_overrides_start_the_installed_codex() {
     let config = json!({"openai_base_url":"http://127.0.0.1:9/v1"});
     for source in ["openai", "custom"] {
         let (_, overrides) = compaction_provider(source, 1, &config);
-        let mut child = std::process::Command::new(&binary)
+        let mut child = velune_process::command(&binary)
             .arg("app-server")
             .args(overrides)
             .env("CODEX_HOME", &home)

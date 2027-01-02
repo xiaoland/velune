@@ -169,7 +169,7 @@ fn scheme_value_is_credential(value: &str) -> bool {
 
 fn line_end(input: &str, from: usize) -> usize {
     input[from..]
-        .find(|ch| ch == '\r' || ch == '\n')
+        .find(['\r', '\n'])
         .map(|offset| from + offset)
         .unwrap_or(input.len())
 }

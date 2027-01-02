@@ -32,7 +32,7 @@ fn actual_starts_allocate_distinct_watermarks_across_owners_and_restart() {
     // A new process reserves past all IDs from the old process, including
     // the ones that were never issued. A still-live owner must then abandon
     // its older range before allocating again.
-    let child = std::process::Command::new(std::env::current_exe().unwrap())
+    let child = velune_process::command(std::env::current_exe().unwrap())
         .args(["--exact", "problems::tests::client_attempt_tests::actual_starts_allocate_distinct_watermarks_across_owners_and_restart"])
         .env(CHILD_HOME, home.path())
         .output()

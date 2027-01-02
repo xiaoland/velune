@@ -406,13 +406,12 @@ impl CoreRuntime {
         ) else {
             return Ok(None);
         };
-        if let Some(models) = observation.fresh_models() {
-            if !models
+        if let Some(models) = observation.fresh_models()
+            && !models
                 .iter()
                 .any(|candidate| candidate.selection == selection)
-            {
-                return Err(RuntimeError::invalid("所选摘要模型不可用"));
-            }
+        {
+            return Err(RuntimeError::invalid("所选摘要模型不可用"));
         }
         let evidence = velune_application_api::ModelEfforts::from_catalog(
             runtime_id.to_owned(),

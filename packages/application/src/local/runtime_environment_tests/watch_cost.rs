@@ -9,7 +9,7 @@ fn watch_cost_quota_capture_and_file_store_planning_do_not_probe_remote_resource
     let calls = root.path().join("ssh-calls");
     let ssh = root.executable(
         "ssh",
-        &format!(
+        format!(
             r#"#!/bin/sh
 set -eu
 printf 'ssh\n' >> '{}'

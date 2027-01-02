@@ -153,8 +153,7 @@ impl Owner {
                             .facts
                             .as_ref()
                             .and_then(|facts| facts.source_provider_id.as_deref())
-                    {
-                        if let Ok(observation) = self.application.runtime.serve(
+                        && let Ok(observation) = self.application.runtime.serve(
                             Focus::Conversation(conversation_id.clone()),
                             Login::Allows,
                             |core| {
@@ -169,9 +168,9 @@ impl Owner {
                                     provider,
                                 )
                             },
-                        ) {
-                            *model_observation = observation;
-                        }
+                        )
+                    {
+                        *model_observation = observation;
                     }
                     status
                 })
