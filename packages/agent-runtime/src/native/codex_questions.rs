@@ -131,13 +131,14 @@ pub fn codex_question_reply(
 }
 
 /// Replaces an answer envelope with the questions and answers it carries.
+/// Every client shows this text as is, so it carries no words of its own.
 pub fn codex_question_reply_text(text: &str) -> Option<String> {
     let answers = structured_answers(text)?;
     let (before, rest) = text.split_once(REPLY_OPEN)?;
     let (_, after) = rest.rsplit_once(REPLY_CLOSE)?;
     let answers = answers
         .iter()
-        .map(|answer| format!("{}\n回答：{}", answer.question, answer.answer))
+        .map(|answer| format!("{}\n→ {}", answer.question, answer.answer))
         .collect::<Vec<_>>()
         .join("\n\n");
     Some(format!("{before}{answers}{after}"))
@@ -364,8 +365,8 @@ mod tests {
         let valid = envelope(reply("ask", 0, "Choose?"));
         for text in [
             "A later message".into(),
-            "回答：yes".into(),
-            "intro\nChoose?\n回答：yes".into(),
+            "→ yes".into(),
+            "intro\nChoose?\n→ yes".into(),
             envelope(reply("other", 0, "Choose?")),
             envelope(reply("ask", 1, "Choose?")),
             format!("quoted {valid}"),
@@ -440,7 +441,7 @@ mod tests {
         .unwrap();
         let answered = history(vec![ask("ask", &["First?", "第二题？"]), user(&text)]);
         assert!(pending(&answered).is_empty());
-        let readable = "First?\n回答：A\n\n第二题？\n回答：B\nC";
+        let readable = "First?\n→ A\n\n第二题？\n→ B\nC";
         let shown = super::super::codex::project_item(&user(&text), "synthetic").unwrap();
         assert_eq!(
             serde_json::to_value(&shown.blocks[0]).unwrap()["text"],

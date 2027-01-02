@@ -67,7 +67,7 @@ struct ConversationSidebar: View {
                 if !section.collapsed {
                     ForEach(section.rows) { item in
                         let row = item.row
-                        ConversationListRow(listed: row.listed, browser: row.browser, shown: windowStore.selected == row.target,
+                        ConversationListRow(listed: row.listed, browser: row.browser,
                                             subtitle: item.subtitle, fork: item.fork,
                                             toggleFork: item.fork.map { node in { lists.setForkCollapsed(node.collapseKey, node.expanded) } })
                             .tag(item.id)
@@ -377,7 +377,6 @@ private struct HeaderButton: View {
 struct ConversationListRow: View {
     let listed: ListedConversation
     @ObservedObject var browser: ConversationBrowserModel
-    var shown = false
     var subtitle: String? = nil
     var fork: ForkNode? = nil
     var toggleFork: (() -> Void)? = nil
@@ -385,21 +384,41 @@ struct ConversationListRow: View {
 
     var body: some View {
         let id = listed.conversation.id
-        let waiting = browser.isWaiting(id)
-        let running = browser.isRunning(id)
+        let activity = browser.activity(id, status: listed.status)
+        let waiting = activity.indicator == .waiting
         let managing = browser.isManaging(id)
-        // A turn's end is news; its progress is not. The shown one is being read.
-        let unread = listed.unread && !running && !shown
-        let canArchive = !listed.archived && !running
+        let unread = activity.unread
+        let canArchive = !listed.archived && browser.canArchive(listed.conversation)
         let title = listed.conversation.title.localizedText
         HStack(spacing: SidebarLayout.titleSpacing) {
-            Group {
-                if unread && listed.failed {
-                    Image(systemName: "exclamationmark.circle.fill").foregroundStyle(.red).imageScale(.small)
-                } else {
-                    Circle().fill(.tint).frame(width: 7, height: 7).opacity(unread ? 1 : 0)
+            ZStack(alignment: .topTrailing) {
+                Group {
+                    if managing {
+                        Image(systemName: "arrow.triangle.2.circlepath").foregroundStyle(.secondary).imageScale(.small)
+                    } else if waiting {
+                        Image(systemName: "hand.raised.fill").foregroundStyle(.orange).imageScale(.small)
+                    } else if activity.indicator == .running {
+                        ProgressView().controlSize(.mini)
+                    } else if let label = activity.indicator.label {
+                        Image(systemName: "terminal").foregroundStyle(.secondary).imageScale(.small).help(label)
+                    } else if unread && listed.failed {
+                        Image(systemName: "exclamationmark.circle.fill").foregroundStyle(.red).imageScale(.small)
+                    } else if unread {
+                        Circle().fill(.tint).frame(width: 7, height: 7)
+                    } else if listed.pinned && !browser.searching && !hovered {
+                        Image(systemName: "pin.fill").foregroundStyle(.tertiary).imageScale(.small)
+                    } else {
+                        Color.clear
+                    }
+                }.frame(width: SidebarLayout.statusWidth, height: 22)
+                if unread && (managing || activity.indicator != .none) {
+                    Circle().fill(listed.failed ? Color.red : Color.accentColor)
+                        .frame(width: 6, height: 6)
+                        .padding(1)
+                        .background(Color(uiColor: .systemBackground), in: Circle())
+                        .padding(.top, 1)
                 }
-            }.frame(width: SidebarLayout.statusWidth).accessibilityHidden(true)
+            }.accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 1) {
                 Text(title).font(.subheadline).fontWeight(unread ? .semibold : .regular).lineLimit(1)
                     // Keep a numbered copy's " (2)" in view.
@@ -419,18 +438,10 @@ struct ConversationListRow: View {
                     .disabled(fork.autoExpanded)
             }
             if hovered && !managing {
-                if listed.unread { RowButton(symbol: "envelope.open", label: L10n.text("标为已读")) { browser.organize([listed], .markRead) } }
+                if listed.status == .unread { RowButton(symbol: "envelope.open", label: L10n.text("标为已读")) { browser.organize([listed], .markRead) } }
                 if canArchive { RowButton(symbol: "archivebox", label: L10n.text("归档")) { browser.organize([listed], .archive) } }
             }
-            if managing {
-                Image(systemName: "arrow.triangle.2.circlepath").foregroundStyle(.secondary).imageScale(.small)
-            } else if waiting {
-                Image(systemName: "hand.raised.fill").foregroundStyle(.orange).imageScale(.small)
-            } else if running {
-                ProgressView().controlSize(.mini).help(browser.ownTurnRunning(id) ? L10n.text("正在运行") : L10n.text("子代理正在运行"))
-            } else if listed.pinned && !browser.searching && !hovered {
-                Image(systemName: "pin.fill").foregroundStyle(.tertiary).imageScale(.small)
-            }
+
         }
         .padding(.leading, ForkConnectors.indent(fork?.depth ?? 0))
         .overlay(alignment: .leading) {
@@ -466,7 +477,7 @@ struct ConversationListRow: View {
                 Button(fork.expanded ? L10n.text("折叠分支") : L10n.text("展开分支"), action: toggleFork)
             }
         }
-        .accessibilityValue([subtitle, unread ? (listed.failed ? L10n.text("未读，上一轮失败") : L10n.text("未读")) : nil, waiting ? L10n.text("等待你处理") : nil, running ? L10n.text("正在运行") : nil,
+        .accessibilityValue([subtitle, unread ? (listed.failed ? L10n.text("未读，上一轮失败") : L10n.text("未读")) : nil, activity.indicator.label,
                              fork.flatMap { $0.hiddenDescendants > 0 ? L10n.text("已折叠 {value} 个分支会话", $0.hiddenDescendants) : nil }]
             .compactMap { $0 }.joined(separator: L10n.text("，")))
     }
@@ -593,7 +604,7 @@ struct ConversationManagementDialogs: ViewModifier {
 /// The list's columns, shared by rows, group headers and page rows so their
 /// titles line up: a status column, then the title.
 enum SidebarLayout {
-    static let statusWidth: CGFloat = 12
+    static let statusWidth: CGFloat = 18
     static let titleSpacing: CGFloat = 6
     static let titleInset = statusWidth + titleSpacing
     static func insets(dense: Bool) -> EdgeInsets {

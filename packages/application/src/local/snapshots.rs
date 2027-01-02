@@ -1,5 +1,44 @@
 use super::*;
 
+impl session::Session {
+    pub(super) fn resume_history_for(
+        &self,
+        current: &crate::conversation::ConversationSnapshot,
+    ) -> Option<&browsing::HistorySnapshot> {
+        self.resumed_history
+            .as_ref()
+            .map(|retained| &retained.snapshot)
+            .filter(|snapshot| snapshot.conversation.id == current.conversation.id)
+    }
+
+    fn native_snapshot(&self) -> Option<crate::conversation::ConversationSnapshot> {
+        self.projected().cloned().map(|mut snapshot| {
+            if let Some(base) = self.resume_history_for(&snapshot) {
+                transcript_window::merge_history(&mut snapshot, std::iter::once(base));
+            }
+            if let ActiveState::Native(native) = &self.active_state {
+                native.apply_retained_usage(&mut snapshot);
+            }
+            self.apply_legacy_inputs(&mut snapshot);
+            snapshot.model_record_key = self.model_record_key.clone();
+            snapshot
+        })
+    }
+    /// The known native transcript combines retained history with the live projection.
+    pub(super) fn native_transcript_snapshot(
+        &self,
+    ) -> Option<crate::conversation::ConversationSnapshot> {
+        let mut native = self.native_snapshot()?;
+        if let Some(window) = &self.history_window {
+            window.merge_recent(&mut native);
+        }
+        if let ActiveState::Cohub(bridge) = &self.active_state {
+            bridge.apply_retained_usage(&mut native);
+        }
+        Some(native)
+    }
+}
+
 impl CoreRuntime {
     pub(super) fn owned_native_snapshot(
         &self,
@@ -35,7 +74,7 @@ impl CoreRuntime {
                 .into(),
             ActiveState::Empty | ActiveState::Pending(_) => return Ok(None),
         };
-        if let Some(base) = self.resume_history_for(&snapshot) {
+        if let Some(base) = self.session.resume_history_for(&snapshot) {
             let credit = base
                 .retention
                 .try_clone()
@@ -52,6 +91,7 @@ impl CoreRuntime {
         if let ActiveState::Native(native) = &self.session.active_state {
             native.apply_retained_usage(&mut snapshot);
         }
+        self.session.apply_legacy_inputs(&mut snapshot);
         snapshot.model_record_key = self.session.model_record_key.clone();
         Ok(Some(snapshot))
     }
@@ -88,17 +128,6 @@ impl CoreRuntime {
                 })
         })
     }
-    pub(super) fn resume_history_for(
-        &self,
-        current: &crate::conversation::ConversationSnapshot,
-    ) -> Option<&browsing::HistorySnapshot> {
-        self.session
-            .resumed_history
-            .as_ref()
-            .map(|retained| &retained.snapshot)
-            .filter(|snapshot| snapshot.conversation.id == current.conversation.id)
-    }
-
     pub(super) fn retain_resume_history(&mut self, snapshot: impl Into<browsing::HistorySnapshot>) {
         let snapshot = snapshot.into();
         let head = self.head_with_requests(&snapshot);
@@ -120,16 +149,7 @@ impl CoreRuntime {
     }
 
     pub(super) fn native_snapshot(&self) -> Option<crate::conversation::ConversationSnapshot> {
-        self.session.projected().cloned().map(|mut snapshot| {
-            if let Some(base) = self.resume_history_for(&snapshot) {
-                transcript_window::merge_history(&mut snapshot, std::iter::once(base));
-            }
-            if let ActiveState::Native(native) = &self.session.active_state {
-                native.apply_retained_usage(&mut snapshot);
-            }
-            snapshot.model_record_key = self.session.model_record_key.clone();
-            snapshot
-        })
+        self.session.native_snapshot()
     }
     pub(super) fn refresh_transcript(
         &mut self,
@@ -137,17 +157,11 @@ impl CoreRuntime {
         use velune_agent_runtime::transcript::{TranscriptEvent, TranscriptProjection};
         self.retry_async_question_marks();
         let external_turn = self.current_external_turn_is_active();
-        let Some(mut native) = self.native_snapshot() else {
+        let Some(native) = self.session.native_transcript_snapshot() else {
             self.session.transcript_projection = TranscriptProjection::default();
             self.session.transcript_conversation_id = None;
             return None;
         };
-        if let Some(window) = &self.session.history_window {
-            window.merge_recent(&mut native);
-        }
-        if let ActiveState::Cohub(bridge) = &self.session.active_state {
-            bridge.apply_retained_usage(&mut native);
-        }
         let physical_id = native.conversation.id.clone();
         let physical_anchor = native.messages.last().map(|message| message.id.clone());
         let mut snapshot = match &self.session.side {
@@ -330,6 +344,23 @@ impl CoreRuntime {
             .any(|session| session.observes(&address.context_runtime_id, &address.logical_id))
     }
 
+    pub(crate) fn retained_history_failure(
+        &self,
+        runtime_id: &str,
+        conversation_id: &str,
+    ) -> Option<crate::Failure> {
+        let address = self
+            .conversation_read_address(runtime_id, conversation_id)
+            .ok()?;
+        let session = std::iter::once(&self.session)
+            .chain(&self.parked)
+            .find(|session| session.observes(&address.context_runtime_id, &address.logical_id))?;
+        session.history_validation_failure.clone().or_else(|| {
+            self.cage_history_outage(runtime_id)
+                .map(|outage| outage.failure.clone())
+        })
+    }
+
     /// Publish from the same projection as a direct read. A source-less watch is
     /// left to the history loader, which runs outside the owner.
     pub(crate) fn publish_retained_transcript(
@@ -460,12 +491,6 @@ impl CoreRuntime {
     ) -> Result<Option<crate::conversation::ConversationSnapshot>, RuntimeError> {
         let address = self.conversation_read_address(runtime_id, conversation_id)?;
         let conversation_id = address.logical_id.as_str();
-        if self.session.presents(conversation_id)
-            && matches!(self.session.active_state, ActiveState::History(_))
-            && let Some(failure) = &self.session.history_validation_failure
-        {
-            return Err(RuntimeError::Contract(failure.clone()));
-        }
         if matches!(self.session.active_state, ActiveState::Empty) {
             if !self
                 .resolve_runtime_address(&address.context_runtime_id)

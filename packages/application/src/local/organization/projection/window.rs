@@ -246,11 +246,9 @@ impl CoreRuntime {
             let loaded = visible.len();
             for index in visible {
                 let source = &all[*index];
-                let mut item = self.render_browse_row_with_running(
+                let mut item = self.render_browse_row_with_activity(
                     source,
-                    activity_by_id
-                        .get(source.conversation.id.as_str())
-                        .is_some_and(|fact| fact.running),
+                    activity_by_id.get(source.conversation.id.as_str()).copied(),
                 );
                 item.group = Some(key.clone());
                 conversations.push(item);

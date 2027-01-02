@@ -22,7 +22,6 @@ use loopback::{node_binary, stage_synthetic_cohub_sdk, start_mock_server};
 fn resources_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("resources")
 }
-
 #[test]
 fn cohub_reports_its_locked_sdk_without_probing_external_files() {
     let descriptor = variant(RuntimeKind::Cohub);
@@ -758,7 +757,12 @@ fn check_history_and_fork(cfg: &CohubConfig) {
     let models = history::list_models(cfg, Some("space-home"), None).unwrap();
     assert_eq!(models.len(), 1);
     assert_eq!(models[0].model.id, "cohub::anthropic::claude-sonnet-4");
-    assert!(!models[0].reasoning_efforts.is_empty());
+    assert!(
+        !models[0]
+            .reasoning_efforts
+            .as_ref()
+            .is_none_or(Vec::is_empty)
+    );
     assert_eq!(
         history::list_models(cfg, None, None).unwrap()[0].model.id,
         models[0].model.id

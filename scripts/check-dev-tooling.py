@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Run the dev-tooling gates: ruff over scripts/ and cargo-deny over the Rust workspace.
+"""Run the dev-tooling gates for Python, local configuration and Rust dependencies.
 
-Usage: python3 -B scripts/check-dev-tooling.py [ruff] [deny]   (no argument runs both)
+Usage: python3 -B scripts/check-dev-tooling.py [ruff] [personal-config] [deny]   (no argument runs all)
 Tools: ruff 0.17.x, cargo-deny 0.22.x, cargo-nextest 0.9.x (see docs/development/validation.md).
 """
 
@@ -13,6 +13,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 GATES = {
     "ruff": ["ruff", "check", "scripts"],
+    "personal-config": [sys.executable, "-B", "scripts/check-personal-config.py"],
     "deny": ["cargo", "deny", "--locked", "check"],
 }
 

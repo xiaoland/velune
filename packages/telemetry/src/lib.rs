@@ -10,7 +10,9 @@ pub use operation::{CorrelationGap, Operation, Outcome, TraceParent};
 pub use velune_application_api::FailureClass;
 mod probe;
 mod problems;
-pub use problems::DiagnosticProblem;
+pub use problems::{
+    DiagnosticProblem, ProblemActivity, ProblemEvent, ProblemRecord, ProblemSnapshot, ProblemStatus,
+};
 mod reconfiguration;
 mod sdk;
 mod settings;
@@ -65,6 +67,10 @@ pub enum Error {
     TooLarge,
     #[error("启用遥测需要接收端配置")]
     MissingProfile,
+    #[error("问题事件缺少有效的标识或上下文")]
+    InvalidProblemEvent,
+    #[error("问题事件过大")]
+    ProblemEventTooLarge,
     #[error("遥测配置格式不受支持；原文件已保留")]
     StorageFormat,
     #[error("遥测配置已改变，请重新读取后保存")]
@@ -168,6 +174,7 @@ struct State {
 }
 pub struct ClientTelemetry {
     directory: PathBuf,
+    problem_runtime: std::sync::OnceLock<Arc<Mutex<problems::ProblemRuntime>>>,
     identity: TelemetryIdentity,
     development: Option<TelemetryProfile>,
     development_unavailable: bool,
@@ -305,6 +312,7 @@ impl ClientTelemetry {
         );
         let owner = Arc::new(Self {
             directory,
+            problem_runtime: Default::default(),
             identity,
             development,
             development_unavailable,

@@ -107,7 +107,7 @@ def ios_request(script_arguments):
 
 
 def android_request(script_arguments):
-    allowed = {"--skip-native", "--assemble-only", "--rt3-eval", "--emulator", "--diagnostics"}
+    allowed = {"--skip-native", "--assemble-only", "--isolated-eval", "--emulator", "--diagnostics"}
     profile = "dev"
     flags = []
     index = 0
@@ -124,7 +124,7 @@ def android_request(script_arguments):
     if profile not in {"dev", "release"}:
         return None
     command = ["bash", "scripts/build-android.sh", "--profile", profile]
-    for argument in ("--emulator", "--rt3-eval", "--skip-native", "--diagnostics", "--assemble-only"):
+    for argument in ("--emulator", "--isolated-eval", "--skip-native", "--diagnostics", "--assemble-only"):
         if argument in flags:
             command.append(argument)
     return {

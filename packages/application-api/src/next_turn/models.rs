@@ -5,11 +5,6 @@ pub(super) enum Catalog {
     Observed(Vec<RuntimeModel>),
 }
 
-struct ClaudeAlias {
-    selection: ModelSelection,
-    efforts: Option<Vec<String>>,
-}
-
 #[derive(Clone, Copy)]
 pub(crate) enum ModelSource {
     History,
@@ -40,8 +35,6 @@ pub(super) struct Selection {
     pub(super) chosen_model_unavailable: bool,
     pub(super) model_unavailable_reason: Option<ManagedModelUnavailableReason>,
     pub(super) model_unavailable: Option<ModelSelection>,
-    /// None means the host still needs to establish the available levels.
-    pub(super) efforts: Option<Vec<String>>,
 }
 
 impl Catalog {
@@ -71,6 +64,31 @@ impl Catalog {
         self.models()
             .iter()
             .find(|model| &model.selection == selection)
+    }
+
+    /// Choices saved before native catalogs named their provider lack one. They
+    /// denote the only native model with that id; several candidates stay unresolved.
+    pub(super) fn identify_saved(&self, choice: &mut TurnChoice) {
+        let Some(
+            selection @ ModelSelection::Native {
+                provider_id: None, ..
+            },
+        ) = &choice.model
+        else {
+            return;
+        };
+        if self.offered(selection).is_some() {
+            return;
+        }
+        let ModelSelection::Native { model_id: id, .. } = selection else {
+            return;
+        };
+        let mut named = self.models().iter().filter(
+            |model| matches!(&model.selection, ModelSelection::Native { model_id, .. } if model_id == id),
+        );
+        if let (Some(model), None) = (named.next(), named.next()) {
+            choice.model = Some(model.selection.clone());
+        }
     }
 
     fn accepts(&self, selection: &ModelSelection) -> bool {
@@ -218,31 +236,6 @@ impl Catalog {
                     ModelSelection::Managed { .. } => None,
                 },
             });
-        let efforts = match (&self, model.as_ref()) {
-            _ if chosen_model_unavailable => None,
-            _ if matches!(runtime_kind, Some(RuntimeKind::Acp | RuntimeKind::DeepSeek)) => {
-                Some(Vec::new())
-            }
-            (Self::Pending { .. }, _) => input
-                .known_efforts
-                .as_ref()
-                .filter(|known| known.model == model)
-                .map(|known| known.levels.clone()),
-            (Self::Observed(_), None) if preferences.following && chosen.is_none() => None,
-            (Self::Observed(models), None) => native_default_reasoning_levels(models),
-            (Self::Observed(_), Some(selection))
-                if alias
-                    .as_ref()
-                    .is_some_and(|alias| &alias.selection == selection) =>
-            {
-                alias.and_then(|alias| alias.efforts)
-            }
-            (Self::Observed(_), Some(selection)) => self
-                .offered(selection)
-                .map(|model| model.reasoning_efforts.clone()),
-        };
-        let efforts =
-            efforts.filter(|levels| runtime_kind != Some(RuntimeKind::Devin) || !levels.is_empty());
         let models = match self {
             Self::Observed(models) | Self::Pending { managed: models } => models,
         }
@@ -266,7 +259,6 @@ impl Catalog {
             chosen_model_unavailable,
             model_unavailable_reason,
             model_unavailable,
-            efforts,
         }
     }
 
@@ -274,7 +266,7 @@ impl Catalog {
         &mut self,
         kind: Option<RuntimeKind>,
         latest: Option<&ModelSelection>,
-    ) -> Option<ClaudeAlias> {
+    ) -> Option<()> {
         let current @ ModelSelection::Native { model_id, .. } = latest? else {
             return None;
         };
@@ -284,20 +276,16 @@ impl Catalog {
         let Self::Observed(models) = self else {
             return None;
         };
-        let efforts = common_native_reasoning_levels(models);
         let alias = RuntimeModel {
             selection: current.clone(),
             name: model_id.clone(),
             provider_model_id: None,
-            reasoning_efforts: efforts.clone().unwrap_or_default(),
+            reasoning_efforts: None,
             is_default: false,
             managed_unavailable: None,
         };
         models.insert(0, alias);
-        Some(ClaudeAlias {
-            selection: current.clone(),
-            efforts,
-        })
+        Some(())
     }
 
     fn latest_turn_model(&self, input: &NextTurnInput) -> Option<ModelSelection> {
@@ -332,25 +320,23 @@ pub fn confirmed_gateway_history_model(
 }
 
 pub fn native_default_reasoning_levels(catalog: &[RuntimeModel]) -> Option<Vec<String>> {
-    catalog
+    match catalog
         .iter()
         .find(|model| model.is_default && matches!(model.selection, ModelSelection::Native { .. }))
-        .map(|model| model.reasoning_efforts.clone())
-        .or_else(|| common_native_reasoning_levels(catalog))
+    {
+        Some(model) => model.reasoning_efforts.clone(),
+        None => common_native_reasoning_levels(catalog),
+    }
 }
 
 pub fn common_native_reasoning_levels(catalog: &[RuntimeModel]) -> Option<Vec<String>> {
     let mut native = catalog
         .iter()
         .filter(|model| matches!(model.selection, ModelSelection::Native { .. }));
-    let first = native.next()?;
-    let mut shared = first.reasoning_efforts.clone();
-    let mut has_levels = !shared.is_empty();
-    for model in native {
-        has_levels |= !model.reasoning_efforts.is_empty();
-        shared.retain(|level| model.reasoning_efforts.contains(level));
-    }
-    (!has_levels || !shared.is_empty()).then_some(shared)
+    let first = native.next()?.reasoning_efforts.as_ref()?;
+    native
+        .all(|model| model.reasoning_efforts.as_ref() == Some(first))
+        .then(|| first.clone())
 }
 
 pub fn managed_model_unavailability(
@@ -415,7 +401,7 @@ fn managed_models(
             provider
                 .models
                 .iter()
-                .map(|model| RuntimeModel::managed(&provider.name, model, Vec::new()))
+                .map(|model| RuntimeModel::managed(&provider.name, model, None))
         })
         .collect();
     models.extend(routes.iter().map(|route| RuntimeModel {
@@ -424,7 +410,7 @@ fn managed_models(
         },
         name: route.name.clone(),
         provider_model_id: None,
-        reasoning_efforts: Vec::new(),
+        reasoning_efforts: None,
         is_default: false,
         managed_unavailable: None,
     }));

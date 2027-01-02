@@ -110,7 +110,7 @@ sealed partial class Conversation
         VeluneApplicationApiMethods.ResolveNextTurn(new NextTurnInput(
             runtimeID, Configuration.RuntimeType(runtimeID), Configuration.Providers(runtimeID),
             new NewConversationChoice.Chosen(choice),
-            Catalog: QueuedEditCatalog(runtimeID) is { Loading: false, Failure: "" } catalog ? catalog.Models : null));
+            Catalog: QueuedEditCatalog(runtimeID)?.Observation));
 
     public void RemoveQueued(QueuedMessage message) => Act(L10n.Text("移除排队的消息"), NativeOperation.ConversationWrite, (application, runtimeID, conversation) =>
         application.SendQueue(runtimeID, conversation, new SendQueueOperation.Remove(message.Id, message.EditContext?.Revision)));

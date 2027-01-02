@@ -14,6 +14,7 @@ mod claude_tasks;
 pub use claude_tasks::ClaudeTasks;
 pub(crate) use claude_tasks::read_output_file as read_claude_task_output_file;
 mod context;
+mod failures;
 mod pi;
 mod summaries;
 pub use summaries::{
@@ -137,6 +138,7 @@ pub struct History {
     pub native_id: String,
     pub title: ConversationTitle,
     pub cwd: Option<String>,
+    #[serde(deserialize_with = "failures::bridge_messages")]
     pub messages: Vec<Message>,
     #[serde(default)]
     pub pending_interactions: Vec<RuntimeInteraction>,
@@ -146,6 +148,8 @@ pub struct History {
     pub can_resume: bool,
     #[serde(skip)]
     pub native_turns: Vec<(String, Option<TurnOutcome>)>,
+    #[serde(skip)]
+    pub legacy_codex: bool,
 }
 
 pub fn restart_resume_digest(
@@ -275,6 +279,15 @@ struct Read {
     history: History,
     summary: Option<Summary>,
     revision: Option<String>,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ReadEnvelope {
+    contract_version: Option<u32>,
+    native_id: Option<String>,
+    #[serde(default)]
+    unchanged: bool,
+    error: Option<BridgeFailure>,
 }
 #[derive(Deserialize)]
 struct BridgeFailure {
@@ -687,31 +700,24 @@ fn read_bridge_observed(
         known_revision,
     }
     .run(config, runtime_id)?;
-    let value: serde_json::Value = serde_json::from_slice(&bytes).map_err(|error| {
+    let contract = |error: serde_json::Error| {
         HistoryError::new(HistoryFailureKind::BridgeContract, "read").with_detail(error.to_string())
-    })?;
-    if let Some(code) = value
-        .get("error")
-        .and_then(|error| error.get("code"))
-        .and_then(|code| code.as_str())
-    {
-        let detail = value
-            .get("error")
-            .and_then(|error| error.get("detail"))
-            .and_then(|detail| detail.as_str())
-            .unwrap_or("");
-        return Err(bridge_error(code, detail, "read"));
+    };
+    // The envelope decides whether a history follows at all; the history itself goes
+    // straight into typed messages, never through a second whole-document tree.
+    let envelope: ReadEnvelope = serde_json::from_slice(&bytes).map_err(contract)?;
+    if let Some(error) = envelope.error {
+        return Err(bridge_error(&error.code, &error.detail, "read"));
     }
     if known_revision.is_some()
-        && value["unchanged"] == true
-        && value["contractVersion"] == 1
-        && value["nativeId"] == native_id
+        && envelope.unchanged
+        && envelope.contract_version == Some(1)
+        && envelope.native_id.as_deref() == Some(native_id)
     {
         return Ok(None);
     }
-    let result: Read = serde_json::from_value(value).map_err(|error| {
-        HistoryError::new(HistoryFailureKind::BridgeContract, "read").with_detail(error.to_string())
-    })?;
+    let result: Read = serde_json::from_slice(&bytes).map_err(contract)?;
+    drop(bytes);
     if result.contract_version != 1 || result.history.native_id != native_id {
         return Err(HistoryError::new(
             HistoryFailureKind::BridgeContract,

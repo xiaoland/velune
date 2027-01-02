@@ -29,7 +29,20 @@ extension ConversationStore {
     func pollProjection(waiting: Bool = false) {
         guard started, !composerTargetClosed, !isDraft, !isPreview, !isShuttingDown, pendingConversationID == nil, let transport else { return }
         let scope = projectionScope()
+        let device = device
         projection.poll(transport: transport, waiting: waiting && !projection.nativeUserMessageWakePending) { [weak self] runtimeID, result in
+            guard let conversationID = scope.conversationID else { return }
+            let observationKey = "poll:\(runtimeID.utf8.count):\(runtimeID):\(conversationID)"
+            let connectionKey = "poll-connection:\(runtimeID.utf8.count):\(runtimeID):\(conversationID)"
+            switch result {
+            case .success(let polled):
+                device.clearActivityProblem(connectionKey)
+                if let observation = polled.observation {
+                    device.problemLog.observe(observation, key: observationKey, conversationID: conversationID)
+                }
+            case .failure(let failure):
+                device.recordProblem(failure, source: L10n.text("读取会话"), activityKey: connectionKey, conversationID: conversationID)
+            }
             guard let self else { return }
             defer {
                 if self.projectionRetry == nil {
@@ -37,16 +50,25 @@ extension ConversationStore {
                     else { self.followProjection() }
                 }
             }
-            guard self.generation == scope.storeGeneration, !self.composerTargetClosed else { return }
+            guard self.generation == scope.storeGeneration, !self.composerTargetClosed,
+                  self.snapshot?.conversation.id == conversationID, self.projectionRuntimeID == scope.context,
+                  self.navigationID == scope.navigationID else { return }
             switch result {
             case .success(let polled):
-                self.device.clearActivityProblem("poll:" + runtimeID)
-                self.consumePolledSnapshot(polled, scope: scope)
-            case .failure(let failure):
-                self.recordProblem(failure, source: L10n.text("读取会话"), activityKey: "poll:" + runtimeID)
+                self.projection.pollConnectionFailed = false
+                if let observation = polled.observation { self.consumeObservation(observation, activityKey: observationKey, report: false) }
+                self.consumePolledSnapshot(polled.snapshot, scope: scope)
+            case .failure:
+                self.projection.pollConnectionFailed = true
                 self.scheduleProjectionRetry()
             }
         }
+    }
+    func consumeObservation(_ observation: VeluneBindings.ConversationObservation, activityKey: String, report: Bool = true) {
+        if report { device.problemLog.observe(observation, key: activityKey, conversationID: loadedConversationID) }
+        guard observation.cursor != projection.observationCursor else { return }
+        objectWillChange.send()
+        projection.acceptObservation(observation)
     }
     func scheduleProjectionRetry() {
         guard projectionRetry == nil else { return }
@@ -63,10 +85,12 @@ extension ConversationStore {
         switch polled {
         case .unchanged: break
         case .absent: installProjection(nil, scope: scope, preserveSelection: true)
-        case .complete(let value): installProjection(value, scope: scope, preserveSelection: true)
+        case .complete(let value):
+            if installProjection(value, scope: scope, preserveSelection: true) { device.problemLog.observePreparation(value) }
         case .changes(let base, let header, let order, let changed):
             switch projection.mergeDelta(base: base, header: header, order: order, changed: changed, scope: scope, context: projectionRuntimeID) {
-            case .install(let value): installProjection(value, scope: scope, preserveSelection: true)
+            case .install(let value):
+                if installProjection(value, scope: scope, preserveSelection: true) { device.problemLog.observePreparation(value) }
             case .resync: projection.needsResync = true
             case .ignore, .remove: break
             }
@@ -80,7 +104,16 @@ extension ConversationStore {
     }
     private func drainPayloadDemand() {
         guard !composerTargetClosed, !isShuttingDown, pendingConversationID == nil, let transport, let snapshot else { return }
+        let device = device
         projection.readPayloads(transport: transport, snapshot: snapshot, scope: projectionScope()) { [weak self] result, scope, stamps in
+            if let id = scope.conversationID {
+                let activity = "message-payloads:\(id)"
+                switch result {
+                case .success: device.clearActivityProblem(activity)
+                case .failure(let error):
+                    device.recordProblem(error, source: L10n.text("读取消息内容"), activityKey: activity, presentWindow: false, conversationID: id)
+                }
+            }
             guard let self else { return }
             defer { self.drainPayloadDemand() }
             self.consumePayloads(result, scope: scope, stamps: stamps)
@@ -92,7 +125,7 @@ extension ConversationStore {
             let current = try projection.consumePayloads(result, scope: scope, stamps: stamps, generation: generation, navigationID: navigationID)
             apply(current, preserveSelection: true, coreDelivery: false, history: historyWindow)
         } catch {
-            recordProblem(error, source: L10n.text("读取消息内容"), presentWindow: false)
+            // The payload reader already reported the failed request.
         }
     }
 }

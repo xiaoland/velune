@@ -322,6 +322,24 @@ impl Port {
             self.bytes -= op.size;
         }
     }
+    fn dispatchable(&self, sequence: u64, writer_busy: bool) -> bool {
+        self.operations.get(&sequence).is_some_and(|op| {
+            op.bytes.is_some()
+                && op.dependency.is_none()
+                && !op.failed
+                && self.failed.is_none()
+                && (op.reserved
+                    || (!writer_busy
+                        && self
+                            .transition
+                            .is_none_or(|transition| sequence <= transition.sequence)))
+                && !(matches!(op.command.as_str(), "clear_queue" | "abort")
+                    && self.operations.range(..sequence).any(|(_, preceding)| {
+                        preceding.command == "compact" && preceding.bytes.is_some()
+                    }))
+        })
+    }
+
     fn settle(&mut self) {
         let sequences = self.operations.keys().copied().collect::<Vec<_>>();
         for seq in sequences {
@@ -563,6 +581,17 @@ impl Client {
             write.wait_for_progress(deadline);
             return;
         }
+        // A poll may settle the last physical write while handling an unrelated
+        // response, after skipping a queued operation. The queue can now make
+        // progress without any further reader event.
+        if !port.evidence.is_empty()
+            || port
+                .operations
+                .keys()
+                .any(|sequence| port.dispatchable(*sequence, false))
+        {
+            return;
+        }
         match self
             .incoming
             .recv_timeout(deadline.saturating_duration_since(Instant::now()))
@@ -602,72 +631,48 @@ impl Client {
                     .operations
                     .values()
                     .any(|op| op.write.is_some() && !op.written);
-                let compact_precedes_cancel = port.operations.get(seq).is_some_and(|operation| {
-                    matches!(operation.command.as_str(), "clear_queue" | "abort")
-                }) && port.operations.range(..*seq).any(
-                    |(_, operation)| operation.command == "compact" && operation.bytes.is_some(),
-                );
-                if compact_precedes_cancel {
-                    continue;
-                }
-                let Some(op) = port.operations.get_mut(seq) else {
-                    continue;
-                };
-                if op.dependency.is_some()
-                    || op.reserved != reserved
-                    || op.failed
-                    || port.failed.is_some()
-                    || (!reserved
-                        && port
-                            .transition
-                            .is_some_and(|transition| *seq > transition.sequence))
+                if !port.dispatchable(*seq, writer_busy)
+                    || port.operations[seq].reserved != reserved
                 {
                     continue;
                 }
-                if op.bytes.is_some() && writer_busy && !reserved {
+                let op = port.operations.get_mut(seq).unwrap();
+                let Some(stdin) = &self.stdin else {
+                    port.fail_operation(*seq, "Pi stdin unavailable".into());
+                    port.fail("Pi stdin unavailable".into());
                     continue;
-                }
-                if op.bytes.is_some() {
-                    let Some(stdin) = &self.stdin else {
-                        port.fail_operation(*seq, "Pi stdin unavailable".into());
-                        port.fail("Pi stdin unavailable".into());
+                };
+                let bytes = op.bytes.take().unwrap();
+                let class = if op.reserved {
+                    WriteClass::ProtocolReplyCancel
+                } else {
+                    WriteClass::Ordinary
+                };
+                let limit = if op.reserved {
+                    1024 * 1024
+                } else {
+                    crate::transport::writer_policy_limit()
+                };
+                match stdin.try_enqueue(OwnedFrame::new(bytes, limit), class, op.write_deadline) {
+                    Ok(receipt) => {
+                        op.write = Some(receipt);
+                    }
+                    Err(rejected) if rejected.error.kind() == std::io::ErrorKind::WouldBlock => {
+                        op.bytes = Some(rejected.frame.bytes);
+                        break 'dispatch;
+                    }
+                    Err(rejected) => {
+                        let detail = format!("Pi write not admitted: {}", rejected.error);
+                        drop(rejected);
+                        let deadline_is_local = op.deadline_is_local;
+                        let ticket = op.ticket;
+                        port.evidence(*seq, PiReceiptPhase::NotSent);
+                        port.settle_dependents(ticket, Some(&detail));
+                        port.remove(*seq);
+                        if !deadline_is_local {
+                            port.fail(detail);
+                        }
                         continue;
-                    };
-                    let bytes = op.bytes.take().unwrap();
-                    let class = if op.reserved {
-                        WriteClass::ProtocolReplyCancel
-                    } else {
-                        WriteClass::Ordinary
-                    };
-                    let limit = if op.reserved {
-                        1024 * 1024
-                    } else {
-                        crate::transport::writer_policy_limit()
-                    };
-                    match stdin.try_enqueue(OwnedFrame::new(bytes, limit), class, op.write_deadline)
-                    {
-                        Ok(receipt) => {
-                            op.write = Some(receipt);
-                        }
-                        Err(rejected)
-                            if rejected.error.kind() == std::io::ErrorKind::WouldBlock =>
-                        {
-                            op.bytes = Some(rejected.frame.bytes);
-                            break 'dispatch;
-                        }
-                        Err(rejected) => {
-                            let detail = format!("Pi write not admitted: {}", rejected.error);
-                            drop(rejected);
-                            let deadline_is_local = op.deadline_is_local;
-                            let ticket = op.ticket;
-                            port.evidence(*seq, PiReceiptPhase::NotSent);
-                            port.settle_dependents(ticket, Some(&detail));
-                            port.remove(*seq);
-                            if !deadline_is_local {
-                                port.fail(detail);
-                            }
-                            continue;
-                        }
                     }
                 }
             }
@@ -708,15 +713,14 @@ impl Client {
         if records.len() == 64 {
             self.readiness.notify();
         }
-        let received = !records.is_empty();
         for value in records {
             port.observe_record(value, &mut output);
         }
-        if received
+        if !port.operations.values().any(|op| op.write.is_some())
             && port
                 .operations
-                .values()
-                .any(|op| !op.failed && op.bytes.is_some() && op.dependency.is_none())
+                .keys()
+                .any(|sequence| port.dispatchable(*sequence, false))
         {
             self.readiness.notify();
         }

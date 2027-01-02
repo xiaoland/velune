@@ -4,6 +4,18 @@ use super::test_fixtures::*;
 use super::*;
 use crate::{ModelSelection, RuntimeModel, TurnChoiceChange};
 
+fn resolve_test_composer_target(
+    prepared: PreparedComposerTarget,
+    choices: Option<ComposerTargetChoices>,
+    models: Option<Vec<RuntimeModel>>,
+) -> Option<crate::NextTurn> {
+    resolve_composer_target(
+        prepared,
+        choices,
+        models.map(crate::RuntimeModelCatalog::from_models),
+    )
+}
+
 #[test]
 fn retained_catalog_is_displayed_without_rejecting_a_choice() {
     let choices = ComposerTargetChoices {
@@ -14,15 +26,20 @@ fn retained_catalog_is_displayed_without_rejecting_a_choice() {
     };
     let mut models = catalog();
     for model in &mut models {
-        model.reasoning_efforts = vec!["low".into()];
+        model.reasoning_efforts = Some(vec!["low".into()]);
     }
     for observation in [
-        ComposerCatalog::Loading {
-            retained: Some(models.clone()),
-        },
-        ComposerCatalog::Failed {
-            retained: Some(models.clone()),
-        },
+        Some(crate::RuntimeModelCatalog {
+            attempt: Some(1),
+            ..crate::RuntimeModelCatalog::from_models(models.clone())
+        }),
+        Some(crate::RuntimeModelCatalog {
+            failure: Some(crate::RuntimeModelReadFailure {
+                cause: crate::Failure::new(crate::FailureClass::Unavailable, "offline"),
+                at_ms: 1,
+            }),
+            ..crate::RuntimeModelCatalog::from_models(models.clone())
+        }),
     ] {
         let plan =
             prepare_composer_plan(prepared(), Some(choices.clone()), observation, false).unwrap();
@@ -38,7 +55,7 @@ fn retained_catalog_is_displayed_without_rejecting_a_choice() {
     let current = prepare_composer_plan(
         prepared(),
         Some(choices),
-        ComposerCatalog::Ready { models },
+        Some(crate::RuntimeModelCatalog::from_models(models)),
         false,
     )
     .unwrap();
@@ -58,7 +75,7 @@ fn unedited_target_ignores_stale_observed_owner_runtime_and_choices() {
         normalize_composer_target_choices(stale.clone()),
         ComposerTargetChoices::default()
     );
-    let resolved = resolve_composer_target(prepared(), Some(stale), Some(catalog())).unwrap();
+    let resolved = resolve_test_composer_target(prepared(), Some(stale), Some(catalog())).unwrap();
     assert_eq!(resolved.model, Some(model("current")));
     assert_eq!(resolved.effective_effort.as_deref(), Some("low"));
 }
@@ -76,7 +93,7 @@ fn target_resolution_requires_the_prepared_owner_runtime_and_scoped_choice() {
     };
     assert_eq!(normalize_composer_target_choices(valid.clone()), valid);
     let resolved =
-        resolve_composer_target(prepared(), Some(valid.clone()), Some(catalog())).unwrap();
+        resolve_test_composer_target(prepared(), Some(valid.clone()), Some(catalog())).unwrap();
     assert_eq!(resolved.model, Some(model("selected")));
     assert_eq!(resolved.effective_effort.as_deref(), Some("high"));
     for wrong_owner in [false, true] {
@@ -86,7 +103,7 @@ fn target_resolution_requires_the_prepared_owner_runtime_and_scoped_choice() {
         } else {
             stale.runtime_id = Some("another-runtime".into());
         }
-        assert!(resolve_composer_target(prepared(), Some(stale), Some(catalog())).is_none());
+        assert!(resolve_test_composer_target(prepared(), Some(stale), Some(catalog())).is_none());
     }
     for row in [
         scoped("another-owner", "runtime"),
@@ -94,7 +111,8 @@ fn target_resolution_requires_the_prepared_owner_runtime_and_scoped_choice() {
     ] {
         let mut choices = valid.clone();
         choices.choices = vec![row];
-        let resolved = resolve_composer_target(prepared(), Some(choices), Some(catalog())).unwrap();
+        let resolved =
+            resolve_test_composer_target(prepared(), Some(choices), Some(catalog())).unwrap();
         assert_eq!(resolved.model, Some(model("current")));
         assert_eq!(resolved.effective_effort.as_deref(), Some("low"));
     }
@@ -124,8 +142,15 @@ fn an_existing_claude_session_can_send_with_an_unlisted_historical_alias() {
     });
     let mut draft = target.clone();
     draft.request.conversation_id = Some("draft:claude".into());
-    let first =
-        prepare_window_composer_plan(draft, None, Some(vec![]).into(), None, None, false).unwrap();
+    let first = prepare_window_composer_plan(
+        draft,
+        None,
+        Some(crate::RuntimeModelCatalog::from_models(vec![])),
+        None,
+        None,
+        false,
+    )
+    .unwrap();
     assert_eq!(first.claude_catalog_model.as_deref(), Some("current"));
     target.basis.conversation_runtime_id = Some("runtime".into());
     target.basis.turn_settings = vec![crate::conversation::TurnSettings {
@@ -137,10 +162,15 @@ fn an_existing_claude_session_can_send_with_an_unlisted_historical_alias() {
     }];
     let mut models = catalog();
     models[0].is_default = true;
-    models[1].reasoning_efforts.clear();
+    models[1].reasoning_efforts = Some(vec![]);
 
-    let continued =
-        prepare_composer_plan(target.clone(), None, Some(models.clone()).into(), false).unwrap();
+    let continued = prepare_composer_plan(
+        target.clone(),
+        None,
+        Some(crate::RuntimeModelCatalog::from_models(models.clone())),
+        false,
+    )
+    .unwrap();
     assert_eq!(
         continued.claude_catalog_model.as_deref(),
         Some("historical-alias")
@@ -158,7 +188,7 @@ fn an_existing_claude_session_can_send_with_an_unlisted_historical_alias() {
     let replacement = prepare_composer_plan(
         target.clone(),
         Some(changed.choices),
-        Some(models.clone()).into(),
+        Some(crate::RuntimeModelCatalog::from_models(models.clone())),
         false,
     )
     .unwrap();
@@ -168,7 +198,7 @@ fn an_existing_claude_session_can_send_with_an_unlisted_historical_alias() {
     );
     assert!(replacement.next.chosen_model_unavailable);
 
-    let next = resolve_composer_target(target, None, Some(models)).unwrap();
+    let next = resolve_test_composer_target(target, None, Some(models)).unwrap();
     assert!(
         next.can_start,
         "following a historical alias needs no effort override"
@@ -186,7 +216,7 @@ fn an_existing_claude_session_can_send_with_an_unlisted_historical_alias() {
         effort: Some("high".into()),
         ..Default::default()
     }];
-    let next = resolve_composer_target(unrecorded, None, Some(with_default)).unwrap();
+    let next = resolve_test_composer_target(unrecorded, None, Some(with_default)).unwrap();
     assert_eq!(next.model, None);
     assert_eq!(next.effective_effort.as_deref(), Some("high"));
     assert_eq!(next.delivery_model, None);
@@ -204,7 +234,7 @@ fn an_existing_session_without_turn_settings_does_not_reuse_new_session_effort()
         },
     };
 
-    let next = resolve_composer_target(target, None, None).unwrap();
+    let next = resolve_test_composer_target(target, None, None).unwrap();
     assert!(
         next.can_start,
         "a new session's default effort must not gate an existing session"
@@ -223,11 +253,11 @@ fn continuing_an_existing_conversation_can_follow_an_unknown_runtime_default() {
         ..Default::default()
     }];
     let mut mixed = catalog();
-    mixed[0].reasoning_efforts = vec!["medium".into()];
-    mixed[1].reasoning_efforts.clear();
+    mixed[0].reasoning_efforts = Some(vec!["medium".into()]);
+    mixed[1].reasoning_efforts = Some(vec![]);
 
     for models in [None, Some(mixed.clone())] {
-        let next = resolve_composer_target(target.clone(), None, models).unwrap();
+        let next = resolve_test_composer_target(target.clone(), None, models).unwrap();
         assert!(next.can_start);
         assert_eq!(next.model, None);
         assert_eq!(next.effective_effort.as_deref(), Some("high"));
@@ -235,15 +265,19 @@ fn continuing_an_existing_conversation_can_follow_an_unknown_runtime_default() {
 
     let mut with_default = mixed.clone();
     with_default[0].is_default = true;
-    let next = resolve_composer_target(target.clone(), None, Some(with_default)).unwrap();
+    let next = resolve_test_composer_target(target.clone(), None, Some(with_default)).unwrap();
     assert_eq!(next.effective_effort.as_deref(), Some("high"));
 
     let mut recorded = target.clone();
     recorded.basis.turn_settings[0].model = Some("current".into());
     recorded.basis.turn_settings[0].model_selection = Some(model("current"));
     let mut previous = mixed.clone();
-    previous[0].reasoning_efforts.push("high".into());
-    let next = resolve_composer_target(recorded, None, Some(previous)).unwrap();
+    previous[0]
+        .reasoning_efforts
+        .as_mut()
+        .unwrap()
+        .push("high".into());
+    let next = resolve_test_composer_target(recorded, None, Some(previous)).unwrap();
     assert_eq!(next.model, Some(model("current")));
     assert_eq!(next.effective_effort.as_deref(), Some("high"));
 
@@ -257,7 +291,8 @@ fn continuing_an_existing_conversation_can_follow_an_unknown_runtime_default() {
         choice_edited: true,
         ..Default::default()
     };
-    let next = resolve_composer_target(target.clone(), Some(choices), Some(mixed.clone())).unwrap();
+    let next =
+        resolve_test_composer_target(target.clone(), Some(choices), Some(mixed.clone())).unwrap();
     assert!(next.chosen_model_unavailable);
 
     explicit.choice.model = None;
@@ -267,22 +302,29 @@ fn continuing_an_existing_conversation_can_follow_an_unknown_runtime_default() {
         choice_edited: true,
         ..Default::default()
     };
-    let next = resolve_composer_target(target.clone(), Some(choices.clone()), Some(mixed.clone()))
-        .unwrap();
+    let next =
+        resolve_test_composer_target(target.clone(), Some(choices.clone()), Some(mixed.clone()))
+            .unwrap();
     assert!(!next.effort_ready);
 
     let mut offered = choices.clone();
     offered.choices[0].choice.model = Some(model("current"));
-    let next = resolve_composer_target(target.clone(), Some(offered.clone()), Some(mixed.clone()))
-        .unwrap();
+    let next =
+        resolve_test_composer_target(target.clone(), Some(offered.clone()), Some(mixed.clone()))
+            .unwrap();
     assert!(!next.can_start && next.chosen_effort_unavailable);
     assert_eq!(
         next.delivery_choice,
         Some(offered.choices[0].choice.clone())
     );
-    mixed[0].reasoning_efforts.push("high".into());
-    let next = resolve_composer_target(target.clone(), Some(offered.clone()), Some(mixed.clone()))
-        .unwrap();
+    mixed[0]
+        .reasoning_efforts
+        .as_mut()
+        .unwrap()
+        .push("high".into());
+    let next =
+        resolve_test_composer_target(target.clone(), Some(offered.clone()), Some(mixed.clone()))
+            .unwrap();
     assert!(next.can_start && !next.chosen_effort_unavailable);
     assert_eq!(
         next.delivery_choice,
@@ -291,7 +333,7 @@ fn continuing_an_existing_conversation_can_follow_an_unknown_runtime_default() {
 
     for id in [None, Some(LocalConversation::draft_id("test"))] {
         target.request.conversation_id = id;
-        let next = resolve_composer_target(target.clone(), None, Some(mixed.clone())).unwrap();
+        let next = resolve_test_composer_target(target.clone(), None, Some(mixed.clone())).unwrap();
         assert!(!next.effort_ready);
     }
 }
@@ -363,7 +405,7 @@ fn retired_target() -> PreparedComposerTarget {
 fn refreshed_catalog() -> Vec<RuntimeModel> {
     let mut models = catalog();
     models[1].is_default = true;
-    models[1].reasoning_efforts.clear();
+    models[1].reasoning_efforts = Some(vec![]);
     models
 }
 
@@ -371,8 +413,13 @@ fn refreshed_catalog() -> Vec<RuntimeModel> {
 fn a_reusable_preference_is_repaired_once_for_display_delivery_and_promotion() {
     let target = retired_target();
     let original = target.target.choices.clone();
-    let plan = prepare_composer_plan(target.clone(), None, Some(refreshed_catalog()).into(), true)
-        .unwrap();
+    let plan = prepare_composer_plan(
+        target.clone(),
+        None,
+        Some(crate::RuntimeModelCatalog::from_models(refreshed_catalog())),
+        true,
+    )
+    .unwrap();
     let choice = &plan.choices.choices[0].choice;
     assert_eq!(choice.model, Some(model("selected")));
     assert_eq!(plan.next.model, choice.model);
@@ -383,11 +430,16 @@ fn a_reusable_preference_is_repaired_once_for_display_delivery_and_promotion() {
     assert_eq!(choice.permission_mode.as_deref(), Some("read_only"));
     assert_eq!(plan.choices.choices[1], original.choices[1]);
 
-    let pending =
-        prepare_composer_plan(target.clone(), None, ComposerCatalog::Unrequested, true).unwrap();
+    let pending = prepare_composer_plan(target.clone(), None, None, true).unwrap();
     assert_eq!(pending.choices, original);
     assert_eq!(pending.next.model, Some(model("retired")));
-    let offered = prepare_composer_plan(target, None, Some(catalog()).into(), true).unwrap();
+    let offered = prepare_composer_plan(
+        target,
+        None,
+        Some(crate::RuntimeModelCatalog::from_models(catalog())),
+        true,
+    )
+    .unwrap();
     assert_eq!(offered.choices, original);
     assert!(offered.next.chosen_model_unavailable);
 }
@@ -424,7 +476,13 @@ fn rejection_never_substitutes_a_manual_model_provider_route_draft_or_policy() {
         (retired_target(), true, ambiguous),
     ] {
         let original = target.target.choices.clone();
-        let plan = prepare_composer_plan(target, None, Some(catalog).into(), reuse).unwrap();
+        let plan = prepare_composer_plan(
+            target,
+            None,
+            Some(crate::RuntimeModelCatalog::from_models(catalog)),
+            reuse,
+        )
+        .unwrap();
         assert_eq!(plan.choices, original);
         assert!(plan.next.chosen_model_unavailable);
         assert!(!plan.next.effort_ready);
@@ -438,8 +496,14 @@ fn a_retired_explicit_effort_blocks_the_plan() {
     let mut target = retired_target();
     target.target.choices.choices[0].choice.model = Some(model("selected"));
     let mut models = refreshed_catalog();
-    models[1].reasoning_efforts = vec!["low".into()];
-    let plan = prepare_composer_plan(target, None, Some(models).into(), false).unwrap();
+    models[1].reasoning_efforts = Some(vec!["low".into()]);
+    let plan = prepare_composer_plan(
+        target,
+        None,
+        Some(crate::RuntimeModelCatalog::from_models(models)),
+        false,
+    )
+    .unwrap();
     assert!(!plan.next.can_start);
     assert!(plan.next.chosen_effort_unavailable);
     assert_eq!(plan.next.choice.effort, plan.next.effective_effort);
@@ -486,7 +550,7 @@ fn window_choice_stays_stable_when_the_application_last_choice_changes() {
     let plan = prepare_window_composer_plan(
         target.clone(),
         None,
-        Some(catalog()).into(),
+        Some(crate::RuntimeModelCatalog::from_models(catalog())),
         Some(window.clone()),
         Some(application.clone()),
         false,
@@ -498,7 +562,7 @@ fn window_choice_stays_stable_when_the_application_last_choice_changes() {
     let untouched = prepare_window_composer_plan(
         target,
         None,
-        Some(catalog()).into(),
+        Some(crate::RuntimeModelCatalog::from_models(catalog())),
         None,
         Some(application),
         false,
@@ -537,7 +601,7 @@ fn the_effective_permission_and_delivery_agree_through_inheritance_edits_and_res
         prepare_window_composer_plan(
             target.clone(),
             choices,
-            ComposerCatalog::Unrequested,
+            None,
             Some(window(permission)),
             None,
             false,
@@ -615,7 +679,7 @@ fn resetting_a_draft_model_survives_saving_the_effective_window_choice() {
         prepare_window_composer_plan(
             target.clone(),
             choices,
-            Some(models.clone()).into(),
+            Some(crate::RuntimeModelCatalog::from_models(models.clone())),
             Some(window),
             None,
             false,
@@ -670,7 +734,7 @@ fn window_history_repairs_a_retired_model_on_a_mac_draft_but_preserves_an_explic
     let inherited = prepare_window_composer_plan(
         target.clone(),
         None,
-        Some(refreshed_catalog()).into(),
+        Some(crate::RuntimeModelCatalog::from_models(refreshed_catalog())),
         Some(window.clone()),
         None,
         false,
@@ -685,77 +749,11 @@ fn window_history_repairs_a_retired_model_on_a_mac_draft_but_preserves_an_explic
     let explicit = prepare_window_composer_plan(
         target,
         Some(explicit),
-        Some(refreshed_catalog()).into(),
+        Some(crate::RuntimeModelCatalog::from_models(refreshed_catalog())),
         Some(window),
         None,
         false,
     )
     .unwrap();
     assert!(explicit.next.chosen_model_unavailable);
-}
-
-#[test]
-fn remote_first_send_before_model_catalog_preserves_recorded_high_effort() {
-    let mut target = prepared();
-    target.basis.runtime_type = Some(crate::RuntimeTypeDescriptor {
-        id: crate::RuntimeKind::Codex166,
-        family_id: String::new(),
-        compatible_versions: String::new(),
-        can_rename_conversations: false,
-        can_delete_conversations: false,
-        can_side_chat: false,
-        launch_options: false,
-        agent_info: false,
-        session_options: false,
-        native_account_quota: false,
-        runtime_authentication: false,
-        remote_resources: false,
-        supported_protocols: vec![],
-        supported_provider_protocols: vec![],
-        name: String::new(),
-        fields: vec![],
-        permission_modes: vec![],
-    });
-    target.basis.conversation_runtime_id = Some("runtime".into());
-    let native = ModelSelection::Native {
-        provider_id: Some("openai".into()),
-        model_id: "gpt".into(),
-    };
-    target.basis.turn_settings = vec![crate::conversation::TurnSettings {
-        runtime_id: Some("runtime".into()),
-        model: Some("gpt".into()),
-        model_selection: Some(native.clone()),
-        effort: Some("high".into()),
-        ..Default::default()
-    }];
-    let gateway = ModelSelection::Managed {
-        model_record_key: "key".into(),
-    };
-    target.basis.runtime_choices = Some(crate::RuntimeComposerChoices {
-        runtime_id: "runtime".into(),
-        runtime_type: crate::RuntimeKind::Codex166,
-        last_chosen: TurnChoice {
-            model: Some(gateway),
-            effort: Some("medium".into()),
-            ..Default::default()
-        },
-    });
-    for catalog in [
-        None,
-        Some(vec![RuntimeModel {
-            selection: native.clone(),
-            name: "Native".into(),
-            reasoning_efforts: vec!["medium".into(), "high".into()],
-            provider_model_id: None,
-            is_default: false,
-            managed_unavailable: None,
-        }]),
-    ] {
-        let next = resolve_composer_target(target.clone(), None, catalog).unwrap();
-        assert!(next.can_start);
-        assert!(next.continues_existing_conversation);
-        assert_eq!(next.delivery_model, None);
-        assert_eq!(next.effective_effort.as_deref(), Some("high"));
-        assert_eq!(next.delivery_choice, None);
-    }
 }

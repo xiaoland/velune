@@ -4,7 +4,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 sdk=$(xcrun --sdk macosx --show-sdk-path)
 ios="$sdk/System/iOSSupport"
-parent="/Volumes/WorkSSD/tmp/velune/$(basename "$PWD")"
+parent="${TMPDIR:-/tmp}/velune-checks/$(basename "$PWD")"
 mkdir -p "$parent"
 scratch=$(mktemp -d "$parent/ios-composer-controls.XXXXXX")
 trap 'if [[ -f "$scratch/check-composer-controls" ]]; then unlink "$scratch/check-composer-controls"; fi; rmdir "$scratch"' EXIT

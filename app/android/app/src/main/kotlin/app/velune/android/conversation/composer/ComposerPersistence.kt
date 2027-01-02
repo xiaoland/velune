@@ -1,8 +1,10 @@
 package app.velune.android
 
 import app.velune.bindings.application.ComposerAttachment
+import app.velune.bindings.application.ComposerContextKey
 import app.velune.bindings.application.ComposerInput
 import app.velune.bindings.application.ComposerInputContent
+import app.velune.bindings.application.ComposerSubmissionRegistration
 import app.velune.bindings.application.ComposerTargetChoices
 import app.velune.bindings.application.ComposerRuntimeChoice
 import app.velune.bindings.application.TurnChoice
@@ -20,7 +22,6 @@ internal fun ConversationState.withSavedComposer(
         composer = composer.copy(
             draft = visible.text,
             attachments = visible.attachments,
-            retainedInputs = saved.recoveredInputs(),
         ),
         execution = execution.copy(selectedRuntimeId = runtime, explicitTurnChoice = choice),
     )
@@ -41,15 +42,12 @@ internal data class SavedComposerInput(
     val directoryRevision: ULong?,
     val creation: PendingComposerCreation?,
     val retainedInputs: List<RetainedComposerInput>,
+    val pendingSubmissions: List<ComposerSubmissionRegistration> = emptyList(),
+    val pendingHistory: List<String> = emptyList(),
 ) {
     // A delayed creation receipt can arrive after the same local key has been reused.
     fun belongsToInput(inputId: String): Boolean =
         draft.input.id == inputId && (creation == null || creation.inputId == inputId)
-
-    // After a restart the newer input stays visible. Delivery of the submitted one is unknown.
-    fun recoveredInputs(): List<RetainedComposerInput> =
-        if (draft.nextInputDuringSubmission == null) retainedInputs
-        else retainedInputs + RetainedComposerInput(draft.input.content, outcomeUnknown = true, inputId = java.util.UUID.nameUUIDFromBytes("${draft.input.id}:${draft.input.revision}:submission".toByteArray()).toString())
 
     fun encode(): String = JSONObject()
         .put("version", 2)
@@ -59,7 +57,17 @@ internal data class SavedComposerInput(
         .put("creation", creation?.let { it.encode() })
         .put("retainedInputs", retainedInputs.takeIf { it.isNotEmpty() }?.let { inputs ->
             JSONArray(inputs.map { JSONObject().putContent(it.content).put("outcomeUnknown", it.outcomeUnknown).put("inputId", it.inputId).put("uploaded", it.uploaded) })
-        }).toString()
+        })
+        .put("pendingSubmissions", pendingSubmissions.takeIf { it.isNotEmpty() }?.let { values ->
+            JSONArray(values.map { receipt ->
+                val context = receipt.context as? ComposerContextKey.Conversation
+                JSONObject().putContent(receipt.content).put("submission", receipt.submissionId)
+                    .put("input", receipt.inputId).put("revision", receipt.expectedRevision.toString())
+                    .put("owner", context?.ownerId).put("conversation", context?.conversationId)
+            })
+        })
+        .put("pendingHistory", pendingHistory.takeIf { it.isNotEmpty() }?.let { JSONArray(it) })
+        .toString()
 
     companion object {
         fun decode(value: String): SavedComposerInput = decode(JSONObject(value))
@@ -77,16 +85,38 @@ internal data class SavedComposerInput(
 
         private fun decode(json: JSONObject): SavedComposerInput {
             require(json.getInt("version") == 2) { L10n.text("此版本无法读取本机草稿格式，原数据已保留") }
+            val submissions = json.optJSONArray("pendingSubmissions")?.let { values ->
+                List(values.length()) { index ->
+                    val item = values.getJSONObject(index)
+                    val context = item.optional("conversation")?.let {
+                        ComposerContextKey.Conversation(item.getString("owner"), it)
+                    } ?: ComposerContextKey.NewConversation
+                    ComposerSubmissionRegistration(item.getString("submission"), context, item.getString("input"),
+                        item.getString("revision").toULong(), item.content())
+                }
+            }.orEmpty()
+            val draft = json.draft()
+            val retained = json.optJSONArray("retainedInputs")?.let { values ->
+                List(values.length()) { index ->
+                    val input = values.getJSONObject(index)
+                    RetainedComposerInput(input.content(), input.optBoolean("outcomeUnknown"), input.optional("inputId")
+                        ?: java.util.UUID.nameUUIDFromBytes("${draft.input.id}:retained:$index".toByteArray()).toString(), input.optBoolean("uploaded"))
+                }
+            }.orEmpty()
+            // Older builds cached the interrupted original without a host submission ID.
+            val legacy = if (submissions.isEmpty() && draft.nextInputDuringSubmission != null) {
+                val id = java.util.UUID.nameUUIDFromBytes("${draft.input.id}:${draft.input.revision}:submission".toByteArray()).toString()
+                listOf(RetainedComposerInput(draft.input.content, outcomeUnknown = true, inputId = id))
+            } else emptyList()
             return SavedComposerInput(
-                draft = json.draft(),
+                draft = draft,
                 target = json.selection(),
                 directoryRevision = json.optional("directoryRevision")?.toULong(),
                 creation = json.optJSONObject("creation")?.creation(),
-                retainedInputs = json.optJSONArray("retainedInputs")?.let { values ->
-                    List(values.length()) { index ->
-                        val input = values.getJSONObject(index)
-                        RetainedComposerInput(input.content(), input.optBoolean("outcomeUnknown"), input.optional("inputId") ?: java.util.UUID.nameUUIDFromBytes("${json.getString("id")}:retained:$index".toByteArray()).toString(), input.optBoolean("uploaded"))
-                    }
+                retainedInputs = (retained + legacy).distinctBy { it.inputId },
+                pendingSubmissions = submissions,
+                pendingHistory = json.optJSONArray("pendingHistory")?.let { values ->
+                    List(values.length()) { values.getString(it) }
                 }.orEmpty(),
             )
         }

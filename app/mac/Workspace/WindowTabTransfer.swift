@@ -27,7 +27,7 @@ extension ConversationWindowModel {
         if let row {
             guard conversationID == row.conversationID else { return }
             if kind == .single && rowOwner !== application {
-                list.recordProblem(L10n.text("标签页只能移到查看同一设备的窗口。"), source: L10n.text("移动标签页"))
+                list.presentOperationNotice(L10n.text("标签页只能移到查看同一设备的窗口。"), source: L10n.text("移动标签页"))
                 return
             }
         }
@@ -44,7 +44,7 @@ extension ConversationWindowModel {
             return
         }
         guard source === self || source.canMoveTab(tabID, to: self) else {
-            list.recordProblem(L10n.text("标签页只能移到查看同一设备的窗口。"), source: L10n.text("移动标签页"))
+            list.presentOperationNotice(L10n.text("标签页只能移到查看同一设备的窗口。"), source: L10n.text("移动标签页"))
             return
         }
         let sourceGroup = source === self ? workspace.group(holding: tabID) : nil

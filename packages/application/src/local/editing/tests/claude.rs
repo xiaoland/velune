@@ -88,7 +88,7 @@ for line in sys.stdin:
     core.read_edit_sources(&decorated, None).unwrap();
 
     let edit = |core: &mut CoreRuntime, revision: &str, placement| {
-        core.edit_message_with_revision(
+        core.edit_message_for_test(
             "claude",
             &conversation_id,
             edited,
@@ -511,6 +511,7 @@ fn check_repeated_deletion_after_reload(
     assert!(!root.join("unexpected-send").exists());
     std::fs::write(root.join("allow-send"), "authorized synthetic turn").unwrap();
     core.send_turn(super::super::super::conversations::TurnRequest {
+        question_id: None,
         submission_id: None,
         cohub_source: velune_agent_runtime::cohub::CohubPromptSource::Human,
         source_runtime_id: "claude".into(),
@@ -663,9 +664,22 @@ for line in sys.stdin:
     };
     core.present_history(live, None);
     let current = core.current_snapshot().unwrap();
-    let eligible = core.forkable_turn_users(&current);
-    assert!(!eligible.contains("first"));
-    assert!(eligible.contains("steer"));
+    assert!(
+        !current
+            .transcript_turns
+            .iter()
+            .find(|turn| turn.user_message_id == "first")
+            .unwrap()
+            .can_fork
+    );
+    assert!(
+        current
+            .transcript_turns
+            .iter()
+            .find(|turn| turn.user_message_id == "steer")
+            .unwrap()
+            .can_fork
+    );
     assert!(
         core.fork_message("claude", &conversation_id, "first")
             .is_err()

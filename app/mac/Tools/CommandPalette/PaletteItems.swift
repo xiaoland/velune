@@ -105,7 +105,11 @@ extension ConversationWindowModel {
             }
         case .effort:
             let input = composerContext()
-            return input.reasoningEffortOptions.map { level in
+            let defaults = input.nextTurn?.choice.effort != nil
+                ? [PaletteItem(id: "default", title: L10n.text("沿用会话 / 代理默认")) { [weak self] _ in
+                    self?.returnToComposer().selectEffort(nil)
+                }] : []
+            return defaults + input.reasoningEffortOptions.map { level in
                 PaletteItem(id: level, title: level, checked: input.nextTurnEffort == level) { [weak self] _ in
                     self?.returnToComposer().selectEffort(level)
                 }
@@ -203,12 +207,14 @@ extension ConversationWindowModel {
 
     private func conversationPaletteItems(_ conversations: [Conversation], on sourceDevice: DeviceStore) -> [PaletteItem] {
         let runtimes = Dictionary(sourceDevice.runtimeInstances.map { ($0.id, $0.name) }, uniquingKeysWith: { first, _ in first })
-        let waiting = application.waitingConversationIDs
         return conversations.map { conversation in
             let place = conversation.project.map { sourceDevice.directory.projectNames[$0] }
                 ?? conversation.cwd.map { URL(fileURLWithPath: $0).lastPathComponent }
-            let state = waiting.contains(conversation.id) ? L10n.text("等待回应") : list.isRunning(conversation) ? L10n.text("运行中") : conversation.failed ? L10n.text("失败") : conversation.unread ? L10n.text("未读") : nil
-            let detail = [place, runtimes[conversation.runtimeID], state].compactMap { $0 }.joined(separator: L10n.text("，"))
+            let indicator = conversationListIndicator(activity: sourceDevice.activityFacts[conversation.id], status: conversation.status)
+            let read: String? = if indicator.unread { conversation.failed ? L10n.text("失败") : L10n.text("未读") }
+                else if indicator.activity == .none && conversation.failed { L10n.text("失败") }
+                else { nil }
+            let detail = [place, runtimes[conversation.runtimeID], indicator.activity.label, read].compactMap { $0 }.joined(separator: L10n.text("，"))
             let aliases = [place].compactMap { $0 }
             return PaletteItem(id: conversation.id, title: conversation.title.isEmpty ? L10n.text("未命名会话") : conversation.title, aliases: aliases, path: conversation.cwd, detail: detail,
                                checked: paletteStore.device === sourceDevice && conversation.id == paletteStore.loadedConversationID,

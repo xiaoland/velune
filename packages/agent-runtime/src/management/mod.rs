@@ -25,7 +25,7 @@ mod mcp_definition;
 mod overlay_tests;
 mod validation;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Config {
     pub runtime: RuntimeKind,
     pub execution: ExecutionTarget,
@@ -139,26 +139,15 @@ pub fn catalog(config: &Config, kind: ResourceKind, scope: ResourceScope) -> Res
             if matches!(entry.state, EntryState::Present)
                 && validation::needs_text(&layout, &entry.key)
             {
-                match fs::read(
+                let (_, bytes) = fs::read(
                     &config.execution,
                     &layout.root,
                     &layout.source_path(&entry.key.path),
-                ) {
-                    Ok((_, bytes)) => {
-                        if let Err(error) = validation::content(&layout, &entry.key, &bytes) {
-                            entry.state = EntryState::Invalid {
-                                reason: error.to_string(),
-                            };
-                        }
-                    }
-                    Err(error) => {
-                        entry.state = EntryState::Invalid {
-                            reason: error.to_string(),
-                        };
-                        entry.access = Access::ReadOnly {
-                            reason: "无法读取此资源，不能安全修改".into(),
-                        };
-                    }
+                )?;
+                if let Err(error) = validation::content(&layout, &entry.key, &bytes) {
+                    entry.state = EntryState::Invalid {
+                        reason: error.to_string(),
+                    };
                 }
             }
         }

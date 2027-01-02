@@ -186,6 +186,7 @@ impl NativeSession {
             process_ended: false,
             gateway_turn: tunnel.is_some(),
             dsh_history_overlay,
+            projecting_history: false,
             dsh_usage_anchor: None,
             usage_reads: Default::default(),
             resumed_user: None,
@@ -502,7 +503,17 @@ impl NativeSession {
             if self.poll_detached_cleanup()? {
                 return Ok(());
             }
-            let records = self.rpc.poll()?;
+            // Expose the settled execution before projecting its successor.
+            if self.claude_later_pending() && self.claude.result_is_terminal {
+                self.claude_finish_received_result()?;
+                self.rpc.readiness.notify();
+                return Ok(());
+            }
+            let records = if self.claude_later_pending() {
+                self.rpc.poll_limit(1)?
+            } else {
+                self.rpc.poll()?
+            };
             for record in records {
                 let Some(record) = Dependencies::route(self, record) else {
                     continue;
@@ -519,6 +530,7 @@ impl NativeSession {
             }
             if self.config.kind == NativeKind::ClaudeCode {
                 self.claude_poll_composed_send();
+                self.claude_poll_later_write();
                 self.claude_expire_background_controls();
                 self.claude_check_terminal_timeout();
                 self.claude_check_interrupt_timeout();
@@ -625,6 +637,7 @@ impl NativeSession {
                 }],
                 completed: true,
                 timestamp_unix_ms: None,
+                timestamp_is_observed: false,
                 turn_settings: None,
                 turn_usage: None,
                 branch_point: None,
@@ -654,6 +667,9 @@ impl NativeSession {
     }
     pub fn shutdown(&mut self) -> Result<()> {
         self.terminate_detached_process()?;
+        if self.claude_later_pending() {
+            self.claude_unconfirm_inputs();
+        }
         let _ = self.codex_harvest_commands();
         self.codex
             .commands
@@ -691,6 +707,7 @@ impl NativeSession {
     }
     pub(super) fn settle(&mut self, state: RunState) {
         self.claude_finish_unconfirmed_composed_send();
+        self.claude_settle_retry(Some(RuntimeRetry::Cancelled));
         if let Some(snapshot) = &mut self.snapshot {
             snapshot
                 .executions
@@ -759,6 +776,7 @@ impl NativeSession {
         }
         if self.process_ended
             || self.turn_running()
+            || self.claude_later_pending()
             || self.claude.session_state != claude::SessionState::Idle
             || self.has_background_work()
             || self.claude.task_notifications.pending()

@@ -160,7 +160,7 @@ import VeluneBindings
         seedList(local, [row], groups: [group], grouping: .runtime, more: [group],
                  failures: [archive, page], listFailures: owned)
         list.rebuildSections()
-        return SessionListSnapshot(window: model, sections: list.sections, key: false)
+        return SessionListSnapshot(window: model, sections: list.sections)
     }
     func pageErrors(_ snapshot: SessionListSnapshot) -> [String] {
         snapshot.items.compactMap { item in

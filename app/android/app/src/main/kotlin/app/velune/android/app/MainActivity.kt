@@ -236,6 +236,8 @@ private fun AppScreen(model: AppViewModel) {
                 NewSessionContext(
                     screen.peer, target, devices,
                     model::changeNewSessionDestination, model::recentNewSessionAgent, model::saveProjectDirectory,
+                    browseFolders = { peer, environment, path -> model.workspace(peer).browseFolders(environment, path) },
+                    createProject = { peer, runtime, path, name -> model.workspace(peer).createProject(runtime, path, name) },
                 )
             } else {
                 LaunchedEffect(screen.peer) { conversationHub.select(screen.peer) }

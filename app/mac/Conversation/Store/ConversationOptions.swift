@@ -9,7 +9,7 @@ extension ConversationStore {
         if let model = options.firstIndex(where: { $0.category == "model" }) { options.remove(at: model) }
         return options
     }
-    var canChangeSessionOptions: Bool { inputSubmissionAllowed && !isGenerating && !submissionInProgress && pendingOperations[.sessionOption] == nil && !isShuttingDown }
+    var canChangeSessionOptions: Bool { inputAccess == .editable && !isGenerating && !submissionInProgress && pendingOperations[.sessionOption] == nil && !isShuttingDown }
     private var acpCompactionTarget: (runtime: RuntimeInstance, model: ModelSelection)? {
         guard let runtimeID = snapshot?.contextRuntimeID,
               let runtime = device.runtimeInstances.first(where: { $0.id == runtimeID && $0.typeId.usesACPClient }),
@@ -69,7 +69,7 @@ extension ConversationStore {
                 guard let self, self.sessionOptionsKey == key else { return }
                 let becameLive = self.sessionOptions == nil && options != nil
                 self.updateSessionOptions(options)
-                if becameLive, case .ready = self.modelCatalog(for: runtimeID) {
+                if becameLive, self.modelCatalog(for: runtimeID)?.models != nil {
                     self.loadModelCatalog(runtimeID: runtimeID, force: true)
                 }
             }

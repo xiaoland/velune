@@ -140,7 +140,7 @@ internal fun ConversationMenuGroup.icon() = when (this) {
 
 internal fun SessionManagementAction.icon() = when (this) {
     SessionManagementAction.MoveProject, SessionManagementAction.ResetProject -> Icons.Outlined.Folder
-    SessionManagementAction.Stop -> Icons.Outlined.Stop
+    SessionManagementAction.Stop, SessionManagementAction.StopBackground -> Icons.Outlined.Stop
     SessionManagementAction.Resume -> Icons.Outlined.PlayArrow
     SessionManagementAction.Pin, SessionManagementAction.Unpin -> Icons.Outlined.PushPin
     SessionManagementAction.Rename -> Icons.Outlined.Edit
@@ -154,7 +154,8 @@ internal fun SessionManagementAction.icon() = when (this) {
 }
 
 internal enum class SessionCommandDialog(val command: SessionManagementAction) {
-    Rename(SessionManagementAction.Rename), MoveProject(SessionManagementAction.MoveProject), Delete(SessionManagementAction.Delete);
+    Rename(SessionManagementAction.Rename), MoveProject(SessionManagementAction.MoveProject), Delete(SessionManagementAction.Delete),
+    StopBackground(SessionManagementAction.StopBackground);
 }
 
 @Composable
@@ -178,6 +179,13 @@ internal fun SessionCommandConfirmation(
                 }
             },
             confirmButton = { TextButton(onClick = close) { Text(L10n.text("取消")) } },
+        )
+        SessionCommandDialog.StopBackground -> AlertDialog(
+            onDismissRequest = close,
+            title = { Text(L10n.text("停止全部后台工作？")) },
+            text = { Text(row.title) },
+            confirmButton = { TextButton(onClick = { submit(null) }) { Text(L10n.text("停止")) } },
+            dismissButton = { TextButton(onClick = close) { Text(L10n.text("取消")) } },
         )
         SessionCommandDialog.Delete -> AlertDialog(
             onDismissRequest = close,

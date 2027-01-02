@@ -19,6 +19,7 @@ pub(in crate::local) struct HistorySnapshot {
     pub(in crate::local) retention: DataRetention,
     pub(in crate::local) read_state_receipt: Option<Arc<Retained<NativeReadState>>>,
     pub(in crate::local) details_pending: bool,
+    pub(in crate::local) legacy_codex: bool,
     pub(in crate::local) cohub_resume:
         Option<Arc<velune_agent_runtime::cohub::history::CohubResumeBasis>>,
     pub(in crate::local) source_revision: Option<(runtime_source::RuntimeSourceKey, String)>,
@@ -126,6 +127,7 @@ impl HistorySnapshot {
             retention,
             read_state_receipt: self.read_state_receipt.clone(),
             details_pending: self.details_pending,
+            legacy_codex: self.legacy_codex,
             cohub_resume: self.cohub_resume.clone(),
             source_revision: self.source_revision.clone(),
         })
@@ -137,6 +139,7 @@ impl HistorySnapshot {
             retention,
             read_state_receipt: None,
             details_pending: false,
+            legacy_codex: false,
             cohub_resume: None,
             source_revision: None,
         }
@@ -154,6 +157,7 @@ impl From<ConversationSnapshot> for HistorySnapshot {
             retention: DataRetention::default(),
             read_state_receipt: None,
             details_pending: false,
+            legacy_codex: false,
             cohub_resume: None,
             source_revision: None,
         }
@@ -494,6 +498,7 @@ impl HistoryRead {
         let summary = summary.expect("native history resolves source membership before reading");
         let mut snapshot = empty_history_snapshot(summary);
         let mut native_turns = Vec::new();
+        let mut legacy_codex = false;
         match reader {
             Reader::Pi(config) => {
                 let saved = match pi_history {
@@ -540,6 +545,7 @@ impl HistoryRead {
                 snapshot.pending_interactions = read.pending_interactions;
                 snapshot.follow_up.can_resume = read.can_resume;
                 native_turns = read.native_turns;
+                legacy_codex = read.legacy_codex;
             }
             Reader::Cohub(config) => {
                 let read = match cohub_history {
@@ -575,6 +581,7 @@ impl HistoryRead {
                 retention,
                 read_state_receipt: None,
                 details_pending,
+                legacy_codex,
                 cohub_resume,
                 source_revision,
             },

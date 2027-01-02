@@ -192,15 +192,15 @@ fn check_conversation_reads(app: &VeluneApplication, address: &str) {
     check(
         "runtime_models",
         address,
-        app.runtime_models(id()),
-        |models| assert_eq!(models[0].name, "Matrix model"),
+        app.runtime_model_observation(id(), None, None, None, Default::default()),
+        |models| assert_eq!(models.retained_models().unwrap()[0].name, "Matrix model"),
         false,
     );
     check(
         "runtime_models_for",
         address,
-        app.runtime_models_for(id(), Some(thread()), None),
-        |models| assert_eq!(models[0].name, "Matrix model"),
+        app.runtime_model_observation(id(), Some(thread()), None, None, Default::default()),
+        |models| assert_eq!(models.retained_models().unwrap()[0].name, "Matrix model"),
         false,
     );
     check(

@@ -13,7 +13,7 @@ extension WorkspaceController {
         if let pane, pane.sideChatOwnsInput {
             switch command {
             case .stop: return pane.canStopSideChat ? { pane.stopSideChat() } : nil
-            case .submit, .steer, .stopSubAgents, .continueTurn, .compactContext, .chooseRuntime, .chooseModel,
+            case .submit, .steer, .stopSubAgents, .continueTurn, .compactContext, .sessionControl, .chooseRuntime, .chooseModel,
                  .chooseEffort, .choosePermission, .executionSettings: return nil
             default: break
             }
@@ -84,15 +84,25 @@ extension WorkspaceController {
             return { model.requestReload() }
 
         case .submit:
-            guard let composer = model?.composer, composer.primarySubmit != nil else { return nil }
-            return composer.send
-        case .stop: return model?.resolveStop(from: presenter)
+            guard let model else { return nil }
+            let composer = model.composer, deferred = store.directory.defersActions(for: model)
+            guard (deferred ? composer.deferredMode : composer.primarySubmit) != nil,
+                  deferred || store.directory.isConnected(model.peer) || model.peer == "preview" else { return nil }
+            return { composer.send(deferred: deferred) }
+        case .stop:
+            guard let model else { return nil }
+            let deferred = store.directory.defersActions(for: model)
+            guard deferred || store.directory.isConnected(model.peer) || model.peer == "preview" else { return nil }
+            return model.resolveStop(from: presenter, deferred: deferred)
         case .stopSubAgents:
             guard let model, model.snapshot?.followUp.canStopSubAgents == true, !model.busy && !model.stoppingSubAgents else { return nil }
             return model.stopSubAgents
         case .continueTurn:
             guard let model, model.canResume else { return nil }
             return model.resume
+        case .sessionControl:
+            guard let model, model.controlMenuAction != nil, !model.busy, model.activeTakeover == nil else { return nil }
+            return { model.requestSessionControl(from: self.presenter) }
         case .compactContext:
             guard let model, model.snapshot?.followUp.canCompact == true else { return nil }
             return model.compact

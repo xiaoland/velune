@@ -327,6 +327,7 @@ impl SegmentGap {
             id: format!("{SEGMENT_GAP_ID}{index}"),
             role: MessageRole::System,
             timestamp_unix_ms: None,
+            timestamp_is_observed: false,
             blocks: vec![MessageBlock::Notice {
                 text: format!(
                     "第 {} 段（{}）不可读取（{} / {}）：{}。请检查来源后重新打开会话。",

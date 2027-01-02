@@ -122,6 +122,7 @@ for line in sys.stdin:
         }
         core.queue_after_work(
             crate::local::TurnRequest {
+                question_id: None,
                 submission_id: None,
                 cohub_source: velune_agent_runtime::cohub::CohubPromptSource::Human,
                 source_runtime_id: runtime.id.clone(),
@@ -407,6 +408,7 @@ fn an_accepted_reap_does_not_require_permission_to_stop_work() {
     core.session.active_state = ActiveState::Pending(Box::new(pending));
     core.queue_after_work(
         crate::local::TurnRequest {
+            question_id: None,
             submission_id: None,
             cohub_source: velune_agent_runtime::cohub::CohubPromptSource::Human,
             source_runtime_id: "fixture".into(),

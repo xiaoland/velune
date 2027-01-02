@@ -51,6 +51,7 @@ impl Owner {
                 }
                 (
                     TurnRequest {
+                        question_id: None,
                         submission_id,
                         cohub_source: velune_agent_runtime::cohub::CohubPromptSource::Human,
                         source_runtime_id,
@@ -116,7 +117,7 @@ impl Owner {
             summary_model,
             effort,
             remote: false,
-            reply: accepted,
+            reply: accepted.into(),
             completion: completion.clone(),
         });
         let work_id = match result.try_recv() {
@@ -147,7 +148,7 @@ impl Owner {
             Ok(value) => value,
             Err(error) => {
                 let (cancelled, _) = mpsc::channel();
-                self.cancel_handoff_summary(work_id, false, cancelled);
+                self.cancel_handoff_summary(work_id, false, cancelled.into());
                 let _ = reply.send(Err(error));
                 return;
             }
@@ -214,7 +215,7 @@ impl Owner {
                 });
                 if should_cancel {
                     let (reply, _) = mpsc::channel();
-                    self.cancel_handoff_summary(id.clone(), false, reply);
+                    self.cancel_handoff_summary(id.clone(), false, reply.into());
                 }
                 if state.is_none()
                     && let Some(work) = self.handoff.summary_works.get_mut(&id)
@@ -244,6 +245,13 @@ impl Owner {
             self.application
                 .runtime
                 .sync_queued_preparation(&id, projected);
+            if let velune_application_api::HandoffSummaryStatus::Failed { detail, .. } =
+                &work.status
+            {
+                self.application
+                    .runtime
+                    .record_queued_preparation_failure(&id, detail);
+            }
             if work.send_pending || work.delivery_accepted || projected != PreparationState::Ready {
                 continue;
             }
@@ -277,7 +285,14 @@ impl Owner {
                 prepared_token: token,
             };
             let (reply, result) = mpsc::channel();
-            self.send_prepared_handoff(view, None, command, Some(cancellation), reply, completion);
+            self.send_prepared_handoff(
+                view,
+                None,
+                command,
+                Some(cancellation),
+                reply.into(),
+                completion,
+            );
             if result.try_recv().is_ok() {
                 self.application.runtime.pause_queued_preparation(&id);
                 if self

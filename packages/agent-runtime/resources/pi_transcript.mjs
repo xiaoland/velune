@@ -1,3 +1,5 @@
+import { randomUUID } from "node:crypto";
+
 const latestEdits = branch => new Map(branch
   .filter(entry => entry.type === "context_edit").map(edit => [edit.targetId, edit]));
 
@@ -10,6 +12,77 @@ function editedMessages(messages, edit) {
     const blocks = (message.role === "assistant" || message.role === "toolResult")
       && typeof content === "string" ? [{type:"text", text:content}] : content;
     return {...message, content:blocks};
+  });
+}
+
+const compactionOperations = Symbol.for("velune.pi.compaction-operations");
+const failedCompaction = entry => entry.type === "custom" && entry.customType === "velune.compaction-result"
+  && ["failed","cancelled","skipped"].includes(entry.data?.status);
+
+function displayEntryMessages(entry, convert) {
+  if (failedCompaction(entry)) {
+    return [{role:"compactionStatus", status:entry.data.status, errorMessage:entry.data.errorMessage,
+      timestamp:Date.parse(entry.timestamp)}];
+  }
+  return convert(entry);
+}
+
+function entryMessageId(manager, entry, ordinal) {
+  return `pi:${manager.getSessionId()}:${entry.id}:${ordinal}`;
+}
+
+// Observe the native append return value, which identifies the exact entry even
+// when two summaries have identical text. The SDK's session_compact hook can
+// report an older entry with matching summary text.
+export function observePiCompactions(session, convert) {
+  const manager = session.sessionManager;
+  const operations = new Map();
+  manager[compactionOperations] = operations;
+  let active;
+  const append = manager.appendCompaction.bind(manager);
+  manager.appendCompaction = (...args) => {
+    const id = append(...args);
+    if (active) {
+      active.entryId = id;
+      operations.set(id, active.id);
+    }
+    return id;
+  };
+  session.subscribe(event => {
+    if (event.type === "compaction_start") {
+      const lastAssistant = manager.getBranch().findLast(entry => entry.type === "message" && entry.message.role === "assistant");
+      const inExecution = event.reason === "overflow" && lastAssistant?.message.stopReason !== "stop";
+      active = {id:`pi-compaction-${randomUUID()}`, inExecution};
+      event.veluneCompactionInExecution = inExecution;
+      event.veluneCompactionId = active.id;
+    } else if (event.type === "compaction_end" && active) {
+      const operation = active;
+      active = undefined;
+      event.veluneCompactionId = operation.id;
+      event.veluneCompactionInExecution = operation.inExecution;
+      try {
+        if (!operation.entryId) {
+          if (event.result) throw new Error("native compaction entry is missing");
+          const status = event.aborted ? "cancelled" : event.errorMessage ? "failed" : "skipped";
+          operation.entryId = manager.appendCustomEntry("velune.compaction-result", {
+            status, errorMessage:event.errorMessage, inExecution:operation.inExecution,
+          });
+        }
+        const entry = manager.getEntry(operation.entryId);
+        const rows = displayEntryMessages(entry, convert);
+        const ordinal = rows.findIndex(row => ["compactionSummary","compactionStatus"].includes(row.role));
+        if (ordinal < 0) throw new Error("native compaction display row is missing");
+        operations.set(entry.id, operation.id);
+        event.veluneCompactionEntryId = entry.id;
+        event.veluneCompactionMessage = {...rows[ordinal], id:entryMessageId(manager,entry,ordinal)};
+      } catch (error) {
+        process.stderr.write(`Pi 无法确认压缩结果：${error.message}\n`);
+      }
+    } else if (event.type === "compaction_end") {
+      // A second overflow can report the recovery failure without starting any
+      // new compaction. It is the original execution's failure.
+      event.veluneCompactionWithoutOperation = true;
+    }
   });
 }
 
@@ -41,6 +114,7 @@ export function piExecutions(branch, edits = latestEdits(branch)) {
   for (const [index, entry] of branch.entries()) {
     const message = entry.type === "message" ? entry.message : undefined;
     const maintenance = ["compaction", "branch_summary"].includes(entry.type)
+      || (failedCompaction(entry) && (!entry.data.inExecution || !work))
       || (entry.type === "custom_message" && entry.customType === "velune.maintenance");
     const external = entry.type === "custom_message" || ["custom", "bashExecution", "system"].includes(message?.role);
     const retryOf = entry.type === "compaction" ? checkpoints.get(entry.id)
@@ -50,7 +124,8 @@ export function piExecutions(branch, edits = latestEdits(branch)) {
       work.closed = false;
       work.reason = undefined;
     } else if (maintenance) {
-      work = {kind:"ContextMaintenance"};
+      work = {kind:"ContextMaintenance", reason:entry.type === "compaction" ? "stop"
+        : failedCompaction(entry) ? ({failed:"error",cancelled:"aborted"})[entry.data.status] : undefined};
     } else if (message?.role === "user") {
       // Imported histories explicitly distinguish prompts and steer inputs.
       if (work?.kind !== "UserTurn" || message.veluneInput === "prompt"
@@ -130,7 +205,7 @@ export function projectPiDisplayHistory(sessionManager, sessionEntryToContextMes
       }
     }
 
-    let messages = editedMessages(sessionEntryToContextMessages(sourceEntry), edits.get(sourceEntry.id));
+    let messages = editedMessages(displayEntryMessages(sourceEntry, sessionEntryToContextMessages), edits.get(sourceEntry.id));
     if (nativeMessage?.role === "user") {
       messages = messages.map(message => message.role === "user"
         ? {...message, turnSettings} : message);
@@ -145,14 +220,16 @@ export function projectPiDisplayHistory(sessionManager, sessionEntryToContextMes
 export function piDisplaySnapshot(manager, {entries}, liveMessages) {
   const work = piExecutions(entries.map(entry => entry.sourceEntry));
   const messages = [], identityConfirmations = [], executionRanges = [], retainedReplyIds = [];
-  const sessionId = manager.getSessionId();
+  const operations = manager[compactionOperations];
   let previous;
   for (const {sourceEntry, messages:rows} of entries) {
     const current = work.get(sourceEntry.id);
     for (const [ordinal, message] of rows.entries()) {
-      const id = `pi:${sessionId}:${sourceEntry.id}:${ordinal}`;
-      const previousId = sourceEntry.type === "message" ? liveMessages?.get(sourceEntry.message) : undefined;
-      if (previousId && ordinal === 0) identityConfirmations.push({previousId, currentId:id});
+      const id = entryMessageId(manager, sourceEntry, ordinal);
+      const operation = operations?.get(sourceEntry.id);
+      const previousId = sourceEntry.type === "message" && ordinal === 0 ? liveMessages?.get(sourceEntry.message)
+        : ["compactionSummary","compactionStatus"].includes(message.role) ? operation : undefined;
+      if (previousId) identityConfirmations.push({previousId, currentId:id});
       if (current !== previous) {
         const {kind, reason, through, lastUser} = current;
         executionRanges.push({

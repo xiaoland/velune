@@ -70,7 +70,6 @@ fn ready_work() -> HandoffSummaryWork {
                 required: true,
                 source_provider_id: Some("openai".into()),
                 source_model_id: Some("gpt-6-sol".into()),
-                models: Vec::new(),
                 default_model_issue: None,
             },
             DataRetention::default(),
@@ -92,7 +91,7 @@ fn requirement(expires: Instant, model_id: &str) -> HandoffRequirementEntry {
                 runtime_id: "codex".into(),
                 runtime_type: None,
                 providers: Vec::new(),
-                catalog: Some(Vec::new()),
+                catalog: Some(crate::RuntimeModelCatalog::from_models(Vec::new())),
                 known_efforts: None,
                 permission_options: None,
                 turn_settings: Vec::new(),
@@ -105,6 +104,7 @@ fn requirement(expires: Instant, model_id: &str) -> HandoffRequirementEntry {
                 new_conversation: Default::default(),
                 routes: Vec::new(),
             }),
+            model_observation: Default::default(),
             default_model_issue: None,
         },
         expires,
@@ -114,7 +114,6 @@ fn requirement(expires: Instant, model_id: &str) -> HandoffRequirementEntry {
                 required: true,
                 source_provider_id: Some("openai".into()),
                 source_model_id: Some(model_id.into()),
-                models: Vec::new(),
                 default_model_issue: None,
             },
             DataRetention::default(),
@@ -274,7 +273,7 @@ fn read_intent_requirements(
         conversation_id: format!("codex:thread-{thread}"),
         target_runtime_id: "pi".into(),
         request_id,
-        reply,
+        reply: reply.into(),
         completion: sender.clone(),
     });
     match result
@@ -321,7 +320,6 @@ fn handoff_requirements_intent_is_retained_while_other_preflights_are_pending() 
                 required: false,
                 source_provider_id: None,
                 source_model_id: None,
-                models: Vec::new(),
                 default_model_issue: None,
             },
             DataRetention::default(),
@@ -352,7 +350,6 @@ fn handoff_summary_intent_waits_for_a_fork_slot_and_can_be_cancelled_before_laun
                     required: true,
                     source_provider_id: Some("synthetic-provider".into()),
                     source_model_id: Some("synthetic-model".into()),
-                    models: Vec::new(),
                     default_model_issue: None,
                 },
                 DataRetention::default(),
@@ -368,7 +365,7 @@ fn handoff_summary_intent_waits_for_a_fork_slot_and_can_be_cancelled_before_laun
             summary_model: None,
             effort: None,
             remote: false,
-            reply,
+            reply: reply.into(),
             completion: sender.clone(),
         });
         match result
@@ -401,7 +398,7 @@ fn handoff_summary_intent_waits_for_a_fork_slot_and_can_be_cancelled_before_laun
     };
     assert_eq!(registered(&owner), [first.clone(), second.clone()].into());
     let (reply, result) = mpsc::channel();
-    owner.cancel_handoff_summary(cancelled, false, reply);
+    owner.cancel_handoff_summary(cancelled, false, reply.into());
     assert!(matches!(
         result
             .recv_timeout(Duration::from_secs(2))
@@ -461,7 +458,7 @@ fn prepared_handoff_intent_shares_the_original_source_validation_result() {
                 prepared_token: "token-1".into(),
             },
             None,
-            reply,
+            reply.into(),
             sender.clone(),
         );
         result

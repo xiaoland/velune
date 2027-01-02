@@ -1,5 +1,5 @@
 use super::*;
-use crate::conversation::{ExecutionKind, TurnOutcome};
+use crate::conversation::{ControlHandoff, ExecutionKind, TurnOutcome};
 use serde_json::Value;
 use velune_agent_runtime::{
     execution::ExecutionTarget,
@@ -126,15 +126,31 @@ fn codex_fork_includes_the_resumed_answer_and_excludes_the_next_request() {
             Some("answer")
         );
         assert!(t[0].can_fork);
-        assert_eq!(
-            codex_fork_point(&s, "question", ForkBoundary::ThroughTurn).unwrap(),
-            "b"
-        );
-        assert_eq!(
-            codex_fork_point(&s, "next", ForkBoundary::BeforeTurn).unwrap(),
-            "b"
-        );
-        assert!(codex_fork_point(&s, "question", ForkBoundary::BeforeTurn).is_err());
+        assert_eq!(CodexForkPoints::new(&s).through("question").unwrap(), "b");
+        assert_eq!(CodexForkPoints::new(&s).before("next").unwrap(), "b");
+        assert!(CodexForkPoints::new(&s).before("question").is_none());
+    }
+}
+
+#[test]
+fn result_fork_plan_allows_external_control_but_respects_handoff() {
+    let root = TempRoot::new("codex-fork-control");
+    let mut app = application(&root);
+    let core = &mut app.runtime;
+    let mut snapshot = replay(
+        "legacy",
+        json!([
+            {"id":"a","status":"completed","items":[user("question"), reply("answer", "final_answer")]}
+        ]),
+        None,
+    );
+    snapshot.actions.input_access = crate::conversation::InputAccess::ExternalQueue;
+    core.stamp_forkable_turns(&mut snapshot);
+    assert!(snapshot.transcript_turns[0].can_fork);
+    for handoff in [ControlHandoff::Releasing, ControlHandoff::Released] {
+        snapshot.follow_up.control_handoff = Some(handoff);
+        core.stamp_forkable_turns(&mut snapshot);
+        assert!(!snapshot.transcript_turns[0].can_fork);
     }
 }
 
@@ -164,11 +180,8 @@ fn steering_a_resumed_turn_keeps_one_execution_in_both_page_and_full_history() {
         );
         assert!(t[0].outcome.is_none());
         assert!(t[0].segments[0].work_message_ids.is_empty());
-        assert!(codex_fork_point(&s, "steer", ForkBoundary::BeforeTurn).is_err());
-        assert_eq!(
-            codex_fork_point(&s, "steer", ForkBoundary::ThroughTurn).unwrap(),
-            "b"
-        );
+        assert!(CodexForkPoints::new(&s).before("steer").is_none());
+        assert_eq!(CodexForkPoints::new(&s).through("steer").unwrap(), "b");
         assert!(t[1].can_fork);
         assert_eq!(
             t[1].last_reply().map(|reply| reply.message_id.as_str()),
@@ -201,12 +214,9 @@ fn codex_steer_keeps_both_inputs_readable_but_only_one_native_fork_boundary() {
             let t = &s.transcript_turns;
             assert_eq!(t.len(), 3);
             assert!(t[0].can_fork);
-            assert_eq!(
-                codex_fork_point(&s, "question", ForkBoundary::BeforeTurn).unwrap(),
-                "a"
-            );
-            assert!(codex_fork_point(&s, "question", ForkBoundary::ThroughTurn).is_err());
-            assert!(codex_fork_point(&s, "steer", ForkBoundary::BeforeTurn).is_err());
+            assert_eq!(CodexForkPoints::new(&s).before("question").unwrap(), "a");
+            assert!(CodexForkPoints::new(&s).through("question").is_none());
+            assert!(CodexForkPoints::new(&s).before("steer").is_none());
             assert!(!t[1].can_fork);
             assert!(t[1].last_reply().is_none() && t[1].outcome.is_none());
             assert_eq!(t[1].segments[0].work_message_ids, ["progress"]);
@@ -230,12 +240,7 @@ fn verify_codex_fork(
     fresh: &ConversationSnapshot,
     selected: &str,
 ) -> Result<(), RuntimeError> {
-    let users: Vec<_> = fresh
-        .messages
-        .iter()
-        .filter(|m| m.role == MessageRole::User)
-        .collect();
-    verify_execution_fork(current, id, fresh, selected, &users, Branching::Codex)
+    verify_execution_fork(current, id, fresh, selected, Branching::Codex)
 }
 
 #[test]
@@ -318,9 +323,9 @@ fn a_linked_codex_segment_uses_the_same_native_cutoffs_as_a_standalone_thread() 
             id: linked.conversation.id.clone(),
             segments: vec![earlier, tail],
         });
-    let forkable = core.forkable_turn_users(&linked);
-    assert!(!forkable.contains("segment-1:question"));
-    assert!(forkable.contains("segment-1:steer"));
+    core.stamp_forkable_turns(&mut linked);
+    assert!(!linked.transcript_turns[0].can_fork);
+    assert!(linked.transcript_turns[1].can_fork);
     verify_codex_fork(&linked, "segment-1:steer", &original, "steer").unwrap();
 }
 
@@ -381,10 +386,7 @@ fn codex_input_free_turn_preserves_previous_result_and_owns_its_own_position() {
             let mut refreshed = s.executions.clone();
             refreshed.restore(&s.executions, &s.messages);
             assert_eq!(refreshed, s.executions);
-            assert_eq!(
-                codex_fork_point(&s, "question", ForkBoundary::ThroughTurn).unwrap(),
-                "a"
-            );
+            assert_eq!(CodexForkPoints::new(&s).through("question").unwrap(), "a");
         }
     }
 }
@@ -457,3 +459,7 @@ fn codex_editing_the_first_visible_user_keeps_earlier_native_work() {
 }
 
 mod resend;
+
+mod legacy;
+
+mod fork_plan;

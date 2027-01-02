@@ -131,6 +131,26 @@ class ClientTranslations(unittest.TestCase):
                 self.assertNotRegex(key, r"[·•]", key)
                 self.assertNotRegex(translations[key], r"[·•]", key)
 
+    def test_control_reason_diagnostic_templates(self):
+        # These core reasons cross the wire as already formatted strings.
+        # A regular template entry cannot match them through L10n.diagnostic.
+        sources = (
+            "application/src/local/submission.rs",
+            "agent-runtime/src/native/codex/takeover/disk.rs",
+        )
+        format_call = re.compile(r'format!\(\s*' + LITERAL.pattern)
+        field = re.compile(r"\{(?:\w+)?\}")
+        templates = set()
+        for path in sources:
+            source = (APP.parent / "packages" / path).read_text(encoding="utf-8")
+            for literal in format_call.findall(source):
+                if HAN.search(literal) and field.search(literal):
+                    indices = iter(range(len(field.findall(literal))))
+                    templates.add("@diagnostic:" + field.sub(lambda _, indices=indices: "{" + str(next(indices)) + "}", literal))
+        self.assertTrue(templates)
+        for language in ("en", "zh-Hant-TW"):
+            self.assertEqual(templates - catalog(language).keys(), set(), language)
+
     def test_embedded_diagram_labels(self):
         # The host supplies translated labels to the local WebKit page.
         for name in ("viewer.html", "viewer.js"):

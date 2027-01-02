@@ -366,6 +366,41 @@ impl Job {
     }
 }
 
+/// Codex rejects the whole launch when an override names a field it no longer has.
+/// Only override what local compaction needs; `compaction_overrides_start_the_installed_codex`
+/// checks these arguments against a real binary.
+fn compaction_provider(
+    source: &str,
+    epoch: impl std::fmt::Display,
+    config: &Value,
+) -> (String, Vec<String>) {
+    let provider = if source == "openai" {
+        format!("{COMPACT_OPENAI_PROVIDER}_{epoch}")
+    } else {
+        source.to_owned()
+    };
+    let mut values = vec![format!("model_provider={}", json!(provider))];
+    if source == "openai" {
+        let key = format!("model_providers.{provider}");
+        values.push(format!(
+            "{key}={{name=\"OpenAI\",wire_api=\"responses\",requires_openai_auth=true,supports_websockets=true,env_http_headers={{\"OpenAI-Organization\"=\"OPENAI_ORGANIZATION\",\"OpenAI-Project\"=\"OPENAI_PROJECT\"}},capabilities={{remote_compaction=\"unsupported\"}}}}"
+        ));
+        if let Some(base_url) = config["openai_base_url"].as_str() {
+            values.push(format!("{key}.base_url={}", json!(base_url)));
+        }
+    } else {
+        values.push(format!(
+            "model_providers={{{}={{capabilities={{remote_compaction=\"unsupported\"}}}}}}",
+            json!(provider),
+        ));
+    }
+    let overrides = values
+        .into_iter()
+        .flat_map(|value| ["-c".to_owned(), value])
+        .collect();
+    (provider, overrides)
+}
+
 impl NativeSession {
     pub fn begin_handoff_summary(&mut self, request: HandoffSummaryRequest) -> Result<()> {
         if self.config.kind != NativeKind::Codex166 || self.config.gateway.is_some() {
@@ -454,32 +489,9 @@ impl NativeSession {
         config: &Value,
         cwd: Option<&str>,
     ) -> Result<String> {
-        let provider = if source == "openai" {
-            format!("{COMPACT_OPENAI_PROVIDER}_{}", self.epoch)
-        } else {
-            source.to_owned()
-        };
+        let (provider, overrides) = compaction_provider(source, &self.epoch, config);
         let mut command = velune_process::command(&self.config.binary);
-        command
-            .arg("app-server")
-            .arg("-c")
-            .arg(format!("model_provider={}", json!(provider)));
-        if source == "openai" {
-            let key = format!("model_providers.{provider}");
-            command.arg("-c").arg(format!(
-                "{key}={{name=\"OpenAI\",wire_api=\"responses\",requires_openai_auth=true,supports_websockets=true,include_internal_metadata=true,env_http_headers={{\"OpenAI-Organization\"=\"OPENAI_ORGANIZATION\",\"OpenAI-Project\"=\"OPENAI_PROJECT\"}},capabilities={{remote_compaction=\"unsupported\"}}}}"
-            ));
-            if let Some(base_url) = config["openai_base_url"].as_str() {
-                command
-                    .arg("-c")
-                    .arg(format!("{key}.base_url={}", json!(base_url)));
-            }
-        } else {
-            command.arg("-c").arg(format!(
-                "model_providers={{{}={{capabilities={{remote_compaction=\"unsupported\"}}}}}}",
-                json!(provider),
-            ));
-        }
+        command.arg("app-server").args(overrides);
         if let Some(cwd) = cwd {
             command.current_dir(cwd);
         }

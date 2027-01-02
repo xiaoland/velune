@@ -15,6 +15,7 @@ enum ExecutionMenu {
     }
 
     static func readOnlyReason(_ model: ConversationModel) -> String? {
+        if model.snapshot?.followUp.externalController?.usesOwnerSettings == true { return L10n.text("沿用持有方的模型、推理强度和权限。") }
         if model.composer.continuedByParent { return L10n.text("子代理的执行配置由父会话继续") }
         if model.editing != nil { return L10n.text("此消息的执行配置只可查看") }
         if model.snapshot?.actions.inputAccess == .readOnly { return L10n.text("此会话的执行配置只可查看") }
@@ -40,14 +41,17 @@ enum ExecutionMenu {
             checked: composer.selection == nil && next?.chosenModelUnavailable != true,
             enabled: editable && composer.selection != nil
         ) { composer.chooseModel(nil) }
+        let selected = next?.choice.model ?? composer.selection
         let unavailable = next?.chosenModelUnavailable == true ? PaletteItem(
             id: "model:unavailable", title: next?.unavailableModelLabel ?? L10n.text("所选模型不可用"),
             detail: next?.unavailableModelMessage, checked: true, enabled: false
-        ) {} : nil
+        ) {} : (selected != nil && runtimeModelEntry(selection: selected, models: entries) == nil
+            ? PaletteItem(id: "model:retained", title: next?.modelName ?? L10n.text("所选模型"),
+                          detail: L10n.text("已选模型，尚未确认"), checked: true, enabled: false) {} : nil)
         var native: [PaletteItem] = [], managed: [PaletteItem] = []
         for entry in entries {
             let itemID = "model:" + String(describing: entry.selection)
-            let checked = composer.selection == entry.selection
+            let checked = selected == entry.selection
             let choose = { composer.chooseModel(entry.selection) }
             switch entry.selection {
             case .native(let provider, let id):
@@ -80,7 +84,7 @@ enum ExecutionMenu {
             if !composer.catalog.loading, !model.runtimeID.isEmpty, model.peer != "preview",
                workspace.windowStore.directory.isConnected(model.peer) {
                 items.append(.init(id: "reload", title: L10n.text("重新读取模型")) {
-                    Task { await composer.loadModels() }
+                    Task { await composer.loadModels(mode: .refresh) }
                 })
             }
         }

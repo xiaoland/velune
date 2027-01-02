@@ -1,12 +1,15 @@
 package app.velune.android
 
 import app.velune.bindings.application.ResourceCatalogSnapshot
-import app.velune.bindings.application.LocalizedText
+import app.velune.bindings.conversation.LocalizedText
+import app.velune.bindings.application.ResourceReadFailure
+import app.velune.bindings.application.ResourceSourceContents
+import app.velune.bindings.application.ResourceSourceObservation
+import app.velune.bindings.application.ResourceSyncObservation
 import app.velune.bindings.application.ResourceRuntime
 import app.velune.bindings.application.ResourceSyncState
 import app.velune.bindings.application.ResourceTemplateSummary
 import app.velune.bindings.application.TemplateApplyReport
-import app.velune.bindings.application.UnmanagedRuntimeResource
 import app.velune.bindings.templateReportIncomplete
 import app.velune.bindings.conversation.RuntimeResourceKind
 
@@ -42,17 +45,18 @@ internal fun RuntimeResourceKind.editorTitle(creating: Boolean): String = when (
     RuntimeResourceKind.COMMAND_POLICIES -> if (creating) L10n.text("新建命令审批") else L10n.text("编辑命令审批")
 }
 
-internal val ResourceSyncState.enabled: Boolean
+internal val ResourceSyncState?.enabled: Boolean
     get() = when (this) {
-        is ResourceSyncState.NotEnabled, is ResourceSyncState.Unsupported -> false
+        null, is ResourceSyncState.NotEnabled, is ResourceSyncState.Unsupported -> false
         else -> true
     }
 
 /** Drifted and Missing are the only states the user has to decide about; Pending only waits for a sync. */
-internal val ResourceSyncState.needsAttention: Boolean
+internal val ResourceSyncState?.needsAttention: Boolean
     get() = this is ResourceSyncState.Drifted || this is ResourceSyncState.Missing
 
-internal fun ResourceSyncState.title(): String = when (this) {
+internal fun ResourceSyncState?.title(): String = when (this) {
+    null -> L10n.text("尚未读取同步状态")
     is ResourceSyncState.NotEnabled -> L10n.text("未启用")
     is ResourceSyncState.Unsupported -> L10n.diagnostic(reason)
     is ResourceSyncState.Synced -> L10n.text("已同步")
@@ -70,36 +74,38 @@ internal fun LibraryBadge.title(): String? = when (this) {
     LibraryBadge.ATTENTION -> L10n.text("需处理")
 }
 
-/** Templates, statuses and unmanaged files come from one read, so a list never mixes two moments. */
+/** All display values come from the host’s per-source observations. */
 internal class LibraryCatalog(snapshot: ResourceCatalogSnapshot) {
     val resources: List<ResourceTemplateSummary> = snapshot.templates
         .sortedWith(compareBy(String.CASE_INSENSITIVE_ORDER, ResourceTemplateSummary::name).thenBy(ResourceTemplateSummary::id))
     val runtimes: List<ResourceRuntime> = snapshot.runtimes
         .sortedWith(compareBy(String.CASE_INSENSITIVE_ORDER, ResourceRuntime::name).thenBy(ResourceRuntime::runtimeId))
-    val unmanaged: List<UnmanagedRuntimeResource> = snapshot.unmanaged
-    private val states: Map<String, Map<String, ResourceSyncState>> =
-        snapshot.statuses.groupBy { it.templateId }.mapValues { (_, list) -> list.associate { it.runtimeId to it.state } }
+    val sources = snapshot.sources
+    private val states = snapshot.syncObservations.groupBy { it.templateId }
+        .mapValues { (_, list) -> list.associateBy { it.runtimeId } }
 
     fun resources(kind: RuntimeResourceKind) = resources.filter { it.kind == kind }
     fun summary(id: String) = resources.firstOrNull { it.id == id }
     fun summary(name: String, kind: RuntimeResourceKind) = resources.firstOrNull { it.kind == kind && it.name == name }
-    fun state(templateId: String, runtimeId: String): ResourceSyncState =
-        states[templateId]?.get(runtimeId) ?: ResourceSyncState.NotEnabled
+    fun observation(templateId: String, runtimeId: String): ResourceSyncObservation? = states[templateId]?.get(runtimeId)
+    fun state(templateId: String, runtimeId: String): ResourceSyncState? = observation(templateId, runtimeId)?.lastGood?.state
     fun runtimeName(runtimeId: String) = runtimes.firstOrNull { it.runtimeId == runtimeId }?.name ?: runtimeId
-    fun unmanaged(runtimeId: String) = unmanaged.filter { it.runtimeId == runtimeId }
+    fun sources(runtimeId: String) = sources.filter { it.runtimeId == runtimeId }
+    fun entries(runtimeId: String) = sources(runtimeId).flatMap { it.items }
+    val hasFailures get() = sources.any { it.failure != null } || states.values.any { rows -> rows.values.any { it.failure != null } }
 
     fun badge(templateId: String): LibraryBadge {
         val all = states[templateId]?.values.orEmpty()
         return when {
-            all.any { it.needsAttention } -> LibraryBadge.ATTENTION
-            all.any { it is ResourceSyncState.Pending } -> LibraryBadge.PENDING
-            all.any { it.enabled } -> LibraryBadge.SYNCED
+            all.any { it.failure != null || it.lastGood?.state.needsAttention } -> LibraryBadge.ATTENTION
+            all.any { it.lastGood?.state is ResourceSyncState.Pending } -> LibraryBadge.PENDING
+            all.any { it.lastGood?.state.enabled } -> LibraryBadge.SYNCED
             else -> LibraryBadge.NOT_ENABLED
         }
     }
 
     fun attentionCount(kind: RuntimeResourceKind) = resources(kind).count { badge(it.id) == LibraryBadge.ATTENTION }
-    fun enabledCount(templateId: String) = states[templateId]?.values.orEmpty().count { it.enabled }
+    fun enabledCount(templateId: String) = states[templateId]?.values.orEmpty().count { it.lastGood?.state.enabled }
 }
 
 /** Null when the target is fully handled. The wording is written once in Rust; this only translates and joins it. */
@@ -116,3 +122,17 @@ internal fun List<TemplateApplyReport>.incompleteDetailsWith(
     detail: (TemplateApplyReport) -> String?,
 ): List<String> =
     mapNotNull { report -> detail(report)?.let { L10n.text("{0}：{1}", runtimeName(report.runtimeId), it) } }
+
+/** The known result is independent of the most recent failure. */
+internal val ResourceSourceObservation.items
+    get() = (lastGood?.contents as? ResourceSourceContents.Supported)?.items.orEmpty()
+
+internal fun ResourceReadFailure.message(lastSuccess: Long?): String {
+    val reason = L10n.text("读取失败：{value}", L10n.diagnostic(cause.message))
+    return if (lastSuccess == null) reason else L10n.text("{0}，{1}", reason, L10n.text("上次成功（{value}）",
+        java.text.DateFormat.getDateTimeInstance(java.text.DateFormat.MEDIUM, java.text.DateFormat.SHORT).format(java.util.Date(lastSuccess))))
+}
+
+/** Failure or lack of support. Having nothing to import is said once per agent, not per kind. */
+internal fun ResourceSourceObservation.caption(): String? = failure?.message(lastGood?.observedAtMs)
+    ?: (lastGood?.contents as? ResourceSourceContents.Unsupported)?.let { L10n.text("不支持：{value}", L10n.diagnostic(it.reason)) }

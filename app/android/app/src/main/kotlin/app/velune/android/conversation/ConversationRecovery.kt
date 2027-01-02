@@ -93,7 +93,7 @@ internal fun ConversationState.transcriptNotices(
         it.error?.detail ?: L10n.text("上一轮执行失败。")
     }
     val executionLabel = execution?.let(L10n::diagnostic)
-    val failures = listOfNotNull(transcript.failure, failure?.takeUnless { editing }, composer.failure?.takeUnless { finding })
+    val failures = listOfNotNull(transcript.observationFailure, transcript.failure, failure?.takeUnless { editing }, composer.failure?.takeUnless { finding })
         .filter { it.isNotBlank() && it != execution && it != executionLabel }
         .distinct()
     return TranscriptNotices(

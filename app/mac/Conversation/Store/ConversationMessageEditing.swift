@@ -36,7 +36,7 @@ extension ConversationStore {
                     return snapshot.followUp.editable.first { $0.messageId == confirmed }?.revision
                 }
                 // Receipts arrive before the store installs the corresponding projection.
-                DispatchQueue.main.async { reloaded(revision.map(MessageEdit.Refresh.editable) ?? .unavailable) }
+                ProblemWork.complete { reloaded(revision.map(MessageEdit.Refresh.editable) ?? .unavailable) }
             case .failure(let error): reloaded(.failed(AppProblem.failure(error).localizedDetail))
             }
         }, onRejected: { reloaded(.failed($0.localizedDescription)) }) { [weak self] value in
@@ -54,10 +54,10 @@ extension ConversationStore {
         refreshMessageEditingState(messageID) { [weak self] result in
             guard let self, loadedAddress == expected else { return }
             switch result {
-            case .failed(let issue): recordProblem(issue)
+            case .failed: break
             case .editable where editability(of: messageID)?.revision != nil: ready()
             case .unavailable, .editable:
-                recordProblem(L10n.text("当前无法确认完整的编辑来源，请在本轮结束后重试。"))
+                presentOperationNotice(L10n.text("当前无法确认完整的编辑来源，请在本轮结束后重试。"))
             }
         }
     }
@@ -128,7 +128,8 @@ extension ConversationStore {
         return EditedTarget(choices: choices, expectedRevision: revision)
     }
 
-    func editMessage(_ edit: MessageEdit, completion: @escaping (MessageEdit.Outcome) -> Void) {
+    func editMessage(_ edit: MessageEdit, sourceProjection: @escaping (SnapshotResult) -> Void,
+                     completion: @escaping (MessageEdit.Outcome) -> Void) {
         let id = edit.source.message.id
         guard loadedAddress == edit.source.address, messageEditingRuntimeID == edit.source.contextRuntimeID,
               snapshot?.conversation.runtimeID == edit.source.original.reference.runtimeId, editability(of: id) != nil else {
@@ -148,9 +149,12 @@ extension ConversationStore {
         }
         let inputs = device.composerInputs
         let submission = MessageEdit.Submission(edit, next: next, target: target)
+        let submissionID = composerSubmissionId(nonce: UUID().uuidString.lowercased())
+        let persistCheck = inputs.prepareSubmissionCheck(submissionID)
         let scope = projectionScope()
         enqueue(.edit, {
-            try transport.editMessage(submission)
+            try persistCheck?()
+            return try transport.editMessage(submission, submissionID: submissionID)
         }, prepare: {
             startEdit(fork: submission.placement == .fork)
         }, consumeReceipt: { [weak self] result in
@@ -162,13 +166,18 @@ extension ConversationStore {
                                               expectedRevision: submission.target.expectedRevision)
                 }
                 let value = edited.result
-                if let receipt = value.continuation {
-                    self?.observeContinuation(receipt)
-                    if let failure = continuationInputFailure(receipt: receipt) {
-                        self?.recordProblem(L10n.diagnostic(failure.message))
-                        completion(.failure(AppProblem.failure(TransportError.observation(failure))))
-                        return
-                    }
+                if submission.placement == .inPlace { sourceProjection(value) }
+                if let receipt = value.continuation { self?.observeContinuation(receipt) }
+                inputs.observeSubmission(submissionID) { _ in }
+                switch edited.outcome {
+                case .unknown(let failure, _):
+                    completion(.unconfirmed(failure.message))
+                    return
+                case .notSent(let failure, _):
+                    self?.recordProblem(L10n.diagnostic(failure.message))
+                    completion(.failure(AppProblem.failure(TransportError.observation(failure))))
+                    return
+                case .sent, .accepted: break
                 }
                 switch submission.placement {
                 case .fork:
@@ -177,7 +186,24 @@ extension ConversationStore {
                 case .inPlace: completion(.replaced)
                 }
             case .failure(let error):
-                completion(.failure(AppProblem.failure(error)))
+                let problem = AppProblem.failure(error)
+                // The first answer ends this attempt. A later one must not disturb a newer attempt.
+                var reported = false
+                func report(_ outcome: MessageEdit.Outcome) {
+                    guard !reported else { return }
+                    reported = true
+                    completion(outcome)
+                }
+                if problem.isEditHistoryConflict { report(.failure(problem)) }
+                inputs.observeSubmission(submissionID, pending: { report(.unconfirmed(problem.detail)) }) { [weak self] receipt in
+                    switch receipt.status {
+                    case .accepted:
+                        self?.requestProjectionResync()
+                        report(submission.placement == .inPlace ? .replaced : .unconfirmed(problem.detail))
+                    case .notSent: report(.failed(problem.detail))
+                    case .unknown, .registered, .dispatching: report(.unconfirmed(problem.detail))
+                    }
+                }
             }
         }, onRejected: { completion(.failed($0.localizedDescription)) },
            presentFailure: { !AppProblem.failure($0).isEditHistoryConflict }) { [weak self] edited in

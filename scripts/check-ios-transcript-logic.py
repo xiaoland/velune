@@ -110,7 +110,7 @@ print("PASS iOS transcript pure logic")
 '''
 
 def main() -> int:
-    scratch_parent = Path("/Volumes/WorkSSD/tmp/velune") / ROOT.name
+    scratch_parent = Path(tempfile.gettempdir()) / "velune-checks" / ROOT.name
     scratch_parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=scratch_parent) as scratch:
         scratch_path = Path(scratch)

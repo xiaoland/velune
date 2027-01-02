@@ -275,6 +275,7 @@ impl CoreRuntime {
             options,
             cohub_source: handoff.cohub_source,
             codex_mode: handoff.codex_mode,
+            submission_id: None,
         };
         match target {
             Some(imported) => {

@@ -43,6 +43,18 @@ impl DeferredHistory {
                     == request.context.as_ref().map(|ctx| ctx.expected_revision)
                 && purpose.same_older_page(&request.purpose)
         };
+        if self.waiting.get(&request.id).is_none_or(VecDeque::is_empty)
+            && active.refresh_read
+            && !active.invalidated
+            && active.runtime_id == request.runtime_id
+            && matches!(request.purpose, HistoryPurpose::Refresh)
+        {
+            active.joined_refreshes.push(JoinedRefresh {
+                view_created,
+                request,
+            });
+            return;
+        }
         let waiting = self.waiting.entry(request.id.clone()).or_default();
         let joined = if let Some(last) = waiting.back_mut() {
             let last_request = &mut last.request;
@@ -108,13 +120,7 @@ impl Owner {
                     if self.views.is_current(&request.view, view_created) {
                         self.start_history(request);
                     } else {
-                        if let HistoryPurpose::FollowSource(generation) = request.purpose {
-                            self.application.runtime.fail_source_refresh_for(
-                                &request.runtime_id,
-                                id,
-                                generation,
-                            );
-                        }
+                        self.postpone_source_request(&request);
                         request.reply.send(Err(Failure::new(
                             FailureClass::Stale,
                             "历史读取等待期间会话视图已关闭，请重新打开会话",

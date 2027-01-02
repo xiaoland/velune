@@ -88,7 +88,7 @@ private func pureForkTreeChecks() {
     let searched = tree(collapsed: saved, searching: true)
     NativeCheck.require(searched.nodes.map(\.id) == ordered && searched.nodes[1].isAutoExpanded
                  && !searched.nodes[1].allowsCollapse && searched.nodes[1].hiddenDescendantCount == 0)
-    for signal in [ConversationListActivity(waiting: true), .init(ownTurn: true, running: true), .init(subAgentRunning: true, running: true)] {
+    for signal in [ConversationListActivity(waiting: true, indicator: .waiting), .init(running: true, indicator: .running), .init(running: true, indicator: .subagents)] {
         let active = tree(collapsed: saved) { $0 == "deepest" ? signal : .init() }
         NativeCheck.require(active.nodes.map(\.id) == ordered && active.nodes[1].isAutoExpanded
                      && active.nodes[2].isAutoExpanded && !active.nodes[1].allowsCollapse)

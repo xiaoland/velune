@@ -208,13 +208,12 @@ internal fun EditMessageSheet(
     }
     LaunchedEffect(runtime, optionsAttempt) {
         if (runtime == null) return@LaunchedEffect
-        options = null
         optionsFailure = null
         try {
-            val basis = actions.executionOptions(runtime, original)
+            val basis = loaded ?: actions.executionOptions(runtime, original)
             options = basis
             try {
-                options = actions.refreshCatalog(basis)
+                options = actions.refreshCatalog(basis, if (optionsAttempt == 0) app.velune.bindings.application.RuntimeModelReadMode.AUTOMATIC else app.velune.bindings.application.RuntimeModelReadMode.REFRESH)
             } catch (error: CancellationException) {
                 throw error
             } catch (_: Exception) {
@@ -224,6 +223,10 @@ internal fun EditMessageSheet(
             throw error
         } catch (error: Exception) {
             optionsFailure = error.describe()
+        }
+        actions.catalogChanges.collect {
+            val current = options?.takeIf { it.input.runtimeId == runtime } ?: return@collect
+            options = actions.refreshCatalog(current, app.velune.bindings.application.RuntimeModelReadMode.OBSERVE)
         }
     }
 
@@ -268,7 +271,8 @@ internal fun EditMessageSheet(
                     next = next,
                     locked = locked,
                     loading = loaded == null && optionsFailure == null,
-                    catalogFailure = configIssue,
+                    catalogFailure = configIssue ?: loaded?.catalogReadFailure,
+                    observation = loaded?.observation,
                     providers = loaded?.input?.providers.orEmpty(),
                 ),
                 listing,

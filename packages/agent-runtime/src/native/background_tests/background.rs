@@ -9,6 +9,13 @@ fn background_tasks_claude_shell_and_workflow_stay_separate_from_agent_relations
     }
     assert!(f.session.sub_agents.is_empty());
     assert!(
+        f.session
+            .work()
+            .unwrap()
+            .iter()
+            .all(|work| { work.kind == crate::work::BackgroundWorkKind::Task })
+    );
+    assert!(
         sub_agent_conversations("parent", &f.session.snapshot.as_ref().unwrap().messages)
             .next()
             .is_none()
@@ -29,6 +36,11 @@ fn background_tasks_claude_shell_and_workflow_stay_separate_from_agent_relations
         f.session.sub_agents.iter().cloned().collect::<Vec<_>>(),
         vec![child.clone()]
     );
+
+    assert!(f.session.work().unwrap().iter().any(|work| {
+        work.conversation_id.as_deref() == Some(child.as_str())
+            && work.kind == crate::work::BackgroundWorkKind::Subagent
+    }));
 
     for id in ["shell", "workflow"] {
         f.event(json!({"type":"system","subtype":"task_notification","task_id":id,"status":"completed","summary":"Synthetic result"}));

@@ -238,17 +238,103 @@ pub struct ResourceRuntime {
     pub kind: String,
 }
 
+/// 本次读取失败与上次成功事实独立。首次失败时没有 last_good。
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, uniffi::Record)]
+#[serde(rename_all = "camelCase")]
+pub struct ResourceReadFailure {
+    pub at_ms: i64,
+    pub cause: crate::Failure,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, uniffi::Enum)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum ResourceSourceContents {
+    Supported {
+        items: Vec<UnmanagedRuntimeResource>,
+    },
+    Unsupported {
+        reason: String,
+    },
+}
+
+impl ResourceSourceContents {
+    pub fn items(&self) -> &[UnmanagedRuntimeResource] {
+        match self {
+            Self::Supported { items } => items,
+            Self::Unsupported { .. } => &[],
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, uniffi::Record)]
+#[serde(rename_all = "camelCase")]
+pub struct ResourceSourceKnown {
+    pub contents: ResourceSourceContents,
+    pub observed_at_ms: i64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, uniffi::Record)]
+#[serde(rename_all = "camelCase")]
+pub struct ResourceSourceObservation {
+    pub runtime_id: String,
+    pub kind: RuntimeResourceKind,
+    pub generation: u64,
+    pub version: u64,
+    pub last_good: Option<ResourceSourceKnown>,
+    pub failure: Option<ResourceReadFailure>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, uniffi::Record)]
+#[serde(rename_all = "camelCase")]
+pub struct ResourceSyncKnown {
+    pub state: ResourceSyncState,
+    pub observed_at_ms: i64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, uniffi::Record)]
+#[serde(rename_all = "camelCase")]
+pub struct ResourceSyncObservation {
+    pub template_id: String,
+    pub runtime_id: String,
+    pub generation: u64,
+    pub version: u64,
+    pub last_good: Option<ResourceSyncKnown>,
+    pub failure: Option<ResourceReadFailure>,
+}
+
+impl ResourceSyncObservation {
+    /// 临时供 R2 之前的客户端使用。
+    pub fn legacy_status(&self) -> Option<ResourceSyncStatus> {
+        let known = self.last_good.as_ref()?;
+        Some(ResourceSyncStatus {
+            template_id: self.template_id.clone(),
+            runtime_id: self.runtime_id.clone(),
+            state: known.state.clone(),
+        })
+    }
+}
+
 /// 资源库的一次完整读取。客户端据此呈现列表、同步状态和可导入项，不再自行拼装多次读取。
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, uniffi::Record)]
 #[serde(rename_all = "camelCase")]
 pub struct ResourceCatalogSnapshot {
     pub templates: Vec<ResourceTemplateSummary>,
+    /// R2 删除：仅由逐来源观察派生。
     pub statuses: Vec<ResourceSyncStatus>,
+    /// R2 删除：仅由逐来源观察派生。
     pub unmanaged: Vec<UnmanagedRuntimeResource>,
     pub runtimes: Vec<ResourceRuntime>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[uniffi(default = [])]
     pub rules: Vec<AssemblyRule>,
+    #[uniffi(default = "")]
+    pub observation_epoch: String,
+    #[uniffi(default = 0)]
+    pub observation_version: u64,
+    #[uniffi(default = [])]
+    pub sources: Vec<ResourceSourceObservation>,
+    #[uniffi(default = [])]
+    pub sync_observations: Vec<ResourceSyncObservation>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, uniffi::Record)]

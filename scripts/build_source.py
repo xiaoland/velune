@@ -7,7 +7,7 @@ import subprocess
 from pathlib import Path
 
 SOURCE_OUTPUT_PATHS = (
-    ".git", "target", "target-legacy", "build-output", ".build", ".swiftpm", "DerivedData", "dist",
+    ".git", ".personal", ".work", "tasks", "tmp", "target", "target-legacy", "build-output", ".build", ".swiftpm", "DerivedData", "dist",
     "app/android/.gradle", "app/android/build", "app/android/.kotlin", "app/android/app/build",
     "app/android/bindings/build",
     "app/windows/bin", "app/windows/obj",

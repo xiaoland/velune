@@ -1,6 +1,8 @@
 mod attempts;
 mod credentials;
 mod failover;
+mod failure;
+pub use failure::{FailureOrigin, GatewayFailure};
 mod ingress;
 mod routes;
 pub use routes::preview_route;
@@ -10,7 +12,7 @@ pub use credentials::{
     CredentialMaterial, CredentialRecovery, CredentialResolutionError, CredentialResolver,
     CredentialTarget, HttpAuthorization, RequestCapabilities, RequestProfile, ResolvedCredential,
 };
-pub(crate) use wire::{WireEvent, send_json};
+pub(crate) use wire::{FailureResponse, WireEvent, generated_failure, send_json};
 
 use crate::{
     analytics::{AnalyticsContext, SharedAnalyticsSink},
@@ -206,6 +208,7 @@ impl RunnerLaunch {
 struct AvailabilityState {
     ignore_daily_for: Option<String>,
     active_turns: usize,
+    failure: failure::TurnFailure,
     current: GatewayConfig,
     pending: Option<GatewayConfig>,
 }
@@ -349,11 +352,21 @@ impl Runner {
             state.pending = None;
         }
         state.ignore_daily_for = ignore_daily_for.map(str::to_owned);
+        state.failure.begin();
         state.active_turns += 1;
         Ok(())
     }
 
     /// A foreground turn can finish before the runtime releases its background work.
+    pub fn turn_failure(&self) -> Option<GatewayFailure> {
+        self.availability
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .failure
+            .cause
+            .clone()
+    }
+
     pub fn clear_daily_exception(&self) {
         let mut state = self.availability.lock().unwrap_or_else(|e| e.into_inner());
         state.ignore_daily_for = None;
@@ -444,6 +457,7 @@ impl Runner {
         let availability = Arc::new(Mutex::new(AvailabilityState {
             ignore_daily_for: None,
             active_turns: 0,
+            failure: failure::TurnFailure::default(),
             current: config.clone(),
             pending: None,
         }));

@@ -94,8 +94,10 @@ internal fun UserBubble(
         // precedes the server's copy of the message.
         if (messageId == null) {
             Box(Modifier.heightIn(min = MessageActionHeight).padding(end = 4.dp * spacing), contentAlignment = Alignment.CenterEnd) {
-                if (pending) Text(L10n.text("发送中…"), style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text(
+                    if (pending) L10n.text("发送中…") else L10n.text("已接纳，等待同步"),
+                    style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
             }
         }
     }

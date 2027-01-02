@@ -70,11 +70,7 @@ impl CoreRuntime {
             .into_iter()
             .last()
             .ok_or_else(|| RuntimeError::invalid("会话缺少来源"))?;
-        if !source
-            .messages
-            .iter()
-            .any(|message| message.id == edit.message_id && message.role == MessageRole::User)
-        {
+        if !edit.point.revalidate(&source) {
             return Err(RuntimeError::invalid("会话中没有这条用户消息"));
         }
         edit.capture_source_version(&source.messages)?;
@@ -245,16 +241,26 @@ impl CoreRuntime {
         }) {
             return Err(edit_history_changed("source_read"));
         }
+        let source = sources.last().expect("verified source tail");
+        if !edit.point.revalidate(source) {
+            return Err(edit_history_changed("source_read"));
+        }
+        if edit.point.operation().is_deletion() {
+            // The execution owns the input gate while the deletion is pending.
+            // Fresh native entry uniqueness is checked independently of that gate.
+            if !edit.point.exact_pi_entry(source) {
+                return Err(edit_history_changed("deletion_source"));
+            }
+        }
         edit.authorized_source_digest = Some(source_digest);
         self.require_input_access()?;
-        if edit.action.is_deletion() {
+        if edit.point.operation().is_deletion() {
             edit.phase = Phase::DeleteRetire;
             return Ok(EditProgress::Ready);
         }
         edit.phase = Phase::Branch(
-            self.session
-                .pi()?
-                .begin_edit_branch(&edit.entry)
+            edit.point
+                .begin_pi_rewind(self.session.pi()?)
                 .map_err(|error| RuntimeError::context("消息编辑", error))?,
         );
         Ok(EditProgress::Waiting)

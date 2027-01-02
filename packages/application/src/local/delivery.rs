@@ -185,11 +185,9 @@ impl TranscriptDelivery {
         })
     }
 
-    pub(super) fn discard_history_pages(&mut self, runtime_id: &str, conversation_id: &str) {
+    pub(super) fn discard_history_pages(&mut self, conversation_id: &str) {
         self.history_pages.retain(|page| {
-            if page.source.runtime_id() == runtime_id
-                && page.view.conversation_id == conversation_id
-            {
+            if page.view.conversation_id == conversation_id {
                 self.history_page_bytes =
                     self.history_page_bytes.saturating_sub(page.message_bytes());
                 false

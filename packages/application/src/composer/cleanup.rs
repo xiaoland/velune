@@ -8,7 +8,6 @@ impl Stored {
             ));
         }
         validate_context(context)?;
-        // A purely followed native draft disappears with its deleted conversation.
         self.remove_followed_draft(context);
         self.state
             .bindings
@@ -33,9 +32,11 @@ impl ComposerInputs {
     pub(crate) fn prepare_forget(
         &self,
         context: ComposerContextKey,
+        deleted: bool,
     ) -> impl FnOnce() -> Result<Arc<Stored>, Error> + use<> {
         let path = self.path.clone();
         let previous = self.stored.clone();
+        let attachments = self.attachments.clone();
         move || {
             let mut next = previous.as_ref().clone();
             let revision = next
@@ -43,13 +44,21 @@ impl ComposerInputs {
                 .revision
                 .checked_add(1)
                 .ok_or_else(|| Error::invalid("共享输入修订已达上限"))?;
+            if deleted {
+                next.orphan_drafts(&context);
+                next.forget_submissions(&context)?;
+            }
             next.forget(&context)?;
             if next.state == previous.state && next.drafts == previous.drafts {
                 return Ok(previous);
             }
             next.state.revision = revision;
             next.reconcile_drafts(&previous);
+            let removed = next.prune_submission_attachments(&previous);
             commit(&path, &serde_json::to_vec_pretty(&next)?)?;
+            for id in removed {
+                let _ = fs::remove_dir_all(attachments.join(id));
+            }
             Ok(Arc::new(next))
         }
     }
@@ -65,6 +74,7 @@ impl Stored {
             revision: self.state.revision,
             state: Some(self.snapshot()),
             atomic_creation: true,
+            submission: None,
         }
     }
 }

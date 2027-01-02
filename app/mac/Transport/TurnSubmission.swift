@@ -57,10 +57,11 @@ extension Transport {
                 if let cancellation = submission.cancellation {
                     return try application.sendSideChatCancellable(
                         sideChatId: id, targetRuntimeId: submission.runtimeID, selection: submission.selection,
-                        turn: turn, cancellation: cancellation)
+                        turn: turn, cancellation: cancellation, submissionId: submission.id)
                 }
                 return try application.sendSideChat(
-                    sideChatId: id, targetRuntimeId: submission.runtimeID, selection: submission.selection, turn: turn)
+                    sideChatId: id, targetRuntimeId: submission.runtimeID, selection: submission.selection,
+                    turn: turn, submissionId: submission.id)
             }
         }
     }

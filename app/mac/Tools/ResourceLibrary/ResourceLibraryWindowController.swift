@@ -28,8 +28,8 @@ import VeluneBindings
     init(directory: NetworkEnvironments, navigator: ResourceLibraryNavigator? = nil,
          library: ResourceLibraryModel? = nil) {
         self.navigator = navigator ?? ResourceLibraryNavigator()
-        network = library.map { NetworkResources(directory: directory, includeNative: true, localLibrary: $0) }
-            ?? directory.resources(includeNative: true)
+        network = library.map { NetworkResources(directory: directory, localLibrary: $0) }
+            ?? directory.resources()
         super.init(nibName: nil, bundle: nil)
     }
 
@@ -44,7 +44,7 @@ import VeluneBindings
     /// resources, sync issues or agents the library displays.
     private func resolveReveal(in resources: [NetworkResource]) -> NetworkAgentID? {
         guard let request = pendingReveal else { return nil }
-        let loading = network.nodes.contains { $0.library.isRefreshing && !$0.library.hasStatuses }
+        let loading = network.nodes.contains { $0.library.isRefreshing && !$0.library.isLoaded }
         guard let agent = network.directory.agent(request.agent) else {
             let store = network.directory.store(for: request.agent.peer)
             let awaitingCatalog = store?.hasExecutionCatalog == false && store?.runtimeCatalogError == nil && store?.isPreview == false
@@ -240,6 +240,15 @@ import VeluneBindings
     /// A linked copy or built-in may arrive before the node that owns the
     /// visible entry. Follow that entry when catalogs finish in another order.
     private func reconcileSelection(_ resources: [NetworkResource]) {
+        if case .native(let runtimeID, let path) = navigator.selection,
+           let node = network.node(navigator.owner), node.library.isLoaded, node.issue == nil,
+           !node.library.isRefreshing, !node.library.isWorking,
+           !node.catalog.sources.contains(where: { source in
+               source.runtimeId == runtimeID && source.kind == navigator.kind && source.items.contains { $0.path == path }
+           }) {
+            navigator.selection = nil
+            return
+        }
         guard case .resource(let id) = navigator.selection else { return }
         let key = LibraryResourceKey(peer: navigator.owner, id: id)
         guard !resources.contains(where: { $0.key == key }) else { return }
@@ -263,7 +272,7 @@ import VeluneBindings
     }
 
     private func render() {
-        native.isEnabled = !network.directory.agents.isEmpty
+        native.isEnabled = network.nodes.contains { !$0.catalog.runtimes.isEmpty }
         git.isEnabled = network.node(nil) != nil
         let kinds = RuntimeResourceKind.templateKinds
         let resources = network.resources
@@ -272,7 +281,7 @@ import VeluneBindings
         let rows: [ToolTable.Row] = kinds.enumerated().map { index, kind in
             let items = resources.filter { $0.item.kind == kind }
             let attention = items.filter { resource in
-                network.bindings(resource).contains { $0.status.needsAttention || $0.needsUpdate }
+                network.bindings(resource).contains { $0.syncIssue != nil || $0.status.needsAttention || $0.needsUpdate }
             }.count
             let count = Self.categoryCount(total: items.count, attention: attention)
             return .init(id: String(index), title: kind.templateTitle, trailing: count, symbol: kind.templateSymbol)
@@ -341,7 +350,7 @@ import VeluneBindings
         network.directory.chooseNode(from: anchor) { [weak self] selected in
             guard let self, let node = network.node(selected.store.peerID) else { return }
             ToolUI.sheet(in: view.window, size: NSSize(width: 620, height: 540)) { dismiss in
-                ResourceImportController(store: node.store, library: node.library, dismiss: dismiss)
+                ResourceImportController(library: node.library, dismiss: dismiss)
             }
         }
     }

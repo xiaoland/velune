@@ -102,7 +102,7 @@ pub(super) fn enqueue(
             history_completion: app.sender.clone(),
             dispatch: tracing::dispatcher::get_default(Clone::clone),
             span: tracing::Span::current(),
-            reply,
+            reply: reply.into(),
         }))
         .unwrap();
     result

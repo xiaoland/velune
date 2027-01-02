@@ -40,7 +40,7 @@ import VeluneBindings
     private lazy var previous = ConversationActionButton("‹") { [weak self] in self?.movePage(by: -1) }
     private lazy var next = ConversationActionButton(L10n.text("下一题")) { [weak self] in self?.movePage(by: 1) }
     private lazy var submitButton = ConversationActionButton(L10n.text("提交回答")) { [weak self] in self?.submit() }
-    private let readOnlyHint = NSTextField(labelWithString: L10n.text("由父会话协调"))
+    private let readOnlyHint = NSTextField(wrappingLabelWithString: "")
     private var optionButtons: [NSButton] = []
 
     init(store: ConversationStore, tab: ConversationTab, interaction: RuntimeInteraction, maximumBodyHeight: CGFloat = 220) {
@@ -119,8 +119,7 @@ import VeluneBindings
 
     private var page: Int { min(max(0, draft.page), max(0, questions.count - 1)) }
     private var readOnly: Bool {
-        if case .asyncUserInput(_, .conversationInput) = interaction.kind { return store.loadedParentConversationID != nil }
-        return false
+        store.interactionAccess(interaction.id)?.answerInParent == true
     }
     private var progress: RuntimeInteractionDraft.Progress { draft.progress(for: questions) }
 
@@ -130,11 +129,13 @@ import VeluneBindings
         if case .approval = interaction.kind { isApproval = true } else { isApproval = false }
         heading.font = appearance.uiFont(size: isApproval ? 14 : 12, weight: isApproval ? .semibold : .regular)
         heading.textColor = isApproval ? .labelColor : .secondaryLabelColor
-        for label in [counter, hint, readOnlyHint] {
+        for label in [counter, hint] {
             label.font = appearance.uiFont(size: 12, digits: label === counter)
             label.textColor = .secondaryLabelColor
             label.setContentCompressionResistancePriority(.required, for: .horizontal)
         }
+        readOnlyHint.font = appearance.uiFont(size: 12)
+        readOnlyHint.textColor = .secondaryLabelColor
         let header = NSStackView()
         header.spacing = 8
         if isApproval {
@@ -160,7 +161,7 @@ import VeluneBindings
             origin.isSelectable = true
             sections.append(origin)
         }
-        sections += [scroll, failure, footer]
+        sections += [scroll, failure, readOnlyHint, footer]
         let rows = NSStackView(views: sections)
         rows.orientation = .vertical
         rows.alignment = .leading
@@ -199,8 +200,12 @@ import VeluneBindings
             body.topAnchor.constraint(equalTo: document.topAnchor),
             body.bottomAnchor.constraint(equalTo: document.bottomAnchor)
         ])
-        bodyHeight = scroll.heightAnchor.constraint(equalToConstant: maximumBodyHeight)
-        bodyHeight?.isActive = true
+        // The form is as tall as its content and scrolls past the cap. Below window-resize priority,
+        // so a long form never grows the window.
+        let fitting = scroll.heightAnchor.constraint(equalTo: document.heightAnchor)
+        fitting.priority = NSLayoutConstraint.Priority(490)
+        bodyHeight = scroll.heightAnchor.constraint(lessThanOrEqualToConstant: max(64, maximumBodyHeight))
+        NSLayoutConstraint.activate([fitting, bodyHeight].compactMap { $0 })
         if case .approval(_, let detail, _, _) = interaction.kind {
             if !detail.isEmpty {
                 // Only the runtime’s fallback prompts are UI copy. Commands and arguments stay verbatim.
@@ -216,7 +221,6 @@ import VeluneBindings
                 scroll.isHidden = true
             }
         }
-        updateBodyHeight()
     }
 
     private func configureActions() -> NSStackView {
@@ -245,7 +249,7 @@ import VeluneBindings
         spinner.controlSize = .small
         spinner.widthAnchor.constraint(equalToConstant: 16).isActive = true
         spinner.heightAnchor.constraint(equalToConstant: 16).isActive = true
-        let footer = NSStackView(views: [cancel, readOnlyHint, NSView(), spinner, answers])
+        let footer = NSStackView(views: [cancel, NSView(), spinner, answers])
         footer.spacing = 8
         return footer
     }
@@ -285,7 +289,9 @@ import VeluneBindings
             spinner.startAnimation(nil)
         } else { spinner.stopAnimation(nil) }
         spinner.isHidden = status == nil
-        readOnlyHint.isHidden = !readOnly
+        let reason = store.interactionAccess(interaction.id)?.reason
+        readOnlyHint.stringValue = reason.map(L10n.diagnostic) ?? ""
+        readOnlyHint.isHidden = reason == nil
         cancel.isHidden = readOnly
         cancel.isEnabled = writable
         previous.isHidden = page == 0
@@ -300,7 +306,7 @@ import VeluneBindings
         submitButton.setAccessibilityHelp(help)
         for button in optionButtons { button.isEnabled = writable }
         updatePage()
-        pageFields?.apply(enabled: status == nil)
+        pageFields?.apply(enabled: writable)
     }
 
     private func updatePage() {
@@ -319,12 +325,7 @@ import VeluneBindings
     }
 
     private func updateBodyHeight() {
-        let cap = max(64, maximumBodyHeight)
-        if case .approval(_, let detail, _, _) = interaction.kind {
-            bodyHeight?.constant = min(cap, max(32, CGFloat(detail.split(separator: "\n", omittingEmptySubsequences: false).count) * 18 + 12))
-        } else {
-            bodyHeight?.constant = cap
-        }
+        bodyHeight?.constant = max(64, maximumBodyHeight)
     }
 
     @objc private func takeKeyboard() {

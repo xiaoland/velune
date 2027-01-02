@@ -157,9 +157,14 @@ def macos_build_inputs(root, args, environment):
             ["xcrun", "--sdk", "macosx", "--show-sdk-build-version"], text=True, stderr=subprocess.DEVNULL,
         ).strip()}
         inputs["signing_certificate"] = certificate
-        for name in ("PATH", "CARGO_BUILD_JOBS", "CARGO_HOME", "RUSTUP_HOME", "RUSTUP_TOOLCHAIN", "DEVELOPER_DIR"):
+        if environment.get("VELUNE_APPLE_REMOTE_BUILD") == "1" and environment.get("VELUNE_APPLE_REMOTE_IDENTITY"):
+            inputs["apple_remote_toolchain"] = environment["VELUNE_APPLE_REMOTE_IDENTITY"]
+        # Admission prepends its own forwarding directory; a build and its pre-admission probe are otherwise alike.
+        gate = str(Path(__file__).resolve().parent / "admission-bin")
+        search_path = os.pathsep.join(part for part in environment.get("PATH", "").split(os.pathsep) if part != gate)
+        inputs["env:PATH"] = search_path
+        for name in ("CARGO_BUILD_JOBS", "CARGO_HOME", "RUSTUP_HOME", "RUSTUP_TOOLCHAIN", "DEVELOPER_DIR"):
             inputs["env:" + name] = environment.get(name, "")
-        search_path = environment.get("PATH")
         tools = ("cargo", "rustc", "go", "swift", "xcrun", "xcodebuild", "codesign")
         executables = {name: shutil.which(name, path=search_path) for name in tools}
         if not all(executables.values()):
@@ -221,17 +226,24 @@ def macos_build_inputs(root, args, environment):
         return None
 
 
-def macos_build_toolchain_matches(manifest):
+def macos_build_toolchain_matches(manifest, environment=None):
     if manifest["architecture"] != platform.machine() or manifest["macos"] != platform.mac_ver()[0]:
         return False
-    for key, argv in (("rust", ["rustc", "--version"]), ("go", ["go", "version"]),
-                      ("swift", ["xcrun", "swiftc", "--version"]), ("xcode", ["xcodebuild", "-version"])):
+    environment = os.environ if environment is None else environment
+    remote_identity = (environment.get("VELUNE_APPLE_REMOTE_IDENTITY")
+                       if environment.get("VELUNE_APPLE_REMOTE_BUILD") == "1" else None)
+    if manifest.get("native_toolchain") != (json.loads(remote_identity) if remote_identity else None):
+        return False
+    tools = [("swift", ["xcrun", "swiftc", "--version"]), ("xcode", ["xcodebuild", "-version"])]
+    if not remote_identity:
+        tools[:0] = [("rust", ["rustc", "--version"]), ("go", ["go", "version"])]
+    for key, argv in tools:
         if subprocess.check_output(argv, text=True, stderr=subprocess.DEVNULL).strip() != manifest[key]:
             return False
     return True
 
 
-def reusable_macos_build(root, success_path, args, command, source, extra_inputs):
+def reusable_macos_build(root, success_path, args, command, source, extra_inputs, environment=None):
     input_digest, certificate = extra_inputs
     try:
         record = json.loads(success_path.read_text())
@@ -241,7 +253,7 @@ def reusable_macos_build(root, success_path, args, command, source, extra_inputs
                 or record.get("input_before") != source or record.get("input_after") != source):
             return None
         _, manifest = verify_macos_outputs(root, args.profile, args.purpose, record, certificate)
-        if macos_build_toolchain_matches(manifest):
+        if macos_build_toolchain_matches(manifest, environment):
             return record
     except (OSError, ValueError, AttributeError, KeyError, TypeError, subprocess.CalledProcessError):
         pass

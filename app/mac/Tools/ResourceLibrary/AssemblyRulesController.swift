@@ -35,7 +35,7 @@ import VeluneBindings
         self.source = source
         self.runtimeID = runtimeID
         self.resourceID = resourceID
-        model = ResourceAssemblyModel(transport: source.store.transport)
+        model = ResourceAssemblyModel(transport: source.store.transport, store: source.store)
         self.dismiss = dismiss
         super.init(nibName: nil, bundle: nil)
     }
@@ -360,6 +360,10 @@ private extension AssemblyRule {
         guard isViewLoaded else { return }
         modelPane.subviews.forEach { $0.removeFromSuperview() }
         let keys: [String]
+        let targets = library.catalog.runtimes.filter { runtime in
+            (draft.condition.agentKind == nil || runtime.kind == draft.condition.agentKind)
+                && (draft.condition.runtimeId == nil || runtime.runtimeId == draft.condition.runtimeId)
+        }
         if let kind = draft.condition.agentKind {
             keys = library.catalog.runtimes.filter { $0.kind == kind && (draft.condition.runtimeId == nil || $0.runtimeId == draft.condition.runtimeId) }
                 .flatMap { choices.models($0.runtimeId) }
@@ -378,6 +382,15 @@ private extension AssemblyRule {
             self?.change { $0.condition.model = index == 0 ? nil : shown[index - 1].id }
         }
         picker.setAccessibilityLabel(L10n.text("模型"))
-        ToolUI.pin(ToolUI.form([(L10n.text("模型"), picker)]), in: modelPane)
+        var fields: [(String, NSView)] = [(L10n.text("模型"), picker)]
+        for target in targets {
+            guard let catalog = model.modelObservations[target.runtimeId], let caption = catalog.caption else { continue }
+            let label = ToolUI.label(L10n.text("{0}：{1}", target.name, caption), secondary: true, lines: 0)
+            if catalog.failure != nil {
+                let retry = ToolButton(L10n.text("重试")) { [weak model] in model?.loadModels(runtimeID: target.runtimeId, mode: .refresh) }
+                fields.append(("", ToolUI.row(label, retry)))
+            } else { fields.append(("", label)) }
+        }
+        ToolUI.pin(ToolUI.form(fields), in: modelPane)
     }
 }

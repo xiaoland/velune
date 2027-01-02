@@ -86,6 +86,25 @@ jobs:
           set -euo pipefail
           rustup target add aarch64-apple-ios-sim
           bash scripts/build-ios.sh iphonesimulator --profile dev -onlyUsePackageVersionsFromResolvedFile -showBuildTimingSummary COMPILER_INDEX_STORE_ENABLE=NO INDEX_ENABLE_DATA_STORE=NO
+      - name: Package the built Mac app
+        if: matrix.platform == 'macos'
+        run: |
+          set -euo pipefail
+          app=$(python3 scripts/build-support.py verify-macos-build | python3 -c 'import json, sys; print(json.load(sys.stdin)["app"])')
+          package="$RUNNER_TEMP/velune-macos-dev"
+          mkdir "$package"
+          ditto "$app" "$package/$(basename "$app")"
+          helper=scripts/macos-dev-native.swift
+          xcrun --sdk macosx swiftc -O "$helper" -o "$package/macos-dev-native-$(shasum -a 256 "$helper" | cut -d ' ' -f 1)"
+          ditto -c -k --sequesterRsrc "$package" "$RUNNER_TEMP/velune-macos-dev.zip"
+      - uses: actions/upload-artifact@v4
+        if: matrix.platform == 'macos'
+        with:
+          name: velune-macos-dev
+          path: ${{ runner.temp }}/velune-macos-dev.zip
+          compression-level: 0
+          retention-days: 7
+          if-no-files-found: error
       - name: Capture isolated Mac workspace states
         id: workspace
         if: matrix.platform == 'macos'
@@ -106,7 +125,11 @@ jobs:
           set -euo pipefail
           out="$RUNNER_TEMP/velune-native-acceptance"
           app=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["app"])' "$out/build.json")
-          checks=(editor experience appkit-bootstrap wave4-settings fork-tree)
+          checks=(
+            editor experience appkit-bootstrap wave4-settings fork-tree
+            composer admission outgoing-submissions late-send-echo
+            mark-read-evidence mark-read-common aggregated-list interactions
+          )
           failed=0
           for check in "${checks[@]}"; do
             python3 scripts/check-macos-composer.py "$check" --app "$app" --output "$out/$check" || failed=1

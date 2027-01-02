@@ -90,6 +90,76 @@ enum CloseCase {
     FinishTurn,
 }
 
+fn wait_for_close_ready(peer: &Peer) {
+    // ShutdownImpact excludes metadata settling. With this Pi fixture, initial
+    // discovery reports no background bridge; its receipt makes the list live.
+    // After a turn, complete_pi_background_refresh fences the snapshot receipt.
+    assert!(
+        velune_test_support::wait_until(LIMIT, || {
+            (peer.runtime.kind != velune_application::conversation::RuntimeKind::Pi
+                || peer.tasks(false).live)
+                && peer.app.shutdown_impact().unwrap().stopping_work_count == 0
+        }),
+        "the fixture did not settle its execution work"
+    );
+}
+
+fn complete_pi_background_refresh(peer: &mut Peer) {
+    let request = peer.read("background-work");
+    assert_eq!(request["method"], "background-work");
+    peer.native(json!({"type":"extension_ui_request","method":"setStatus",
+        "statusKey":"velune.background-work-v1",
+        "statusText":json!({"version":1,"kind":"unsupported","tasks":[]}).to_string()}));
+    peer.native(
+        json!({"type":"response","command":"prompt","id":request["id"],
+        "success":true,"data":{"disposition":"handled"}}),
+    );
+    // The list can become live on the status frame before the request receipt.
+    // The dialog fence follows both frames on this same native control stream.
+    peer.fence();
+    wait_for_close_ready(peer);
+}
+
+struct Closing<T> {
+    reply: Receiver<Result<T, Failure>>,
+    completed: Option<T>,
+}
+
+impl<T> Closing<T> {
+    fn enter(reply: Receiver<Result<T, Failure>>, mut entered: impl FnMut() -> bool) -> Self {
+        let mut completed = None;
+        assert!(
+            velune_test_support::wait_until(LIMIT, || {
+                match reply.try_recv() {
+                    Ok(Ok(result)) => completed = Some(result),
+                    Ok(Err(error)) => {
+                        panic!("close failed while awaiting process entry: {error:?}")
+                    }
+                    Err(TryRecvError::Disconnected) => panic!("close reply disconnected"),
+                    Err(TryRecvError::Empty) => {}
+                }
+                let observed = entered();
+                assert!(
+                    observed || completed.is_none(),
+                    "close completed without entering the process"
+                );
+                observed
+            }),
+            "process did not enter close"
+        );
+        Self { reply, completed }
+    }
+
+    fn finish(self) -> T {
+        self.completed.unwrap_or_else(|| {
+            self.reply
+                .recv_timeout(LIMIT)
+                .expect("close reply timed out")
+                .unwrap()
+        })
+    }
+}
+
 fn evaluate(runtime: &Runtime, injected: bool, case: CloseCase, delays: &[u64]) {
     static SILENT: OnceLock<tracing::Dispatch> = OnceLock::new();
     SILENT.get_or_init(|| tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default()));
@@ -137,12 +207,7 @@ fn evaluate(runtime: &Runtime, injected: bool, case: CloseCase, delays: &[u64]) 
                 peer.snapshot_when("eval turn finished", first_turn_ended);
             }
             if matches!(case, CloseCase::Delete) {
-                assert!(
-                    velune_test_support::wait_until(LIMIT, || {
-                        peer.app.shutdown_impact().unwrap().stopping_work_count == 0
-                    }),
-                    "the fixture still owns active work"
-                );
+                wait_for_close_ready(&peer);
             }
             let pid = turn
                 .as_ref()
@@ -167,13 +232,23 @@ fn evaluate(runtime: &Runtime, injected: bool, case: CloseCase, delays: &[u64]) 
                     None
                 }
             };
-            if let Some(entered) = entered {
-                entered
-                    .recv_timeout(LIMIT)
-                    .expect("process did not enter reap");
+            let observed = || match &entered {
+                Some(entered) => match entered.try_recv() {
+                    Ok(()) => true,
+                    Err(TryRecvError::Empty) => false,
+                    Err(TryRecvError::Disconnected) => panic!("process reap marker disconnected"),
+                },
+                None => peer.root.exists("close-entered"),
+            };
+            let close = if let Some(close) = close {
+                Some(Closing::enter(close, observed))
             } else {
-                assert!(peer.root.wait_for("close-entered", LIMIT));
-            }
+                assert!(
+                    velune_test_support::wait_until(LIMIT, observed),
+                    "process did not enter close"
+                );
+                None
+            };
             let started = Instant::now();
             holds.push((started, minimum_hold));
             assert!(matches!(
@@ -182,7 +257,7 @@ fn evaluate(runtime: &Runtime, injected: bool, case: CloseCase, delays: &[u64]) 
             ));
             samples.push(started.elapsed());
             if let Some(close) = close {
-                response(close).unwrap();
+                close.finish();
             }
             peer.app.close(false).unwrap();
             let child = peer.root.read(format!("close-child-{pid}"));
@@ -290,15 +365,13 @@ fn quitting_waits_for_pi_to_flush_its_history() {
         config["closeDelayMs"] = json!(600);
     });
     peer.create();
-    assert!(velune_test_support::wait_until(LIMIT, || {
-        peer.app.shutdown_impact().unwrap().stopping_work_count == 0
-    }));
+    wait_for_close_ready(&peer);
     let app = peer.app.clone();
     let (send, reply) = mpsc::channel();
     thread::spawn(move || send.send(app.close(false)).unwrap());
-    assert!(peer.root.wait_for("close-entered", LIMIT));
+    let close = Closing::enter(reply, || peer.root.exists("close-entered"));
     assert!(!peer.root.exists("close-flushed"));
-    reply.recv_timeout(LIMIT).unwrap().unwrap();
+    close.finish();
     assert_eq!(peer.root.read("close-flushed"), "confirmed history\n");
 }
 
@@ -308,16 +381,54 @@ fn quitting_waits_for_an_already_accepted_close() {
         config["closeDelayMs"] = json!(600);
     });
     peer.create();
-    assert!(velune_test_support::wait_until(LIMIT, || {
-        peer.app.shutdown_impact().unwrap().stopping_work_count == 0
-    }));
+    wait_for_close_ready(&peer);
     let close = peer.begin(Command::DeleteRuntime {
         id: RUNTIME_ID.into(),
     });
-    assert!(peer.root.wait_for("close-entered", LIMIT));
+    let close = Closing::enter(close, || peer.root.exists("close-entered"));
     peer.app.close(false).unwrap();
-    response(close).unwrap();
+    close.finish();
     assert_eq!(peer.root.read("close-flushed"), "confirmed history\n");
+}
+
+#[test]
+fn deleting_pi_requires_background_discovery_to_settle() {
+    let mut peer = Peer::registered_with(&PI, |config| {
+        config["gate"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!("get_commands"));
+        config["closeDelayMs"] = json!(600);
+    });
+    peer.create();
+    let discovery = peer.read("get_commands");
+    assert_eq!(discovery["method"], "get_commands");
+    assert_eq!(peer.app.shutdown_impact().unwrap().stopping_work_count, 0);
+    assert!(!peer.tasks(false).live);
+    let failure = peer
+        .execute(Command::DeleteRuntime {
+            id: RUNTIME_ID.into(),
+        })
+        .err()
+        .expect("DeleteRuntime accepted while Pi background discovery was pending");
+    assert!(
+        failure
+            .message
+            .contains("此运行时仍有会话或后台任务正在运行"),
+        "{failure:?}"
+    );
+    assert!(!peer.root.exists("close-entered"));
+    peer.native(
+        json!({"type":"response","command":"get_commands","id":discovery["id"],
+        "success":true,"data":{"commands":[]}}),
+    );
+    wait_for_close_ready(&peer);
+    let close = peer.begin(Command::DeleteRuntime {
+        id: RUNTIME_ID.into(),
+    });
+    Closing::enter(close, || peer.root.exists("close-entered")).finish();
+    assert_eq!(peer.root.read("close-flushed"), "confirmed history\n");
+    peer.app.close(false).unwrap();
 }
 
 #[test]
@@ -325,11 +436,14 @@ fn reopening_pi_reads_the_history_flushed_during_close() {
     let mut peer = Peer::registered_with(&PI, |config| {
         config["closeDelayMs"] = json!(600);
         config["flushPiHistory"] = json!(true);
+        config["gateBackgroundSnapshot"] = json!(true);
     });
     peer.create();
+    wait_for_close_ready(&peer);
     let turn = peer.start_turn("before close");
     peer.signal(Signal::Completed, &turn);
     peer.snapshot_when("original turn finished", first_turn_ended);
+    complete_pi_background_refresh(&mut peer);
     let _old_wire = peer.wire.take();
     let Response::ReadConfiguration(configuration) =
         peer.execute(Command::ReadConfiguration).unwrap()
@@ -352,7 +466,7 @@ fn reopening_pi_reads_the_history_flushed_during_close() {
     let close = peer.begin(Command::DeleteRuntime {
         id: RUNTIME_ID.into(),
     });
-    assert!(peer.root.wait_for("close-entered", LIMIT));
+    let close = Closing::enter(close, || peer.root.exists("close-entered"));
     peer.execute(Command::UpsertRuntimeWithExecution { runtime, execution })
         .unwrap();
     let reopened = peer.begin_as(
@@ -378,15 +492,13 @@ fn reopening_pi_reads_the_history_flushed_during_close() {
             .count(),
         1
     );
-    response(close).unwrap();
+    close.finish();
     let next = peer.start_turn("after close");
     assert_ne!(next["pid"], turn["pid"]);
     peer.signal(Signal::Completed, &next);
     peer.snapshot_when("second writer settled", |snapshot| {
         snapshot.transcript_turns.len() >= 2 && snapshot.run_state == RunState::Idle
     });
-    assert!(velune_test_support::wait_until(LIMIT, || {
-        peer.app.shutdown_impact().unwrap().stopping_work_count == 0
-    }));
+    complete_pi_background_refresh(&mut peer);
     peer.app.close(false).unwrap();
 }

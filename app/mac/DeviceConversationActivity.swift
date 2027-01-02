@@ -42,25 +42,27 @@ final class DeviceConversationActivity: ObservableObject {
         activePollPending = true
         let since = activityCursor
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let result = Result { try transport.conversationActivity(since: since) }
-            DispatchQueue.main.async {
-                guard let self, let device = self.device else { return }
-                self.activePollPending = false
-                guard !device.isShuttingDown else { return }
-                defer {
-                    if self.pollAgain {
-                        self.pollAgain = false
-                        self.poll()
+            ProblemWork.run(transport: transport) {
+                let result = Result { try transport.conversationActivity(since: since) }
+                ProblemWork.complete {
+                    guard let self, let device = self.device else { return }
+                    self.activePollPending = false
+                    guard !device.isShuttingDown else { return }
+                    defer {
+                        if self.pollAgain {
+                            self.pollAgain = false
+                            self.poll()
+                        }
                     }
-                }
-                switch result {
-                case .success(let activity):
-                    self.activePollBackoff.succeeded()
-                    device.clearActivityProblem("active-conversations")
-                    self.applyConversationActivity(activity)
-                case .failure(let failure):
-                    self.activePollBackoff.failed()
-                    device.recordProblem(failure, source: L10n.text("读取运行状态"), activityKey: "active-conversations")
+                    switch result {
+                    case .success(let activity):
+                        self.activePollBackoff.succeeded()
+                        device.clearActivityProblem("active-conversations")
+                        self.applyConversationActivity(activity)
+                    case .failure(let failure):
+                        self.activePollBackoff.failed()
+                        device.recordProblem(failure, source: L10n.text("读取运行状态"), activityKey: "active-conversations")
+                    }
                 }
             }
         }
@@ -121,10 +123,15 @@ final class DeviceConversationActivity: ObservableObject {
                     return (target.id, error)
                 }
             }
-            DispatchQueue.main.async {
+            ProblemWork.complete {
                 guard let self, let device = self.device else { return }
                 self.stoppingConversationIDs.subtract(targets.map(\.id))
-                for (_, failure) in failures { device.recordProblem(failure, source: L10n.text("停止会话")) }
+                for target in targets {
+                    let key = "stop-observed:\(target.runtime.utf8.count):\(target.runtime):\(target.id)"
+                    if let failure = failures.first(where: { $0.id == target.id })?.failure {
+                        device.recordProblem(failure, source: L10n.text("停止会话"), activityKey: key, presentWindow: true, conversationID: target.id)
+                    } else { device.clearActivityProblem(key) }
+                }
                 self.poll()
             }
         }
@@ -136,10 +143,14 @@ final class DeviceConversationActivity: ObservableObject {
         let runtimeID = fact.contextRuntimeId
         device.performOnQueue { [weak self] in
             let result = Result { try transport.stopSubAgents(runtimeID: runtimeID, conversationID: id) }
-            DispatchQueue.main.async {
+            ProblemWork.complete {
                 guard let self, let device = self.device else { return }
                 self.stoppingSubAgentIDs.remove(id)
-                if case .failure(let failure) = result { device.recordProblem(failure, source: L10n.text("停止全部后台工作")) }
+                let key = "stop-background:\(runtimeID.utf8.count):\(runtimeID):\(id)"
+                switch result {
+                case .success: device.clearActivityProblem(key)
+                case .failure(let failure): device.recordProblem(failure, source: L10n.text("停止全部后台工作"), activityKey: key, presentWindow: true, conversationID: id)
+                }
                 self.poll()
             }
         }

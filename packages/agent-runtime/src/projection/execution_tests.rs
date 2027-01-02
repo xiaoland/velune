@@ -295,15 +295,16 @@ fn overflow_compaction_retries_the_same_input_without_leaving_a_stale_failure_or
         &mut p,
         json!({"id":"attempt","role":"assistant","stopReason":"error","errorMessage":"overflow","content":[]}),
     );
-    p.apply_event(&json!({"type":"compaction_start","reason":"overflow"}));
-    p.apply_event(&json!({"type":"compaction_end","reason":"overflow","willRetry":true,"result":{"summary":"short"}}));
+    p.apply_event(&json!({"type":"compaction_start","reason":"overflow","veluneCompactionId":"pi-compaction-overflow"}));
+    p.apply_event(&json!({"type":"compaction_end","reason":"overflow","willRetry":true,"result":{"summary":"short"},"veluneCompactionId":"pi-compaction-overflow","veluneCompactionMessage":{"id":"checkpoint","role":"compactionSummary","summary":"short"}}));
     p.apply_event(&json!({"type":"agent_start"}));
     live_message(&mut p, reply.clone());
     p.apply_event(&json!({"type":"agent_settled"}));
     for sync in [false, true] {
         if sync {
             p.replace_history(&json!({"messages":[user,{"id":"checkpoint","role":"compactionSummary","summary":"short"},reply],
-                "executionRanges":[{"start":0,"end":3,"kind":"UserTurn","reason":"stop","through":"answer"}]}));
+                "executionRanges":[{"start":0,"end":3,"kind":"UserTurn","reason":"stop","through":"answer"}],
+                "identityConfirmations":[{"previousId":"pi-compaction-overflow","currentId":"checkpoint"}]}));
         }
         let snapshot = p.snapshot.as_ref().unwrap();
         assert_eq!(snapshot.messages.len(), 3);
@@ -316,5 +317,128 @@ fn overflow_compaction_retries_the_same_input_without_leaving_a_stale_failure_or
             Some("answer")
         );
         assert_eq!(turns(&p)[0].outcome, Some(TurnOutcome::Completed));
+    }
+}
+
+#[test]
+fn failed_pi_reply_keeps_the_sanitized_upstream_cause_in_the_snapshot() {
+    let mut p = super::tests::projection();
+    p.begin_turn();
+    p.apply_event(&json!({"type":"agent_start"}));
+    live_message(&mut p, json!({"id":"u","role":"user","content":"question"}));
+    live_message(
+        &mut p,
+        json!({
+            "id":"failure","role":"assistant","stopReason":"error",
+            "errorMessage":"每日额度已用完；HTTP status 429; api_key=pi-secret","content":[]
+        }),
+    );
+    p.apply_event(&json!({"type":"agent_settled"}));
+    let snapshot = p.snapshot.unwrap();
+    let MessageBlock::RuntimeFailure {
+        failure, detail, ..
+    } = &snapshot.messages[1].blocks[0]
+    else {
+        panic!()
+    };
+    assert_eq!(
+        *failure,
+        crate::conversation::RuntimeFailureKind::RateLimited
+    );
+    assert!(detail.contains("每日额度已用完"), "{detail}");
+    assert!(detail.contains("HTTP status 429"), "{detail}");
+    assert!(!detail.contains("pi-secret"), "{detail}");
+}
+
+#[test]
+fn pi_manual_compaction_native_history_replaces_the_live_operation() {
+    let mut p = super::tests::projection();
+    let mut rows = Vec::new();
+    let mut ranges = Vec::new();
+    let mut confirmations = Vec::new();
+    for (index, status, outcome) in [
+        (0, "success", TurnOutcome::Completed),
+        (1, "success", TurnOutcome::Completed),
+        (2, "cancelled", TurnOutcome::Cancelled),
+        (3, "failed", TurnOutcome::Failed),
+    ] {
+        let operation = format!("pi-compaction-{index}");
+        let native = format!("pi:session:checkpoint-{index}:0");
+        let command = format!("compact-{index}");
+        let succeeded = status == "success";
+        let aborted = status == "cancelled";
+        let row = if succeeded {
+            json!({"id":native,"role":"compactionSummary","summary":"short","tokensBefore":123,"timestamp":1234})
+        } else {
+            json!({"id":native,"role":"compactionStatus","status":status,"errorMessage":"synthetic reason","timestamp":1234})
+        };
+        let delayed =
+            json!({"messages":rows,"executionRanges":ranges,"identityConfirmations":confirmations});
+        p.begin_compaction(command.clone());
+        p.apply_event(
+            &json!({"type":"compaction_start","reason":"manual","veluneCompactionId":operation}),
+        );
+        assert_eq!(p.snapshot.as_ref().unwrap().messages.len(), index + 1);
+        p.replace_history(&delayed);
+        assert_eq!(p.snapshot.as_ref().unwrap().messages.len(), index + 1);
+        p.apply_event(&json!({"type":"compaction_end","reason":"manual",
+            "result":succeeded.then(|| json!({"summary":"short","firstKeptEntryId":"kept","tokensBefore":123,"estimatedTokensAfter":10})),
+            "aborted":aborted,"willRetry":false,"errorMessage":(status=="failed").then_some("synthetic reason"),
+            "veluneCompactionId":operation,"veluneCompactionMessage":row}));
+        p.apply_event(&json!({"type":"response","command":"compact","id":command,"success":succeeded,"error":"generic receipt error"}));
+        let snapshot = p.snapshot.as_ref().unwrap();
+        assert_eq!(snapshot.messages.len(), index + 1);
+        let live = snapshot.messages.last().unwrap().clone();
+        assert!(live.completed);
+        assert_eq!(
+            snapshot.executions.record(&live.id).unwrap().outcome,
+            Some(outcome)
+        );
+        if status == "failed" {
+            assert!(
+                matches!(&live.blocks[0], MessageBlock::ContextCompaction {text} if text.contains("synthetic reason"))
+            );
+        }
+        p.replace_history(&delayed);
+        assert!(!p.history_synchronized());
+        assert_eq!(p.snapshot.as_ref().unwrap().messages.last().unwrap(), &live);
+
+        rows.push(row);
+        ranges.push(json!({"start":index,"end":index+1,"kind":"ContextMaintenance","reason":match outcome {
+            TurnOutcome::Completed => "stop", TurnOutcome::Failed => "error", TurnOutcome::Cancelled => "aborted"
+        }}));
+        confirmations.push(json!({"previousId":operation,"currentId":native}));
+        let history =
+            json!({"messages":rows,"executionRanges":ranges,"identityConfirmations":confirmations});
+        // A cold reader does not carry the live RPC's confirmation list.
+        p.replace_history(&json!({"messages":rows,"executionRanges":ranges}));
+        assert_eq!(p.snapshot.as_ref().unwrap().messages.len(), index + 1);
+        assert!(p.history_synchronized());
+        for _ in 0..2 {
+            p.replace_history(&history);
+            let snapshot = p.snapshot.as_ref().unwrap();
+            assert_eq!(
+                snapshot.messages.len(),
+                index + 1,
+                "native entry and live operation must be one item"
+            );
+            assert_eq!(snapshot.executions.records.len(), index + 1);
+            assert_eq!(
+                snapshot.executions.records[index].message_ids,
+                std::slice::from_ref(&native)
+            );
+            assert_eq!(snapshot.executions.records[index].outcome, Some(outcome));
+            assert_eq!(snapshot.messages[index].blocks, live.blocks);
+            assert_eq!(
+                snapshot.messages[index].timestamp_unix_ms,
+                live.timestamp_unix_ms
+            );
+        }
+        let mut cold = super::tests::projection();
+        cold.replace_history(&json!({"messages":rows,"executionRanges":ranges}));
+        let cold = cold.snapshot.as_ref().unwrap();
+        let warm = p.snapshot.as_ref().unwrap();
+        assert_eq!(cold.messages, warm.messages);
+        assert_eq!(cold.executions.records, warm.executions.records);
     }
 }

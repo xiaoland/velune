@@ -110,9 +110,12 @@ impl NativeSession {
         record: Retained<Value>,
         handle: impl FnOnce(&mut Self, Value) -> Result<()>,
     ) -> Result<()> {
+        let historical = record.is_historical();
         let (value, retention) = record.into_parts();
         let previous = self.data.current.replace(retention);
+        let previous_history = std::mem::replace(&mut self.projecting_history, historical);
         let result = handle(self, value);
+        self.projecting_history = previous_history;
         self.data.current = previous;
         self.prune_native_data();
         result

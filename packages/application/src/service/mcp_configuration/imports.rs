@@ -204,6 +204,13 @@ impl Owner {
             .application
             .runtime
             .prepare_runtime_catalog(&id, None, None, None);
+        let interrupted = match &catalog {
+            Ok(RuntimeCatalog::Load(read)) => Some(read.fail(Failure::new(
+                FailureClass::Unavailable,
+                "配置探测服务已停止，请重新连接后再探测",
+            ))),
+            _ => None,
+        };
         let work: Background = match catalog {
             Ok(RuntimeCatalog::Load(read)) => {
                 let completion = self.owner_sender.clone();
@@ -216,16 +223,15 @@ impl Owner {
                         fact["default_permission_mode"] = json!(mode);
                     }
                     let _ = completion.send(Job::McpContinuation(Box::new(move |owner| {
+                        let core = &owner.application.runtime;
+                        let catalog = core
+                            .finish_observed_catalog(loaded)
+                            .map(|(catalog, _)| catalog);
+                        let models = mcp_models(core, &id, &mut fact, catalog);
                         let result =
                             if owner.revision != revision {
                                 Err(conflict(&reference, owner.revision, "探测期间配置已更改"))
                             } else {
-                                let models = owner
-                                    .application
-                                    .runtime
-                                    .finish_runtime_catalog(loaded)
-                                    .map_err(mcp_failure)
-                                    .map(|models| mcp_models(models.into_parts().0));
                                 Ok(owner
                                     .finish_validation(reference, revision, fact, models, validate))
                             };
@@ -234,17 +240,33 @@ impl Owner {
                 })
             }
             ready => {
-                let models = match ready {
-                    Ok(RuntimeCatalog::Ready(models)) => Ok(mcp_models(models.into_parts().0)),
-                    Err(error) => Err(mcp_failure(error)),
-                    Ok(RuntimeCatalog::Load(_)) => unreachable!(),
+                let core = &self.application.runtime;
+                let mut fact = fact;
+                let catalog = core.read_runtime_model_observation(
+                    &id,
+                    None,
+                    None,
+                    None,
+                    crate::RuntimeModelReadMode::Observe,
+                );
+                let catalog = match (ready, catalog) {
+                    (Err(error), Ok(catalog)) if catalog.failure.is_none() => Err(error),
+                    (Err(error), Err(_)) => Err(error),
+                    (_, catalog) => catalog,
                 };
+                let models = mcp_models(core, &id, &mut fact, catalog);
                 let result = self.finish_validation(reference, revision, fact, models, validate);
                 let _ = reply.send(Ok(result));
                 return Ok(());
             }
         };
-        self.dispatch(Ok(work), reply)
+        let result = self.dispatch_probe(Ok(work), reply, true);
+        if result.is_err()
+            && let Some(loaded) = interrupted
+        {
+            let _ = self.application.runtime.finish_observed_catalog(loaded);
+        }
+        result
     }
 
     fn finish_validation(
@@ -283,18 +305,36 @@ impl Owner {
     }
 }
 
-fn mcp_models(models: Vec<crate::RuntimeModel>) -> Value {
-    Value::Array(
-        models
-            .into_iter()
+fn mcp_models(
+    core: &crate::local::CoreRuntime,
+    runtime_id: &str,
+    fact: &mut Value,
+    catalog: Result<crate::RuntimeModelCatalog, crate::Error>,
+) -> api::Result {
+    let catalog = catalog.map_err(mcp_failure)?;
+    let models = Value::Array(
+        catalog
+            .retained_models()
+            .unwrap_or_default()
+            .iter()
             .map(|model| {
                 let id = model.selection.catalog_id();
                 let mut item = json!({"model":id, "name":model.name});
-                if !model.reasoning_efforts.is_empty() {
-                    item["effort"] = json!(model.reasoning_efforts);
+                if let Ok(evidence) =
+                    core.catalog_effort_observation(runtime_id, &model.selection, &catalog)
+                {
+                    if let Some(levels) = evidence.confirmed_levels() {
+                        item["effort"] = json!(levels);
+                    }
+                    item["effort_observation"] = json!(evidence);
                 }
                 item
             })
             .collect(),
-    )
+    );
+    if let Some(failure) = catalog.failure {
+        fact["models"] = models;
+        return Err(mcp_failure(failure.cause.into()));
+    }
+    Ok(models)
 }

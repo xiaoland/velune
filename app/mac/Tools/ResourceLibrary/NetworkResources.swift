@@ -45,7 +45,7 @@ struct LibraryResourceKey: Hashable {
     let target: LibraryNode
     let agent: NetworkAgent
     let copy: ResourceTemplateSummary?
-    var status: ResourceSyncState {
+    var status: ResourceSyncState? {
         guard let copy else {
             if resource.item.isVeluneMCP { return .unsupported(reason: L10n.text("此节点未提供 Velune MCP")) }
             return .notEnabled
@@ -54,6 +54,7 @@ struct LibraryResourceKey: Hashable {
         if status == .synced && needsUpdate { return .pending }
         return status
     }
+    var syncIssue: String? { copy.flatMap { target.catalog.observation($0.id, agent.key.id)?.issue } }
     var needsUpdate: Bool {
         guard let copy, copy.origin != nil, resource.item.origin == nil else { return false }
         return copy.version != resource.item.version
@@ -61,8 +62,9 @@ struct LibraryResourceKey: Hashable {
     var canTakeNative: Bool { copy?.origin == nil && !resource.item.isVeluneMCP }
     var blocked: String? {
         if let problem = target.issue { return problem }
-        if !target.library.hasStatuses { return L10n.text("正在读取资源库…") }
-        if case .unsupported(let reason) = status { return reason }
+        if !target.library.isLoaded { return L10n.text("正在读取资源库…") }
+        if case .unsupported(let reason)? = status { return reason }
+        if status == nil { return syncIssue ?? L10n.text("尚未读取同步状态") }
         if target.library.isWorking { return L10n.text("正在处理资源。") }
         if !status.isEnabled && !resource.item.isVeluneMCP {
             if let issue = resource.owner.issue { return issue }
@@ -77,16 +79,14 @@ struct LibraryResourceKey: Hashable {
 /// assembles their view and routes explicit operations to the owning transport.
 @MainActor final class NetworkResources: ObservableObject {
     let directory: NetworkEnvironments
-    private var includeNative: Bool
     private let localLibrary: ResourceLibraryModel?
     @Published private(set) var nodes: [LibraryNode] = []
     private var directoryWatch: ToolObservation?
     private var libraryWatch: ToolObservation?
     private var follows: [Task<Void, Never>] = []
 
-    init(directory: NetworkEnvironments, includeNative: Bool, localLibrary: ResourceLibraryModel? = nil) {
+    init(directory: NetworkEnvironments, localLibrary: ResourceLibraryModel? = nil) {
         self.directory = directory
-        self.includeNative = includeNative
         self.localLibrary = localLibrary
         directoryWatch = ToolObservation { [weak self] in self?.connect() }
         directoryWatch?.watch(directory)
@@ -108,11 +108,11 @@ struct LibraryResourceKey: Hashable {
                     let changes = node.store.dataChanges([.resourceLibrary])
                     follows.append(Task { [weak self, weak model] in
                         for await _ in changes {
-                            guard let self, let model, !Task.isCancelled else { return }
-                            model.reload(statusesOnly: !includeNative)
+                            guard self != nil, let model, !Task.isCancelled else { return }
+                            model.reload()
                         }
                     })
-                    if !model.isRefreshing { model.reload(statusesOnly: !includeNative) }
+                    if !model.isRefreshing { model.reload() }
                 }
                 return LibraryNode(node: node, library: model)
             }
@@ -122,19 +122,11 @@ struct LibraryResourceKey: Hashable {
         }
     }
 
-    func includeNativeInventory() {
-        guard !includeNative else { return }
-        includeNative = true
-        for source in nodes where !source.store.isPreview && !source.library.isLoaded {
-            source.library.reload()
-        }
-    }
-
     func refresh(manual: Bool = false) {
         if manual { directory.refresh(reidentify: false) }
         for source in nodes where !source.store.isPreview {
             // The current read may predate a write. Let the library coalesce follow-up reads.
-            source.library.reload(manual: manual, statusesOnly: !includeNative)
+            source.library.reload(manual: manual)
         }
     }
 

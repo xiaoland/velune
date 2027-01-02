@@ -28,7 +28,6 @@ extension ConversationStore {
         if kind == .claudeCode {
             return claudeModelCatalogTarget.flatMap { $0.runtimeID == runtimeID ? $0.target : nil }
         }
-        guard kind == .cohub else { return nil }
         if isUnsentConversation {
             let project = snapshot.conversation.creationProject
             return ConversationModelCatalogs.Target(project: project?.runtimeID == runtimeID ? project?.key : nil)
@@ -70,8 +69,8 @@ extension ConversationStore {
     }
     private var modelCatalogRead: ConversationModelCatalogs.Read? {
         guard let transport, !isShuttingDown else { return nil }
-        let read: ConversationModelCatalogs.Read = { runtimeID, target in
-            try transport.runtimeModelSnapshot(runtimeID: runtimeID, conversationID: target?.conversationID, project: target?.project, modelID: target?.modelID)
+        let read: ConversationModelCatalogs.Read = { runtimeID, target, mode in
+            try transport.runtimeModelSnapshot(runtimeID: runtimeID, conversationID: target?.conversationID, project: target?.project, modelID: target?.modelID, mode: mode)
         }
 #if VELUNE_DEV_CHECKS
         return readModelCatalogForCheck ?? read
@@ -217,7 +216,7 @@ extension ConversationStore {
         let previousTarget = modelCatalogTarget(for: runtimeID)
         func currentPlan() -> ComposerPlan? {
             composerPlan(prepared: prepared, choices: choices,
-                         catalog: modelCatalog(for: runtimeID)?.composerCatalog ?? .unrequested,
+                         catalog: modelCatalog(for: runtimeID)?.planningObservation,
                          window: inherited, application: application)
         }
         guard var plan = currentPlan() else {
@@ -239,7 +238,7 @@ extension ConversationStore {
             loadModelCatalog(runtimeID: resolved.runtimeId)
         }
     }
-    private func composerPlan(prepared: PreparedComposerTarget, choices: ComposerTargetChoices?, catalog: ComposerCatalog,
+    private func composerPlan(prepared: PreparedComposerTarget, choices: ComposerTargetChoices?, catalog: VeluneBindings.RuntimeModelCatalog?,
                               window: ComposerRuntimeChoice?, application: RuntimeComposerChoices?) -> ComposerPlan? {
         if let telemetry = try? device.transport?.telemetryCoordinator() {
             return telemetry.binding.prepareWindowComposerPlan(prepared: prepared, choices: choices, catalog: catalog, window: window,
@@ -265,7 +264,7 @@ extension ConversationStore {
         objectWillChange.send()
         performOnQueue { [weak self] in
             let result = Result { try transport.prepareComposerTarget(request, overlayChoices: overlay) }
-            DispatchQueue.main.async {
+            ProblemWork.complete {
                 guard let self else { return }
                 let completion = self.targetPreparation.finish(requestID)
                 guard completion != .stale else { return }
@@ -340,12 +339,12 @@ extension ConversationStore {
         guard let runtimeID = nextTurnAgentID else { publishNextTurn(nil); return }
         guard let newConversation = try? device.newConversationChoice(for: runtimeID) else { publishNextTurn(nil); return }
         let typeID = device.runtimeInstances.first { $0.id == runtimeID }?.typeId
-        let resolved = resolveNextTurn(input: NextTurnInput(
+        let resolved = resolveObservedNextTurn(input: NextTurnInput(
             runtimeId: runtimeID, runtimeType: device.runtimeTypes.first { $0.id == typeID }, providers: device.gateway.providers,
-            catalog: modelCatalog(for: runtimeID)?.models, turnSettings: snapshot?.transcriptTurns.compactMap(\.settings) ?? [],
+            catalog: nil, turnSettings: snapshot?.transcriptTurns.compactMap(\.settings) ?? [],
             conversationRuntimeId: snapshot?.conversation.runtimeID, modelRecordKey: snapshot?.modelRecordKey,
             kept: temporaryChoices.choices[runtimeID], runtimeChoices: device.runtimeComposerChoices[runtimeID], newConversation: newConversation, routes: device.gateway.routes,
-            agentPermission: device.defaultPermission(for: runtimeID)))
+            agentPermission: device.defaultPermission(for: runtimeID)), observation: modelCatalog(for: runtimeID)?.planningObservation)
         publishNextTurn(resolved)
     }
     func resolve(kept: ConversationChoices, editingMessageID: String? = nil) -> NextTurn? {
@@ -357,12 +356,13 @@ extension ConversationStore {
         let original = snapshot?.transcriptTurns.first { $0.userMessageId == id }?.settings
         let input = NextTurnInput(
             runtimeId: runtimeID, runtimeType: device.runtimeTypes.first { $0.id == typeID }, providers: device.gateway.providers,
-            catalog: modelCatalog(for: runtimeID)?.models, turnSettings: settings,
+            catalog: nil, turnSettings: settings,
             conversationRuntimeId: snapshot?.conversation.runtimeID,
             modelRecordKey: snapshot?.modelRecordKey,
             kept: kept.choices[runtimeID], runtimeChoices: device.runtimeComposerChoices[runtimeID], newConversation: policy, routes: device.gateway.routes,
             agentPermission: device.defaultPermission(for: runtimeID))
-        return editingMessageID == nil ? resolveNextTurn(input: input) : resolveHistoryTurn(input: input, original: original)
+        let observation = modelCatalog(for: runtimeID)?.planningObservation
+        return editingMessageID == nil ? resolveObservedNextTurn(input: input, observation: observation) : resolveObservedHistoryTurn(input: input, original: original, observation: observation)
     }
     var keptComposerChoices: ConversationChoices {
         if isSideChat { return temporaryChoices }

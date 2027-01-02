@@ -27,11 +27,19 @@ struct ComposerQuotaBinding: Equatable, Sendable {
     let providers: [ProviderQuotaBinding]
 }
 
+struct ComposerQuotaRecord: Equatable, Sendable {
+    let id: String
+    let contextRuntimeID: String
+    let runtimeID: String?
+    let modelSelection: ModelSelection?
+    let limits: [RateLimit]
+}
+
 struct ComposerQuotaRequest: Equatable, Sendable {
     let runtimeID: String
     let selection: ModelSelection?
     let conversationID: String?
-    let conversationCursor: TranscriptCursor?
+    let recordedQuota: [ComposerQuotaRecord]
     let binding: ComposerQuotaBinding?
     let configurationRevision: UInt64
     let providerReportRevision: UInt64

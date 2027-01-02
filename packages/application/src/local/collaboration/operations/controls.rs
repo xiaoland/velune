@@ -197,13 +197,19 @@ impl CoreRuntime {
                 device,
                 submit,
                 keys,
+                interrupted,
                 ..
             },
             loaded,
         ) in completed_reads
         {
             let home = self.session.key;
-            let loaded = loaded.map_err(|_| Error::new(Code::Unavailable, "派工准备已中断"));
+            let loaded = loaded.map_err(|_| {
+                if let Some(loaded) = interrupted {
+                    let _ = self.finish_observed_catalog(loaded);
+                }
+                Error::new(Code::Unavailable, "派工准备已中断")
+            });
             let result = match loaded.and_then(|input| match input {
                 SubmissionData::History(history) => {
                     self.focus_conversation(history.id());

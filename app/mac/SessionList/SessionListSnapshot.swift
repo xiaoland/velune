@@ -18,24 +18,24 @@ enum ConversationListLayout {
 
 struct ConversationListActivity: Equatable {
     var waiting = false
-    var ownTurn = false
-    var subAgentRunning = false
     var running = false
-    var runningLabel: String { ownTurn ? L10n.text("正在运行") : L10n.text("子代理正在运行") }
+    var indicator: ConversationRunIndicator = .none
 
     @MainActor static func read(_ id: String, on device: DeviceStore) -> Self {
         let fact = device.activityFacts[id]
-        return Self(waiting: fact?.needsAttention == true, ownTurn: fact?.ownRunning == true,
-                    subAgentRunning: fact?.backgroundRunning == true, running: fact?.running == true)
+        return Self(waiting: fact?.needsAttention == true, running: fact?.running == true,
+                    indicator: conversationListIndicator(activity: fact, status: .read).activity)
     }
 }
 
 enum ConversationListGroupStatus: CaseIterable, Hashable {
-    case waiting, running, failed, unread, listProblem
+    case waiting, running, background, failed, unread, listProblem
 
     static func present(_ signals: ConversationGroupSignals) -> Set<Self> {
-        Set([signals.waiting > 0 ? .waiting : nil, signals.running > 0 ? .running : nil,
-             signals.failed > 0 ? .failed : nil, signals.unread > 0 ? .unread : nil].compactMap { $0 })
+        let run = conversationGroupRunIndicator(signals: signals)
+        return Set([signals.waiting > 0 ? .waiting : nil, run == .running ? .running : nil,
+                    run == .background ? .background : nil,
+                    signals.failed > 0 ? .failed : nil, signals.unread > 0 ? .unread : nil].compactMap { $0 })
     }
 
     var label: String {
@@ -43,6 +43,7 @@ enum ConversationListGroupStatus: CaseIterable, Hashable {
         case .listProblem: L10n.text("无法读取会话历史")
         case .waiting: L10n.text("有会话等待你处理")
         case .running: L10n.text("有会话正在运行")
+        case .background: L10n.text("后台仍在运行")
         case .failed: L10n.text("有未读的失败会话")
         case .unread: L10n.text("有未读会话")
         }
@@ -136,7 +137,7 @@ struct SessionListSnapshot {
 
     init() { items = []; rowIndex = [:]; sections = []; orderable = [] }
 
-    @MainActor init(window: ConversationWindowModel, sections: [AggregatedListModel.Section], key: Bool) {
+    @MainActor init(window: ConversationWindowModel, sections: [AggregatedListModel.Section]) {
         self.sections = sections
         var items: [Item] = []
         items.reserveCapacity(sections.reduce(0) { $0 + ($1.contentRows?.count ?? $1.conversations.count) + 1 })
@@ -190,10 +191,9 @@ struct SessionListSnapshot {
                     items.append(.init(id: .row(row.id), content: .sideChat(row.device.store, side, presentation), sectionID: sectionID))
                     continue
                 }
-                let displayed = key && row.device.store === focused.device && row.conversation.id == focused.loadedConversationID
                 let isCurrent = window.hasConversationFocus && row.device.store === focused.device
                     && row.conversation.id == focused.selectedConversationID
-                let state = Self.rowState(row, isCurrent: isCurrent, displayed: displayed, searching: searching)
+                let state = Self.rowState(row, isCurrent: isCurrent, searching: searching)
                 items.append(.init(id: .row(row.id), content: .row(row, state), sectionID: sectionID))
             }
             if searching {
@@ -240,7 +240,7 @@ struct SessionListSnapshot {
         }
         var statuses: Set<ConversationListGroupStatus>
         if expanded || section.statusRows != nil { statuses = [] }
-        else { statuses = section.group.signals.map(ConversationListGroupStatus.present) ?? groupStatuses([section]) }
+        else { statuses = section.group.signals.map(ConversationListGroupStatus.present) ?? [] }
         if hasProblem && !expanded { statuses.insert(.listProblem) }
         let review = section.key == .status(status: .review)
         let canCreate = section.statusRows == nil && !focused.isSideChat && !focused.historyReadPending
@@ -251,35 +251,14 @@ struct SessionListSnapshot {
             canMarkRead: expanded && section.statusRows?.contains(where: { canMarkRead($0, list: list) }) == true))
     }
 
-    @MainActor private static func groupStatuses(_ sections: [AggregatedListModel.Section]) -> Set<ConversationListGroupStatus> {
-        var statuses: Set<ConversationListGroupStatus> = []
-        for section in sections {
-            if let rows = section.contentRows {
-                for row in rows {
-                    if row.activity.waiting { statuses.insert(.waiting) }
-                    else if row.activity.running { statuses.insert(.running) }
-                    else if row.conversation.status == .unread { statuses.insert(row.conversation.failed ? .failed : .unread) }
-                }
-            } else {
-                for conversation in section.conversations {
-                    let activity = ConversationListActivity.read(conversation.id, on: section.device.store)
-                    if activity.waiting { statuses.insert(.waiting) }
-                    else if activity.running { statuses.insert(.running) }
-                    else if conversation.status == .unread { statuses.insert(conversation.failed ? .failed : .unread) }
-                }
-            }
-        }
-        return statuses
-    }
-
-    @MainActor private static func rowState(_ row: AggregatedListModel.Row, isCurrent: Bool, displayed: Bool,
+    @MainActor private static func rowState(_ row: AggregatedListModel.Row, isCurrent: Bool,
                                             searching: Bool) -> RowState {
         let conversation = row.conversation
         let device = row.device.store
         let request = device.directory.management.first { $0.conversations.contains(conversation.id) }
         let stoppingBackground = device.stoppingSubAgentIDs.contains(conversation.id)
         return .init(isCurrent: isCurrent, hasSubtitle: row.subtitle != nil,
-                     unread: conversation.status == .unread && !displayed,
+                     unread: conversationListIndicator(activity: device.activityFacts[conversation.id], status: conversation.status).unread,
                      request: stoppingBackground ? L10n.text("停止全部后台工作") : request?.source,
                      requestRunning: stoppingBackground || request?.running == true,
                      searchActive: searching)
@@ -312,6 +291,27 @@ extension SessionListSnapshot.Item {
         case .deviceError, .searchFailure: 52
         case .page(_, _, let error, _): error == nil ? 29 : 49
         default: 29
+        }
+    }
+}
+
+extension ConversationRunIndicator {
+    var label: String? {
+        switch self {
+        case .none: nil
+        case .waiting: L10n.text("等待你处理")
+        case .running: L10n.text("正在运行")
+        case .backgroundTasks: L10n.text("后台任务正在运行")
+        case .subagents: L10n.text("子代理正在运行")
+        case .background: L10n.text("后台仍在运行")
+        }
+    }
+
+    var staticSymbol: String? {
+        switch self {
+        case .waiting: "hand.raised.fill"
+        case .backgroundTasks, .subagents, .background: "terminal"
+        case .none, .running: nil
         }
     }
 }

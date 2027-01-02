@@ -19,15 +19,16 @@ impl Client {
                 return Ok(());
             }
         };
+        let native_time = crate::activity::record_unix_ms(value);
         match update {
             wire::SessionUpdate::UserMessageChunk(chunk) => {
-                self.chunk(chunk, MessageRole::User, false)
+                self.chunk(chunk, MessageRole::User, false, native_time)
             }
             wire::SessionUpdate::AgentMessageChunk(chunk) => {
-                self.chunk(chunk, MessageRole::Assistant, false)
+                self.chunk(chunk, MessageRole::Assistant, false, native_time)
             }
             wire::SessionUpdate::AgentThoughtChunk(chunk) => {
-                self.chunk(chunk, MessageRole::Assistant, true)
+                self.chunk(chunk, MessageRole::Assistant, true, native_time)
             }
             wire::SessionUpdate::ToolCall(tool) => self.tool(
                 tool.tool_call_id.to_string(),
@@ -45,6 +46,7 @@ impl Client {
                 match config::project(update.config_options) {
                     Ok(options) => {
                         self.options = options;
+                        self.options_observed_at_ms = Some(crate::creation::unix_ms_now());
                         self.config_unconfirmed = false;
                     }
                     Err(error) => self.notice(&format!("已忽略无效的 ACP 配置更新：{error}")),
@@ -102,6 +104,7 @@ impl Client {
                     completed: true,
                     role: MessageRole::System,
                     timestamp_unix_ms: None,
+                    timestamp_is_observed: false,
                     blocks: vec![MessageBlock::Notice { text: content }],
                 });
             }
@@ -110,7 +113,13 @@ impl Client {
         Ok(())
     }
 
-    fn chunk(&mut self, chunk: wire::ContentChunk, role: MessageRole, thought: bool) {
+    fn chunk(
+        &mut self,
+        chunk: wire::ContentChunk,
+        role: MessageRole,
+        thought: bool,
+        timestamp: Option<i64>,
+    ) {
         if role != MessageRole::User {
             self.pending_user_echo = None;
         }
@@ -178,8 +187,10 @@ impl Client {
                 completed: false,
                 role,
                 timestamp_unix_ms: None,
+                timestamp_is_observed: false,
                 blocks: Vec::new(),
             });
+        message.set_native_time(timestamp);
         if let (MessageRole::User, wire::ContentBlock::Image(image)) =
             (&message.role, &chunk.content)
         {
@@ -277,6 +288,7 @@ impl Client {
             completed: matches!(state, ToolState::Completed | ToolState::Failed),
             role: MessageRole::Tool,
             timestamp_unix_ms: None,
+            timestamp_is_observed: false,
             blocks: vec![MessageBlock::Tool {
                 interrupted: false,
                 activity: None,
@@ -327,15 +339,11 @@ impl Client {
     pub(super) fn message(&mut self, message: Message) {
         if let Some(snapshot) = &mut self.snapshot {
             snapshot.executions.attach(&message.id);
-            if let Some(previous) = snapshot
-                .messages
-                .iter_mut()
-                .find(|previous| previous.id == message.id)
-            {
-                *previous = message;
-            } else {
-                snapshot.messages.push(message);
-            }
+            Message::publish(
+                &mut snapshot.messages,
+                message,
+                (!self.replaying_history).then(crate::creation::unix_ms_now),
+            );
             snapshot
                 .conversation
                 .title
@@ -378,7 +386,30 @@ impl Client {
             completed: true,
             role: MessageRole::System,
             timestamp_unix_ms: None,
+            timestamp_is_observed: false,
             blocks: vec![MessageBlock::Notice { text: text.into() }],
+        });
+    }
+
+    pub fn failure(&mut self, failure: crate::conversation::RuntimeFailureKind, detail: String) {
+        let id = self.next_id("failure");
+        self.message(Message {
+            turn_settings: None,
+            turn_usage: None,
+            branch_point: None,
+            agent_source: None,
+            phase: None,
+            delivery: Default::default(),
+            id,
+            completed: true,
+            role: MessageRole::System,
+            timestamp_unix_ms: None,
+            timestamp_is_observed: false,
+            blocks: vec![MessageBlock::RuntimeFailure {
+                failure,
+                detail,
+                retry: None,
+            }],
         });
     }
     pub(super) fn state(&mut self, run_state: RunState, can_send: bool, can_cancel: bool) {

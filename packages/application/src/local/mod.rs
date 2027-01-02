@@ -57,7 +57,7 @@ pub(crate) fn conversation_listing<'a>(
         },
     }
 }
-mod restart_resume;
+pub(crate) mod restart_resume;
 mod runtime_address;
 mod runtime_auth;
 pub(crate) mod shutdown;
@@ -271,6 +271,7 @@ pub struct CoreRuntime {
     gateways: Vec<GatewayConfig>,
     model_templates: Vec<crate::config::ModelTemplate>,
     conversation_links: Vec<crate::config::ConversationLink>,
+    history_source_generations: BTreeMap<String, u64>,
     pending_history_reads: BTreeMap<String, usize>,
     conversation_browser_limits: crate::ConversationBrowserLimits,
     organization: crate::config::ConversationOrganization,
@@ -286,6 +287,7 @@ pub struct CoreRuntime {
     async_question_marks_retry_at: Option<std::time::Instant>,
     browser_window: organization::BrowserWindow,
     read_group_retention: std::cell::RefCell<organization::ReadGroupRetention>,
+    unread_holds: organization::UnreadHolds,
     last_listed: std::cell::RefCell<organization::ListedProjection>,
     installed_entries: std::cell::RefCell<Option<configuration::InstalledEntries>>,
     archived_listing: std::cell::RefCell<BTreeMap<String, browsing::HistoryArchive>>,
@@ -314,6 +316,7 @@ pub struct CoreRuntime {
     /// 会话里手动的资源开关，按会话标识保存；压过所有规则，重启后仍在。
     assembly_overrides: crate::repository::SessionOverrides,
     resource_sync_due: std::collections::BTreeSet<String>,
+    resource_observations: std::cell::RefCell<resource_library::ResourceObservations>,
     conversation_browser_preferences: crate::config::ConversationBrowserPreferences,
     subscription_login: Option<crate::provider_login::Login>,
     authentication_provider: Option<(String, String)>,
@@ -379,6 +382,7 @@ mod composer_target;
 mod conversation_head;
 pub(crate) mod conversation_history;
 mod failure_notice;
+mod legacy_history_identity;
 mod transcript_window;
 pub(crate) use composer_choices::{TurnKey, TurnRequests};
 mod compaction;
@@ -409,7 +413,7 @@ mod snapshots;
 use execution_workers::{LiveOperation, OperationCompletion};
 pub(crate) mod execution_workers;
 mod follow_up;
-pub(crate) use follow_up::PreparationState;
+pub(crate) use follow_up::{PreparationState, SubmissionEvidenceIds};
 #[cfg(all(test, unix))]
 mod detached_shutdown_tests;
 mod handoff;
@@ -432,6 +436,7 @@ mod native_initialization;
 mod organization;
 pub(crate) use organization::OrganizationStep;
 pub(crate) use organization::SearchProjection;
+mod observation;
 mod pi_composition;
 mod pi_location;
 mod project_library;
@@ -467,7 +472,20 @@ pub(crate) static LISTED_REBUILT: std::sync::atomic::AtomicU64 =
 use pi_composition::*;
 
 impl CoreRuntime {
+    #[cfg(test)]
+    pub(crate) fn home_directory(&self) -> &std::path::Path {
+        &self.options.home_directory
+    }
+
     fn sync_scheduling(&mut self, previous: &[GatewayConfig]) {
+        for runtime in &self.runtime_instances {
+            if previous.iter().any(|old| {
+                old.id == runtime.gateway_id
+                    && self.gateways.iter().find(|gateway| gateway.id == old.id) != Some(old)
+            }) {
+                self.invalidate_model_catalog(&runtime.id);
+            }
+        }
         if crate::config::availability_only_change(previous, &self.gateways) {
             self.subscription_quota.configure(&self.gateways);
             self.billing.configure(&self.gateways);

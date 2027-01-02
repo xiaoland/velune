@@ -12,27 +12,14 @@ mod launch;
 mod replacement;
 mod sources;
 
+#[derive(Clone, Copy)]
 pub(super) enum PiMutation<'a> {
     Replace {
         turn: &'a crate::ComposedTurn,
         options: &'a TurnOptions,
         staged: Option<&'a crate::local::attachments::StagedAttachments>,
     },
-    Delete {
-        truncate: bool,
-    },
-}
-
-#[derive(Clone, Copy)]
-enum EditAction {
-    Replace,
-    Delete { truncate: bool },
-}
-
-impl EditAction {
-    fn is_deletion(self) -> bool {
-        matches!(self, Self::Delete { .. })
-    }
+    Delete,
 }
 
 struct RetainedPrefix {
@@ -78,7 +65,7 @@ pub(in crate::local) struct PiEdit {
     conversation_id: String,
     message_id: String,
     native_id: String,
-    entry: String,
+    point: NativeHistoryPoint,
     selection: Option<crate::ModelSelection>,
     input: Option<pi::TurnInput>,
     source_version: Option<SourceVersion>,
@@ -88,7 +75,6 @@ pub(in crate::local) struct PiEdit {
     fallback_install: Option<Box<VerifiedFork>>,
     fallback_committed: bool,
     fallback_closed: bool,
-    action: EditAction,
     delete_install_error: Option<RuntimeError>,
     source_to_prepare: Option<browsing::HistorySnapshot>,
     phase: Phase,
@@ -176,7 +162,7 @@ enum SourceVersion {
 
 impl PiEdit {
     fn capture_source_version(&mut self, messages: &[Message]) -> Result<(), RuntimeError> {
-        self.source_version = Some(if self.action.is_deletion() {
+        self.source_version = Some(if self.point.operation().is_deletion() {
             SourceVersion::Native(digest(messages)?)
         } else {
             SourceVersion::Users(super::baseline::user_versions(messages))
@@ -206,7 +192,9 @@ impl PiEdit {
 fn dependency_error(phase: &str, error: pi::Error) -> RuntimeError {
     match error {
         pi::Error::StopTargetChanged => CoreRuntime::stale_stop_target(),
-        pi::Error::CommandFailed(_) => RuntimeError::context(phase, error),
+        pi::Error::CommandFailed(_) | pi::Error::CommandRejected(_) => {
+            RuntimeError::context(phase, error)
+        }
         pi::Error::Sdk(ref detail) if detail.contains("尚未发送") => {
             RuntimeError::context(&format!("{phase}：未发送"), error)
         }
@@ -230,16 +218,12 @@ impl CoreRuntime {
     pub(super) fn try_start_pi_mutation(
         &mut self,
         current: &ConversationSnapshot,
-        message_id: &str,
+        point: &NativeHistoryPoint,
         runtime: &RuntimeInstance,
         revision: &EditRevision,
         mutation: PiMutation<'_>,
     ) -> Result<Option<crate::SnapshotResult>, RuntimeError> {
-        let action = match mutation {
-            PiMutation::Replace { .. } => EditAction::Replace,
-            PiMutation::Delete { truncate } => EditAction::Delete { truncate },
-        };
-        let kind = if action.is_deletion() {
+        let kind = if point.operation().is_deletion() {
             ExecutionCommandKind::Delete
         } else {
             ExecutionCommandKind::Edit
@@ -247,7 +231,7 @@ impl CoreRuntime {
         let Some(application) = self.execution_control_ticket(kind)? else {
             return Ok(None);
         };
-        if runtime.type_id != RuntimeKind::Pi || self.session.side.is_some() {
+        if self.session.side.is_some() {
             return Ok(None);
         }
         if self.session.pi_io_cleanup.is_some()
@@ -258,30 +242,7 @@ impl CoreRuntime {
             return Err(RuntimeError::busy());
         }
         let link = self.link_of(&current.conversation.id).cloned();
-        let native_id = if let Some(link) = &link {
-            let tail = link
-                .segments
-                .last()
-                .ok_or_else(|| RuntimeError::invalid("会话缺少来源"))?;
-            if tail.runtime_instance_id != runtime.id
-                || tail.handoff.is_some()
-                || tail.cutoff.is_some()
-            {
-                return Ok(None);
-            }
-            let Some(id) =
-                message_id.strip_prefix(&format!("segment-{}:", link.segments.len() - 1))
-            else {
-                return Ok(None);
-            };
-            id
-        } else {
-            message_id
-        };
-        let Some(entry) = pi_entry(native_id).map(str::to_owned) else {
-            return Ok(None);
-        };
-        let native_message_id = native_id.to_owned();
+        let native_message_id = point.message_id().to_owned();
 
         let (selection, turn, staged) = match mutation {
             PiMutation::Replace {
@@ -294,7 +255,7 @@ impl CoreRuntime {
                 turn.permission_mode = options.permission_mode().map(str::to_owned);
                 (options.selection().cloned(), Some(turn), staged)
             }
-            PiMutation::Delete { .. } => {
+            PiMutation::Delete => {
                 let selection = self.session.model_selection.clone().flatten();
                 self.validate_model_selection(runtime, selection.as_ref())?;
                 (selection, None, None)
@@ -359,7 +320,7 @@ impl CoreRuntime {
                 .conversation
                 .id
                 .clone(),
-            entry,
+            point: point.clone(),
             selection,
             input: None,
             source_version: None,
@@ -369,7 +330,6 @@ impl CoreRuntime {
             fallback_install: None,
             fallback_committed: false,
             fallback_closed: false,
-            action,
             delete_install_error: None,
             source_to_prepare: None,
             phase: Phase::Io(io),
@@ -498,7 +458,7 @@ impl CoreRuntime {
                     } else {
                         error
                     }
-                } else if edit.branched && edit.action.is_deletion() {
+                } else if edit.branched && edit.point.operation().is_deletion() {
                     RuntimeError::operation_completed(format!(
                         "消息删除已执行，但新历史未确认；请重新读取核对：{error}"
                     ))
@@ -509,7 +469,7 @@ impl CoreRuntime {
                 } else {
                     error
                 };
-                if edit.action.is_deletion()
+                if edit.point.operation().is_deletion()
                     && (edit.branched || matches!(edit.phase, Phase::DeleteComplete(_)))
                     && self.session.key == edit.session
                     && matches!(&self.session.active_state, ActiveState::History(snapshot) if snapshot.conversation.id == edit.native_id)

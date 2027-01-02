@@ -11,87 +11,63 @@ impl ForkCopyWork {
                 config,
                 read,
                 native_id,
-                entry,
-                through,
+                point,
                 selection,
             } => {
-                use velune_agent_runtime::history::PiForkBoundary;
-                let boundary = match &through {
-                    Some(through) => PiForkBoundary::ThroughTurn {
-                        user: &entry,
-                        through,
-                    },
-                    None => PiForkBoundary::BeforeEntry(&entry),
-                };
                 let location =
                     pi_location::PiLocation::resolve(&config, self.source.runtime_id(), &native_id)
-                        .map_err(fork_copy_failed)?;
-                let target = velune_agent_runtime::history::fork_pi_session(
-                    &config,
-                    location.path(),
-                    boundary,
-                )
-                .map_err(super::super::super::native_composition::fork_failure)
-                .map_err(fork_copy_failed)?;
+                        .map_err(NativeForkFailure::from)?;
+                let target = point
+                    .copy_pi(&config, location.path(), None)
+                    .map_err(NativeForkFailure::from_native)?;
                 let history = read
                     .with_native_id(target.to_string_lossy().into_owned())
                     .load()
-                    .map_err(|error| created_fork_error(&target.display().to_string(), error))
-                    .map_err(fork_copy_failed)?;
+                    .map_err(|error| {
+                        NativeForkFailure::after_copy(created_fork_error(
+                            &target.display().to_string(),
+                            error,
+                        ))
+                    })?;
                 ForkCopyTarget::Pi(Box::new(history), selection)
             }
             ForkCopy::Codex {
                 mut session,
                 native_id,
                 cwd,
-                through,
-                edit,
+                point,
             } => {
                 let ActiveState::Native(native) = &mut session.active_state else {
                     unreachable!("prepared Codex connection");
                 };
-                native
-                    .fork_codex_from(
-                        &native_id,
-                        cwd.as_deref(),
-                        self.source.runtime_id(),
-                        &through,
-                    )
-                    .map_err(super::super::super::native_composition::fork_failure)
-                    .map_err(fork_copy_failed)?;
-                if edit {
+                point
+                    .copy_codex(native, &native_id, cwd.as_deref(), self.source.runtime_id())
+                    .map_err(NativeForkFailure::from_native)?;
+                if point.operation() == HistoryOperation::Edit(EditPlacement::Fork) {
                     native.prepare_fork_turn().map_err(|error| {
                         let id = native
                             .snapshot()
                             .map_or("", |snapshot| &snapshot.conversation.id);
-                        fork_copy_failed(created_fork_error(id, error))
+                        NativeForkFailure::after_copy(created_fork_error(id, error))
                     })?;
                 }
                 ForkCopyTarget::Adapter(session)
             }
-            ForkCopy::Claude {
-                mut session,
-                message_id,
-                edit,
-            } => {
+            ForkCopy::Claude { mut session, point } => {
                 let ActiveState::Native(native) = &mut session.active_state else {
                     unreachable!("prepared Claude connection");
                 };
                 let retained = session.resumed_history.take().ok_or_else(|| {
-                    fork_copy_failed(RuntimeError::invalid("分叉缺少已确认的原生区间"))
+                    NativeForkFailure::from(RuntimeError::invalid("分叉缺少已确认的原生区间"))
                 })?;
                 native
                     .install_mutation_history(retained.snapshot.into_retained())
                     .map_err(|error| {
-                        fork_copy_failed(RuntimeError::context("原生分叉版本", error))
+                        NativeForkFailure::from(RuntimeError::context("原生分叉版本", error))
                     })?;
-                if edit {
-                    native.branch(&message_id, EditPlacement::Fork)
-                } else {
-                    native.fork_through(&message_id)
-                }
-                .map_err(super::super::super::native_composition::fork_failure)
-                .map_err(fork_copy_failed)?;
+                point
+                    .copy_claude(native)
+                    .map_err(NativeForkFailure::from_native)?;
                 ForkCopyTarget::Adapter(session)
             }
         };
@@ -103,31 +79,34 @@ impl ForkCopyWork {
     }
 }
 
-fn fork_copy_failed(error: RuntimeError) -> NativeForkFailure {
-    NativeForkFailure {
-        copied: native_fork_may_exist(&error),
-        error,
-    }
-}
-
-fn created_fork_error(id: &str, error: impl std::fmt::Display) -> RuntimeError {
-    let failure = crate::Failure::new(
-        crate::FailureClass::Defect,
-        format!("分叉 {id} 已创建，但执行准备失败：{error}"),
-    )
-    .with_code("fork_created");
+fn created_fork_error(id: &str, error: impl std::fmt::Display + 'static) -> RuntimeError {
+    let mut failure = crate::Failure::from(RuntimeError::copy_created_in("fork_prepare", error));
+    failure.diagnostics = failure.diagnostics.clone().context(
+        &format!("分叉 {id} 已创建，但执行准备失败"),
+        &failure.message,
+    );
     RuntimeError::from(failure)
 }
 
 impl CoreRuntime {
+    pub(in crate::local::editing) fn prepare_edit_fork_copy(
+        &mut self,
+        fresh: &browsing::HistorySnapshot,
+        point: NativeHistoryPoint,
+        selection: Option<crate::ModelSelection>,
+    ) -> Result<ForkCopyWork, RuntimeError> {
+        self.prepare_fork_copy(fresh, point, selection)
+    }
+
     pub(in crate::local::editing) fn prepare_fork_copy(
         &mut self,
         fresh: &browsing::HistorySnapshot,
-        message_id: &str,
+        point: NativeHistoryPoint,
         selection: Option<crate::ModelSelection>,
-        pi_through: Option<String>,
-        edit: bool,
     ) -> Result<ForkCopyWork, RuntimeError> {
+        if !point.copy_source_matches(fresh) {
+            return Err(fork_source_changed());
+        }
         let conversation = self
             .session
             .conversation_id()
@@ -152,19 +131,10 @@ impl CoreRuntime {
                 config: Box::new(self.pi_history_config(&runtime)?),
                 read: self.prepare_history_read(&runtime.id, &fresh.conversation.id)?,
                 native_id: native_id.to_owned(),
-                entry: pi_entry(message_id)
-                    .ok_or_else(fork_source_changed)?
-                    .to_owned(),
-                through: pi_through,
+                point,
                 selection,
             },
             Branching::Codex => {
-                let boundary = if edit {
-                    ForkBoundary::BeforeTurn
-                } else {
-                    ForkBoundary::ThroughTurn
-                };
-                let through = codex_fork_point(fresh, message_id, boundary)?;
                 let session = self.prepare_separate_fork_session(|core| {
                     core.prepare_codex_fork_connection(fresh.try_clone()?, selection.as_ref())
                 })?;
@@ -172,19 +142,14 @@ impl CoreRuntime {
                     session,
                     native_id: native_id.to_owned(),
                     cwd: fresh.conversation.cwd.as_deref().map(PathBuf::from),
-                    through,
-                    edit,
+                    point,
                 }
             }
             Branching::Claude => {
                 let session = self.prepare_separate_fork_session(|core| {
                     core.prepare_with_selection(fresh.try_clone()?, selection.as_ref(), false)
                 })?;
-                ForkCopy::Claude {
-                    session,
-                    message_id: message_id.to_owned(),
-                    edit,
-                }
+                ForkCopy::Claude { session, point }
             }
         };
         Ok(ForkCopyWork {
@@ -213,6 +178,11 @@ impl CoreRuntime {
         &mut self,
         loaded: LoadedForkCopy,
     ) -> Result<(), RuntimeError> {
+        self.open_fork_copy(loaded)?;
+        self.session.refresh_pending_native_fork()
+    }
+
+    pub(super) fn open_fork_copy(&mut self, loaded: LoadedForkCopy) -> Result<(), RuntimeError> {
         if !loaded.source.is_current(self)
             || self.session.conversation_id() != Some(loaded.conversation.as_str())
         {
@@ -245,6 +215,6 @@ impl CoreRuntime {
                 }
             }
         }
-        self.session.refresh_pending_native_fork()
+        Ok(())
     }
 }

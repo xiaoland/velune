@@ -191,7 +191,8 @@ import VeluneBindings
         // Measure on a detached button: copying who's live cell made AppKit stop drawing its icon.
         measurer.font = font
         measurer.title = title
-        labels = (title, summary ?? title, detail, measurer.cell?.cellSize.width ?? 0)
+        let help = input.usesOwnerSettings ? L10n.text("沿用持有方的模型、推理强度和权限。") : detail
+        labels = (title, summary ?? title, help, measurer.cell?.cellSize.width ?? 0)
         layoutLabels()
     }
 
@@ -207,7 +208,7 @@ import VeluneBindings
         if whereTo.imagePosition != position { whereTo.imagePosition = position }
         if who.imagePosition != position { who.imagePosition = position }
         let projectWidth = whereTo.isHidden ? 0 : min(locationWidthLimit.constant, whereTo.intrinsicContentSize.width) + choicesView.spacing
-        who.update(title: labels.titleWidth + projectWidth <= available ? labels.title : labels.summary, help: labels.help)
+        who.update(title: labels.titleWidth + projectWidth <= available ? labels.title : labels.summary, enabled: input?.usesOwnerSettings != true, help: labels.help)
     }
 
     private func toggleWho() {
@@ -225,12 +226,9 @@ import VeluneBindings
     }
 
     private func showWho() {
-        guard let window, let current = scopedInput(), canPresent(from: who) else { return }
+        guard input?.usesOwnerSettings != true, let window, let current = scopedInput(), canPresent(from: who) else { return }
         locationPopover.close()
-        // A tab can outlive the first catalog reply. Recheck an empty list once
-        // on opening, never from a render callback or on every keystroke.
-        if let context = current(), context.canSwitchModel, context.modelChoices.isEmpty,
-           let id = context.nextTurnAgentID, context.modelCatalog == nil || context.modelCatalog == .ready([]) {
+        if let context = current(), context.canSwitchModel, let id = context.nextTurnAgentID {
             context.store.loadModelCatalog(runtimeID: id, force: true)
         }
         let picker = modelPicker()

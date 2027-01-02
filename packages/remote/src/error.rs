@@ -78,18 +78,16 @@ impl RemoteError {
             {
                 Class::OutcomeUnknown
             }
-            Self::Unavailable
-            | Self::Timeout
-            | Self::ServerRestarted
-            | Self::Unauthorized
-            | Self::IngressDisabled => Class::Unavailable,
+            Self::Unavailable | Self::Timeout | Self::ServerRestarted => Class::Unavailable,
             Self::ConfigurationConflict
             | Self::McpGatewayConflict { .. }
             | Self::PairingUnavailable
             | Self::ExpiredInvitation => Class::Stale,
             Self::Capacity => Class::Busy,
-            Self::PortForwardDisabled => Class::NeedsAuth,
-            Self::InvalidForwardTarget
+            Self::Unauthorized | Self::PeerMismatch | Self::PortForwardDisabled => Class::NeedsAuth,
+            Self::IngressDisabled => Class::Unsupported,
+            Self::Configuration
+            | Self::InvalidForwardTarget
             | Self::InvalidServicePort
             | Self::InvalidListenPort
             | Self::PortForwardLoop => Class::RejectedInput,
@@ -99,16 +97,32 @@ impl RemoteError {
             | Self::ApplicationWireUnreported { .. } => Class::Unsupported,
             Self::IdentityStorage | Self::StateStorage => Class::Io,
             Self::Closed => Class::Closed,
-            Self::Configuration
-            | Self::Randomness
+            Self::Randomness
             | Self::InvalidInvitation
-            | Self::PeerMismatch
             | Self::Protocol
             | Self::InvalidRequestId
             | Self::RequestIdConflict
             | Self::FrameTooLarge
             | Self::NoHandler => Class::Defect,
         }
+    }
+
+    pub fn failure(self, may_have_executed: bool) -> velune_application_api::Failure {
+        use velune_application_api::Failure;
+        let mut failure = match self {
+            Self::Configuration => Failure::rejected_input("远控配置", self.to_string()),
+            Self::InvalidForwardTarget => Failure::rejected_input("目标服务", self.to_string()),
+            Self::InvalidServicePort => Failure::rejected_input("本机服务端口", self.to_string()),
+            Self::InvalidListenPort => Failure::rejected_input("监听端口", self.to_string()),
+            Self::PortForwardLoop => Failure::rejected_input("端口转发", self.to_string()),
+            _ => Failure::new(self.class(may_have_executed), self.to_string()),
+        }
+        .with_code(self.code());
+        failure.phase = "remote".into();
+        if let Self::McpGatewayConflict { current_revision } = self {
+            failure.current_revision = Some(velune_application_api::Revision(current_revision));
+        }
+        failure
     }
 
     pub const fn code(self) -> &'static str {
@@ -147,5 +161,57 @@ impl RemoteError {
             Self::IngressDisabled => "ingress_disabled",
             Self::NoHandler => "no_handler",
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use velune_application_api::FailureClass;
+
+    #[test]
+    fn remote_failure_keeps_the_producers_reason_and_revision() {
+        let configuration = RemoteError::Configuration.failure(false);
+        assert_eq!(configuration.class(), FailureClass::RejectedInput);
+        assert_eq!(configuration.message, "远控配置无效");
+        assert_eq!(configuration.code, "configuration");
+
+        let capacity = RemoteError::Capacity.failure(false);
+        assert_eq!(capacity.class(), FailureClass::Busy);
+        assert_eq!(
+            capacity.message,
+            "远控容量已满，请稍后重试或复用已有请求会话"
+        );
+
+        assert_eq!(
+            RemoteError::IngressDisabled.failure(false).class(),
+            FailureClass::Unsupported
+        );
+        assert_eq!(
+            RemoteError::IngressDisabled.failure(false).message,
+            "对端已关闭远程控制，请在该设备的设备设置中打开后重试"
+        );
+        assert_eq!(
+            RemoteError::Unauthorized.failure(false).class(),
+            FailureClass::NeedsAuth
+        );
+        assert_eq!(
+            RemoteError::Unauthorized.failure(false).message,
+            "设备未获授权或授权已撤销"
+        );
+        assert_eq!(
+            RemoteError::PeerMismatch.failure(false).message,
+            "对端身份与预期设备不符，可能存在地址冲突或中间人干扰"
+        );
+
+        let conflict = RemoteError::McpGatewayConflict {
+            current_revision: 42,
+        }
+        .failure(true);
+        assert_eq!(conflict.class(), FailureClass::Stale);
+        assert_eq!(
+            conflict.current_revision.map(|revision| revision.0),
+            Some(42)
+        );
     }
 }

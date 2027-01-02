@@ -173,7 +173,7 @@ import VeluneBindings
 
     func next(_ runtime: RuntimeInstance, model: ModelSelection?, catalog: [RuntimeModel]) -> NextTurn {
         resolveNextTurn(input: NextTurnInput(runtimeId: runtime.id,
-            runtimeType: device.runtimeTypes.first { $0.id == runtime.typeId }, providers: [], catalog: catalog,
+            runtimeType: device.runtimeTypes.first { $0.id == runtime.typeId }, providers: [], catalog: RuntimeModelCatalog.preview(catalog).observation,
             kept: TurnChoice(model: model), newConversation: .chosen(choice: TurnChoice())))
     }
     let nativeCatalog = [RuntimeModel(selection: current, name: "合成原生模型", reasoningEfforts: [])]

@@ -49,7 +49,7 @@ pub(super) fn check_settled_controls(app: &VeluneApplication, address: &str) {
     check_source_issue(
         "steer_turn",
         address,
-        app.steer_turn(id(), thread(), turn(), None),
+        app.steer_turn(id(), thread(), turn(), None, None),
         "当前没有运行中的轮次，请直接发送",
     );
     check_source_issue(
@@ -89,7 +89,7 @@ pub(super) fn check_settled_controls(app: &VeluneApplication, address: &str) {
             ":".into(),
             None,
         ),
-        "这条消息当前不能编辑",
+        "此会话包含 Cohub 历史，不能编辑消息",
     );
     check_source_issue(
         "edit_message_with_runtime",
@@ -102,14 +102,15 @@ pub(super) fn check_settled_controls(app: &VeluneApplication, address: &str) {
             turn(),
             ":".into(),
             None,
+            None,
         ),
-        "这条消息当前不能编辑",
+        "此会话包含 Cohub 历史，不能编辑消息",
     );
     check_source_issue(
         "delete_user_message",
         address,
         app.delete_user_message(id(), thread(), message().message_id, false, ":".into()),
-        "会话已在编辑期间改变",
+        "此会话包含 Cohub 历史，不能编辑消息",
     );
     check_source_issue(
         "fork_conversation",
@@ -122,6 +123,7 @@ pub(super) fn check_settled_controls(app: &VeluneApplication, address: &str) {
 pub(super) fn check_watch_bindings(app: &VeluneApplication, address: &str) {
     let watch = || {
         vec![ConversationWatch {
+            observation_cursor: 0,
             runtime_id: address.into(),
             conversation_id: CONVERSATION.into(),
             since: TranscriptCursor {
@@ -147,9 +149,20 @@ pub(super) fn check_watch_bindings(app: &VeluneApplication, address: &str) {
             assert_eq!(snapshot.conversation.runtime_id, ACCOUNT);
             assert_eq!(snapshot.message_ids, ["cohub-user:address-fixture"]);
         } else {
+            let [change] = changes.as_slice() else {
+                panic!("invalid watch must report its own failure for {address}");
+            };
+            assert_eq!(change.runtime_id, address);
             assert!(
-                changes.is_empty(),
+                matches!(change.update, SnapshotUpdate::Unchanged),
                 "invalid watch delivered a transcript for {address}"
+            );
+            assert!(
+                change
+                    .observation
+                    .as_ref()
+                    .is_some_and(|status| status.failure.is_some()),
+                "invalid watch must report a failure for {address}"
             );
         }
     }

@@ -75,7 +75,7 @@ final class DeviceStore: ObservableObject {
             }
         }
     }
-    let cohubModelCatalogs = ConversationModelCatalogs(sharedCohub: true)
+    let cohubModelCatalogs = ConversationModelCatalogs()
     @Published private(set) var configurationRevision: UInt64 = 0 {
         didSet { cohubModelCatalogs.invalidateAll() }
     }
@@ -126,8 +126,8 @@ final class DeviceStore: ObservableObject {
         return model
     }
 
-    private(set) lazy var windowWorkspaceJournal = WindowWorkspaceJournal(directory: isPreview || !MacNativePersistenceGate.isEnabled ? nil : transport?.stateDirectory) { [weak self] message in
-        DispatchQueue.main.async { self?.recordProblem(message, source: L10n.text("保存输入与窗口恢复点"), presentWindow: false) }
+    private(set) lazy var windowWorkspaceJournal = WindowWorkspaceJournal(directory: isPreview || !MacNativePersistenceGate.isEnabled ? nil : transport?.stateDirectory, problemTransport: transport) { [weak self] message in
+        ProblemWork.complete { self?.recordProblem(message, source: L10n.text("保存输入与窗口恢复点"), presentWindow: false) }
     }
 
     // MARK: - Connection and observation
@@ -135,10 +135,10 @@ final class DeviceStore: ObservableObject {
     let transport: Transport?
     var isPreview: Bool { transport == nil }
     let peerID: String?
-    private(set) lazy var rememberedList = AggregatedListPersistence(home: isPreview || !MacNativePersistenceGate.isEnabled ? nil : transport?.stateDirectory) { [weak self] in
+    private(set) lazy var rememberedList = AggregatedListPersistence(home: isPreview || !MacNativePersistenceGate.isEnabled ? nil : transport?.stateDirectory, problemTransport: transport) { [weak self] in
         self?.recordProblem($0, source: L10n.text("保存聚合列表设置"))
     }
-    private(set) lazy var rememberedToolLayout = RememberedToolLayout(home: isPreview || !MacNativePersistenceGate.isEnabled ? nil : transport?.stateDirectory) { [weak self] in
+    private(set) lazy var rememberedToolLayout = RememberedToolLayout(home: isPreview || !MacNativePersistenceGate.isEnabled ? nil : transport?.stateDirectory, problemTransport: transport) { [weak self] in
         self?.recordProblem($0, source: L10n.text("保存布局"), presentWindow: false)
     }
     private var subscriptions: Set<AnyCancellable> = []
@@ -338,9 +338,18 @@ final class DeviceStore: ObservableObject {
         performListRead { [weak self] in
             if retryOpen { transport.retryOpen() }
             let result = Result { try transport.list() }
-            DispatchQueue.main.async {
+            ProblemWork.complete {
                 guard let self else { return }
                 self.configurationReadPending = false
+                let problem: AppProblem?
+                switch result {
+                case .success(let snapshot):
+                    self.problemLog.reconcileListProblems(snapshot)
+                    self.clearActivityProblem("configuration-list")
+                    problem = nil
+                case .failure(let error):
+                    problem = self.recordProblem(error, source: L10n.text("无法更新会话列表"), activityKey: "configuration-list")
+                }
                 if self.configurationReadAgain, !self.isShuttingDown {
                     self.configurationReadAgain = false
                     self.refreshConfiguration()
@@ -355,8 +364,7 @@ final class DeviceStore: ObservableObject {
                         self.initialConfigurationReady = true
                         outcome = .success(())
                     case .failure(let error):
-                        self.directory.recordFailure(self.recordProblem(error, source: L10n.text("无法更新会话列表"),
-                                                                          activityKey: "configuration-list"))
+                        self.directory.recordFailure(problem)
                         outcome = .failure(error)
                     }
                 }
@@ -450,11 +458,14 @@ final class DeviceStore: ObservableObject {
         let readID = UUID()
         runtimeCatalogReadID = readID
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            if retryOpen { transport.retryOpen() }
-            let catalog = Result { try transport.executionCatalog() }
-            DispatchQueue.main.async {
-                guard let self, self.runtimeCatalogReadID == readID, !self.isShuttingDown else { return }
-                self.applyCatalogRead(catalog)
+            ProblemWork.run(transport: transport) {
+                if retryOpen { transport.retryOpen() }
+                let catalog = Result { try transport.executionCatalog() }
+                ProblemWork.complete {
+                    guard let self else { return }
+                    if self.runtimeCatalogReadID == readID, !self.isShuttingDown { self.applyCatalogRead(catalog) }
+                    else { self.reportCatalogRead(catalog) }
+                }
             }
         }
     }
@@ -479,7 +490,6 @@ final class DeviceStore: ObservableObject {
     func applyList(_ data: ConfigurationSnapshot) {
         followNativeUserMessages()
         directory.accept(data)
-        clearActivityProblem("configuration-list")
         outlinePresentation = data.outlinePresentation
         linkedConversationOpening = data.linkedConversationOpening
         contextUsageDisplay = data.contextUsageDisplay
@@ -489,7 +499,6 @@ final class DeviceStore: ObservableObject {
         executableHealth = data.harnessExecutableHealth ?? [:]
         listFailures = data.listFailures
         historyFailures = data.historyFailures
-        problemLog.reconcileListProblems(historyFailures, executableHealth: executableHealth, runtimeInstances: runtimeInstances)
         protocols = data.protocols
         modelTemplates = data.modelTemplates
         providerImportTypes = data.providerImportTypes
@@ -540,7 +549,7 @@ final class DeviceStore: ObservableObject {
         guard let transport else { completion(.success(nil)); return }
         performOnQueue {
             let result = Result { try transport.shutdownImpact() }
-            DispatchQueue.main.async { completion(result) }
+            ProblemWork.complete { completion(result) }
         }
     }
 
@@ -556,20 +565,24 @@ final class DeviceStore: ObservableObject {
             self.performOnQueue { [weak self] in
                 DispatchQueue.main.async {
                     guard let self else { completion(.failure(TransportError.closed)); return }
-                    self.performOnQueue { [weak self] in
-                        let result = Result { try transport.close(mode: mode) }
-                        DispatchQueue.main.async {
-                            guard let self else { completion(.failure(TransportError.closed)); return }
-                            self.isShuttingDown = false
-                            switch result {
-                            case .success(let receipt):
-                                self.started = false
-                                self.nativeUserMessageTask?.cancel()
-                                self.problemLog.afterPendingWrites { completion(.success(receipt)) }
-                            case .failure(let failure):
-                                self.recordProblem(failure, source: L10n.text("退出 Velune"), presentWindow: false)
-                                self.dataFeed.start(transport, for: self)
-                                completion(.failure(failure))
+                    // The journal needs the live telemetry writer. Drain admitted receipts
+                    // before Transport.close shuts that writer down.
+                    self.problemLog.afterPendingWrites {
+                        self.performOnQueue { [weak self] in
+                            let result = Result { try transport.close(mode: mode) }
+                            ProblemWork.complete {
+                                guard let self else { completion(.failure(TransportError.closed)); return }
+                                self.isShuttingDown = false
+                                switch result {
+                                case .success(let receipt):
+                                    self.started = false
+                                    self.nativeUserMessageTask?.cancel()
+                                    completion(.success(receipt))
+                                case .failure(let failure):
+                                    self.recordProblem(failure, source: L10n.text("退出 Velune"), presentWindow: false)
+                                    self.dataFeed.start(transport, for: self)
+                                    completion(.failure(failure))
+                                }
                             }
                         }
                     }
@@ -629,25 +642,43 @@ final class DeviceStore: ObservableObject {
         if data.executionInvalidated { refreshAfterConfigurationChange() }
     }
     func refreshAfterConfigurationChange() {
-        enqueue(.refreshGateway, { try $0.list() }) { [weak self] in self?.applyList($0) }
+        request(.refreshGateway, failures: .caller, { try $0.list() }) { [weak self] result in
+            guard let self else { return }
+            switch result {
+            case .success(let snapshot):
+                self.problemLog.reconcileListProblems(snapshot)
+                self.clearActivityProblem("configuration-list")
+                self.applyList(snapshot)
+            case .failure(let error):
+                self.recordProblem(error, source: L10n.text("无法更新会话列表"), activityKey: "configuration-list", presentWindow: true)
+            }
+        }
     }
 
     func applyProbeReport(_ report: RuntimeProbeReport) {
         executionCatalog?.apply(report)
     }
 
+    private func reportCatalogRead(_ result: Result<ExecutionCatalog, Error>) {
+        switch result {
+        case .success: clearActivityProblem("runtime-catalog")
+        case .failure(let error): recordProblem(error, source: L10n.text("读取运行环境与代理"), activityKey: "runtime-catalog")
+        }
+    }
+
     func applyCatalogRead(_ result: Result<ExecutionCatalog, Error>) {
+        reportCatalogRead(result)
         switch result {
         case .success(let catalog): applyCatalog(catalog)
-        case .failure(let error):
-            runtimeCatalogError = error.localizedDescription
-            recordProblem(error, source: L10n.text("读取运行环境与代理"), activityKey: "runtime-catalog")
+        case .failure(let error): runtimeCatalogError = error.localizedDescription
         }
     }
 
     // A successful write remains authoritative if the subsequent catalog read fails.
     func applyConfirmedAgent(_ agent: AgentHarnessSummary) {
         guard let catalog = executionCatalog else { return }
+        // A read already in flight may predate this write and must not replace it.
+        runtimeCatalogReadID = nil
         var agents = catalog.agents
         if let index = agents.firstIndex(where: { $0.id == agent.id }) { agents[index] = agent }
         else { agents.append(agent) }
@@ -659,7 +690,6 @@ final class DeviceStore: ObservableObject {
     func applyCatalog(_ catalog: ExecutionCatalog) {
         runtimeCatalogReadID = nil
         runtimeCatalogError = nil
-        clearActivityProblem("runtime-catalog")
         if executionEnvironments != catalog.environments || agentSummaries != catalog.agents {
             configurationRevision &+= 1
         }
@@ -678,11 +708,12 @@ final class DeviceStore: ObservableObject {
     func performListRead(_ work: @escaping @Sendable () -> Void) { perform(work, on: listQueue) }
 
     private func perform(_ work: @escaping @Sendable () -> Void, on queue: DispatchQueue) {
+        let transport = transport
         let owner = try? transport?.telemetryResult.get()
         let queuedAt = ProcessInfo.processInfo.systemUptime
         queue.async {
             owner?.recordQueueWait(ProcessInfo.processInfo.systemUptime - queuedAt)
-            work()
+            ProblemWork.run(transport: transport, work)
         }
     }
 

@@ -3,6 +3,91 @@ import AppKit
 import VeluneBindings
 
 extension Wave4SettingsCheck {
+    static func checkResourceSourceObservations(output: URL) {
+        let directory = NetworkEnvironments(local: DeviceStore.preview(), hub: nil)
+        let library = ResourceLibraryModel(transport: nil)
+        let navigation = ResourceLibraryNavigator()
+        navigation.kind = .commands
+        let panel = ResourceLibraryWindowController(directory: directory, navigator: navigation, library: library)
+        let host = AuxiliaryWindowController(kind: .resourceLibrary, content: panel, onClose: {})
+        guard let window = host.window, let table = nativeCheckControl(panel.view, "library-resources", as: ToolTable.self)
+        else { fail("无法打开逐来源资源库") }
+        defer { window.close() }
+        window.setContentSize(NSSize(width: 1060, height: 660))
+        let agents = ["R2a A", "R2a B", "R2a C", "R2a D"].map {
+            ResourceRuntime(runtimeId: $0, name: $0, kind: "codex")
+        }
+        let failure = ResourceReadFailure(atMs: 1_700_000_001_000,
+            cause: Failure(message: "fixture source outage", code: "unavailable", phase: "application",
+                           currentRevision: nil, failureClass: .unavailable))
+        func source(_ agent: String, _ paths: [String], version: UInt64, failed: Bool = false) -> ResourceSourceObservation {
+            let items = paths.map { UnmanagedRuntimeResource(runtimeId: agent, kind: .commands, path: $0) }
+            return .init(runtimeId: agent, kind: .commands, generation: 1, version: version,
+                         lastGood: .init(contents: .supported(items: items), observedAtMs: 1_700_000_000_000),
+                         failure: failed ? failure : nil)
+        }
+        let firstFailure = ResourceSourceObservation(runtimeId: "R2a C", kind: .commands, generation: 1, version: 2,
+                                                     lastGood: nil, failure: failure)
+        let unsupported = ResourceSourceObservation(runtimeId: "R2a D", kind: .commands, generation: 1, version: 2,
+            lastGood: .init(contents: .unsupported(reason: "fixture unsupported"), observedAtMs: 1_700_000_000_000), failure: nil)
+        func publish(_ sources: [ResourceSourceObservation]) {
+            library.settleCatalog(.success(ResourceCatalog(sources: sources, runtimes: agents)))
+            settle(window)
+        }
+        func visibleRow(_ fragments: [String], retry: Bool = false) -> Int {
+            guard let index = table.rows.firstIndex(where: { row in
+                let fields = [row.title, row.detail, row.footnote].compactMap { $0 }
+                return fragments.allSatisfy { fragment in fields.contains { $0.contains(fragment) } } })
+            else { fail("缺少资源行 \(fragments) \(table.rows.map(\.title))") }
+            table.scrollRowToVisible(index)
+            settle(window)
+            guard let cell = table.view(atColumn: 0, row: index, makeIfNecessary: true) else { fail("资源行不可见") }
+            let views = nativeCheckViews(cell).filter { !$0.isHiddenOrHasHiddenAncestor && !$0.visibleRect.isEmpty }
+            let texts = views.compactMap { ($0 as? NSTextField)?.stringValue }
+            require(fragments.allSatisfy { fragment in texts.contains { $0.contains(fragment) } }, "资源行可见文字不符 \(texts)")
+            if retry {
+                require(views.compactMap { $0 as? NSButton }.contains { $0.title == L10n.text("重试") && $0.isEnabled }, "失败行缺少可用重试")
+            }
+            return index
+        }
+
+        func requireNoRow(_ agent: String) {
+            require(!table.rows.contains { $0.title.contains(agent) || $0.detail?.contains(agent) == true }, "没有内容的代理不应占一行：\(agent)")
+        }
+
+        publish([source("R2a A", ["r2a-old.md"], version: 1), source("R2a B", [], version: 1)])
+        _ = visibleRow(["r2a-old.md"])
+        requireNoRow("R2a B")
+
+        library.reloadFeedback.begin()
+        publish([source("R2a A", ["r2a-old.md"], version: 2, failed: true),
+                 source("R2a B", ["r2a-new.md"], version: 2), firstFailure, unsupported])
+        let oldIndex = visibleRow(["r2a-old.md"])
+        _ = visibleRow(["r2a-new.md"])
+        _ = visibleRow(["R2a A", L10n.text("读取失败：{value}", "fixture source outage"),
+                        L10n.text("上次成功（{value}）", Date(timeIntervalSince1970: 1_700_000_000).formatted(date: .abbreviated, time: .shortened))], retry: true)
+        _ = visibleRow(["R2a C", L10n.text("读取失败：{value}", "fixture source outage")], retry: true)
+        requireNoRow("R2a D")
+        require(unsupported.caption == L10n.text("不支持：{value}", "fixture unsupported")
+                && source("R2a B", [], version: 1).caption == nil, "导入页的空与不支持说明不符")
+        RunLoop.main.run(until: Date().addingTimeInterval(0.75))
+        require(library.reloadFeedback.phase == .idle, "部分失败刷新显示整体成功")
+        capture(window, to: output, as: "resource-source-partial")
+        table.scrollRowToVisible(oldIndex)
+        table.selectRowIndexes(IndexSet(integer: oldIndex), byExtendingSelection: false)
+        settle(window)
+        require(navigation.selection == .native(runtimeID: "R2a A", path: "r2a-old.md"), "失败后的旧条目不可选择")
+
+        publish([source("R2a A", [], version: 3), source("R2a B", ["r2a-new.md"], version: 3)])
+        requireNoRow("R2a A")
+        _ = visibleRow(["r2a-new.md"])
+        require(!table.rows.contains { $0.title.contains("r2a-old.md") || $0.detail?.contains("fixture source outage") == true },
+                "恢复为空仍显示旧结果或失败")
+        require(navigation.selection == nil, "恢复为空仍保留已消失条目的选择")
+        capture(window, to: output, as: "resource-source-recovered")
+        print("PASS 资源库逐来源观察：旧项、首次失败、确认空、不支持、部分刷新反馈")
+    }
+
     /// Both fixture agents are called Codex and both have the local ID "same".
     /// Drive the real table and target controls, then check the two native homes.
     static func checkNetworkResources(homes: [URL], local: DeviceStore, target: NetworkAgentID,

@@ -1,6 +1,6 @@
 use super::{Error, Result, rpc_error, wire};
 use crate::{
-    conversation::{ConversationSnapshot, RunState, TurnOutcome},
+    conversation::{ConversationSnapshot, RunState, RuntimeFailureKind, TurnOutcome},
     native::rpc::RpcClient,
     transport::WriteClass,
 };
@@ -49,6 +49,7 @@ pub(crate) struct PromptConfirmation {
 
 pub(crate) struct PromptEnd {
     pub(crate) notice: Option<String>,
+    pub(crate) failure: Option<(RuntimeFailureKind, String)>,
     pub(crate) rejected_message_id: Option<String>,
     outcome: Option<TurnOutcome>,
 }
@@ -130,11 +131,18 @@ impl PromptConfirmation {
         rate_limit_reset_unix_ms: Option<i64>,
     ) -> Result<PromptEnd> {
         if let Some(error) = response.get("error") {
-            let detail = rpc_error(error)?.to_string();
+            let error = rpc_error(error)?;
+            let detail = crate::conversation::sanitize_upstream_failure_text(&error.to_string());
+            let failure = if error.code() == "authentication_required" {
+                RuntimeFailureKind::Unauthorized
+            } else {
+                crate::conversation::classify_upstream_failure_text(&detail)
+            };
             let rejected_message_id = slot.as_mut().and_then(|receipt| receipt.message_id.take());
             Self::refuse(slot, detail.clone(), rate_limit_reset_unix_ms);
             return Ok(PromptEnd {
-                notice: Some(detail),
+                notice: None,
+                failure: Some((failure, detail)),
                 rejected_message_id,
                 outcome: Some(TurnOutcome::Failed),
             });
@@ -160,6 +168,7 @@ impl PromptConfirmation {
         Self::accept(slot);
         Ok(PromptEnd {
             notice: detail.map(|detail| format!("{agent} {detail}")),
+            failure: None,
             rejected_message_id: None,
             outcome,
         })

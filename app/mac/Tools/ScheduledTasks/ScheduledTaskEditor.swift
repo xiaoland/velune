@@ -8,7 +8,9 @@ import VeluneBindings
     private let store: DeviceStore
     private let changed: () -> Void
     private(set) var scheduleReady = false
-    private var catalog: RuntimeModelCatalog = .loading
+    private var catalog: RuntimeModelCatalog = .unread
+    private var modelChanges: Task<Void, Never>?
+    private var modelRequest = UUID()
     private var keptDirectories: [String] = []
     private var keptWorktree = false
     private var keptConversation = ""
@@ -31,6 +33,8 @@ import VeluneBindings
 
     @available(*, unavailable)
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    deinit { modelChanges?.cancel() }
 
     override func loadView() {
         let name = ToolField(task.name, placeholder: L10n.text("任务名称")) { [weak self] value in
@@ -63,6 +67,13 @@ import VeluneBindings
         view = ToolUI.scroll(content, inset: 12)
         renderTarget()
         loadModels()
+        let changes = store.dataChanges([.runtimeModels])
+        modelChanges = Task { [weak self] in
+            for await _ in changes {
+                guard let self else { return }
+                loadModels(mode: .observe)
+            }
+        }
     }
 
     func applyStatusChange(from requested: ScheduledTask, to updated: ScheduledTask) {
@@ -167,28 +178,28 @@ import VeluneBindings
 
     private var executionChoice: NextTurn {
         let choice = TurnChoice(model: task.model, effort: task.effort, permissionMode: task.permissionMode)
-        return resolveNextTurn(input: NextTurnInput(runtimeId: runtime, runtimeType: runtimeType,
-            providers: store.gateway.providers, catalog: catalog.models, conversationRuntimeId: nil,
-            modelRecordKey: nil, kept: nil, runtimeChoices: nil, newConversation: .chosen(choice: choice), routes: store.gateway.routes))
+        return resolveObservedNextTurn(input: NextTurnInput(runtimeId: runtime, runtimeType: runtimeType,
+            providers: store.gateway.providers, catalog: nil, conversationRuntimeId: nil,
+            modelRecordKey: nil, kept: nil, runtimeChoices: nil, newConversation: .chosen(choice: choice), routes: store.gateway.routes), observation: catalog.planningObservation)
     }
 
     private func renderModels() {
         let next = executionChoice
         var models: [(String, ModelSelection?)] = [(L10n.text("代理默认"), nil)]
             + next.models.map { ($0.name, $0.selection) }
-        if let model = task.model, !models.contains(where: { $0.1 == model }) {
+        if let model = next.choice.model ?? task.model, !models.contains(where: { $0.1 == model }) {
             let title = switch next.modelUnavailableReason {
             case .providerDisabled, .routeDisabled: L10n.text("{value}（已停用）", model.scheduleName)
             case .noAvailableMembers: L10n.text("{value}（无可用成员）", model.scheduleName)
-            case .missing, nil: L10n.text("{value}（当前不可用）", model.scheduleName)
+            case .missing, nil: next.chosenModelUnavailable ? L10n.text("{value}（当前不可用）", model.scheduleName) : L10n.text("已选模型，尚未确认")
             }
             models.append((title, model))
         }
         let choices = models
-        let model = ToolPicker(choices.map(\.0), selected: choices.firstIndex { $0.1 == task.model } ?? 0) { [weak self] index in
+        let model = ToolPicker(choices.map(\.0), selected: choices.firstIndex { $0.1 == (next.choice.model ?? task.model) } ?? 0) { [weak self] index in
             guard let self else { return }
             task.model = choices[index].1
-            if let effort = task.effort, !executionChoice.efforts.contains(effort) { task.effort = nil }
+            if executionChoice.chosenEffortUnavailable { task.effort = nil }
             renderModels()
             changed()
         }
@@ -211,11 +222,11 @@ import VeluneBindings
                 }
             }
         }
-        switch catalog {
-        case .loading, .refreshing: fields.append(("", ToolUI.label(L10n.text("正在读取模型目录…"), secondary: true)))
-        case .failed(let detail), .refreshFailed(let detail, _):
-            fields.append(("", ReadFailureView(title: L10n.text("模型目录读取失败"), detail: L10n.diagnostic(detail)) { [weak self] in self?.loadModels() }))
-        case .ready, .stale: break
+        if let caption = catalog.caption {
+            fields.append(("", ToolUI.label(caption, secondary: true)))
+            if catalog.failure != nil {
+                fields.append(("", ToolButton(L10n.text("重试")) { [weak self] in self?.loadModels(mode: .refresh) }))
+            }
         }
         if !next.chosenModelUnavailable, !next.efforts.isEmpty {
             let levels = [nil] + next.efforts.map(Optional.some)
@@ -248,12 +259,14 @@ import VeluneBindings
         if busy { disableEditing(in: modelFields) }
     }
 
-    private func loadModels() {
+    private func loadModels(mode: RuntimeModelReadMode = .automatic) {
         let id = runtime
-        catalog = .loading
+        let request = UUID()
+        modelRequest = request
+        let conversation: String? = if case .existingConversation(_, let id) = task.target { id } else { nil }
         renderModels()
-        store.readModelCatalog(runtimeID: id) { [weak self] result in
-            guard let self, runtime == id else { return }
+        store.readModelCatalog(runtimeID: id, conversationID: conversation, mode: mode, previous: catalog) { [weak self] result in
+            guard let self, runtime == id, modelRequest == request else { return }
             catalog = result
             renderModels()
         }
@@ -261,6 +274,7 @@ import VeluneBindings
 
     private func changeRuntime(_ id: String) {
         guard id != runtime else { return }
+        catalog = .unread
         switch task.target {
         case .newConversation(_, let paths, let worktree): task.target = .newConversation(runtimeId: id, workingDirectories: paths, worktree: worktree)
         case .existingConversation(_, let conversation): task.target = .existingConversation(runtimeId: id, conversationId: conversation)
@@ -282,7 +296,9 @@ import VeluneBindings
         task.target = value
             ? .existingConversation(runtimeId: runtime, conversationId: keptConversation)
             : .newConversation(runtimeId: runtime, workingDirectories: keptDirectories, worktree: keptWorktree)
+        catalog = .unread
         renderTarget()
+        loadModels()
         changed()
     }
 
@@ -318,7 +334,9 @@ import VeluneBindings
                 chosenConversation = conversation
                 keptConversation = conversation.id
                 task.target = .existingConversation(runtimeId: runtime, conversationId: conversation.id)
+                catalog = .unread
                 renderTarget()
+                loadModels()
                 changed()
             }
         }

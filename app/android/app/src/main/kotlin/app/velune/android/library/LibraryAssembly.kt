@@ -60,8 +60,10 @@ internal data class RuleModelOption(val id: String, val title: String) {
 internal fun ruleModelOptions(models: List<RuntimeModel>): List<RuleModelOption> =
     models.mapNotNull { model -> model.conditionId()?.let { RuleModelOption(it, model.name) } }.distinctBy { it.id }
 
-internal suspend fun LibraryModel.ruleModels(peer: String, runtimeId: String): List<RuleModelOption> =
-    ruleModelOptions(remote.models(peer, runtimeId))
+internal suspend fun LibraryModel.ruleModels(peer: String, runtimeId: String, mode: app.velune.bindings.application.RuntimeModelReadMode) =
+    remote.models(peer, runtimeId, mode)
+
+internal fun LibraryModel.ruleModelChanges(peer: String) = remote.modelChanges(peer)
 
 internal fun LibraryModel.saveRule(peer: String, rule: AssemblyRule, then: () -> Unit) =
     perform(peer, L10n.text("保存装配规则")) {

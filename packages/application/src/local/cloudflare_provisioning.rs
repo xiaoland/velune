@@ -369,7 +369,11 @@ fn template_directory() -> PathBuf {
         env::var_os(TEMPLATE_ENV),
         env::current_exe().ok().as_deref(),
         env::current_dir().ok().as_deref(),
-        option_env!("CARGO_MANIFEST_DIR").map(Path::new),
+        if option_env!("VELUNE_REMOTE_APPLE_BUILD").is_some() {
+            None
+        } else {
+            option_env!("CARGO_MANIFEST_DIR").map(Path::new)
+        },
     )
 }
 

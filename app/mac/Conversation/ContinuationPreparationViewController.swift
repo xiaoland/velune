@@ -11,6 +11,9 @@ import VeluneBindings
     private let fee = NSTextField(wrappingLabelWithString: "")
     private let model = NSPopUpButton()
     private let effort = NSPopUpButton()
+    private let provider = NSTextField(labelWithString: "")
+    private let modelCaption = NSTextField(wrappingLabelWithString: "")
+    private lazy var reloadModels = ConversationActionButton(L10n.text("重新读取模型")) { [weak self] in self?.session.refreshModels() }
     private lazy var settingsToggle = DisclosureRow(L10n.text("摘要设置")) { [weak self] in self?.toggleSettings() }
     private lazy var cancel = ConversationActionButton(L10n.text("取消")) { [weak self] in self?.session.cancel() }
     private lazy var proceed = ConversationActionButton("") { [weak self] in self?.session.proceed() }
@@ -49,14 +52,21 @@ import VeluneBindings
         effort.target = self
         effort.action = #selector(chooseEffort)
         effort.setAccessibilityIdentifier("continuation-summary-effort")
+        let providerRow = NSStackView(views: [NSTextField(labelWithString: L10n.text("提供商")), NSView(), provider])
+        provider.setAccessibilityIdentifier("continuation-summary-provider")
+        provider.textColor = .secondaryLabelColor
+        provider.lineBreakMode = .byTruncatingMiddle
+        provider.widthAnchor.constraint(lessThanOrEqualToConstant: 244).isActive = true
         let modelRow = NSStackView(views: [NSTextField(labelWithString: L10n.text("模型")), NSView(), model])
         let effortRow = NSStackView(views: [NSTextField(labelWithString: L10n.text("推理强度")), NSView(), effort])
         self.effortRow = effortRow
         for popup in [model, effort] { popup.widthAnchor.constraint(equalToConstant: 244).isActive = true }
-        let hint = NSTextField(wrappingLabelWithString: L10n.text("摘要使用来源会话的账户，与新消息的模型设置独立。"))
+        let hint = NSTextField(wrappingLabelWithString: L10n.text("来源会话的历史已加密，只能由它原来的提供商和账户生成摘要。这不影响新消息使用的模型。"))
         hint.textColor = .secondaryLabelColor
         hint.font = AppearancePreferences.shared.values.uiFont(size: 11)
-        let settings = conversationStack([modelRow, effortRow, hint], spacing: 8)
+        modelCaption.textColor = .secondaryLabelColor
+        let catalogRow = NSStackView(views: [modelCaption, reloadModels])
+        let settings = conversationStack([providerRow, modelRow, catalogRow, effortRow, hint], spacing: 8)
         settings.edgeInsets.left = DisclosureGlyph.indent
         summarySettings = settings
         cancel.keyEquivalent = "\u{1b}"
@@ -71,6 +81,9 @@ import VeluneBindings
         let appearance = AppearancePreferences.shared.values
         titleLabel.font = appearance.uiFont(size: 13, weight: .semibold)
         for label in [intro, notice, status, fee] { label.font = appearance.uiFont(size: 12) }
+        modelCaption.stringValue = session.modelCaption ?? ""
+        modelCaption.isHidden = modelCaption.stringValue.isEmpty
+        reloadModels.isEnabled = session.canChoose && session.summaryObservation?.attempt == nil
         let issue = session.modelIssue
         if let issue, currentIssue != issue { settingsExpanded = true }
         currentIssue = issue
@@ -90,14 +103,20 @@ import VeluneBindings
         summarySettings?.isHidden = session.next == nil || !settingsExpanded
         settingsToggle.setExpanded(settingsExpanded, animated: true)
         if let next = session.next, settingsExpanded {
+            provider.stringValue = session.summaryProviderName ?? "—"
+            provider.toolTip = provider.stringValue
             models = [nil] + next.models.map { Optional($0.selection) }
             model.removeAllItems()
             model.addItem(withTitle: session.summaryChoice.model == nil ? session.modelTitle : L10n.text("源会话模型（默认速度）"))
             model.item(at: 0)?.isEnabled = session.defaultModelIssue == nil
             for item in next.models {
-                model.menu?.addItem(NSMenuItem(title: item.name, action: nil, keyEquivalent: ""))
+                let label: String
+                if case .native(let provider?, _) = item.selection {
+                    label = L10n.text("{0}（{1}）", item.name, provider)
+                } else { label = item.name }
+                model.menu?.addItem(NSMenuItem(title: label, action: nil, keyEquivalent: ""))
             }
-            if let index = models.firstIndex(of: session.summaryChoice.model) { model.selectItem(at: index) }
+            if let index = models.firstIndex(of: identifyRuntimeModel(selection: session.summaryChoice.model, models: next.models)) { model.selectItem(at: index) }
             else {
                 model.addItem(withTitle: session.modelTitle)
                 model.lastItem?.isEnabled = false

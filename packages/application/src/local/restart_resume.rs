@@ -91,6 +91,7 @@ enum LedgerFile {
 }
 
 fn read_ledger(path: &Path) -> LedgerFile {
+    note_ledger_read(path.parent().unwrap_or(path));
     let result = (|| -> Result<LedgerFile, RuntimeError> {
         let metadata = match fs::symlink_metadata(path) {
             Ok(metadata) => metadata,
@@ -126,6 +127,32 @@ fn read_ledger(path: &Path) -> LedgerFile {
         }
     }
 }
+
+#[cfg(test)]
+static LEDGER_READS: std::sync::Mutex<std::collections::BTreeMap<PathBuf, usize>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+#[cfg(test)]
+pub(crate) fn ledger_read_count(home: &Path) -> usize {
+    LEDGER_READS
+        .lock()
+        .unwrap()
+        .get(home)
+        .copied()
+        .unwrap_or_default()
+}
+
+#[cfg(test)]
+fn note_ledger_read(home: &Path) {
+    *LEDGER_READS
+        .lock()
+        .unwrap()
+        .entry(home.to_owned())
+        .or_default() += 1;
+}
+
+#[cfg(not(test))]
+fn note_ledger_read(_home: &Path) {}
 
 fn remove_ledger(path: &Path) -> Result<(), RuntimeError> {
     fs::remove_file(path).map_err(|error| RuntimeError::context("清除重启续跑账本", error))?;

@@ -113,6 +113,9 @@ func inspect(_ bundle: DevelopmentBundle) throws -> Inspection {
     for application in NSWorkspace.shared.runningApplications where !application.isTerminated {
         let exactPath = application.bundleURL.map { canonical($0) == bundle.url } ?? false
         guard exactPath || application.bundleIdentifier == bundle.identifier else { continue }
+        // Headless checks from any worktree reuse the slot identity. They are executed directly,
+        // so LaunchServices records no launch date and they cannot be mistaken for an instance.
+        if !exactPath, application.launchDate == nil { continue }
         let metadata = try ApplicationMetadata(application)
         if exactPath {
             guard metadata.matches(bundle) else { throw refuse("准确 bundle 路径已有身份矛盾的应用；拒绝操作。") }

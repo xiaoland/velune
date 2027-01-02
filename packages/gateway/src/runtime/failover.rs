@@ -1,7 +1,12 @@
+use super::{
+    failure::FailureOrigin,
+    wire::{WireEvent, failure_response},
+};
 use serde_json::Value;
 use std::time::{Duration, SystemTime};
+use tokio::sync::mpsc;
 use velune_ai::{
-    Payload,
+    Payload, Protocol,
     http::{Header, ResponseMeta},
 };
 
@@ -14,7 +19,7 @@ pub(super) struct PendingFailure {
     pub(super) meta: Option<ResponseMeta>,
     pub(super) body: Option<Payload<Vec<u8>>>,
     pub(super) status: u16,
-    pub(super) message: &'static str,
+    pub(super) message: Option<&'static str>,
     pub(super) next: NextCandidate,
     pub(super) authentication: bool,
 }
@@ -30,12 +35,32 @@ impl NextCandidate {
     }
 }
 impl PendingFailure {
+    pub(super) async fn send(
+        self,
+        sender: &mpsc::Sender<WireEvent>,
+        protocol: Protocol,
+        retry: Option<Duration>,
+    ) {
+        let mut failure = failure_response(
+            protocol,
+            self.meta,
+            self.body,
+            self.status,
+            self.message,
+            FailureOrigin::Gateway,
+        );
+        if let Some(delay) = retry {
+            failure.add_retry_after(delay);
+        }
+        let _ = sender.send(WireEvent::Failure(failure)).await;
+    }
+
     pub(super) fn new(status: u16, message: &'static str, next: NextCandidate) -> Self {
         Self {
             meta: None,
             body: None,
             status,
-            message,
+            message: Some(message),
             next,
             authentication: false,
         }

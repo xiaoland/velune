@@ -8,6 +8,10 @@ struct MessageSubmission {
     var next: NextTurn?
     var choice: TurnChoice?
     var ignoreDailyLimit = false
+    /// Runs after the core restores an unsent input. Return true when the failure is handled.
+    var onNotSent: ((Error) -> Bool)?
+    /// Runs when a failed call turns out to have been accepted.
+    var onAccepted: (() -> Void)?
 
     enum Route {
         case send(input: ComposerModel? = nil)
@@ -29,11 +33,13 @@ struct MessageSubmission {
         case rejected(Error)
         /// Preserve the input. Never automatically retry an indeterminate dispatch.
         case deliveryUnknown(Error)
+        case receiptPending
         case cancelled
 
         var error: Error {
             switch self {
             case .rejected(let error), .deliveryUnknown(let error): error
+            case .receiptPending: TransportError.rejected(L10n.text("发送结果待核对；不会自动重发。"))
             case .cancelled: TransportError.submissionCancelled
             }
         }
@@ -54,33 +60,32 @@ extension MessageSubmission.Outcome {
 
     /// A successful transport response may contain an unsuccessful continuation.
     private static func received(_ result: SnapshotResult, conversationID: String, createdID: String?) -> Self {
-        var receipt = result.submissionReceipt
-        if let continuation = result.continuation {
-            if let failure = continuationInputFailure(receipt: continuation) {
-                let error = TransportError.observation(failure)
-                let reason: MessageSubmission.Interruption
-                switch continuation.dispatch {
-                case .unknown, .awaitingReceipt: reason = .deliveryUnknown(error)
-                default: reason = .rejected(error)
-                }
-                return .interrupted(createdConversationID: createdID, reason: reason)
-            }
-            if case .queued(let id) = continuation.dispatch { receipt = .queued(queueId: id) }
+        switch submissionOutcome(result: result) {
+        case .sent(let accepted):
+            return .accepted(conversationID: conversationID, receipt: accepted.submissionReceipt)
+        case .accepted:
+            return .accepted(conversationID: conversationID, receipt: nil)
+        case .notSent(let failure, _):
+            return .interrupted(createdConversationID: createdID, reason: .rejected(TransportError.observation(failure)))
+        case .unknown(let failure, _):
+            return .interrupted(createdConversationID: createdID, reason: .deliveryUnknown(TransportError.observation(failure)))
         }
-        return .accepted(conversationID: conversationID, receipt: receipt)
     }
 
-    /// Queue observation and the core's acceptance marker survive a failed refresh.
+    /// Queue observation is evidence of acceptance even if the write reply was lost.
     private static func failed(_ error: Error, conversationID: String, createdID: String?, queueObserved: Bool) -> Self {
-        let problem = AppProblem.failure(error)
-        if queueObserved || problem.code == "message_delivery_accepted" {
-            return .accepted(conversationID: conversationID, receipt: nil)
+        if queueObserved { return .accepted(conversationID: conversationID, receipt: nil) }
+        if (error as? TransportError)?.isSubmissionCancelled == true {
+            return .interrupted(createdConversationID: createdID, reason: .cancelled)
         }
-        let reason: MessageSubmission.Interruption
-        if (error as? TransportError)?.isSubmissionCancelled == true { reason = .cancelled }
-        else if problem.failureClass == .outcomeUnknown || problem.code == "runtime_operation_indeterminate" {
-            reason = .deliveryUnknown(error)
-        } else { reason = .rejected(error) }
-        return .interrupted(createdConversationID: createdID, reason: reason)
+        let problem = AppProblem.failure(error)
+        switch submissionFailureOutcome(code: problem.code ?? "", failureClass: problem.failureClass ?? .defect, message: problem.detail) {
+        case .sent, .accepted:
+            return .accepted(conversationID: conversationID, receipt: nil)
+        case .notSent:
+            return .interrupted(createdConversationID: createdID, reason: .rejected(error))
+        case .unknown:
+            return .interrupted(createdConversationID: createdID, reason: .deliveryUnknown(error))
+        }
     }
 }

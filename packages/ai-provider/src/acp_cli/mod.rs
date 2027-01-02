@@ -132,7 +132,7 @@ async fn execute(
             biased;
             _ = stop.wait_for(|stopped| *stopped) => return Err(lease.failure(Error::Cancelled)),
             run = tokio::time::timeout(STARTUP_TIMEOUT, start) => {
-                run.map_err(|_| NativeFailure::unsent(Error::Timeout))?.map_err(NativeFailure::unsent)?
+                run.map_err(|_| NativeFailure::unsent(Error::Timeout))??
             }
         };
         (run, None, prompt)
@@ -158,15 +158,15 @@ async fn execute(
                         continue;
                     }
                     reply.tool(&call, &mut sink).await?;
-                    return Ok(Terminal::Tool(prompt_id, call));
+                    return Ok::<Terminal, NativeFailure>(Terminal::Tool(prompt_id, call));
                 }
                 acp::Event::Stop(reason) => {
                     let reason = match reason.as_str() {
                         "end_turn" => "end_turn",
                         "max_tokens" | "max_turn_requests" => "max_tokens",
                         "refusal" => "refusal",
-                        "cancelled" => return Err(Error::Cancelled),
-                        _ => return Err(Error::ProviderFailure),
+                        "cancelled" => return Err(Error::Cancelled.into()),
+                        _ => return Err(Error::ProviderFailure.into()),
                     };
                     return Ok(Terminal::Stop(reason));
                 }
@@ -175,15 +175,16 @@ async fn execute(
     };
     let terminal = tokio::select! {
         biased;
-        _ = stop.wait_for(|stopped| *stopped) => Err(Error::Cancelled),
-        result = tokio::time::timeout(SEGMENT_TIMEOUT, advance) => result.unwrap_or(Err(Error::Timeout)),
+        _ = stop.wait_for(|stopped| *stopped) => Err(Error::Cancelled.into()),
+        result = tokio::time::timeout(SEGMENT_TIMEOUT, advance) => result.unwrap_or(Err(Error::Timeout.into())),
     };
     match terminal {
-        Err(kind) => {
+        Err(mut failure) => {
             if lease.submitted {
                 run.cancel().await;
             }
-            Err(lease.failure(kind))
+            failure.submitted = lease.submitted;
+            Err(failure)
         }
         Ok(Terminal::Tool(prompt_id, call)) => {
             lease

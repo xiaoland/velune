@@ -10,6 +10,7 @@ fn detached_shutdown_reopens_the_same_turn_and_replies_to_its_approval() {
     assert_eq!(pending.len(), 1);
     app.runtime.queue_after_work(
         TurnRequest {
+            question_id: None,
             submission_id: None,
             cohub_source: velune_agent_runtime::cohub::CohubPromptSource::Human,
             source_runtime_id: RUNTIME.into(),

@@ -583,6 +583,7 @@ impl CoreRuntime {
                         snapshot.input_access,
                         crate::conversation::InputAccess::CheckingControl
                             | crate::conversation::InputAccess::ExternalController
+                            | crate::conversation::InputAccess::ExternalQueue
                             | crate::conversation::InputAccess::ControlUnavailable
                             | crate::conversation::InputAccess::ExternalExecution
                     );
@@ -632,6 +633,7 @@ impl CoreRuntime {
         run.conversation_id = Some(snapshot.conversation.id.clone());
         self.scheduled_tasks.put_run(run)?;
         let request = conversations::TurnRequest {
+            question_id: None,
             submission_id: None,
             cohub_source: velune_agent_runtime::cohub::CohubPromptSource::PublicApi,
             source_runtime_id: snapshot.conversation.runtime_id.clone(),

@@ -197,8 +197,8 @@ extension ConversationStore.CheckAccess {
         store.enqueueSnapshot(.check, operation, scope: scope, consumeReceipt: consumeReceipt, onFailure: onFailure, completion: completion)
     }
 
-    func enqueue<T: Sendable>(_ operation: @escaping () throws -> T, consumeReceipt: ((Result<T, Error>) -> Void)? = nil, onFailure: ((Error) -> Void)? = nil, apply: @escaping (T) -> Void) {
-        store.enqueue(.check, operation, consumeReceipt: consumeReceipt, onFailure: onFailure, apply: apply)
+    func enqueue<T: Sendable>(_ operation: @escaping () throws -> T, consumeReceipt: ((Result<T, Error>) -> Void)? = nil, onFailure: ((Error) -> Void)? = nil, reportsFailure: Bool = true, apply: @escaping (T) -> Void) {
+        store.enqueue(.check, operation, consumeReceipt: consumeReceipt, onFailure: onFailure, reportsFailure: reportsFailure, apply: apply)
     }
 }
 #endif

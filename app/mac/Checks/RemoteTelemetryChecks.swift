@@ -26,15 +26,15 @@ import VeluneBindings
         precondition(ready(), "设备遥测没有达到预期状态", line: line)
     }
     let picker = field("目标设备", as: NSPopUpButton.self)!
-    precondition(picker.itemTitles == [L10n.text("选择设备"), "iPad Air", "Remote"])
+    precondition(picker.itemTitles == [L10n.text("选择设备"), "Test iPad", "Remote"])
     nativeCheckChoose(picker, title: "Remote")
     wait { remote.readStarted }
-    nativeCheckChoose(picker, title: "iPad Air")
+    nativeCheckChoose(picker, title: "Test iPad")
     wait { button("推送本机配置…")?.isEnabled == true }
     remote.release.signal()
     wait { remote.readFinished }
     RunLoop.main.run(until: Date().addingTimeInterval(0.03))
-    precondition(picker.titleOfSelectedItem == "iPad Air" && button("复制到本机…")?.isEnabled == false)
+    precondition(picker.titleOfSelectedItem == "Test iPad" && button("复制到本机…")?.isEnabled == false)
     let preference = field("遥测", as: NSPopUpButton.self)!
     nativeCheckChoose(preference, title: L10n.text("开"))
     precondition(button("连接与认证")?.isAccessibilityExpanded() == true && button("保存到设备…")?.isEnabled == false)
@@ -51,7 +51,7 @@ import VeluneBindings
         confirmation = nil
         nativeCheckClick(button(action), line: line)
         wait({ confirmation != nil }, line: line)
-        precondition(notice.contains("iPad Air"), line: line)
+        precondition(notice.contains("Test iPad"), line: line)
         confirmation!()
         wait({ button("推送本机配置…")?.isEnabled == true }, line: line)
     }

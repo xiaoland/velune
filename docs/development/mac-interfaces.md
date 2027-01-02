@@ -8,6 +8,8 @@
 | --- | --- | --- |
 | 侧栏操作如何和类别列对齐？ | [ToolSidebar.action](../../app/mac/Tools/ToolSidebar.swift) 复用整行按钮与列表符号列。标题决定首行基线，符号不改变文字缩进。 | [在浅色、深色下测量 1× 和 2× 图标与字身的实际笔画](../../app/mac/Checks/SidebarSymbolChecks.swift) |
 | 哪些尺寸交给 AppKit？ | [消息文档](../../app/mac/Conversation/TranscriptTableController.swift)随视口自动调宽，[虚拟列表](../../app/mac/Conversation/TranscriptTableLayout.swift)按行高设置文档高度。[分屏](../../app/mac/Workspace/PaneSplitView.swift)在缩窗时保留用户比例，拖动范围包含分隔线的实际位置。 | [等高更新后切回同宽标签](../../app/mac/Checks/TranscriptTableChecks.swift)，[缩窗、重新定位分隔线、放大](../../app/mac/Checks/ShellMotionChecks.swift) |
+| 编辑器如何显示提交受阻的原因？ | [ComposerEditingTarget](../../app/mac/Composer/ComposerContext.swift)保留提交判断及编辑面板已显示的提示。[排队编辑](../../app/mac/Conversation/QueuedMessageEditorController.swift)用必需约束把提示底部留白计入适配高度。 | [排队编辑提示只出现一次且距底边至少 12 点](../../app/mac/Checks/QueuedMessageEditorChecks.swift)，[普通消息的 Sheet 和浮动编辑器](../../app/mac/Checks/MessageEditorVisualChecks.swift) |
+| 操作反馈如何占用按钮原有空间？ | [ActionFeedbackSlot](../../app/mac/Tools/ActionFeedbackSlot.swift)在反馈期间停止绘制文字按钮的标题，保留原生标题测量及辅助功能名称。[设置按钮](../../app/mac/Settings/Controls/SettingsTitleCells.swift)复用同一绘制逻辑。 | [进行中、完成、禁用、重建及改标题时检查标题绘制](../../app/mac/Checks/ActionFeedbackButtonChecks.swift) |
 | 拖动、右键和键盘如何始终操作同一项？ | [路由列表](../../app/mac/Settings/Routes/RouteMemberTable.swift)只让手柄发起拖动。菜单、权重草稿和辅助操作都记住模型，表格负责选择和显示落点。 | [右键后改选另一行、连续移到末尾再删除](../../app/mac/Checks/RouteReorderChecks.swift)，[跨行编辑与滚动条出现后的列对齐](../../app/mac/Checks/RouteEditorChecks.swift) |
 | 取消删除后，关联对象的编辑窗归谁管理？ | [删除提示](../../app/mac/Tools/RemovalReviewPanel.swift)只记录本次影响。[关联编辑窗](../../app/mac/Tools/RelatedEditorWindows.swift)按节点、对象类型和记录键复用窗口，模型路由还区分网关。各窗口独立保存。 | [编辑路由后取消移除，保存前新增引用](../../app/mac/Checks/RelatedRouteChecks.swift)，[同名规则跨节点改绑，关闭原提示后重开](../../app/mac/Checks/RelatedRuleChecks.swift) |
 | 面板盖住另一个会话时，谁接收点击？ | [工作区](../../app/mac/WorkspacePointerRouting.swift)从命中视图找到会话或窗格。[工具栏按钮](../../app/mac/Workspace/ToolbarButtonView.swift)通过原生上下文菜单响应。 | [面板内、遮罩上和撤去遮罩后的同一位置](../../app/mac/Checks/CommandPaletteChecks.swift)，[右键和中键保持原草稿](../../app/mac/Checks/WorkspaceNavigationChecks.swift) |
@@ -55,3 +57,16 @@
 | 读取出错，还能看到上次的记录吗？ | [RecoveryStatus](../../app/mac/Tools/Problems/ProblemsModel.swift) 按设备保存恢复记录和本次读取的错误，成功后一起更新。 | [失败后记录仍可见，下一次成功会清掉错误](../../app/mac/Checks/BackgroundTaskChecks.swift) |
 | 分析页的两个查询会互相覆盖吗？ | [LatestAnalyticsRead](../../app/mac/Analytics/AnalyticsStore.swift) 每次只接收最后发起的查询结果。[用量页](../../app/mac/Analytics/Usage/UsageViewController.swift) 独立跟踪排名和补充信息，切换筛选时让旧请求失效。 | [新查询失败后，旧查询的成功回执不能恢复旧筛选结果](../../app/mac/Checks/ProviderAnalyticsChecks.swift) |
 | 新命令的菜单、默认按键和搜索词写在哪里？ | [ShortcutCommand.definition](../../app/mac/KeyboardCommands.swift) 把同一命令的描述放在一个分支里。[用户设置](../../app/mac/KeyboardShortcuts.swift) 只管理自定义绑定和冲突。 | [菜单和命令面板使用相同的绑定](../../app/mac/Checks/AppKitBootstrapChecks.swift) |
+
+## 问题记录的生命周期
+
+[DeviceProblemLog 与 MacProblemJournal](../../app/mac/DeviceProblemLog.swift) 通过 [Rust 问题入口](rust-interfaces.md#问题记录的生命周期) 安装已提交的 `ProblemSnapshot`。同一 state directory 的本机、远端和多个窗口共用一个 journal，设备按 `activity.peerId` 选择自己的记录。AppKit 使用核心记录 ID 选择行、复用详情窗与复制诊断。发生次数、首次和末次发生时间、结束状态，以及关闭时所见的 attempt 均来自该记录。
+
+- 请求在其实际 worker 开始时通过 `ProblemWork` 取得 core attempt，回执携带相同值回到主线程。异步结算（例如发送回执查询）保留最初的尝试。明确的可重试读取按设备和业务目标定义活动，同一请求的多次回执不产生新的失败次数。外层请求已负责失败时，内层只交付 UI 状态。
+- 实际会话列表读取调用 `reconcileConfigurationProblems`，缓存、预览、分页与管理回执只应用投影。会话观察携带宿主 cursor，并使用实际读取开始时的 attempt。压缩业务工作由后续 7c 接入宿主结算；现有客户端观察暂时携带 work ID。
+- 日志的读取、尝试分配及事件提交都在 worker 上进行。主线程只安装更大的 revision，相同记录不刷新视图。打开问题页时可显式读取新诊断。无法读取或提交日志时在现有问题页显示存储错误。
+- [问题详情](../../app/mac/Tools/Problems/ProblemDetailController.swift) 将多行诊断作为主要可滚动内容，首次与末次时间和次数共用一行。本机设备名、类别、代码和阶段不占常驻行，完整数据仍在复制诊断中。窗口检查覆盖默认与最小尺寸的诊断空间。见 [AgentRuntimeEnvironmentChecks](../../app/mac/Checks/AgentRuntimeEnvironmentChecks.swift)。
+- [关闭应用](../../app/mac/DeviceStore.swift) 时，在关闭 telemetry writer 前排空已接纳的问题日志写入。[TelemetryShutdownChecks](../../app/mac/Checks/TelemetryShutdownChecks.swift) 在原 owner 关闭后用新 owner 读取同一存储，验证恢复与清除确已落盘。
+- 可当场纠正的校验使用 `presentOperationNotice`，按原调用方式显示独立详情或在问题页显示暂存提示。提示无需持久生命周期，也不增加核心未恢复问题数。
+
+回归使用 [ProblemJournalChecks](../../app/mac/Checks/ProblemJournalChecks.swift)（`scripts/check-macos-composer.py problem-journal`），覆盖同尝试重放、同因重试、恢复、关闭后重放、两个窗口和迟到的启动读取。

@@ -50,28 +50,13 @@ enum SidebarCells {
             content.imageToTextPadding = 5
         }
         var detail = [display.subtitle].compactMap { $0 }
-        if display.activity.subagent { detail.append(L10n.text("子代理正在运行")) }
         if let failure = display.managementFailure { detail.append(failure) }
         content.secondaryText = detail.isEmpty ? nil : detail.joined(separator: L10n.text("，"))
         content.secondaryTextProperties.numberOfLines = 0
         content.secondaryTextProperties.font = .preferredFont(forTextStyle: .caption1)
         content.secondaryTextProperties.color = display.managementFailure == nil ? .secondaryLabel : .systemRed
         cell.contentConfiguration = content
-        let mark: UIView
-        if display.managing {
-            mark = Self.spinner()
-        } else if display.activity.waiting {
-            mark = Self.symbol("hand.raised.fill", tint: .systemOrange)
-        } else if display.activity.running {
-            mark = Self.spinner()
-        } else if display.unread {
-            mark = display.failed ? Self.symbol("exclamationmark.circle.fill", tint: .systemRed)
-                                  : Self.symbol("circle.fill", tint: .tintColor, size: 8)
-        } else if display.pinned, id.group != .pinned {
-            mark = Self.symbol("pin.fill", tint: .tertiaryLabel, size: 11)
-        } else {
-            mark = UIView()
-        }
+        let mark = Self.rowMarks(display, group: id.group)
         let leading = cell.leadingMark(mark, fork: display.fork)
         cell.accessories = display.isSideChat ? [leading] : [.multiselect(), leading]
         cell.accessibilityCustomActions = nil
@@ -114,12 +99,53 @@ enum SidebarCells {
         }
         if display.isSideChat { detail.append(L10n.text("临时侧聊")) }
         if let device = display.device { detail.insert(device, at: 0) }
-        if display.activity.waiting { detail.append(L10n.text("等待你处理")) }
-        if display.activity.own { detail.append(L10n.text("正在运行")) }
+        if let label = display.activity.indicator.label { detail.append(label) }
         if display.unread { detail.append(display.failed ? L10n.text("未读，上一轮失败") : L10n.text("未读")) }
         if display.pinned { detail.append(L10n.text("已置顶")) }
         cell.accessibilityLabel = display.title
         cell.accessibilityValue = detail.joined(separator: L10n.text("，"))
+    }
+
+    static func rowMarks(_ display: SidebarSnapshot.RowDisplay, group: ConversationGroupKey) -> UIView {
+        let activity: UIView?
+        if display.managing || display.activity.indicator == .running {
+            activity = Self.spinner()
+        } else if display.activity.indicator == .waiting {
+            activity = Self.symbol("hand.raised.fill", tint: .systemOrange)
+        } else if display.activity.indicator != .none {
+            activity = Self.symbol("terminal", tint: .secondaryLabel)
+        } else {
+            activity = nil
+        }
+        let marks = UIView(frame: CGRect(x: 0, y: 0, width: 18, height: 22))
+        if let activity {
+            activity.accessibilityIdentifier = "conversation-list-activity"
+            activity.frame = marks.bounds
+            marks.addSubview(activity)
+            if display.unread {
+                // The adaptive opaque ring separates the dot from the symbol and row background.
+                let badge = UIView(frame: CGRect(x: 10, y: 1, width: 8, height: 8))
+                badge.accessibilityIdentifier = "conversation-list-unread"
+                badge.backgroundColor = .systemBackground
+                badge.layer.cornerRadius = 4
+                let dot = UIView(frame: badge.bounds.insetBy(dx: 1, dy: 1))
+                dot.backgroundColor = display.failed ? .systemRed : .tintColor
+                dot.layer.cornerRadius = 3
+                badge.addSubview(dot)
+                marks.addSubview(badge)
+            }
+        } else if display.unread {
+            let unread = display.failed ? Self.symbol("exclamationmark.circle.fill", tint: .systemRed)
+                : Self.symbol("circle.fill", tint: .tintColor, size: 8)
+            unread.accessibilityIdentifier = "conversation-list-unread"
+            unread.frame = marks.bounds
+            marks.addSubview(unread)
+        } else if display.pinned, group != .pinned {
+            let pin = Self.symbol("pin.fill", tint: .tertiaryLabel, size: 11)
+            pin.frame = marks.bounds
+            marks.addSubview(pin)
+        }
+        return marks
     }
 
     private static func leading(_ view: UIView) -> UICellAccessory {
@@ -172,6 +198,7 @@ enum SidebarCells {
             spoken.append(signal.description(display.summary.counts[signal, default: 0]))
             switch signal {
             case .running: signals.addArrangedSubview(Self.spinner())
+            case .background: signals.addArrangedSubview(Self.symbol("terminal", tint: .secondaryLabel))
             case .waiting: signals.addArrangedSubview(Self.symbol("hand.raised.fill", tint: .systemOrange))
             case .failed: signals.addArrangedSubview(Self.symbol("exclamationmark.circle.fill", tint: .systemRed))
             case .unread: signals.addArrangedSubview(Self.symbol("circle.fill", tint: .tintColor, size: 7))
@@ -198,5 +225,18 @@ enum SidebarCells {
         image.tintColor = tint
         image.contentMode = .center
         return image
+    }
+}
+
+extension ConversationRunIndicator {
+    var label: String? {
+        switch self {
+        case .none: nil
+        case .waiting: L10n.text("等待你处理")
+        case .running: L10n.text("正在运行")
+        case .backgroundTasks: L10n.text("后台任务正在运行")
+        case .subagents: L10n.text("子代理正在运行")
+        case .background: L10n.text("后台仍在运行")
+        }
     }
 }

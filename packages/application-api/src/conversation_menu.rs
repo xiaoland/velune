@@ -488,7 +488,7 @@ pub fn conversation_menu_operations(
     if !unread.is_empty() {
         add(MarkRead, unread, None);
     } else {
-        // A running conversation has no read state: it is 进行中, not 已读.
+        // An executing own turn has no read-state operation.
         let markable = indices(|target| {
             !target.archived && target.status != crate::ConversationActivityStatus::Active
         });
@@ -548,8 +548,8 @@ pub fn conversation_menu_operations(
     if !stoppable.is_empty() {
         add(Stop, stoppable.clone(), None);
     }
-    // Running sessions this end cannot stop still report why, instead of
-    // silently offering no Stop at all.
+    // Own turns this end cannot stop still report why. Background work
+    // has its own stop operation.
     let unstoppable: Vec<u32> = all
         .iter()
         .copied()
@@ -557,7 +557,7 @@ pub fn conversation_menu_operations(
             targets[*index as usize]
                 .activity
                 .as_ref()
-                .is_some_and(|activity| activity.running)
+                .is_some_and(|activity| activity.own_running)
                 && !stoppable.contains(index)
         })
         .collect();

@@ -36,8 +36,8 @@ class OutgoingMessageTest {
         assertEquals(L10n.text("正在处理"), running.workStatus(null))
         assertNull(running.copy(outgoing = null).workStatus(null))
         assertNull(running.copy(transcript = TranscriptState(disconnected = true)).workStatus(null))
-        val failed = pending.recoverFailedDelivery(outgoing.content, DeliveryFailure.NOT_SENT)
-        assertEquals(outgoing.content.text, failed.composer.draft)
+        val failed = pending.finishAction(turnSubmission = true)
+        assertEquals("", failed.composer.draft)
         assertNull(failed.outgoing)
         assertNull(failed.workStatus(null))
         assertEquals(draft.composer, draft.beginTurnSubmission(null).composer)
@@ -57,17 +57,12 @@ class OutgoingMessageTest {
             assertNull(pending.outgoing)
             assertEquals("old", pending.stopTarget)
             val retyped = pending.copy(composer = running.composer)
-            assertEquals(outgoing.content, retyped.finishFollowUp().composer.content)
-            assertNull(retyped.finishFollowUp().pendingInput)
+            assertEquals(outgoing.content, retyped.finishAction(turnSubmission = true).composer.content)
+            assertNull(retyped.finishAction(turnSubmission = true).pendingInput)
             val edited = pending.copy(composer = ComposerState(draft = "next"))
-            val rejected = edited.recoverFailedDelivery(outgoing.content, DeliveryFailure.NOT_SENT)
-            assertEquals("next\n\nsame prompt", rejected.composer.draft)
-            assertNull(rejected.pendingInput)
-            val unknown = edited.recoverFailedDelivery(outgoing.content, DeliveryFailure.UNKNOWN)
-            assertEquals("next", unknown.composer.draft)
-            assertEquals(outgoing.content, unknown.composer.retainedInputs.single().content)
-            assertTrue(unknown.composer.retainedInputs.single().outcomeUnknown)
-            assertNull(unknown.pendingInput)
+            val noReceipt = edited.finishAction(turnSubmission = true)
+            assertEquals("next", noReceipt.composer.draft)
+            assertNull(noReceipt.pendingInput)
         }
     }
 
@@ -83,29 +78,29 @@ class OutgoingMessageTest {
     fun usesConfirmedNativeIdEvenWhenOlderRowsHaveIdenticalText() {
         val accepted = outgoing.copy(submittedMessageId = "receipt-id", acknowledged = true)
         val confirmations = listOf(MessageIdentityConfirmation("receipt-id", newest.messageId))
-        assertFalse(accepted.hasEcho(listOf(older), confirmations, messages))
-        assertTrue(accepted.hasEcho(listOf(older, newest), confirmations, messages))
+        assertFalse(accepted.hasEcho(listOf(older), confirmations, messages, FakeSubmissionEcho))
+        assertTrue(accepted.hasEcho(listOf(older, newest), confirmations, messages, FakeSubmissionEcho))
     }
 
     @Test
     fun continuedHistoryMayReplaceTheAnchorButMustHaveExactlyOneAdditionalUserMessage() {
         val migrated = older.copy(id = "new-anchor")
         val accepted = outgoing.copy(acknowledged = true, previousUserCount = 1)
-        assertFalse(accepted.hasEcho(listOf(migrated), emptyList(), messages))
-        assertTrue(accepted.hasEcho(listOf(migrated, newest), emptyList(), messages))
-        assertFalse(accepted.hasEcho(listOf(migrated, newest, newest.copy(id = "extra")), emptyList(), messages))
+        assertFalse(accepted.hasEcho(listOf(migrated), emptyList(), messages, FakeSubmissionEcho))
+        assertTrue(accepted.hasEcho(listOf(migrated, newest), emptyList(), messages, FakeSubmissionEcho))
+        assertFalse(accepted.hasEcho(listOf(migrated, newest, newest.copy(id = "extra")), emptyList(), messages, FakeSubmissionEcho))
         assertFalse(accepted.copy(content = ComposerInputContent("another", emptyList()))
-            .hasEcho(listOf(migrated, newest), emptyList(), messages))
+            .hasEcho(listOf(migrated, newest), emptyList(), messages, FakeSubmissionEcho))
         val waiting = accepted.copy(submittedMessageId = "receipt")
-        assertTrue(waiting.hasEcho(listOf(migrated, newest), emptyList(), messages))
-        assertFalse(waiting.hasEcho(listOf(older, newest), emptyList(), messages))
-        assertFalse(waiting.hasEcho(listOf(migrated, newest), listOf(MessageIdentityConfirmation("receipt", "other")), messages))
+        assertFalse(waiting.hasEcho(listOf(migrated, newest), emptyList(), messages, FakeSubmissionEcho))
+        assertFalse(waiting.hasEcho(listOf(older, newest), emptyList(), messages, FakeSubmissionEcho))
+        assertFalse(waiting.hasEcho(listOf(migrated, newest), listOf(MessageIdentityConfirmation("receipt", "other")), messages, FakeSubmissionEcho))
     }
 
     @Test
     fun fallbackMatchesTheNextRowAfterThePreSendAnchor() {
-        assertFalse(outgoing.hasEcho(listOf(older), emptyList(), messages))
-        assertFalse(outgoing.hasEcho(listOf(newest), emptyList(), messages))
-        assertTrue(outgoing.hasEcho(listOf(older, newest), emptyList(), messages))
+        assertFalse(outgoing.hasEcho(listOf(older), emptyList(), messages, FakeSubmissionEcho))
+        assertFalse(outgoing.hasEcho(listOf(newest), emptyList(), messages, FakeSubmissionEcho))
+        assertTrue(outgoing.hasEcho(listOf(older, newest), emptyList(), messages, FakeSubmissionEcho))
     }
 }

@@ -5,7 +5,12 @@ import AppKit
         let subtitle = SettingsControls.label(note, secondary: true)
         subtitle.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
         let stack = ToolUI.column([SettingsControls.label(title), subtitle], spacing: 2)
-        for label in stack.arrangedSubviews { ToolUI.width(label, in: stack) }
+        // The text takes the spare width, so accessories stay at the trailing edge.
+        for label in stack.arrangedSubviews {
+            ToolUI.width(label, in: stack)
+            label.setContentHuggingPriority(.init(1), for: .horizontal)
+        }
+        stack.setHuggingPriority(.init(1), for: .horizontal)
         return stack
     }
 

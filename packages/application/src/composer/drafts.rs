@@ -15,6 +15,12 @@ pub(super) struct DraftRecords {
     writes: Vec<WriteReceipt>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     native: BTreeMap<String, NativeReceipt>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(super) origins: BTreeMap<String, super::scope::DraftOrigin>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(super) submissions: BTreeMap<String, super::submission::DeliveryRecord>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(super) retired_submissions: BTreeMap<String, super::submission::RetiredSubmission>,
 }
 
 impl DraftRecords {
@@ -59,7 +65,7 @@ pub(crate) struct NativeDraftObservation {
     pub eligible: bool,
 }
 
-fn nonempty(content: &ComposerInputContent) -> bool {
+pub(super) fn nonempty(content: &ComposerInputContent) -> bool {
     !content.text.is_empty() || !content.attachments.is_empty()
 }
 
@@ -70,7 +76,7 @@ fn digest(content: &ComposerInputContent) -> String {
     )
 }
 
-fn timestamp() -> i64 {
+pub(super) fn timestamp() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.as_millis() as i64)
@@ -105,12 +111,18 @@ impl Stored {
             let changed = current.content != content;
             if changed {
                 if expected != Some(current.revision) && !continued && nonempty(&current.content) {
-                    let retained = ComposerInput {
-                        id: identity(),
-                        revision: 1,
-                        content: current.content.clone(),
-                    };
-                    self.state.inputs.push(retained);
+                    let context = self
+                        .input_binding(&input_id)
+                        .map(|binding| binding.context.clone())
+                        .or_else(|| {
+                            let submission = self
+                                .drafts
+                                .submissions
+                                .values()
+                                .find(|record| record.holds(&input_id));
+                            self.recorded_draft_context(&input_id, submission)
+                        });
+                    self.retain_draft(identity(), current.content.clone(), context, false);
                 }
                 let current = &mut self.state.inputs[position];
                 current.content = content;
@@ -161,6 +173,7 @@ impl Stored {
         {
             return Ok(());
         }
+        self.check_draft_binding(&input_id, &context, true)?;
         if !self
             .state
             .inputs
@@ -191,17 +204,7 @@ impl Stored {
         let Some(receipt) = self.drafts.native.get_mut(context.conversation_id()) else {
             return;
         };
-        if let Some(follow) = receipt.following.take()
-            && !self
-                .state
-                .bindings
-                .iter()
-                .any(|binding| &binding.context != context && binding.input_id == follow.id)
-        {
-            self.state
-                .inputs
-                .retain(|input| input.id != follow.id || input.revision != follow.revision);
-        }
+        receipt.following = None;
         receipt.eligible = false;
     }
 
@@ -214,6 +217,9 @@ impl Stored {
             .collect();
         self.drafts
             .updated
+            .retain(|id, _| live.contains(id.as_str()));
+        self.drafts
+            .origins
             .retain(|id, _| live.contains(id.as_str()));
         let mut counts = BTreeMap::<String, usize>::new();
         // Receipts are appended on saves, so traverse newest first.
@@ -232,22 +238,27 @@ impl Stored {
     pub(super) fn reconcile_drafts(&mut self, previous: &Stored) {
         self.prune_draft_records();
         let now = timestamp();
+        let mut detached = Vec::new();
         for input in &self.state.inputs {
             let changed =
                 previous.state.inputs.iter().find(|old| old.id == input.id) != Some(input);
-            let unbound = previous
-                .state
-                .bindings
-                .iter()
-                .any(|binding| binding.input_id == input.id)
-                && !self
-                    .state
-                    .bindings
-                    .iter()
-                    .any(|binding| binding.input_id == input.id);
+            let unbound = if self.input_binding(&input.id).is_some() {
+                self.drafts.origins.remove(&input.id);
+                false
+            } else if let Some(binding) = previous.input_binding(&input.id) {
+                if nonempty(&input.content) {
+                    detached.push((input.id.clone(), binding.context.clone()));
+                }
+                true
+            } else {
+                false
+            };
             if changed || unbound {
                 self.drafts.updated.insert(input.id.clone(), now);
             }
+        }
+        for (id, context) in detached {
+            self.record_detached_draft(&id, &context);
         }
         for (conversation, receipt) in &mut self.drafts.native {
             if let Some(follow) = &receipt.following {
@@ -282,6 +293,14 @@ impl Stored {
             if !nonempty(&input.content) {
                 continue;
             }
+            let submission = self
+                .drafts
+                .submissions
+                .values()
+                .find(|record| record.holds(&input.id));
+            if submission.is_some_and(|record| record.holds_unselectable(&input.id)) {
+                continue;
+            }
             let native = self.drafts.native.iter().find(|(_, receipt)| {
                 receipt.eligible
                     && receipt
@@ -289,25 +308,34 @@ impl Stored {
                         .as_ref()
                         .is_some_and(|follow| follow.id == input.id)
             });
-            let (source, conversation_id, conversation_title, action) =
+            let (context, source, conversation_title, action) =
                 if let Some((conversation, receipt)) = native {
                     (
+                        Some(ComposerContextKey::Conversation {
+                            owner_id: state.owner_id.clone(),
+                            conversation_id: conversation.clone(),
+                        }),
                         ComposerDraftSource::Codex,
-                        Some(conversation.clone()),
                         receipt.title.clone(),
                         ComposerDraftAction::OpenConversation {
                             runtime_id: receipt.runtime_id.clone(),
                             conversation_id: conversation.clone(),
                         },
                     )
-                } else if !state
-                    .bindings
-                    .iter()
-                    .any(|binding| binding.input_id == input.id)
-                {
+                } else if self.input_binding(&input.id).is_none() {
+                    let unknown = submission.is_some()
+                        || self
+                            .drafts
+                            .origins
+                            .get(&input.id)
+                            .is_some_and(|origin| origin.outcome_unknown);
                     (
-                        ComposerDraftSource::Retained,
-                        None,
+                        self.recorded_draft_context(&input.id, submission),
+                        if unknown {
+                            ComposerDraftSource::SubmissionUnknown
+                        } else {
+                            ComposerDraftSource::Retained
+                        },
                         None,
                         ComposerDraftAction::BindInput {
                             input_id: input.id.clone(),
@@ -336,7 +364,13 @@ impl Stored {
             entries.push(ComposerDraftEntry {
                 input_id: input.id.clone(),
                 source,
-                conversation_id,
+                conversation_id: match &context {
+                    Some(ComposerContextKey::Conversation {
+                        conversation_id, ..
+                    }) => Some(conversation_id.clone()),
+                    _ => None,
+                },
+                context,
                 conversation_title,
                 summary: summary.chars().take(120).collect(),
                 updated_at_unix_ms: self.drafts.updated.get(&input.id).copied().unwrap_or(0),

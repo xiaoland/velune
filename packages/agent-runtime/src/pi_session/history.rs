@@ -25,6 +25,7 @@ impl PiSession {
                 runtime_id: runtime_id.into(),
                 model_record_key,
                 snapshot: HistorySnapshot::Awaiting,
+                preserve_title: false,
                 deadline: None,
             }),
         )?;
@@ -52,6 +53,7 @@ impl PiSession {
                     runtime_id: runtime_id.into(),
                     model_record_key,
                     snapshot: HistorySnapshot::Awaiting,
+                    preserve_title: false,
                     deadline: None,
                 }),
             )?,
@@ -152,14 +154,19 @@ impl PiSession {
                 can_rename: false,
                 can_delete: false,
                 id: id.clone(),
-                title: crate::conversation::conversation_title(
-                    messages["nativeSession"]["name"].as_str(),
-                    None,
-                ),
-                created_at_unix_ms: previous.and_then(|c| c.created_at_unix_ms),
+                title: previous
+                    .filter(|conversation| request.preserve_title && conversation.id == id)
+                    .map(|conversation| conversation.title.clone())
+                    .unwrap_or_else(|| {
+                        crate::conversation::conversation_title(
+                            messages["nativeSession"]["name"].as_str(),
+                            None,
+                        )
+                    }),
+                created_at_unix_ms: messages["nativeSession"]["createdUnixMs"].as_i64(),
                 updated_at_unix_ms: previous.and_then(|c| c.updated_at_unix_ms),
                 runtime_id,
-                cwd: previous.and_then(|c| c.cwd.clone()),
+                cwd: messages["nativeSession"]["cwd"].as_str().map(str::to_owned),
                 parent_conversation_id: None,
                 fork_parent_id: previous
                     .filter(|conversation| conversation.id == id)

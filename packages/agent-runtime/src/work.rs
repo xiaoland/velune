@@ -17,6 +17,14 @@ pub struct BackgroundTask {
     pub parent_conversation_id: Option<String>,
     pub conversation_id: Option<String>,
     pub state: BackgroundState,
+    pub kind: BackgroundWorkKind,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BackgroundWorkKind {
+    Task,
+    Subagent,
+    Unknown,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

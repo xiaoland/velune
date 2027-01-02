@@ -99,7 +99,8 @@ pub struct PiProjection {
     failed_message_id: Option<String>,
     usage_before_failed_reply: Option<(String, Option<TurnUsage>)>,
     manual_compaction: Option<String>,
-    compaction_notice: Option<Message>,
+    active_compaction_id: Option<String>,
+    pending_compactions: std::collections::BTreeMap<String, Option<String>>,
     compaction_aborted: bool,
 }
 
@@ -171,7 +172,8 @@ impl PiProjection {
             failed_message_id: None,
             usage_before_failed_reply: None,
             manual_compaction: None,
-            compaction_notice: None,
+            active_compaction_id: None,
+            pending_compactions: Default::default(),
             compaction_aborted: false,
         }
     }
@@ -200,7 +202,6 @@ impl PiProjection {
 
     pub fn begin_turn(&mut self) {
         self.usage_before_failed_reply = None;
-        self.compaction_notice = None;
         self.terminal = None;
         if let Some(snapshot) = &mut self.snapshot {
             snapshot.executions.begin(ExecutionKind::UserTurn, false);
@@ -283,6 +284,7 @@ impl PiProjection {
                 id: format!("prompt-error-{}", self.next_message_id),
                 role: MessageRole::System,
                 timestamp_unix_ms: None,
+                timestamp_is_observed: false,
                 blocks: vec![MessageBlock::Notice {
                     text: detail.into(),
                 }],
@@ -334,7 +336,11 @@ impl PiProjection {
 
     pub fn invalidate_history(&mut self) {
         self.history_synchronized = false;
-        self.compaction_notice = None;
+    }
+
+    pub(crate) fn discard_unconfirmed_compactions(&mut self) {
+        self.pending_compactions.clear();
+        self.active_compaction_id = None;
     }
 
     pub(crate) fn is_manually_compacting(&self) -> bool {
@@ -343,7 +349,7 @@ impl PiProjection {
 
     pub fn begin_compaction(&mut self, command_id: String) {
         self.manual_compaction = Some(command_id);
-        self.compaction_notice = None;
+        self.active_compaction_id = None;
         self.compaction_aborted = false;
         self.terminal = None;
         self.lifecycle = Lifecycle::Running;
@@ -365,10 +371,11 @@ impl PiProjection {
     }
 }
 
-fn retain_diagnostics(
+fn retain_local_messages(
     old: &[Message],
     messages: &mut Vec<Message>,
     confirmations: &[crate::conversation::MessageIdentityConfirmation],
+    pending_compactions: &std::collections::BTreeMap<String, Option<String>>,
 ) {
     use std::collections::HashMap;
     let mut positions: HashMap<_, _> = messages
@@ -383,13 +390,22 @@ fn retain_diagnostics(
     }
     let mut notices: HashMap<usize, Vec<Message>> = HashMap::new();
     let mut anchor = Some(0);
+    let mut last_position = 0;
     for message in old {
-        if message.id.starts_with("pi-diagnostic-") {
+        if pending_compactions.contains_key(&message.id) {
+            notices
+                .entry(last_position)
+                .or_default()
+                .push(message.clone());
+        } else if message.id.starts_with("pi-diagnostic-") {
             if let Some(position) = anchor {
                 notices.entry(position).or_default().push(message.clone());
             }
         } else if message.id != "pi-auto-retry" {
             anchor = positions.get(message.id.as_str()).copied();
+            if let Some(position) = anchor {
+                last_position = position;
+            }
         }
     }
     let native = std::mem::take(messages);

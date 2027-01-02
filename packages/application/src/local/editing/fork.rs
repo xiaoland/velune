@@ -5,15 +5,19 @@ mod copy;
 
 pub(crate) struct ForkRead(ForkInput);
 
+struct ForkRequest {
+    original: ConversationSnapshot,
+    message_id: String,
+    target: planning::HistoryTarget,
+}
+
 enum ForkInput {
     Cohub(Box<CohubForkRead>),
     Translation(Box<super::translation::TranslationWork>),
-    Copy(Box<ForkCopyWork>, String),
+    Copy(Box<ForkCopyWork>, Box<ForkRequest>),
     Native {
         read: browsing::HistoryRead,
-        runtime_id: String,
-        conversation_id: String,
-        message_id: String,
+        request: Box<ForkRequest>,
     },
 }
 
@@ -22,12 +26,13 @@ pub(crate) struct LoadedFork(ForkOutput);
 enum ForkOutput {
     Cohub(LoadedCohubFork),
     Translation(super::translation::LoadedTranslation),
-    Copy(Box<Result<LoadedForkCopy, NativeForkFailure>>, String),
+    Copy(
+        Box<Result<LoadedForkCopy, NativeForkFailure>>,
+        Box<ForkRequest>,
+    ),
     Native {
         history: browsing::LoadedHistory,
-        runtime_id: String,
-        conversation_id: String,
-        message_id: String,
+        request: Box<ForkRequest>,
     },
 }
 
@@ -36,22 +41,10 @@ impl ForkRead {
         let output = match self.0 {
             ForkInput::Cohub(work) => ForkOutput::Cohub(work.load()?),
             ForkInput::Translation(work) => ForkOutput::Translation(work.load()?),
-            ForkInput::Copy(work, message_id) => {
-                ForkOutput::Copy(Box::new(work.load()), message_id)
-            }
-            ForkInput::Native {
-                read,
-                runtime_id,
-                conversation_id,
-                message_id,
-            } => {
-                let history = read.load_with_context(&conversation_id, None)?;
-                ForkOutput::Native {
-                    history,
-                    runtime_id,
-                    conversation_id,
-                    message_id,
-                }
+            ForkInput::Copy(work, request) => ForkOutput::Copy(Box::new(work.load()), request),
+            ForkInput::Native { read, request } => {
+                let history = read.load_with_context(&request.original.conversation.id, None)?;
+                ForkOutput::Native { history, request }
             }
         };
         Ok(LoadedFork(output))
@@ -73,7 +66,11 @@ impl LoadedFork {
     pub(crate) fn created_in_worker(&self) -> bool {
         match &self.0 {
             ForkOutput::Cohub(_) => true,
-            ForkOutput::Copy(copy, _) => copy.as_ref().is_ok(),
+            ForkOutput::Translation(fork) => fork.created_in_worker(),
+            ForkOutput::Copy(copy, _) => match copy.as_ref() {
+                Ok(_) => true,
+                Err(failure) => failure.copied,
+            },
             _ => false,
         }
     }
@@ -84,8 +81,8 @@ struct CohubForkRead {
     config: velune_agent_runtime::cohub::CohubConfig,
     preparation: super::super::runtime_execution::ExecutionPreparation,
     native_id: String,
-    turn_id: String,
-    older_source: Option<browsing::HistoryRead>,
+    plan: HistoryOperationPlan,
+    read: browsing::HistoryRead,
     title: String,
     human_initiated: bool,
 }
@@ -102,28 +99,18 @@ impl CohubForkRead {
         if let Some(key) = self.preparation.prepare()? {
             self.config.resources_directory = key.directory().to_owned();
         }
-        if let Some(read) = self.older_source {
-            let loaded = read.load()?;
-            if !loaded.snapshot.messages.iter().any(|message| {
-                message.completed && cohub_fork_turn_id(message) == Some(self.turn_id.as_str())
-            }) {
-                return Err(fork_source_changed());
-            }
-        }
-        let (space_id, read) = velune_agent_runtime::cohub::fork_conversation(
-            &self.config,
-            self.source.runtime_id(),
-            &self.native_id,
-            &self.turn_id,
-            &self.title,
-        )
-        .map_err(|error| {
-            if error.code() == "fork_created" {
-                RuntimeError::operation_indeterminate(error.to_string())
-            } else {
-                RuntimeError::context("Cohub 会话分叉", error)
-            }
-        })?;
+        let point = self
+            .plan
+            .target()?
+            .resolve_cohub(&self.read.load()?.snapshot)?;
+        let (space_id, read) = point
+            .copy_cohub(
+                &self.config,
+                self.source.runtime_id(),
+                &self.native_id,
+                &self.title,
+            )
+            .map_err(super::super::native_composition::fork_failure)?;
         Ok(LoadedCohubFork {
             source: self.source,
             space_id,
@@ -136,12 +123,36 @@ impl CohubForkRead {
 pub(super) struct NativeForkFailure {
     pub(super) error: RuntimeError,
     copied: bool,
+    safe_to_rebuild: bool,
+}
+impl NativeForkFailure {
+    pub(super) fn can_rebuild(&self) -> bool {
+        self.safe_to_rebuild
+    }
+
+    fn from_native(error: velune_agent_runtime::native::Error) -> Self {
+        let safe_to_rebuild = error.rewind_safe_to_rebuild();
+        Self {
+            error: super::super::native_composition::fork_failure(error),
+            copied: !safe_to_rebuild,
+            safe_to_rebuild,
+        }
+    }
+
+    fn after_copy(error: RuntimeError) -> Self {
+        Self {
+            error,
+            copied: true,
+            safe_to_rebuild: false,
+        }
+    }
 }
 impl From<RuntimeError> for NativeForkFailure {
     fn from(error: RuntimeError) -> Self {
         Self {
             error,
             copied: false,
+            safe_to_rebuild: false,
         }
     }
 }
@@ -157,21 +168,18 @@ enum ForkCopy {
         config: Box<pi::Config>,
         read: browsing::HistoryRead,
         native_id: String,
-        entry: String,
-        through: Option<String>,
+        point: NativeHistoryPoint,
         selection: Option<crate::ModelSelection>,
     },
     Codex {
         session: Box<Session>,
         native_id: String,
         cwd: Option<PathBuf>,
-        through: String,
-        edit: bool,
+        point: NativeHistoryPoint,
     },
     Claude {
         session: Box<Session>,
-        message_id: String,
-        edit: bool,
+        point: NativeHistoryPoint,
     },
 }
 
@@ -184,38 +192,6 @@ pub(in crate::local) struct LoadedForkCopy {
 enum ForkCopyTarget {
     Pi(Box<browsing::LoadedHistory>, Option<crate::ModelSelection>),
     Adapter(Box<Session>),
-}
-
-#[derive(Clone, Copy)]
-pub(super) enum ForkBoundary {
-    ThroughTurn,
-    BeforeTurn,
-}
-
-fn cohub_fork_turn_id(message: &Message) -> Option<&str> {
-    let turn_id = message.id.strip_prefix("cohub-user:")?;
-    (message.role == MessageRole::User && message.branch_point.as_deref() == Some(turn_id))
-        .then_some(turn_id)
-}
-
-pub(super) fn codex_fork_point(
-    snapshot: &ConversationSnapshot,
-    message_id: &str,
-    boundary: ForkBoundary,
-) -> Result<String, RuntimeError> {
-    let points = CodexForkPoints::new(snapshot);
-    match boundary {
-        ForkBoundary::ThroughTurn => points.through(message_id).ok_or_else(fork_source_changed),
-        ForkBoundary::BeforeTurn => points
-            .before(message_id)
-            .ok_or_else(|| RuntimeError::invalid("没有可独立复制的上文")),
-    }
-    .map(str::to_owned)
-}
-
-fn native_fork_may_exist(error: &RuntimeError) -> bool {
-    matches!(error, RuntimeError::Contract(failure)
-        if matches!(failure.code.as_str(), "fork_created" | "fork_outcome_unknown" | "timeout" | "transport"))
 }
 
 pub(super) fn fork_source_changed() -> RuntimeError {
@@ -245,77 +221,32 @@ pub(super) fn fork_title(source: &str, existing: &[String]) -> String {
 }
 
 impl CoreRuntime {
-    pub(in crate::local) fn forkable_turn_users(
-        &self,
-        snapshot: &ConversationSnapshot,
-    ) -> std::collections::BTreeSet<String> {
-        if snapshot.conversation.parent_conversation_id.is_some() {
-            return Default::default();
-        }
-        let runtime = self
-            .resolve_runtime_address(&snapshot.conversation.runtime_id)
-            .configured_instance()
-            .ok();
-        if let Some(runtime) = runtime.filter(|runtime| runtime.type_id == RuntimeKind::Cohub) {
-            return if snapshot.context_runtime_id == snapshot.conversation.runtime_id
-                && self.link_of(&snapshot.conversation.id).is_none()
-                && self.runtime_execution_enabled(runtime)
-            {
-                snapshot
-                    .messages
-                    .iter()
-                    .filter(|message| cohub_fork_turn_id(message).is_some())
-                    .map(|message| message.id.clone())
-                    .collect()
-            } else {
-                Default::default()
-            };
-        }
-        let link = self.link_of(&snapshot.conversation.id);
-        let simple = self.simple_source(&snapshot.conversation.id);
-        let branching = runtime.and_then(|runtime| Branching::of(runtime.type_id));
-        if (simple && branching.is_none()) || (!simple && !self.translatable(snapshot)) {
-            return Default::default();
-        }
-        let mut points = None;
-        let mut execution_ends = None;
-        snapshot
+    pub(in crate::local) fn stamp_forkable_turns(&self, snapshot: &mut ConversationSnapshot) {
+        let plans = planning::ForkPlanning::new(self, snapshot);
+        let forkable: Vec<_> = snapshot
             .transcript_turns
             .iter()
-            .filter(|turn| !turn.is_running)
-            .filter(|turn| {
-                let id = &turn.user_message_id;
-                let source = if let Some(link) = link.filter(|_| !simple) {
-                    let Some((index, _)) = segment_message_id(id, link.segments.len()) else {
-                        return false;
-                    };
-                    Branching::of(link.segments[index].runtime_type_id)
-                } else {
-                    branching
-                };
-                match source {
-                    Some(Branching::Claude | Branching::Pi) => execution_ends
-                        .get_or_insert_with(|| snapshot.execution_ends())
-                        .get(id.as_str())
-                        .is_some_and(|end| {
-                            source == Some(Branching::Claude) || end.record.replay_through.is_some()
-                        }),
-                    Some(Branching::Codex) => points
-                        .get_or_insert_with(|| CodexForkPoints::new(snapshot))
-                        .through(id)
-                        .is_some(),
-                    _ => true,
-                }
+            .map(|turn| {
+                plans
+                    .operation(&turn.user_message_id, None, false)
+                    .target()
+                    .is_ok()
             })
-            .map(|turn| turn.user_message_id.clone())
-            .collect()
+            .collect();
+        for (turn, can_fork) in snapshot.transcript_turns.iter_mut().zip(forkable) {
+            turn.can_fork = can_fork;
+        }
     }
 
-    pub(in crate::local) fn stamp_forkable_turns(&self, snapshot: &mut ConversationSnapshot) {
-        let forkable = self.forkable_turn_users(snapshot);
-        for turn in &mut snapshot.transcript_turns {
-            turn.can_fork = forkable.contains(&turn.user_message_id);
-        }
+    fn history_fork_plan(
+        &self,
+        current: &ConversationSnapshot,
+        message_id: &str,
+    ) -> HistoryOperationPlan {
+        let older = self.session.history_window.as_ref().is_some_and(|window| {
+            window.older.is_some() && window.source.kind() == RuntimeKind::Cohub
+        });
+        planning::ForkPlanning::new(self, current).operation(message_id, None, older)
     }
 
     pub(in crate::local) fn forkable(&self, snapshot: &ConversationSnapshot) -> bool {
@@ -337,115 +268,63 @@ impl CoreRuntime {
         }
     }
 
-    fn forkable_snapshot(
+    fn fork_snapshot(
         &mut self,
         runtime_id: &str,
         conversation_id: &str,
-        message_id: &str,
     ) -> Result<ConversationSnapshot, RuntimeError> {
-        let current = self
-            .current_snapshot()
+        self.current_snapshot()
             .filter(|snapshot| {
                 snapshot.conversation.id == conversation_id
                     && snapshot.conversation.runtime_id == runtime_id
             })
-            .ok_or_else(|| RuntimeError::invalid("会话未打开"))?;
-        self.check_handoff_input(&current)?;
-        let cohub_older = self.session.history_window.as_ref().is_some_and(|window| {
-            window.older.is_some()
-                && window.source.kind() == RuntimeKind::Cohub
-                && !current
-                    .messages
-                    .iter()
-                    .any(|message| message.id == message_id)
-                && message_id
-                    .strip_prefix("cohub-user:")
-                    .is_some_and(|id| !id.is_empty())
-        });
-        if !cohub_older && !self.forkable_turn_users(&current).contains(message_id) {
-            return Err(RuntimeError::invalid("会话当前不能分叉"));
-        }
-        Ok(current)
-    }
-
-    fn native_fork_message_id<'a>(
-        &self,
-        current: &ConversationSnapshot,
-        message_id: &'a str,
-    ) -> Option<&'a str> {
-        let conversation_id = &current.conversation.id;
-        if self.simple_source(conversation_id) {
-            Some(if self.link_of(conversation_id).is_some() {
-                message_id.strip_prefix("segment-0:").unwrap_or(message_id)
-            } else {
-                message_id
-            })
-        } else {
-            self.link_of(conversation_id).and_then(|link| {
-                let (index, id) = segment_message_id(message_id, link.segments.len())?;
-                let segment = &link.segments[index];
-                (index + 1 == link.segments.len()
-                    && segment.cutoff.is_none()
-                    && !segment.deleted
-                    && segment.runtime_instance_id == current.context_runtime_id)
-                    .then_some(id)
-            })
-        }
+            .ok_or_else(|| RuntimeError::invalid("会话未打开"))
     }
 
     fn fork_message_with_history(
         &mut self,
-        runtime_id: &str,
-        conversation_id: &str,
-        message_id: &str,
+        request: Box<ForkRequest>,
         fresh: browsing::HistorySnapshot,
     ) -> Result<ForkStep, RuntimeError> {
-        let current = self.forkable_snapshot(runtime_id, conversation_id, message_id)?;
-        if self
-            .resolve_runtime_address(runtime_id)
+        let original = &request.original;
+        let current =
+            self.fork_snapshot(&original.conversation.runtime_id, &original.conversation.id)?;
+        request
+            .target
+            .verify_displayed_input(original, &request.message_id, &current)?;
+        if let Some(projection) = &self.session.logical_projection
+            && let Some((index, segment)) = projection.active_segment(&fresh.conversation.id)
+        {
+            let source = self
+                .owned_native_snapshot()?
+                .ok_or_else(fork_source_changed)?;
+            projection
+                .verify_tail(index, &source.messages)
+                .map_err(continuation::SegmentGap::into_error)?;
+            continuation::verify_segment(segment, &fresh.messages)
+                .map_err(continuation::SegmentGap::into_error)?;
+        }
+        let kind = self
+            .resolve_runtime_address(&fresh.context_runtime_id)
             .configured_instance()?
-            .type_id
-            == RuntimeKind::Cohub
-        {
-            return Err(RuntimeError::invalid("Cohub 分叉须由历史线程执行"));
+            .type_id;
+        let resolved = request
+            .target
+            .resolve_fork(original, &request.message_id, &fresh, kind)?;
+        if let HistoryOperationPlan::Native(point) = resolved {
+            let selection = self.session.model_selection.clone().unwrap_or_else(|| {
+                fresh
+                    .model_record_key
+                    .clone()
+                    .map(|model_record_key| crate::ModelSelection::Managed { model_record_key })
+            });
+            let work = self.prepare_fork_copy(&fresh, point, selection)?;
+            return Ok(ForkStep::Read(ForkRead(ForkInput::Copy(
+                Box::new(work),
+                request,
+            ))));
         }
-        let native_id = self.native_fork_message_id(&current, message_id);
-        if let Some(id) = native_id
-            && let Some(source) = self.owned_native_snapshot()?
-        {
-            if let Some(projection) = &self.session.logical_projection
-                && let Some((index, segment)) = projection.active_segment(&fresh.conversation.id)
-            {
-                projection
-                    .verify_tail(index, &source.messages)
-                    .map_err(continuation::SegmentGap::into_error)?;
-                continuation::verify_segment(segment, &fresh.messages)
-                    .map_err(continuation::SegmentGap::into_error)?;
-            }
-            match self.native_fork_message(&source, id, fresh) {
-                Ok(work) => {
-                    return Ok(ForkStep::Read(ForkRead(ForkInput::Copy(
-                        Box::new(work),
-                        message_id.to_owned(),
-                    ))));
-                }
-                Err(NativeForkFailure {
-                    error,
-                    copied: true,
-                }) => return Err(error),
-                Err(NativeForkFailure { error, .. }) => {
-                    if matches!(
-                        error,
-                        RuntimeError::Busy(_) | RuntimeError::OutstandingWork(_)
-                    ) || matches!(&error, RuntimeError::Contract(failure) if failure.code == "fork_source_changed")
-                    {
-                        return Err(error);
-                    }
-                    tracing::warn!(target:"velune_application", event="conversation_fork_fallback", detail=%error);
-                }
-            }
-        }
-        self.translation_fork_read(current, message_id)
+        self.translation_fork_read(request.original, &request.message_id)
             .map(ForkStep::Read)
     }
 
@@ -468,85 +347,6 @@ impl CoreRuntime {
             super::translation::TranslationAction::Fork { selection },
         )?;
         Ok(ForkRead(ForkInput::Translation(Box::new(work))))
-    }
-
-    #[allow(
-        clippy::result_large_err,
-        reason = "The fork result is already boxed for transport and carries both the original error and copy progress"
-    )]
-    fn native_fork_message(
-        &mut self,
-        current: &ConversationSnapshot,
-        message_id: &str,
-        fresh: browsing::HistorySnapshot,
-    ) -> Result<ForkCopyWork, NativeForkFailure> {
-        let runtime_id = current.context_runtime_id.as_str();
-        let branching = Branching::of(
-            self.resolve_runtime_address(runtime_id)
-                .configured_instance()?
-                .type_id,
-        )
-        .ok_or_else(|| RuntimeError::invalid("此运行时不提供原生会话分叉"))?;
-        let native_id = &current.conversation.id;
-        if fresh.conversation.id != *native_id || fresh.conversation.runtime_id != runtime_id {
-            return Err(fork_source_changed().into());
-        }
-        let users: Vec<&Message> = fresh
-            .messages
-            .iter()
-            .filter(|message| message.role == MessageRole::User)
-            .collect();
-        let (ordinal, expected) = current
-            .messages
-            .iter()
-            .filter(|message| message.role == MessageRole::User)
-            .enumerate()
-            .find(|(_, message)| message.id == message_id)
-            .ok_or_else(|| RuntimeError::invalid("会话中没有这条用户消息"))?;
-        let ordinal = match branching {
-            Branching::Claude => claude_fork_user_index(current, &users, ordinal, expected)
-                .ok_or_else(fork_source_changed)?,
-            Branching::Pi => users
-                .iter()
-                .position(|message| message.id == expected.id)
-                .ok_or_else(fork_source_changed)?,
-            Branching::Codex => users
-                .iter()
-                .position(|message| {
-                    message.id == expected.id
-                        && message.branch_point == expected.branch_point
-                        && message.same_input_content(expected)
-                })
-                .ok_or_else(fork_source_changed)?,
-        };
-        verify_execution_fork(
-            current,
-            message_id,
-            &fresh,
-            &users[ordinal].id,
-            &users,
-            branching,
-        )?;
-        let message_id = users[ordinal].id.clone();
-        let selection = self.session.model_selection.clone().unwrap_or_else(|| {
-            fresh
-                .model_record_key
-                .clone()
-                .map(|model_record_key| crate::ModelSelection::Managed { model_record_key })
-        });
-        let through = if branching == Branching::Pi {
-            Some(
-                fresh
-                    .executions
-                    .record(&message_id)
-                    .and_then(|record| record.replay_through.clone())
-                    .ok_or_else(fork_source_changed)?,
-            )
-        } else {
-            None
-        };
-        self.prepare_fork_copy(&fresh, &message_id, selection, through, false)
-            .map_err(Into::into)
     }
 
     fn next_fork_title(&self, source: &ConversationSnapshot) -> String {
@@ -574,69 +374,42 @@ impl CoreRuntime {
         self.ensure_writer_reaped(runtime_id, conversation_id)?;
         let source = self.conversation_source_address(runtime_id, conversation_id)?;
         let runtime_id = source.source_runtime_id.as_str();
-        let current = self.forkable_snapshot(runtime_id, conversation_id, message_id)?;
+        let current = self.fork_snapshot(runtime_id, conversation_id)?;
+        let plan = self.history_fork_plan(&current, message_id);
+        let target = plan.target()?;
         if self
-            .resolve_runtime_address(runtime_id)
+            .resolve_runtime_address(target.runtime_id())
             .configured_instance()?
             .type_id
             == RuntimeKind::Cohub
         {
             return self
-                .prepare_cohub_fork(&current, message_id, human_initiated)
+                .prepare_cohub_fork(&current, plan, human_initiated)
                 .map(|work| ForkRead(ForkInput::Cohub(Box::new(work))));
         }
-        let Some(source) = self
-            .session
-            .projected()
-            .filter(|_| self.native_fork_message_id(&current, message_id).is_some())
-        else {
-            return self.translation_fork_read(current, message_id);
-        };
-        if Branching::of(
-            self.resolve_runtime_address(&source.context_runtime_id)
-                .configured_instance()?
-                .type_id,
-        )
-        .is_none()
-        {
+        if matches!(plan, HistoryOperationPlan::Rebuild(_)) {
             return self.translation_fork_read(current, message_id);
         }
-        let read =
-            self.prepare_history_read(&source.context_runtime_id, &source.conversation.id)?;
+        let (source_runtime, source_conversation) = target.source_address();
+        let read = self.prepare_history_read(source_runtime, source_conversation)?;
         Ok(ForkRead(ForkInput::Native {
             read,
-            runtime_id: runtime_id.into(),
-            conversation_id: conversation_id.into(),
-            message_id: message_id.into(),
+            request: Box::new(ForkRequest {
+                original: current,
+                message_id: message_id.into(),
+                target: target.clone(),
+            }),
         }))
     }
 
     fn prepare_cohub_fork(
         &mut self,
         current: &ConversationSnapshot,
-        message_id: &str,
+        plan: HistoryOperationPlan,
         human_initiated: bool,
     ) -> Result<CohubForkRead, RuntimeError> {
-        let runtime_id = &current.conversation.runtime_id;
-        let conversation_id = &current.conversation.id;
-        let selected = current
-            .messages
-            .iter()
-            .find(|message| message.id == message_id);
-        let (turn_id, older_source) = if let Some(message) = selected {
-            (
-                cohub_fork_turn_id(message).ok_or_else(fork_source_changed)?,
-                None,
-            )
-        } else {
-            let id = message_id
-                .strip_prefix("cohub-user:")
-                .ok_or_else(fork_source_changed)?;
-            (
-                id,
-                Some(self.prepare_history_read(runtime_id, conversation_id)?),
-            )
-        };
+        let (runtime_id, conversation_id) = plan.target()?.source_address();
+        let read = self.prepare_history_read(runtime_id, conversation_id)?;
         let runtime = self
             .resolve_runtime_address(runtime_id)
             .configured_instance()?;
@@ -650,8 +423,8 @@ impl CoreRuntime {
             config,
             preparation,
             native_id: native_id.into(),
-            turn_id: turn_id.into(),
-            older_source,
+            plan,
+            read,
             title: self.next_fork_title(current),
             human_initiated,
         })
@@ -661,35 +434,34 @@ impl CoreRuntime {
         match fork.0 {
             ForkOutput::Cohub(fork) => self.finish_cohub_fork(fork).map(ForkStep::completed),
             ForkOutput::Translation(fork) => self.finish_translation(fork).map(ForkStep::completed),
-            ForkOutput::Copy(copy, message_id) => {
+            ForkOutput::Copy(copy, request) => {
                 let current = self
                     .current_snapshot()
                     .ok_or_else(|| RuntimeError::invalid("会话未打开"))?;
                 match *copy {
                     Ok(copy) => {
-                        self.install_fork_copy(copy)?;
-                        self.name_fork(&current)?;
-                        self.snapshot_result().map(ForkStep::completed)
+                        self.open_fork_copy(copy)
+                            .map_err(|error| RuntimeError::copy_created_in("fork_open", error))?;
+                        self.finish_opened_fork(&request.original)
+                            .map(ForkStep::completed)
+                            .map_err(|error| RuntimeError::copy_created_in("fork_open", error))
                     }
-                    Err(NativeForkFailure {
-                        error,
-                        copied: true,
-                    }) => Err(error),
-                    Err(NativeForkFailure { error, .. }) => {
-                        tracing::warn!(target: "velune_application", event = "conversation_fork_fallback", detail = %error);
-                        self.translation_fork_read(current, &message_id)
+                    Err(failure) if failure.can_rebuild() => {
+                        tracing::warn!(target: "velune_application", event = "conversation_fork_fallback", detail = %failure.error);
+                        request.target.verify_displayed_input(
+                            &request.original,
+                            &request.message_id,
+                            &current,
+                        )?;
+                        self.translation_fork_read(request.original, &request.message_id)
                             .map(ForkStep::Read)
                     }
+                    Err(failure) => Err(failure.error),
                 }
             }
-            ForkOutput::Native {
-                history,
-                runtime_id,
-                conversation_id,
-                message_id,
-            } => {
+            ForkOutput::Native { history, request } => {
                 let fresh = self.finish_history_read(history)?;
-                self.fork_message_with_history(&runtime_id, &conversation_id, &message_id, fresh)
+                self.fork_message_with_history(request, fresh)
             }
         }
     }
@@ -724,6 +496,82 @@ impl CoreRuntime {
         self.focus_new();
         self.present_history(history, None);
         self.snapshot_result()
+    }
+
+    pub(super) fn finish_opened_fork(
+        &mut self,
+        source: &ConversationSnapshot,
+    ) -> Result<crate::SnapshotResult, RuntimeError> {
+        let title = self.next_fork_title(source);
+        let rename = match &mut self.session.active_state {
+            ActiveState::Pi(session) => {
+                // Naming is maintenance once the copied transcript is open. The
+                // owner processes its native receipt independently of the fork.
+                session.set_name(&title).map_err(|error| {
+                    session.report_rename_failure(&error);
+                    RuntimeError::pi_context("fork_name", "分叉会话命名", error)
+                })
+            }
+            state => state
+                .live_mut()
+                .ok_or_else(|| RuntimeError::invalid("分叉会话尚不可命名"))
+                .and_then(|live| {
+                    live.rename(&title)
+                        .map_err(|error| RuntimeError::runtime_operation("分叉会话命名", error))
+                }),
+        };
+        if let Err(error) = rename {
+            self.report_opened_fork_maintenance("fork_name", error);
+        }
+        if let Err(error) = self.sync_projection() {
+            self.report_opened_fork_maintenance("fork_refresh", error);
+        }
+        if let Err(error) = self.session.refresh_pending_native_fork() {
+            self.report_opened_fork_maintenance("fork_refresh", error);
+        }
+        let result = self.snapshot_result()?;
+        if result
+            .snapshot
+            .as_ref()
+            .is_none_or(|snapshot| snapshot.conversation.id == source.conversation.id)
+        {
+            return Err(RuntimeError::invalid("分叉会话尚未打开"));
+        }
+        Ok(result)
+    }
+
+    fn report_opened_fork_maintenance(&self, phase: &str, error: RuntimeError) {
+        let failure = crate::Failure::from(error);
+        let detail = velune_conversation::sanitize_upstream_explanation(
+            failure
+                .external_message
+                .as_deref()
+                .unwrap_or(&failure.message),
+        );
+        let conversation_id = self.session.conversation_id().unwrap_or_default();
+        tracing::warn!(target: "velune_application", event = "conversation_fork_maintenance_failed", conversation_id, phase, code = %failure.code, reason = %detail);
+        if let Some(telemetry) = &self.telemetry {
+            let _ = telemetry.record_problem(
+                &self.options.home_directory.to_string_lossy(),
+                velune_telemetry::DiagnosticProblem {
+                    id: super::super::failure_notice::failure_id(conversation_id, phase),
+                    occurred_at_unix_ms: crate::scheduled_tasks::now(),
+                    source: "执行会话".into(),
+                    detail,
+                    code: Some(failure.code.clone()),
+                    phase: Some(phase.into()),
+                    operation_id: None,
+                    peer_id: None,
+                    activity_key: None,
+                    resolved_at_unix_ms: None,
+                    failure_class: failure.class(),
+                    title: None,
+                    explanation: None,
+                    recovery: None,
+                    shutdown_work_ids: Vec::new(),
+                },
+            );
+        }
     }
 
     pub(super) fn name_fork(&mut self, source: &ConversationSnapshot) -> Result<(), RuntimeError> {

@@ -386,12 +386,13 @@ WORKSPACE_CHECKS = {
     'change-review': ['--check-background-tasks'],
     'side-chat': ['--check-native-side-chat'],
     'xurl-copy': ['--check-xurl-copy'],
+    'new-tab': ['--check-new-tab'],
 }
 
 
 def main():
     parser = argparse.ArgumentParser(description='Run production native composer checks in an owned background-only copy.')
-    parser.add_argument('check', choices=['composer', 'editor', 'runtime-editor', 'runtime-workspaces', 'device-settings', 'wave4-settings', 'cohub-ui', 'usage-info', 'history-window', 'codex-window', 'model-auto-compaction', 'fork', 'fork-send', 'claude-compact-edit', 'queued-editor', 'queue-withdrawal', 'owner-events', 'archived', 'palette-ime', 'palette-search', 'pagination', 'restored-tab-titles', 'mark-read-evidence', 'mark-read-common', 'continuation', 'targets', 'tabs', 'ownership', 'geometry', 'controls', 'background', 'experience', 'appearance-zoom', 'aggregated-list', 'recovery', 'compaction', 'sidebar', 'provider-analytics', 'background-notifications', 'notification-navigation', 'sidebar-toolbar', 'pane-headers', 'outgoing-submissions', 'late-send-echo', 'mac-busy-gate', 'transcript', 'shell-motion', 'dock-focus', 'telemetry-shutdown', 'file-links', 'requests', 'interactions', 'drag-provider', 'typography', 'admission', 'navigation', 'group-creation', 'project-library', *WORKSPACE_CHECKS])
+    parser.add_argument('check', choices=['composer', 'editor', 'runtime-editor', 'runtime-workspaces', 'device-settings', 'wave4-settings', 'cohub-ui', 'usage-info', 'history-window', 'codex-window', 'model-auto-compaction', 'fork', 'fork-send', 'claude-compact-edit', 'queued-editor', 'queue-withdrawal', 'owner-events', 'archived', 'palette-ime', 'palette-search', 'pagination', 'restored-tab-titles', 'mark-read-evidence', 'mark-read-common', 'continuation', 'targets', 'tabs', 'ownership', 'geometry', 'controls', 'background', 'experience', 'appearance-zoom', 'aggregated-list', 'recovery', 'compaction', 'sidebar', 'provider-analytics', 'background-notifications', 'notification-navigation', 'sidebar-toolbar', 'pane-headers', 'outgoing-submissions', 'late-send-echo', 'mac-busy-gate', 'transcript', 'shell-motion', 'dock-focus', 'telemetry-shutdown', 'problem-journal', 'file-links', 'requests', 'interactions', 'drag-provider', 'typography', 'admission', 'navigation', 'group-creation', 'project-library', *WORKSPACE_CHECKS])
     parser.add_argument('--app', type=Path, default=app_bundle_path(ROOT, 'dev'))
     parser.add_argument('--output', type=Path, help='create this new evidence directory exclusively')
     parser.add_argument('--dark', action='store_true')
@@ -585,6 +586,8 @@ def run_check(args, app, output, receipt, started):
             'admission': ['--check-message-experience', '--experience-admission-only'],
             'navigation': ['--check-message-experience', '--experience-navigation-only'],
             'group-creation': ['--check-group-creation'],
+            'telemetry-shutdown': ['--check-telemetry-shutdown'],
+            'problem-journal': ['--check-problem-journal'],
         }
         if args.check in named_flags:
             flags = named_flags[args.check]
@@ -691,8 +694,6 @@ def run_check(args, app, output, receipt, started):
             flags = ['--check-pane-headers']
         if args.check == 'sidebar-toolbar':
             flags = ['--check-sidebar-toolbar']
-        if args.check == 'telemetry-shutdown':
-            flags = ['--check-telemetry-shutdown']
         if args.check == 'transcript':
             flags = ['--check-message-experience', '--experience-native-row-order-only']
         elif args.check == 'shell-motion':

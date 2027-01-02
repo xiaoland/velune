@@ -1,4 +1,4 @@
-use crate::runtime::{WireEvent, send_json};
+use crate::runtime::{FailureOrigin, FailureResponse, WireEvent, generated_failure, send_json};
 use eventsource_stream2::Eventsource;
 use futures_util::{StreamExt, stream};
 use serde_json::json;
@@ -57,20 +57,30 @@ fn converted_meta(mut meta: ResponseMeta, streaming: bool) -> ResponseMeta {
     meta
 }
 
-async fn interrupted(sender: &mpsc::Sender<WireEvent>, committed: bool, code: &'static str) {
+async fn interrupted(
+    sender: &mpsc::Sender<WireEvent>,
+    protocol: Protocol,
+    committed: bool,
+    code: &'static str,
+) {
     tracing::warn!(event = "gateway_translation_failed", code, committed);
     if committed {
         let _ = sender.send(WireEvent::Failed).await;
     } else {
-        send_json(sender, ResponseBody {
-            meta: ResponseMeta { status: 502, headers: vec![Header { name: "content-type".into(), value: "application/json".into() }] },
-            body: Payload::new(json!({"error":{"message":"upstream protocol conversion interrupted", "code":code}}).to_string().into_bytes()),
-        }).await;
+        let failure = generated_failure(
+            protocol,
+            502,
+            Some("upstream protocol conversion interrupted"),
+            Some(json!(code)),
+            FailureOrigin::Consequence,
+        );
+        let _ = sender.send(WireEvent::Failure(failure)).await;
     }
 }
 
 pub(super) async fn deliver(
     mut plan: PreparedTranslation,
+    protocol: Protocol,
     model: String,
     streaming: bool,
     mut receiver: mpsc::Receiver<WireEvent>,
@@ -80,7 +90,7 @@ pub(super) async fn deliver(
         return false;
     };
     let WireEvent::Headers(meta) = first else {
-        interrupted(&sender, false, "upstream_headers_missing").await;
+        interrupted(&sender, protocol, false, "upstream_headers_missing").await;
         return false;
     };
     if !(200..300).contains(&meta.status) || !streaming {
@@ -89,20 +99,17 @@ pub(super) async fn deliver(
             match event {
                 WireEvent::Body(chunk) => bytes.extend(chunk),
                 _ => {
-                    interrupted(&sender, false, "upstream_body_interrupted").await;
+                    interrupted(&sender, protocol, false, "upstream_body_interrupted").await;
                     return false;
                 }
             }
         }
         if !(200..300).contains(&meta.status) {
-            send_json(
-                &sender,
-                ResponseBody {
-                    meta,
-                    body: Payload::new(bytes),
-                },
-            )
-            .await;
+            let failure = FailureResponse::upstream(ResponseBody {
+                meta,
+                body: Payload::new(bytes),
+            });
+            let _ = sender.send(WireEvent::Failure(failure)).await;
             return false;
         }
         let body = match serde_json::from_slice(&bytes)
@@ -111,7 +118,7 @@ pub(super) async fn deliver(
         {
             Some(value) => value,
             None => {
-                interrupted(&sender, false, "invalid_upstream_json").await;
+                interrupted(&sender, protocol, false, "invalid_upstream_json").await;
                 return false;
             }
         };
@@ -146,7 +153,13 @@ pub(super) async fn deliver(
     let mut translator = match plan.stream(model) {
         Ok(translator) => translator,
         Err(_) => {
-            interrupted(&sender, false, "translation_stream_initialization_failed").await;
+            interrupted(
+                &sender,
+                protocol,
+                false,
+                "translation_stream_initialization_failed",
+            )
+            .await;
             return false;
         }
     };
@@ -155,14 +168,20 @@ pub(super) async fn deliver(
         let output = match event {
             Ok(event) => translator.push_event(&event.event, &event.data),
             Err(_) => {
-                interrupted(&sender, meta.is_none(), "upstream_stream_interrupted").await;
+                interrupted(
+                    &sender,
+                    protocol,
+                    meta.is_none(),
+                    "upstream_stream_interrupted",
+                )
+                .await;
                 return false;
             }
         };
         let output = match output {
             Ok(bytes) => bytes,
             Err(_) => {
-                interrupted(&sender, meta.is_none(), "invalid_upstream_event").await;
+                interrupted(&sender, protocol, meta.is_none(), "invalid_upstream_event").await;
                 return false;
             }
         };
@@ -180,7 +199,13 @@ pub(super) async fn deliver(
     let output = match translator.finish() {
         Ok(bytes) => bytes,
         Err(_) => {
-            interrupted(&sender, meta.is_none(), "upstream_terminal_missing").await;
+            interrupted(
+                &sender,
+                protocol,
+                meta.is_none(),
+                "upstream_terminal_missing",
+            )
+            .await;
             return false;
         }
     };

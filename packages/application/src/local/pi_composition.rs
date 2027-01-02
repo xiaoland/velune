@@ -124,7 +124,7 @@ pub(super) fn runnable_pi_model<'a>(
 ) -> Result<&'a ProviderModel, RuntimeError> {
     Ok(gateway
         .resolve_dispatch(id)
-        .map_err(|error| RuntimeError::invalid(error))?
+        .map_err(|reason| reason.failure())?
         .model())
 }
 
@@ -139,7 +139,7 @@ impl PiManagedModel {
         let protocol = pi_gateway_api(
             gateway
                 .resolve_dispatch(key)
-                .map_err(|error| RuntimeError::invalid(error))?
+                .map_err(|reason| reason.failure())?
                 .provider()
                 .protocol,
         );
@@ -217,7 +217,7 @@ pub(super) fn materialize_models(
                 .map_err(|error| RuntimeError::invalid(error))?;
             let routed = gateway
                 .resolve_dispatch(key)
-                .map_err(|error| RuntimeError::invalid(error))?;
+                .map_err(|reason| reason.failure())?;
             let model = routed.model();
             let name = match gateway.route(key) {
                 Some(route) => &route.name,

@@ -55,8 +55,8 @@ pub struct ListedConversation {
     pub unread: bool,
     pub archived: bool,
     pub project: Option<String>,
-    /// The one activity value the row shows: a running conversation is not
-    /// unread and offers no read-state menu (进行中/未读/已读).
+    /// Active means the conversation's own turn is running. Background work
+    /// does not hide its read state or disable the read-state menu.
     #[serde(default)]
     pub status: ConversationActivityStatus,
     #[serde(default)]
@@ -101,6 +101,9 @@ pub struct ConversationGroupSignals {
     pub running: u32,
     pub failed: u32,
     pub unread: u32,
+    /// Rows running only background work.
+    #[uniffi(default = 0)]
+    pub background_running: u32,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, uniffi::Record)]
 #[serde(rename_all = "camelCase")]
@@ -190,7 +193,11 @@ pub enum ConversationOrganizationChange {
     /// The user asserts the conversation is read; also settles a pending failure.
     MarkRead,
     /// The result tail reached the screen; read without settling the failure.
-    NoteDisplayed,
+    /// `viewing_ms` is how long this visit to the conversation has lasted, so the
+    /// host can tell a visit that began before the user marked it unread.
+    NoteDisplayed {
+        viewing_ms: u64,
+    },
     MarkUnread,
     MoveToProject {
         path: Option<String>,

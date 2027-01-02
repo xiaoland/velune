@@ -20,6 +20,7 @@ impl Application {
                 |core| {
                     core.send_turn_with_files(
                         TurnRequest {
+                            question_id: None,
                             submission_id,
                             cohub_source: velune_agent_runtime::cohub::CohubPromptSource::Human,
                             source_runtime_id,
@@ -74,6 +75,7 @@ impl Application {
                 files.as_ref(),
             )?),
             Turns::SteerTurn {
+                submission_id: _,
                 runtime_id,
                 conversation_id,
                 turn,
@@ -134,6 +136,7 @@ impl Application {
                 expected_revision,
                 selection,
                 turn,
+                ..
             } => Response::EditMessage(self.runtime.serve_live_control(
                 Focus::Conversation(conversation_id.clone()),
                 |core| {

@@ -339,6 +339,7 @@ fn check_d06_first_send(
             execute(
                 &app,
                 Command::SteerTurn {
+                    submission_id: None,
                     runtime_id: ID.into(),
                     conversation_id: id.clone(),
                     target_runtime_id: Some(ID.into()),

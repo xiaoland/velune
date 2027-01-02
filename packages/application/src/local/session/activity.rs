@@ -242,6 +242,15 @@ impl CoreRuntime {
             stop_target: view.stop_target(),
             can_stop_background,
             resumable: self.resumable(session, &head),
+            background_tasks_running: work
+                .iter()
+                .any(|task| task.kind == velune_agent_runtime::work::BackgroundWorkKind::Task),
+            subagents_running: work
+                .iter()
+                .any(|task| task.kind == velune_agent_runtime::work::BackgroundWorkKind::Subagent),
+            background_kind_unknown: work
+                .iter()
+                .any(|task| task.kind == velune_agent_runtime::work::BackgroundWorkKind::Unknown),
         };
         let tasks = work
             .iter()
@@ -345,6 +354,7 @@ impl ActivityFactSet {
                     if contribution.running {
                         ancestor.running = true;
                         ancestor.background_running = true;
+                        ancestor.subagents_running = true;
                     }
                     if contribution.attention_count > 0 {
                         ancestor.needs_attention = true;
@@ -428,6 +438,9 @@ fn merge_activity_fact(
     fact.running |= item.running;
     fact.own_running |= item.own_running;
     fact.background_running |= item.background_running;
+    fact.background_tasks_running |= item.background_tasks_running;
+    fact.subagents_running |= item.subagents_running;
+    fact.background_kind_unknown |= item.background_kind_unknown;
     fact.blocks_idle_submission |= item.blocks_idle_submission;
     if fact.stop_target.is_none() {
         fact.stop_target = item.stop_target;

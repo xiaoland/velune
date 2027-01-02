@@ -130,7 +130,7 @@ impl CoreRuntime {
         let (config, preparation) = self.pi_history_preparation(&edit.runtime)?;
         let runtime_id = edit.runtime.id.clone();
         let reference = edit.native_id.clone();
-        let entry = edit.entry.clone();
+        let point = edit.point.clone();
         let expected_digest = edit
             .authorized_source_digest
             .clone()
@@ -139,15 +139,9 @@ impl CoreRuntime {
             preparation.prepare()?;
             let location =
                 pi_location::PiLocation::resolve_reference(&config, &runtime_id, &reference)?;
-            let target = velune_agent_runtime::history::fork_pi_session(
-                &config,
-                location.path(),
-                velune_agent_runtime::history::PiForkBoundary::BeforeEditedEntry {
-                    entry: &entry,
-                    expected_digest: &expected_digest,
-                },
-            )
-            .map_err(crate::local::native_composition::fork_failure)?;
+            let target = point
+                .copy_pi(&config, location.path(), Some(&expected_digest))
+                .map_err(crate::local::native_composition::fork_failure)?;
             Ok(PiEditIoValue::Fork(target))
         })?);
         Ok(())

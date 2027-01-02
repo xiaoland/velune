@@ -320,14 +320,14 @@ class ClaudeHistory(unittest.TestCase):
         history = self.read(records)['history']
         self.assertEqual(history['messages'][-1]['role'], 'system')
         self.assertEqual(history['messages'][-1]['blocks'], [
-            dict(kind='runtimeFailure', failure='other', detail='Login expired · Please run /login\nClaude Code 错误类型：authentication_failed', retry=None)])
+            dict(kind='runtimeFailure', detail='Login expired · Please run /login\nClaude Code 错误类型：authentication_failed', retry=None)])
         execution = history['executions']['records'][-1]
         self.assertEqual(execution['outcome'], 'failed')
         self.assertIn('error', execution['message_ids'])
         records[-2]['message']['content'] = []
         records[-2].pop('error')
         self.assertEqual(self.read(records)['history']['messages'][-1]['blocks'], [
-            dict(kind='runtimeFailure', failure='other', detail='Claude Code 执行失败（上游未提供错误详情）。', retry=None)])
+            dict(kind='runtimeFailure', detail='Claude Code 执行失败（上游未提供错误详情）。', retry=None)])
 
     def test_api_failure_recovery_belongs_to_its_execution(self):
         records = [message('u', None, 'question'),
@@ -450,6 +450,16 @@ class ClaudeHistory(unittest.TestCase):
         tools = [b for m in history['messages'] for b in m['blocks'] if b['kind'] == 'tool']
         self.assertEqual([(b['tool_id'], b['state'], b['output']) for b in tools],
                          [('t1', 'completed', 'result 1'), ('t2', 'completed', 'result 2')])
+
+    def test_tool_results_describe_screenshots_instead_of_carrying_their_base64(self):
+        for case in json.loads((RESOURCES / 'claude_tool_output.json').read_text()):
+            history = self.read([
+                message('u', None, 'question'),
+                message('a', 'u', [dict(type='tool_use', id='t', name='Shot', input={})], 'assistant'),
+                message('r', 'a', [dict(type='tool_result', tool_use_id='t', content=case['content'])]),
+            ])['history']
+            tools = [b for m in history['messages'] for b in m['blocks'] if b['kind'] == 'tool']
+            self.assertEqual([b['output'] for b in tools], [case['output']])
 
 
 if __name__ == '__main__':

@@ -5,9 +5,10 @@ use super::{
         ResolvedCredential,
     },
     failover::{AttemptEnd, NextCandidate, PendingFailure, next_candidate, structured_quota_error},
+    failure::FailureOrigin,
     ingress::Ingress,
     routes::RouteTarget,
-    wire::{WireEvent, retry_seconds, scheduling_failure, send_failure, send_json},
+    wire::{WireEvent, failure_response, retry_seconds, scheduling_failure, send_json},
 };
 use crate::{
     analytics::{AnalyticsContext, AnalyticsOutcome, SharedTracker, Tracker, now_ms},
@@ -38,6 +39,7 @@ pub(super) struct Exchange {
     pub(super) request_id: String,
     pub(super) started_at_ms: i64,
     pub(super) analytics_context: AnalyticsContext,
+    pub(super) generation: u64,
     pub(super) protocol: Protocol,
     pub(super) body: Value,
     pub(super) headers: Vec<Header>,
@@ -88,8 +90,23 @@ pub(super) async fn dispatch(
                             value: retry_seconds(delay).to_string(),
                         })
                         .collect();
-                    send_failure(&sender,Some(ResponseMeta { status:409,headers }),None,409,
-                        "CLI tool continuation is paused by quota, health or an invalidated provider binding").await;
+                    tracing::warn!(
+                        event = "gateway_request_rejected",
+                        http_status = 409,
+                        reason = blocked.message()
+                    );
+                    let failure = failure_response(
+                        exchange.protocol,
+                        Some(ResponseMeta {
+                            status: 409,
+                            headers,
+                        }),
+                        None,
+                        409,
+                        Some(blocked.message()),
+                        FailureOrigin::Consequence,
+                    );
+                    let _ = sender.send(WireEvent::Failure(failure)).await;
                     return;
                 }
                 unavailable.merge(blocked);
@@ -145,6 +162,7 @@ pub(super) async fn dispatch(
             tracker: &tracker,
             sender: &sender,
             observation: &mut observation,
+            generation: exchange.generation,
         }
         .run(&exchange)
         .instrument(attempt_span.clone())
@@ -190,7 +208,16 @@ pub(super) async fn dispatch(
         drop(analytics);
         let failure = match end {
             AttemptEnd::Failed(failure) => failure,
-            AttemptEnd::Completed | AttemptEnd::Settled => return,
+            AttemptEnd::Completed => {
+                state
+                    .availability
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .failure
+                    .recover(exchange.generation);
+                return;
+            }
+            AttemptEnd::Settled => return,
         };
         match &failure.next {
             NextCandidate::Allowed { cooldown } => {
@@ -212,48 +239,22 @@ pub(super) async fn dispatch(
                     permit.cool(*duration);
                 }
                 drop(observation);
-                send_failure(
-                    &sender,
-                    failure.meta,
-                    failure.body,
-                    failure.status,
-                    failure.message,
-                )
-                .await;
+                failure.send(&sender, exchange.protocol, None).await;
                 return;
             }
         }
     }
-    if let Some(mut failure) = last_failure {
+    if let Some(failure) = last_failure {
         let candidates: Vec<_> = candidates
             .iter()
             .map(|target| state.candidate(target))
             .collect();
-        if unavailable.retry_after.is_some()
-            && let Some(delay) =
-                state
-                    .health
-                    .next_retry(&state.gateway_id, &candidates, state.quotas.as_ref())
-        {
-            let meta = failure.meta.get_or_insert(ResponseMeta {
-                status: failure.status,
-                headers: Vec::new(),
-            });
-            meta.headers
-                .retain(|header| !header.name.eq_ignore_ascii_case("retry-after"));
-            meta.headers.push(Header {
-                name: "retry-after".into(),
-                value: retry_seconds(delay).to_string(),
-            });
-        }
-        send_failure(
-            &sender,
-            failure.meta,
-            failure.body,
-            failure.status,
-            failure.message,
-        )
-        .await;
+        let retry = unavailable.retry_after.and_then(|_| {
+            state
+                .health
+                .next_retry(&state.gateway_id, &candidates, state.quotas.as_ref())
+        });
+        failure.send(&sender, exchange.protocol, retry).await;
     } else {
         if dispatched_attempt == 0
             && let Some(first) = candidates.first()
@@ -275,7 +276,12 @@ pub(super) async fn dispatch(
             http_status = unavailable.status(),
             reason = unavailable.reason.code()
         );
-        send_json(&sender, scheduling_failure(unavailable)).await;
+        let _ = sender
+            .send(WireEvent::Failure(scheduling_failure(
+                exchange.protocol,
+                unavailable,
+            )))
+            .await;
     }
 }
 
@@ -286,6 +292,7 @@ struct Attempt<'a> {
     tracker: &'a SharedTracker,
     sender: &'a mpsc::Sender<WireEvent>,
     observation: &'a mut Observation,
+    generation: u64,
 }
 
 impl Attempt<'_> {
@@ -401,8 +408,14 @@ impl Attempt<'_> {
             drop(upstream);
             end
         };
-        let conversion =
-            crate::translation::deliver(plan, model, exchange.stream, receiver, sender);
+        let conversion = crate::translation::deliver(
+            plan,
+            exchange.protocol,
+            model,
+            exchange.stream,
+            receiver,
+            sender,
+        );
         let (end, delivered) = tokio::join!(native, conversion);
         match end {
             AttemptEnd::Completed if !delivered => AttemptEnd::Settled,
@@ -652,6 +665,9 @@ impl Attempt<'_> {
             self.state.quotas.refresh_quota(&self.target.provider_id);
         }
         if headers_sent {
+            if kind != Kind::Cancelled {
+                super::failure::record_stream_failure(self.state, self.generation, &failure);
+            }
             let _ = self.sender.send(WireEvent::Failed).await;
             return AttemptEnd::Settled;
         }
@@ -695,20 +711,21 @@ impl Attempt<'_> {
                 Kind::Unsupported => 422,
                 Kind::Authentication => 401,
                 Kind::Permission => 403,
-                Kind::RateLimited => 429,
+                Kind::RateLimited | Kind::QuotaExhausted => 429,
                 Kind::Timeout => 504,
                 _ => 502,
             },
             meta: failure.response,
             body: failure.body,
             message: match kind {
-                Kind::Unsupported => "selected provider does not support this request",
-                Kind::InvalidInput => "provider rejected the request format",
-                Kind::Permission => "provider denied permission",
-                Kind::Authentication => "provider authentication failed",
-                Kind::RateLimited => "provider rate limit reached",
-                Kind::Timeout => "provider request timed out",
-                _ => "upstream request failed",
+                Kind::Unsupported => Some("selected provider does not support this request"),
+                Kind::InvalidInput => None,
+                Kind::Permission => Some("provider denied permission"),
+                Kind::Authentication => Some("provider authentication failed"),
+                Kind::RateLimited => Some("provider rate limit reached"),
+                Kind::QuotaExhausted => Some("provider quota exhausted"),
+                Kind::Timeout => Some("provider request timed out"),
+                _ => None,
             },
             next,
             authentication: kind == Kind::Authentication,

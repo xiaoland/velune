@@ -1,5 +1,7 @@
 package app.velune.android
 
+import app.velune.bindings.application.Command
+import app.velune.bindings.application.SendQueueOperation
 import app.velune.bindings.application.ComposerInputContent
 import app.velune.bindings.application.ComposerTargetBasis
 import app.velune.bindings.application.ComposerTargetChoices
@@ -32,7 +34,7 @@ import org.junit.Test
 
 class ConversationTranscriptTest {
     private var disposition = TranscriptDeliveryDisposition.REPLACE
-    private val transcript = ConversationTranscript { _, _, _, _ -> disposition }
+    private val transcript = ConversationTranscript({ _, _, _, _ -> disposition }, FakeSubmissionEcho)
 
     @Test
     fun keepsInstalledRowsWhenDeltaCannotResolveItsMembers() {
@@ -111,16 +113,30 @@ class ConversationTranscriptTest {
     @Test
     fun onlyDirectDeliveryCreatesAnOptimisticBubbleWithAStableReceipt() {
         val initial = snapshot()
-        val send = TurnDestination.Send(initial)
-        val create = TurnDestination.Create(ConversationTarget.New("runtime", cwd = null))
-        val receipt = send.optimisticSubmissionId
-        assertTrue(receipt.startsWith("submission:"))
-        assertTrue(create.optimisticSubmissionId.startsWith("submission:"))
-        assertNotEquals(receipt, create.optimisticSubmissionId)
-        assertNotEquals(receipt, TurnDestination.Send(initial).optimisticSubmissionId)
-        assertEquals(receipt, send.optimisticSubmissionId)
-        assertNull(TurnDestination.Queue(initial).optimisticSubmissionId)
-        assertNull(TurnDestination.Steer(initial).optimisticSubmissionId)
+        val send = TurnDestination.Send(initial, "submission:1:send")
+        val create = TurnDestination.Create(ConversationTarget.New("runtime", cwd = null), "submission:1:create")
+        val queue = TurnDestination.Queue(initial, "submission:1:queue")
+        val steer = TurnDestination.Steer(initial, "submission:1:steer")
+        assertEquals(send.submissionId, send.optimisticSubmissionId)
+        assertEquals(create.submissionId, create.optimisticSubmissionId)
+        assertNull(queue.optimisticSubmissionId)
+        assertNull(steer.optimisticSubmissionId)
+        assertEquals("submission:1:queue", queue.submissionId)
+        assertEquals("submission:1:steer", steer.submissionId)
+    }
+
+    @Test
+    fun deferredExternalQueueUsesHolderRuntimeWithoutLocalNextTurn() {
+        val external = snapshot().copy(contextRuntimeId = "holder", actions = ConversationActions(InputAccess.EXTERNAL_QUEUE, true, false, false))
+        val queued = TurnDestination.Queue(external, "submission:1:queue")
+        val turn = composeTurnRequest("answer", emptyList(), null)
+        val command = queued.deferred(null, turn) as Command.EditSendQueue
+        val operation = command.operation as SendQueueOperation.Add
+        assertEquals("holder", command.runtimeId)
+        assertEquals("runtime", operation.sourceRuntimeId)
+        assertEquals("holder", operation.targetRuntimeId)
+        assertNull(operation.selection)
+        assertEquals(turn, operation.turn)
     }
 
     @Test
@@ -152,6 +168,28 @@ class ConversationTranscriptTest {
         assertNull(afterLateFailure.payloadRequests["id"]?.failure)
         assertEquals("retry failed", afterLateFailure.finishPayload("id", retry, "retry failed").payloadRequests["id"]?.failure)
         assertTrue(afterLateFailure.finishPayload("id", retry, null).payloadRequests.isEmpty())
+    }
+
+    @Test
+    fun unchangedAndFailedReadsCannotEraseAnAcceptedMessageBeforeItsNativeEcho() {
+        val original = snapshot().copy(runState = RunState.IDLE)
+        val accepted = OutgoingMessage(
+            "submission", ComposerInputContent("new prompt", emptyList()), "row", acknowledged = true,
+        )
+        assertTrue(transcript.install(original, null))
+        assertEquals(accepted, transcript.reconcile(accepted, justAcknowledged = false))
+        val failed = original.copy(cursor = TranscriptCursor(1uL, 2uL), runState = RunState.FAILED)
+        assertTrue(transcript.install(failed, original))
+        val shown = transcript.project(ConversationState(), accepted, justAcknowledged = false)
+        assertEquals(accepted, shown.outgoing)
+        assertNull(shown.submissionProgress)
+        val echo = failed.copy(
+            cursor = TranscriptCursor(1uL, 3uL), messageIds = listOf("user", "echo"),
+            messages = failed.messages + message(2uL, "new prompt").copy(id = "echo"),
+            transcriptOutline = failed.transcriptOutline + TranscriptOutlineEntry("later", "echo"),
+        )
+        assertTrue(transcript.install(echo, failed))
+        assertNull(transcript.reconcile(accepted, justAcknowledged = false))
     }
 
     @Test
@@ -187,6 +225,32 @@ class ConversationTranscriptTest {
         assertTrue(transcript.install(earlier, live))
         assertEquals(listOf("message:earlier", "message:user", "message:new"), transcript.entries().map { it.key })
         assertNull(transcript.snapshot?.olderCursor)
+    }
+
+    @Test
+    fun externalTurnEndingWithoutNewMessagesRestoresSendAndKeepsTheNextDraft() {
+        val busy = snapshot().copy(
+            runState = RunState.ELSEWHERE,
+            actions = ConversationActions(InputAccess.EXTERNAL_EXECUTION, false, false, false),
+        )
+        val local = ConversationState(loading = false, composer = ComposerState(ready = true, draft = "next"))
+        assertTrue(transcript.install(busy, null))
+        val blocked = transcript.project(local, null, false)
+        assertTrue(blocked.canEditDraft)
+        assertNull(blocked.submitAction(recovering = false))
+
+        disposition = TranscriptDeliveryDisposition.APPLY_DELTA
+        val released = busy.copy(
+            cursor = TranscriptCursor(1uL, 2uL), base = busy.cursor, messages = emptyList(),
+            runState = RunState.FAILED, actions = ConversationActions(InputAccess.EDITABLE, true, false, false),
+        )
+        assertTrue(transcript.install(released, busy))
+        val ready = transcript.project(blocked, null, false)
+        assertEquals(local.composer.content, ready.composer.content)
+        assertEquals(blocked.transcript.entries, ready.transcript.entries)
+        assertTrue(ready.inputReady)
+        assertTrue(ready.controls.canSend)
+        assertEquals(SubmitAction.SEND, ready.submitAction(recovering = false))
     }
 
     @Test

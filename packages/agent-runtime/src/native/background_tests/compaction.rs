@@ -16,6 +16,7 @@ fn claude_compact_synthetic_sdk_message_uses_native_boundary_and_keeps_history()
         id: "u".into(),
         role: MessageRole::User,
         timestamp_unix_ms: None,
+        timestamp_is_observed: false,
         blocks: vec![MessageBlock::Text {
             text: "old question".into(),
         }],

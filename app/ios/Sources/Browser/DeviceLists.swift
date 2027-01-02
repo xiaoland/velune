@@ -25,6 +25,7 @@ struct DeviceSection: Identifiable {
     let browser: ConversationBrowserModel
     let group: ConversationGroup
     var projectedRows: [ListedConversation] = []
+    var signalsLoadedOnly: UInt32? = nil
     var id: SidebarSectionID { .init(peer: browser.peer, group: group.key) }
     var listID: String { browser.peer + "‖" + group.key.sidebarID }
 }

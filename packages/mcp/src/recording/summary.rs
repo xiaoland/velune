@@ -1,17 +1,18 @@
 use regex::Regex;
 use serde_json::{Value, json};
 use std::sync::LazyLock;
+use velune_application_api::conversation::redact_credentials_for_diagnostic;
 
 // Only these dedicated free-text channels retain prose. Never run this on payloads.
 pub(super) fn text(input: &str, max: usize, truncated: &mut bool) -> String {
-    static PRIVATE: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r#"(?ix)
-        -----BEGIN.*|(?:https?|file|velune|agents)://\S+|
-        (?:authorization|cookie|bearer|basic|password|secret|token(?:[_-]?file)?|credentials?|api[_-]?key|private[_-]?key|signature|sig)\b.*|
-        (?:glpat-|sk-|gh[pousr]_|github_pat_|xox[baprs]-|AKIA|ASIA|AIza)\S+|
-        eyJ[a-z0-9_-]*\.[a-z0-9_-]+\.[a-z0-9_-]*|
-        (?:[a-z]:\\|~/|/)[^\s]+|[a-z0-9_+./=~-]{24,}
-    "#).unwrap()
+    static DIAGNOSTIC_PRIVATE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r#"(?ix)
+        (?:https?|file|velune|agents)://\S+|
+        (?:[a-z]:\\|~/|/)[^\s]+
+    "#,
+        )
+        .unwrap()
     });
     // Normalize line breaks first so multi-line credentials cannot escape the match.
     let line: String = input
@@ -24,7 +25,8 @@ pub(super) fn text(input: &str, max: usize, truncated: &mut bool) -> String {
             }
         })
         .collect();
-    let clean = PRIVATE.replace_all(&line, "[redacted]");
+    let clean = redact_credentials_for_diagnostic(&line);
+    let clean = DIAGNOSTIC_PRIVATE.replace_all(&clean, "[redacted]");
     *truncated |= clean.chars().nth(max).is_some();
     clean.chars().take(max).collect()
 }
@@ -62,6 +64,44 @@ fn redact_before_truncation_even_for_unlabelled_credentials() {
         assert_eq!(text(&input, 6, &mut truncated), "诊断 [re", "{prefix}");
         assert!(truncated);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn diagnostic_text_redacts_the_whole_credential_line_without_a_second_scanner() {
+    let failures = [
+        ("password is hunter2", "[redacted]"),
+        (
+            "upstream failed password is hunter2",
+            "upstream failed [redacted]",
+        ),
+        ("token abc", "[redacted]"),
+        ("token abc then more", "[redacted]"),
+        ("Bearer abc then more", "[redacted]"),
+        ("authorization hunter2 then more", "[redacted]"),
+        ("signature abc123 then more", "[redacted]"),
+        ("password expired", "[redacted]"),
+        (
+            "upstream failed password is hunter2 because the upstream echoed it",
+            "upstream failed [redacted]",
+        ),
+        ("Cookie: a=1; session=hunter2secret", "[redacted]"),
+        ("API key: hunter2", "[redacted]"),
+        ("诊断 Cookie: a=1; session=hunter2secret", "诊断 [redacted]"),
+        ("诊断Cookie: a=1; session=hunter2secret", "诊断[redacted]"),
+        ("诊断 hunter2hunter2hunter2hunter2", "诊断 [redacted]"),
+        (
+            "error\npassword is hunter2\nnext detail",
+            "error [redacted]",
+        ),
+    ]
+    .iter()
+    .filter_map(|(input, expected)| {
+        let actual = text(input, 512, &mut false);
+        (actual != *expected).then(|| format!("{input:?}: got {actual:?}, want {expected:?}"))
+    })
+    .collect::<Vec<_>>();
+    assert!(failures.is_empty(), "\n{}", failures.join("\n"));
 }
 
 fn length(value: &Value) -> Value {

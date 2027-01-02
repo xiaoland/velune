@@ -39,18 +39,18 @@ final class PendingDelivery {
 }
 
 extension ConversationStore {
-    func submit(_ request: MessageSubmission, via route: MessageSubmission.Route,
+    func submit(_ request: MessageSubmission, via route: MessageSubmission.Route, input: ComposerModel? = nil,
                 completion: @escaping (MessageSubmission.Outcome) -> Void = { _ in }) -> MessageSubmission.Admission {
         guard !request.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !request.attachments.isEmpty else { return .declined }
-        let finish: (MessageSubmission.Outcome) -> Void = { [self] outcome in
-            if case .accepted = outcome { recordAcceptance() }
+        let finish: (MessageSubmission.Outcome) -> Void = { [weak self] outcome in
+            if case .accepted = outcome { self?.recordAcceptance() }
             completion(outcome)
         }
         let started: Bool
         switch route {
         case .send(let input): started = send(request, input: input, completion: finish)
-        case .queue: started = queue(request, completion: finish)
-        case .steer: started = steer(request, completion: finish)
+        case .queue: started = queue(request, input: input, completion: finish)
+        case .steer: started = steer(request, input: input, completion: finish)
         }
         return started ? .started : .declined
     }
@@ -64,7 +64,7 @@ extension ConversationStore {
         guard canSend, let source = snapshot?.conversation.runtimeID, let conversationID = loadedConversationID else { return false }
         let target = next.runtimeId
         if let project = snapshot?.conversation.creationProject, project.runtimeID != target {
-            recordProblem(L10n.text("所选项目属于另一代理，请重新选择项目或工作目录"))
+            presentOperationNotice(L10n.text("所选项目属于另一代理，请重新选择项目或工作目录"))
             return false
         }
         let model = next.deliveryModel
@@ -83,7 +83,13 @@ extension ConversationStore {
         guard let transport else { recordProblem(L10n.text("本地核心未配置")); return false }
         let cancellation = VeluneSendCancellation()
         let pending = PendingDelivery(.send(cancellation))
-        let submission = OutgoingSubmissions.makeID()
+        let submission = submissionID(tracking: input != nil)
+        // A side chat question stays in its own input until accepted; only the outcome is tracked.
+        let register = input.flatMap {
+            isSideChat ? device.composerInputs.prepareSubmissionCheck(submission)
+                : device.composerInputs.prepareSubmission(submission, model: $0, in: conversationID)
+        }
+        if input != nil, !isSideChat, register == nil { return false }
         let creating = isDraft && !isSideChat
         let runtimeKind = creating ? device.runtimeInstances.first(where: { $0.id == target })?.typeId : nil
         // Cohub can acquire its conversation identity during dispatch.
@@ -100,12 +106,12 @@ extension ConversationStore {
         turn.ignoreDailyLimit = request.ignoreDailyLimit
         let delivery = TurnSubmission(runtimeID: target, selection: model, turn: turn,
                                       cancellation: cancellation, id: submission)
-        return enqueue(.send, {
-            if cancellation.isCancelled() { throw TransportError.submissionCancelled }
+        let started = enqueue(.send, {
+            let composer = try prepareComposer?()
+            try register?()
             if creating {
-                let composer = try prepareComposer?()
                 return try transport.createAndSend(delivery, in: location, runtimeKind: runtimeKind, composer: composer) { [weak self] created, promoted in
-                    DispatchQueue.main.async {
+                    ProblemWork.complete {
                         if let self { self.publishCreatedIdentity(created, ticket: ticket, previous: conversationID, promoted: promoted) }
                         else if let identity = created.snapshot?.conversation { ticket.consumeCreated(identity, promoted: promoted) }
                     }
@@ -122,7 +128,13 @@ extension ConversationStore {
                 device.composerInputs.cancelExecutionCreation(submission)
             }
             finishDelivery(pending)
+            if register != nil, case .failure = result {
+                consumeTrackedFailure(submission, result: result, conversationID: conversationID, createdID: ticket.createdID,
+                                      onNotSent: request.onNotSent, onAccepted: request.onAccepted, completion: completion)
+                return
+            }
             let outcome = settleSubmission(submission, result: result, conversationID: conversationID, createdID: ticket.createdID)
+            if register != nil { device.composerInputs.observeSubmission(submission) { _ in } }
             if case .interrupted(_, let reason) = outcome {
                 if generation == ticket.scope.storeGeneration {
                     if nextTurnAgentID == target {
@@ -155,47 +167,123 @@ extension ConversationStore {
                 }
             }
             completion(outcome)
-        }) { [weak self] value in
+        }, reportsFailure: register == nil) { [weak self] value in
             self?.applySnapshotResult(value, scope: ticket.scope)
         }
+        if started, !isSideChat, register != nil, let input { device.composerInputs.stageSubmission(submission, model: input, in: conversationID) }
+        return started
     }
 
-    private func queue(_ request: MessageSubmission, completion: @escaping (MessageSubmission.Outcome) -> Void) -> Bool {
-        guard let next = request.next ?? nextTurn, next.canStart,
-              canQueue, let conversationID = loadedConversationID, let source = snapshot?.conversation.runtimeID else { return false }
-        var turn = composedTurn(text: request.text, attachments: request.attachments, runtimeID: next.runtimeId, choice: request.choice)
-        turn.ignoreDailyLimit = request.ignoreDailyLimit
-        let submission = OutgoingSubmissions.makeID()
-        let pending = PendingDelivery(.queue)
-        return changeQueue(.add(sourceRuntimeId: source, targetRuntimeId: next.runtimeId, selection: next.deliveryModel, turn: turn),
-                           submissionId: submission, prepare: {
-            beginDelivery(pending)
-            _ = outgoing.begin(text: request.text, attachments: request.attachments, id: submission)
-        }) { [self] result in
-            finishDelivery(pending)
-            completion(settleSubmission(submission, result: result, conversationID: conversationID))
+    private func queue(_ request: MessageSubmission, input: ComposerModel?,
+                       completion: @escaping (MessageSubmission.Outcome) -> Void) -> Bool {
+        guard canQueue, let conversationID = loadedConversationID, let source = snapshot?.conversation.runtimeID else { return false }
+        let next = request.next ?? nextTurn
+        let target: String
+        let selection: ModelSelection?
+        if inputAccess == .externalQueue {
+            guard let runtimeID = snapshot?.contextRuntimeID else { return false }
+            target = runtimeID
+            selection = nil
+        } else {
+            guard let next, next.canStart else { return false }
+            target = next.runtimeId
+            selection = next.deliveryModel
         }
+        var turn = inputAccess == .externalQueue
+            ? ComposedTurn(text: request.text, effort: nil, permissionMode: nil, attachments: request.attachments)
+            : composedTurn(text: request.text, attachments: request.attachments, runtimeID: target, choice: request.choice)
+        turn.ignoreDailyLimit = request.ignoreDailyLimit
+        let submission = submissionID(tracking: input != nil)
+        let register = input.flatMap { device.composerInputs.prepareSubmission(submission, model: $0, in: conversationID) }
+        if input != nil, register == nil { return false }
+        let pending = PendingDelivery(.queue)
+        let started = changeQueue(.add(sourceRuntimeId: source, targetRuntimeId: target, selection: selection, turn: turn),
+                           submissionId: submission, beforeDispatch: register, prepare: {
+            beginDelivery(pending)
+            _ = outgoing.begin(text: request.text, attachments: request.attachments, queued: true, id: submission)
+        }, reportsFailure: register == nil) { [self] result in
+            finishDelivery(pending)
+            finishTrackedSubmission(submission, tracking: register != nil, result: result, conversationID: conversationID, completion: completion)
+        }
+        if started, register != nil, let input { device.composerInputs.stageSubmission(submission, model: input, in: conversationID) }
+        return started
     }
 
     /// Steering uses the active turn's model and effort. Only permission can be supplied.
-    private func steer(_ request: MessageSubmission, completion: @escaping (MessageSubmission.Outcome) -> Void) -> Bool {
+    private func steer(_ request: MessageSubmission, input: ComposerModel?,
+                       completion: @escaping (MessageSubmission.Outcome) -> Void) -> Bool {
         guard canSteer, let runtimeID = projectionRuntimeID,
               let conversationID = loadedConversationID, let transport else { return false }
         let next = request.next ?? nextTurn
         let mode = next.flatMap { (request.choice ?? submissionChoice(for: $0.runtimeId)).permissionMode }
         let turn = ComposedTurn(text: request.text, effort: nil, permissionMode: mode, attachments: request.attachments)
-        let submission = OutgoingSubmissions.makeID()
+        let submission = submissionID(tracking: input != nil)
+        let register = input.flatMap { device.composerInputs.prepareSubmission(submission, model: $0, in: conversationID) }
+        if input != nil, register == nil { return false }
         let pending = PendingDelivery(.steer)
-        return enqueueSnapshot(.steer, {
-            try transport.steerTurn(runtimeID: runtimeID, conversationID: conversationID, turn: turn,
-                                    targetRuntimeID: next?.runtimeId)
+        let started = enqueueSnapshot(.steer, {
+            try register?()
+            return try transport.steerTurn(runtimeID: runtimeID, conversationID: conversationID, turn: turn,
+                                           targetRuntimeID: next?.runtimeId, submissionID: submission)
         }, scope: projectionScope(), prepare: {
             beginDelivery(pending)
             _ = outgoing.begin(text: request.text, attachments: request.attachments, sendingFrom: snapshot, steering: true, id: submission)
         }, consumeReceipt: { [self] result in
             finishDelivery(pending)
-            completion(settleSubmission(submission, result: result, conversationID: conversationID))
-        })
+            finishTrackedSubmission(submission, tracking: register != nil, result: result, conversationID: conversationID, completion: completion)
+        }, reportsFailure: register == nil)
+        if started, register != nil, let input { device.composerInputs.stageSubmission(submission, model: input, in: conversationID) }
+        return started
+    }
+
+    private func submissionID(tracking: Bool) -> String {
+        tracking ? composerSubmissionId(nonce: UUID().uuidString.lowercased()) : OutgoingSubmissions.makeID()
+    }
+
+    private func finishTrackedSubmission(_ id: String, tracking: Bool, result: Result<SnapshotResult, Error>, conversationID: String,
+                                         completion: @escaping (MessageSubmission.Outcome) -> Void) {
+        if tracking, case .failure = result {
+            consumeTrackedFailure(id, result: result, conversationID: conversationID, completion: completion)
+        } else {
+            completion(settleSubmission(id, result: result, conversationID: conversationID))
+            if tracking { device.composerInputs.observeSubmission(id) { _ in } }
+        }
+    }
+
+    /// A failed call does not prove the message was lost, so the failure is reported only once its receipt settles.
+    private func consumeTrackedFailure(_ id: String, result: Result<SnapshotResult, Error>, conversationID: String,
+                                       createdID: String? = nil, onNotSent: ((Error) -> Bool)? = nil,
+                                       onAccepted: (() -> Void)? = nil,
+                                       completion: @escaping (MessageSubmission.Outcome) -> Void) {
+        guard case .failure(let error) = result else { return }
+        let work = ProblemWork.current
+        let device = device
+        outgoing.remove(id)
+        completion(.interrupted(createdConversationID: createdID, reason: .receiptPending))
+        device.composerInputs.observeSubmission(id, pending: { [weak device] in
+            device?.recordProblem(error, source: L10n.text("发送结果未知"), activityKey: "submission:\(id)", presentWindow: false, conversationID: conversationID, work: work)
+        }) { [weak self, weak device] receipt in
+            guard let device else { return }
+            let destination = receipt.conversationId ?? createdID ?? conversationID
+            switch receipt.status {
+            case .accepted:
+                onAccepted?()
+                self?.requestProjectionResync()
+                self?.recordAcceptance()
+                device.clearActivityProblem("submission:\(id)", work: work)
+            case .notSent:
+                if (error as? TransportError)?.isSubmissionCancelled != true,
+                   !(self?.loadedConversationID == destination && onNotSent?(error) == true) {
+                    device.recordProblem(error, source: L10n.text("发送消息"), activityKey: "submission:\(id)",
+                                         presentWindow: self?.loadedConversationID == destination, conversationID: destination, work: work)
+                } else {
+                    device.clearActivityProblem("submission:\(id)", work: work)
+                }
+            case .unknown:
+                device.recordProblem(error, source: L10n.text("发送结果未知"), activityKey: "submission:\(id)", presentWindow: false, conversationID: destination, work: work)
+            case .registered, .dispatching: return
+            }
+        }
     }
 
     func settleSubmission(_ id: String, result: Result<SnapshotResult, Error>, conversationID: String,
@@ -207,7 +295,7 @@ extension ConversationStore {
             case .accepted:
                 if let snapshot { outgoing.reconcile(snapshot, afterReceipt: true) }
             case .interrupted(_, let reason):
-                recordProblem(L10n.diagnostic(AppProblem.failure(reason.error).detail))
+                recordProblem(reason.error, activityKey: "submission:\(id)", presentWindow: true)
             }
         }
         return outcome
@@ -218,7 +306,7 @@ extension ConversationStore {
             continuationRecovery = (receipt.conversationId, recoveryID)
         }
         if case .accepted(let diagnostic?) = receipt.dispatch {
-            recordProblem(L10n.diagnostic(diagnostic.message))
+            recordProblem(TransportError.observation(diagnostic), activityKey: "continuation:\(receipt.conversationId)", presentWindow: true)
         }
     }
 

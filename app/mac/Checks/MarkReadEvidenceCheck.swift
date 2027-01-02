@@ -161,15 +161,13 @@ import VeluneBindings
 
         let device = DeviceStore(transport: transport)
         device.applyList(latest)
-        device.markRead(stale)
-        let drained = DispatchGroup()
-        drained.enter()
-        device.performOnQueue { drained.leave() }
-        NativeCheck.require(drained.wait(timeout: .now() + 10) == .success, "MarkRead write did not finish")
-        RunLoop.main.run(until: Date().addingTimeInterval(0.02))
-        let journal = try transport.telemetryResult.get().binding.problems(scope: home.path)
+        device.markRead(stale, visit: ConversationVisit())
+        drainReadCheckQueue(device)
+        let journal = try problemWorkerResultForCheck {
+            try transport.telemetryResult.get().binding.problemRecords(scope: home.path).records
+        }
         let conflicts = device.problems.filter { $0.failureClass == .stale }.map(\.source)
-            + journal.filter { $0.failureClass == .stale || $0.source == "bindings.organize_conversations" }.map(\.source)
+            + journal.filter { $0.failure.failureClass == .stale || $0.activity.operation.template == "bindings.organize_conversations" }.map { $0.activity.operation.template }
         NativeCheck.require(conflicts.isEmpty, "Automatic read conflicts appeared in Problems: \(conflicts)")
         let result = try transport.list().conversations.first { $0.conversation.id == id }!
         let stored = try JSONSerialization.jsonObject(with: Data(contentsOf: organization)) as? [String: Any]
@@ -197,9 +195,11 @@ import VeluneBindings
 @MainActor private func drainReadCheckQueue(_ device: DeviceStore) {
     let drained = DispatchGroup()
     drained.enter()
-    device.performOnQueue { drained.leave() }
-    NativeCheck.require(drained.wait(timeout: .now() + 10) == .success)
-    RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+    device.performOnQueue { DispatchQueue.main.async { drained.leave() } }
+    awaitReadCheck("MarkRead write did not finish") { drained.wait(timeout: .now()) == .success }
+    var journalDrained = false
+    device.problemLog.afterPendingWrites { journalDrained = true }
+    awaitReadCheck("MarkRead problem journal did not finish") { journalDrained }
 }
 
 @MainActor private func exerciseCohubReadDelivery(device: DeviceStore, transport: Transport, runtime: String,
@@ -307,14 +307,14 @@ import VeluneBindings
     let key = "mark-read:" + failureID
     awaitReadCheck("Cohub persistence failure did not appear in Problems") {
         device.conversations.contains { $0.id == failureID && $0.unread } && device.problems.contains {
-            $0.activityKey == key && !$0.detail.isEmpty && $0.resolvedAt == nil
+            $0.activityKey?.hasSuffix(":" + key) == true && !$0.detail.isEmpty && $0.resolvedAt == nil
         }
     }
     try files.removeItem(at: organization)
     try files.moveItem(at: backup, to: organization)
     window.open(device.address(of: failureID))
     try awaitReadCheck("the read failure did not recover on refocus") {
-        try seen(failureID) == displayed && device.problems.contains { $0.activityKey == key && $0.resolvedAt != nil }
+        try seen(failureID) == displayed && device.problems.contains { $0.activityKey?.hasSuffix(":" + key) == true && $0.resolvedAt != nil }
     }
     print("PASS Mac MarkRead Cohub write failure and recovery")
 }

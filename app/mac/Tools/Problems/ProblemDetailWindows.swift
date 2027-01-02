@@ -9,7 +9,7 @@ final class ProblemDetailWindows: NSObject, NSWindowDelegate {
     func present(_ entry: MergedProblem) {
         guard let app = NSApp else { return }
         let existing = windows.first { $0.entry.id == entry.id }
-            ?? windows.first { $0.matchesUnresolved(entry) }
+
         let window: ProblemPanel
         if let existing {
             window = existing
@@ -78,6 +78,7 @@ private final class ProblemPanel: NSPanel {
             setContentSize(NSSize(width: detail.view.bounds.width, height: max(contentMinSize.height, detail.initialHeight())))
         }
 
+        guard entry.problem.coreFailure != nil else { return }
         journalWatch = entry.store.problemLog.$problems.receive(on: RunLoop.main).sink { [weak self] _ in
             guard let self else { return }
             let shown = self.entry
@@ -105,10 +106,4 @@ private final class ProblemPanel: NSPanel {
         setContentSize(size)
     }
 
-    func matchesUnresolved(_ other: MergedProblem) -> Bool {
-        let a = entry.problem
-        let b = other.problem
-        return entry.store === other.store && a.resolvedAt == nil && b.resolvedAt == nil
-            && a.activityKey == b.activityKey && a.source == b.source && a.failureClass == b.failureClass && a.userFacing == b.userFacing && a.code == b.code && a.phase == b.phase && a.detail == b.detail
-    }
 }

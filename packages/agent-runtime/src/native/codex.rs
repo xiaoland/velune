@@ -1,6 +1,13 @@
 use super::*;
 use crate::send_plan::PreviousSelection;
 
+mod takeover;
+pub(crate) use takeover::observe_takeover;
+pub use takeover::{recover_external_archive, release_external_control};
+mod external_queue;
+pub use external_queue::{
+    ExternalQueueReceipt, previous_external_submission, submit_external_queue,
+};
 mod interactions;
 mod projection;
 mod settings;
@@ -8,7 +15,7 @@ mod threads;
 pub use projection::update_read_state;
 use projection::{project_error, turn_completed_at};
 pub(super) use projection::{project_item, project_turn_error, turn_outcome};
-pub use settings::resume_provider_matches;
+pub use settings::{observed_resume_provider_matches, resume_provider_matches};
 
 mod commands;
 mod live_records;
@@ -238,12 +245,12 @@ impl NativeSession {
                 let id = model["model"]
                     .as_str()
                     .ok_or_else(|| Error::new("Codex 模型缺少身份"))?;
-                let efforts: Vec<String> = model["supportedReasoningEfforts"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|effort| effort["reasoningEffort"].as_str().map(str::to_owned))
-                    .collect();
+                let efforts = model["supportedReasoningEfforts"].as_array().map(|levels| {
+                    levels
+                        .iter()
+                        .filter_map(|effort| effort["reasoningEffort"].as_str().map(str::to_owned))
+                        .collect::<Vec<_>>()
+                });
                 let name = model["displayName"].as_str().unwrap_or(id).to_owned();
                 let tiers = model
                     .get("serviceTiers")

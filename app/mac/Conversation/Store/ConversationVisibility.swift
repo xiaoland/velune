@@ -46,7 +46,7 @@ extension ConversationStore {
             }
             listedActivity = listed.updatedAtUnixMs
         }
-        device.markRead(displayedRead, listedActivity: listedActivity, refocused: refocused)
+        device.markRead(displayedRead, visit: visit, listedActivity: listedActivity, refocused: refocused)
     }
 
     private var isReadForeground: Bool {

@@ -94,6 +94,8 @@ import VeluneBindings
             ) : nil
             snapshot.pendingInteractions = [RuntimeInteraction(id: "visual-\(name)", kind: kind, source: source)]
             if child { snapshot.conversation.parentConversationID = "synthetic-parent" }
+            let parentOnly = name == "readonly" || name == "readonly-secret"
+            snapshot.followUp.interactionReplies = [InteractionReplyAccess(interactionId: "visual-\(name)", allowed: !parentOnly, answerInParent: parentOnly, reason: parentOnly ? "请回到父会话回答这个问题。" : nil)]
             device.keepPreviewSnapshot(snapshot)
             let workspace = ConversationWindowModel(application: device, kind: .workspace)
             workspace.focused.store.selectConversation(id: "sample-0")
@@ -213,6 +215,7 @@ import VeluneBindings
                 precondition(answer.isEditable, "提交失败后应恢复回答编辑")
                 precondition(draft.selectedOptions[questions[0].id] == [questions[0].options[0].id] && draft.values[questions[1].id]?.hasPrefix("已填写") == true, "提交中和失败后应保留已填答案")
                 snapshot.pendingInteractions = []
+                snapshot.followUp.interactionReplies = []
                 device.keepPreviewSnapshot(snapshot); tab.store.selectConversation(id: "sample-0")
                 capture(host, prefix + "-removed")
             }

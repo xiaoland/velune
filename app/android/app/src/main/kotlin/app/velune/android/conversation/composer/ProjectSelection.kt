@@ -103,10 +103,13 @@ internal fun NewConversationProjects(
     context: NewSessionContext,
     query: String,
     changeQuery: (String) -> Unit,
+    choose: (NewConversationDestination) -> Unit,
     select: (ProjectOption?) -> Unit,
     manage: () -> Unit,
 ) {
     val projects = remember(context.devices) { context.projects() }
+    val currentSite = context.noProjectSites().find { it.device.peerId == context.peer && it.agent.id == context.target.runtimeId }
+    var browsing by remember { mutableStateOf(false) }
     val needle = query.trim()
     val visible = projects.filter { project ->
         project.project.name.contains(needle, ignoreCase = true) ||
@@ -130,7 +133,21 @@ internal fun NewConversationProjects(
                 Text(L10n.text("没有匹配的项目"), Modifier.padding(20.dp), style = MaterialTheme.typography.bodyMedium)
             }
         }
-        TextButton(modifier = Modifier.align(Alignment.End).padding(horizontal = 12.dp), onClick = manage) { Text(L10n.text("管理项目")) }
+        Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
+            horizontalArrangement = Arrangement.SpaceBetween) {
+            TextButton(onClick = manage) { Text(L10n.text("管理项目")) }
+            if (currentSite?.canBrowse == true) Button(onClick = { browsing = true }) {
+                Text(L10n.text("选择文件夹"))
+            }
+        }
+    }
+    if (browsing && currentSite != null) {
+        key(currentSite.device.peerId, currentSite.agent.environmentId, currentSite.agent.id) {
+            ProjectFolders(context, currentSite, dismiss = { browsing = false }, choose = {
+                browsing = false
+                choose(it)
+            })
+        }
     }
 }
 
@@ -183,9 +200,17 @@ internal fun NewConversationProjectManagement(
     var otherDirectories by remember(site, selectedKey) {
         mutableStateOf(site?.project?.directories.orEmpty().drop(1).joinToString("\n"))
     }
-    var saving by remember { mutableStateOf(false) }
-    var choosingProject by remember { mutableStateOf(false) }
     var failure by remember { mutableStateOf<String?>(null) }
+    var saving by remember { mutableStateOf(false) }
+    var browsing by remember(site, selectedKey) { mutableStateOf(false) }
+    if (browsing && site != null) {
+        ProjectFolders(context, site, dismiss = { browsing = false }, editDirectory = {
+            directory = it
+            failure = null
+            browsing = false
+        })
+    }
+    var choosingProject by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
     LazyColumn(Modifier.fillMaxSize()) {
         item {
@@ -232,6 +257,9 @@ internal fun NewConversationProjectManagement(
                 if (site.agent.isCloudWorkspace()) {
                     Text(L10n.text("云端工作区的目录由 Cohub 管理。"))
                 } else {
+                    if (site.canBrowse) OutlinedButton(onClick = { browsing = true }, enabled = !saving) {
+                        Text(L10n.text("选择文件夹"))
+                    }
                     OutlinedTextField(
                         value = directory, onValueChange = { directory = it }, singleLine = true, enabled = !saving,
                         label = { Text(if (selected == null) L10n.text("绝对路径") else L10n.text("主目录")) },

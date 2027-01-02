@@ -400,7 +400,17 @@ impl CoreRuntime {
             return None;
         }
         let receipt = submission.delivery.take().expect("delivery checked");
+        // A rejected insertion has not delivered the answer. Keep its local
+        // queue entry so a terminal turn event arriving after this receipt is
+        // safe as well.
+        let rejected_question_steer = current_source
+            && !cancelled
+            && matches!(receipt.as_ref().as_ref(), CodexDelivery::Rejected { .. })
+            && self.question_steer_waiting(operation.application);
         let result = match receipt.as_ref().as_ref() {
+            CodexDelivery::Rejected { .. } if rejected_question_steer => {
+                Err(RuntimeError::outstanding_work())
+            }
             CodexDelivery::Accepted { .. } => {
                 if !current_source {
                     let stop = submission
@@ -463,7 +473,7 @@ impl CoreRuntime {
             result
         };
         if let Err(error) = &result {
-            if !error.delivery_unknown() {
+            if !error.delivery_unknown() && !rejected_question_steer {
                 self.session.send_queue.pause_after_stop();
             }
             if submission.kind != ExecutionCommandKind::Steer && !accepted {

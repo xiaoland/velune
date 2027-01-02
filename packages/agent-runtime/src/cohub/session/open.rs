@@ -200,6 +200,7 @@ impl CohubSession {
             native_id: native_id.map(str::to_owned),
             deferred_native_id: None,
             turn_running: false,
+            historical_active_turn: None,
             revision: 0,
             retained_usage: Default::default(),
             session_cost_micro_usd: seed.and_then(|seed| seed.session_cost),

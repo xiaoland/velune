@@ -41,6 +41,8 @@ import app.velune.bindings.application.AssemblyEffect
 import app.velune.bindings.application.AssemblyRule
 import app.velune.bindings.application.AssemblySource
 import app.velune.bindings.application.LoadedMismatch
+import app.velune.bindings.application.RuntimeModelCatalog
+import app.velune.bindings.application.RuntimeModelReadMode
 import java.util.UUID
 import kotlinx.coroutines.CancellationException
 
@@ -328,39 +330,43 @@ private fun RuleModelPicker(
     choose: (String?) -> Unit,
 ) {
     var attempt by remember { mutableStateOf(0) }
-    var catalog by remember(peer, runtimeId) { mutableStateOf<List<RuleModelOption>?>(null) }
+    var catalog by remember(peer, runtimeId) { mutableStateOf<RuntimeModelCatalog?>(null) }
     var failure by remember(peer, runtimeId) { mutableStateOf<String?>(null) }
     LaunchedEffect(peer, runtimeId, attempt) {
         if (runtimeId == null) return@LaunchedEffect
-        failure = null
-        try {
-            catalog = model.ruleModels(peer, runtimeId)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            failure = L10n.text("无法读取模型目录：{value}", e.describe())
+        suspend fun read(mode: RuntimeModelReadMode) {
+            try {
+                catalog = model.ruleModels(peer, runtimeId, mode)
+                failure = null
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                failure = L10n.text("无法读取模型目录：{value}", e.describe())
+            }
         }
+        read(if (attempt == 0) RuntimeModelReadMode.AUTOMATIC else RuntimeModelReadMode.REFRESH)
+        model.ruleModelChanges(peer).collect { read(RuntimeModelReadMode.OBSERVE) }
     }
     SearchablePickerSheet(
         title = L10n.text("模型"), placeholder = L10n.text("搜索模型或 ID"),
-        clear = L10n.text("清除搜索词"), dismiss = dismiss, searchable = !catalog.isNullOrEmpty(),
+        clear = L10n.text("清除搜索词"), dismiss = dismiss, searchable = !catalog?.lastGood?.models.isNullOrEmpty(),
     ) { query ->
-        val options = catalog
-        val error = failure
+        val options = ruleModelOptions(catalog?.lastGood?.models.orEmpty())
+        val error = failure ?: catalog?.failure?.cause?.message
         if (query.isEmpty()) item { PickerRow(L10n.text("不限"), selected == null) { choose(null) } }
         val showSaved = selected != null && selected.contains(query, ignoreCase = true) && options.orEmpty().none { it.id == selected }
         if (selected != null && showSaved) item { PickerRow(selected, selected = true) { choose(selected) } }
-        when {
-            runtimeId == null -> item { ListItem(headlineContent = { Text(L10n.text("所选代理不可用。")) }) }
-            error != null -> item { RuleReadFailure(error, true) { attempt++ } }
-            options == null -> item { ListItem(headlineContent = { Text(L10n.text("正在读取模型…")) }) }
-            options.isEmpty() -> item { ListItem(headlineContent = { Text(L10n.text("代理未提供可选模型。")) }) }
-            else -> {
-                val results = options.filter { it.matches(query) }
-                items(results, key = { it.id }) { option ->
-                    PickerRow(option.title, option.id == selected, option.id.takeIf { it != option.title }) { choose(option.id) }
-                }
-                if (results.isEmpty() && !showSaved) item { ListItem(headlineContent = { Text(L10n.text("没有匹配的模型")) }) }
+        if (runtimeId == null) item { ListItem(headlineContent = { Text(L10n.text("所选代理不可用。")) }) }
+        else {
+            val caption = catalog.catalogCaption()
+            if (error != null) item { RuleReadFailure(failure ?: caption ?: error, true) { attempt++ } }
+            else if (caption != null) item { ListItem(headlineContent = { Text(caption) }) }
+            val results = options.filter { it.matches(query) }
+            items(results, key = { it.id }) { option ->
+                PickerRow(option.title, option.id == selected, option.id.takeIf { it != option.title }) { choose(option.id) }
+            }
+            if (query.isNotBlank() && results.isEmpty() && !showSaved && catalog?.lastGood != null) item {
+                ListItem(headlineContent = { Text(L10n.text("没有匹配的模型")) })
             }
         }
     }

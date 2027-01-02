@@ -8,9 +8,25 @@ use velune_agent_runtime::{
 #[derive(Default)]
 pub(in crate::local) struct Recovery {
     checked: bool,
+    ledger_available: bool,
     created_at: i64,
     queued: VecDeque<RestartResumeTurn>,
     pending: Option<PendingCheck>,
+}
+
+impl Recovery {
+    pub(in crate::local) fn queued_submission_ids(
+        &self,
+    ) -> Option<std::collections::BTreeSet<String>> {
+        (self.checked && self.ledger_available).then(|| {
+            self.queued
+                .iter()
+                .chain(self.pending.iter().map(|pending| &pending.turn))
+                .flat_map(|turn| turn.queue.iter())
+                .filter_map(|turn| turn.submission_id().map(str::to_owned))
+                .collect()
+        })
+    }
 }
 
 #[cfg(all(test, unix))]
@@ -56,11 +72,15 @@ impl CoreRuntime {
             return;
         }
         let path = self.options.home_directory.join(FILE);
-        let LedgerFile::Known(ledger) = read_ledger(&path) else {
-            return;
-        };
-        self.restart_recovery.created_at = ledger.created_at_unix_ms;
-        self.restart_recovery.queued = ledger.turns.into();
+        match read_ledger(&path) {
+            LedgerFile::Missing => self.restart_recovery.ledger_available = true,
+            LedgerFile::Preserved => self.restart_recovery.ledger_available = false,
+            LedgerFile::Known(ledger) => {
+                self.restart_recovery.ledger_available = true;
+                self.restart_recovery.created_at = ledger.created_at_unix_ms;
+                self.restart_recovery.queued = ledger.turns.into();
+            }
+        }
     }
 
     fn supersede_restart_if(&mut self, predicate: impl Fn(&RestartResumeTurn) -> bool) {
@@ -286,7 +306,7 @@ impl CoreRuntime {
 
     fn dispatch_restart_turn(
         &mut self,
-        turn: RestartResumeTurn,
+        mut turn: RestartResumeTurn,
         loaded: conversation_history::LoadedConversationHistory,
         resume: bool,
     ) -> Result<(), RuntimeError> {
@@ -296,6 +316,20 @@ impl CoreRuntime {
         let (snapshot, projection, reusable) = self.finish_loaded_history(loaded)?;
         if !reusable || (resume && snapshot.conversation.id != turn.native_conversation_id) {
             return Err(RuntimeError::invalid("关联会话的当前原生段无法读取"));
+        }
+        // The native history may have caught up while the host was down.
+        if let Some(head) = turn.queue.front()
+            && let Some(id) = head.delivery.native_id()
+            && snapshot.executions.record(id).is_some()
+        {
+            edit_saved_queue(&self.options.home_directory, &head.id, |queue, index| {
+                queue.remove(index);
+                Ok(())
+            })?;
+            turn.queue.pop_front();
+            if turn.queue.is_empty() && !turn.resume_pending {
+                return Ok(());
+            }
         }
         // Retirement applies to the original interrupted round. The queued inputs remain on disk.
         let retired = self.retire_restart_resume(&turn);

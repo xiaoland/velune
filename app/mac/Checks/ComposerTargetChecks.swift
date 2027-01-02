@@ -203,7 +203,7 @@ import VeluneBindings
     window.presentSideChat(sideTab, as: .sheet)
     precondition(window.composer(for: sideTab) === sideInput)
     let retainedID = y.id.uuidString.lowercased()
-    window.selectComposerDraft(.init(inputId: retainedID, source: .retained, conversationId: nil, conversationTitle: nil, summary: y.submission, updatedAtUnixMs: 0, action: .bindInput(inputId: retainedID)), for: sideTab)
+    window.selectComposerDraft(.init(inputId: retainedID, context: .newConversation, source: .retained, conversationId: nil, conversationTitle: nil, summary: y.submission, updatedAtUnixMs: 0, action: .bindInput(inputId: retainedID)), for: sideTab)
     window.newComposerDraft(for: sideTab)
     precondition(window.composer(for: sideTab) === sideInput, "临时侧聊不能借用或更换持久InputID")
     sideInput.captureDraft().clearIfUnchanged()

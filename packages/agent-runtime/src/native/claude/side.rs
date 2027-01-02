@@ -48,6 +48,7 @@ impl NativeSession {
             id: format!("{}:user", self.turn_id.as_deref().unwrap_or_default()),
             role: MessageRole::User,
             timestamp_unix_ms: None,
+            timestamp_is_observed: false,
             blocks: vec![MessageBlock::Text {
                 text: input.text.clone(),
             }],
@@ -78,6 +79,7 @@ impl NativeSession {
                     id: format!("{}:answer", self.turn_id.as_deref().unwrap_or_default()),
                     role: MessageRole::Assistant,
                     timestamp_unix_ms: None,
+                    timestamp_is_observed: false,
                     blocks: vec![MessageBlock::Text {
                         text: answer.into(),
                     }],

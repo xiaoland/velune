@@ -2,6 +2,30 @@
 import AppKit
 import VeluneBindings
 
+@MainActor func checkEditorNotice(in host: NSView, identifier: String, expected: String?,
+                                  minimumBottom: CGFloat = 0, state: String) {
+    func visibleLabels(_ view: NSView) -> [NSTextField] {
+        if view.isHidden { return [] }
+        return (view as? NSTextField).map { [$0] } ?? view.subviews.flatMap(visibleLabels)
+    }
+    let labels = visibleLabels(host)
+    let notices = labels.filter { $0.accessibilityIdentifier() == identifier }
+    guard let expected else {
+        precondition(notices.isEmpty, "\(state): unexpected visible notice")
+        return
+    }
+    let summary = expected.split(maxSplits: 1, whereSeparator: \.isNewline).first.map(String.init) ?? ""
+    guard notices.count == 1, let notice = notices.first else { preconditionFailure("\(state): missing visible notice") }
+    precondition(notice.stringValue == expected || notice.stringValue == summary, "\(state): incorrect notice")
+    let duplicates = labels.filter { $0.stringValue.split(maxSplits: 1, whereSeparator: \.isNewline).first.map(String.init) == summary }
+    precondition(duplicates.count == 1, "\(state): notice appears \(duplicates.count) times in the same editor")
+    if minimumBottom > 0 {
+        let frame = host.convert(notice.bounds, from: notice)
+        let bottom = host.isFlipped ? host.bounds.maxY - frame.maxY : frame.minY - host.bounds.minY
+        precondition(bottom >= minimumBottom, "\(state): notice bottom clearance \(bottom) < \(minimumBottom)")
+    }
+}
+
 @MainActor private final class QueuedEditorCheckWindow: NSWindow {
     override var canBecomeKey: Bool { false }
     override var canBecomeMain: Bool { false }
@@ -82,6 +106,8 @@ import VeluneBindings
         safe("\(name) layout")
         guard let editor = composer(in: host), editor.window === window,
               editor.string == session.editor.submission else { fail("\(name): production composer did not mount with the current draft") }
+        checkEditorNotice(in: host, identifier: "queued-editor-notice", expected: session.noticeText,
+                          minimumBottom: 12, state: name)
         if let container = editor.textContainer { editor.layoutManager?.ensureLayout(for: container) }
         editor.needsDisplay = true
         host.needsDisplay = true

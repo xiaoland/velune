@@ -22,9 +22,9 @@ extension Wave4SettingsCheck {
         try! original.write(to: file)
         library.reload(manual: true)
         expect("未发现代理自己的指令") {
-            library.catalog.unmanaged[.userInstructions]?.contains { $0.runtimeId == "same" } == true
+            library.catalog.sources.contains { $0.kind == .userInstructions && $0.runtimeId == "same" && !$0.items.isEmpty }
         }
-        let importer = ResourceImportController(store: node.store, library: library, dismiss: {})
+        let importer = ResourceImportController(library: library, dismiss: {})
         window.contentViewController = importer
         window.setContentSize(NSSize(width: 620, height: 540))
         expect("默认导入应只收录副本") { nativeCheckButton(importer.view, "收录 1 项")?.isEnabled == true }
@@ -90,7 +90,7 @@ extension Wave4SettingsCheck {
         let legacy = ["links": [copy.id: ["directory": "/fixture", "commit": "first", "version": copy.version]]]
         try! JSONSerialization.data(withJSONObject: legacy).write(to: transport.stateDirectory.appendingPathComponent("resource-git-sources.json"), options: .atomic)
         let restored = try! GitLibraryIndex.read(transport)
-        let changed = try! transport.listResourceTemplates().first { $0.id == copy.id }!
+        let changed = try! transport.resourceCatalog().templates.first { $0.id == copy.id }!
         require(restored.state(copy, directory: "/fixture", commit: "next") == .update
                 && restored.state(copy, directory: "/elsewhere", commit: "next") == .conflict
                 && restored.state(changed, directory: "/fixture", commit: "next") == .conflict, "跨来源或本地改动不得被同名 Git 内容覆盖")

@@ -2,7 +2,6 @@ use super::*;
 use crate::local::model_selection::{
     LoadedRuntimeCatalog, RuntimeCatalogRead, SharedRuntimeCatalog as RuntimeCatalog,
 };
-use velune_application_api::RuntimeModelCatalog;
 
 #[derive(Clone)]
 pub(super) struct RuntimeCatalogReply {
@@ -15,7 +14,6 @@ pub(super) struct RuntimeCatalogReply {
 struct CatalogJob {
     completion: mpsc::Sender<Job>,
     read: Box<RuntimeCatalogRead>,
-    client: Option<RuntimeCatalogReply>,
     queued_at: Instant,
     dispatch: tracing::Dispatch,
     span: tracing::Span,
@@ -23,7 +21,6 @@ struct CatalogJob {
 
 pub(super) struct FinishedCatalog {
     loaded: LoadedRuntimeCatalog,
-    client: Option<RuntimeCatalogReply>,
     dispatch: tracing::Dispatch,
     span: tracing::Span,
 }
@@ -34,6 +31,11 @@ pub(super) struct CatalogWorker {
 }
 
 impl CatalogWorker {
+    #[cfg(test)]
+    pub(super) fn stop_for_test(&self) {
+        self.stopped.store(true, Ordering::Release);
+    }
+
     pub(super) fn start() -> std::io::Result<Self> {
         let (jobs, receiver) = mpsc::channel::<CatalogJob>();
         let stopped = Arc::new(AtomicBool::new(false));
@@ -50,14 +52,14 @@ impl CatalogWorker {
                         if closed.load(Ordering::Acquire) {
                             break;
                         }
-                        let CatalogJob { completion, read, client, queued_at, dispatch, span } = job;
+                        let CatalogJob { completion, read, queued_at, dispatch, span } = job;
                         let loaded = tracing::dispatcher::with_default(&dispatch, || {
                             span.in_scope(|| {
                                 tracing::info!(target: "velune_application", event = "runtime_catalog_read", phase = "worker_queue", elapsed_ms = queued_at.elapsed().as_millis() as u64);
                                 read.load()
                             })
                         });
-                        let finished = FinishedCatalog { loaded, client, dispatch, span };
+                        let finished = FinishedCatalog { loaded, dispatch, span };
                         if completion.send(Job::CatalogFinished(Box::new(finished))).is_err() {
                             break;
                         }
@@ -88,6 +90,7 @@ impl Owner {
             conversation_id,
             project,
             model_id,
+            mode,
         } = target;
         let catalog = self.with_view(&view, remote, |application| {
             application
@@ -98,6 +101,7 @@ impl Owner {
                         conversation_id,
                         project,
                         model_id,
+                        mode,
                     )
                 })
         });
@@ -108,125 +112,78 @@ impl Owner {
             reply: reply.clone(),
         };
         let result = match catalog {
-            Ok(RuntimeCatalog::Ready(models, observation)) => self.response_for(
-                remote,
-                Response::ReadRuntimeModels(RuntimeModelCatalog {
-                    models: models.into_parts().0,
-                    observed_at_ms: observation.at_ms,
-                    refreshing: observation.refreshing,
-                    refresh_failure: observation.failed,
-                }),
-            ),
-            Ok(RuntimeCatalog::Failed(failure)) => Err(failure),
-            Ok(RuntimeCatalog::Probing(read)) => {
-                let result = self.response_for(
-                    remote,
-                    Response::ReadRuntimeModels(RuntimeModelCatalog {
-                        refreshing: true,
-                        ..RuntimeModelCatalog::default()
-                    }),
-                );
-                let _ = reply.send(result);
-                if let Some(read) = read {
-                    let _ = self.start_background_read(read, completion);
-                }
-                return;
+            Ok(RuntimeCatalog::Ready(catalog)) => {
+                self.response_for(remote, Response::ReadRuntimeModels(catalog))
             }
-            Ok(RuntimeCatalog::Join(flight)) => {
+            Ok(RuntimeCatalog::Join(catalog)) => {
                 let waiter = client(self);
-                self.catalog_flights.entry(flight).or_default().push(waiter);
-                return;
+                if let Some(waiters) = self
+                    .catalog_flights
+                    .get_mut(&catalog.attempt.expect("pending catalog"))
+                {
+                    waiters.push(waiter);
+                    return;
+                }
+                self.response_for(remote, Response::ReadRuntimeModels(catalog))
             }
-            Ok(RuntimeCatalog::Refresh(stale, observation, read)) => {
-                let result = self.response_for(
-                    remote,
-                    Response::ReadRuntimeModels(RuntimeModelCatalog {
-                        models: stale.into_parts().0,
-                        observed_at_ms: observation.at_ms,
-                        refreshing: true,
-                        refresh_failure: observation.failed,
-                    }),
-                );
-                let _ = reply.send(result);
-                let _ = self.start_background_read(read, completion);
+            Ok(RuntimeCatalog::Refresh(catalog, read)) => {
+                let _ = reply.send(self.response_for(remote, Response::ReadRuntimeModels(catalog)));
+                self.queue_runtime_catalog(read, completion);
                 return;
             }
             Ok(RuntimeCatalog::Load(read)) => {
                 let waiter = client(self);
-                let failed = match read.flight() {
-                    Some(flight) => {
-                        self.catalog_flights.insert(flight, vec![waiter]);
-                        self.queue_runtime_catalog(read, None, completion)
-                    }
-                    None => self.queue_runtime_catalog(read, Some(waiter), completion),
-                };
-                match failed {
-                    None => return,
-                    Some(failure) => Err(failure),
-                }
+                self.catalog_flights.insert(read.flight(), vec![waiter]);
+                self.queue_runtime_catalog(read, completion);
+                return;
             }
             Err(error) => Err(error.into()),
         };
         let _ = reply.send(result);
     }
 
-    fn start_background_read(
+    pub(in crate::service) fn queue_runtime_catalog(
         &mut self,
         read: Box<RuntimeCatalogRead>,
         completion: mpsc::Sender<Job>,
-    ) -> Option<Failure> {
-        self.queue_runtime_catalog(read, None, completion)
-    }
-
-    /// Hands a read to the worker. On a stopped worker the flight is released and its
-    /// waiters, if any, get the failure.
-    fn queue_runtime_catalog(
-        &mut self,
-        read: Box<RuntimeCatalogRead>,
-        client: Option<RuntimeCatalogReply>,
-        completion: mpsc::Sender<Job>,
-    ) -> Option<Failure> {
-        let flight = read.flight();
+    ) {
         let job = CatalogJob {
             completion,
             read,
-            client,
             queued_at: Instant::now(),
             dispatch: tracing::dispatcher::get_default(Clone::clone),
             span: tracing::Span::current(),
         };
-        if self.catalogs.jobs.send(job).is_ok() {
-            return None;
-        }
+        let job = if self.catalogs.stopped.load(Ordering::Acquire) {
+            job
+        } else {
+            match self.catalogs.jobs.send(job) {
+                Ok(()) => return,
+                Err(error) => error.0,
+            }
+        };
         let failure = Failure::new(
             velune_application_api::FailureClass::Unavailable,
             "模型目录读取服务已停止，请重新连接后再读取",
         )
         .with_code("model_catalog_worker_stopped");
-        if let Some(flight) = flight {
-            self.application.runtime.end_catalog_flight(flight);
-            for waiter in self.catalog_flights.remove(&flight).unwrap_or_default() {
-                let _ = waiter.reply.send(Err(failure.clone()));
-            }
-            return None;
-        }
-        Some(failure)
+        self.finish_runtime_catalog(FinishedCatalog {
+            loaded: job.read.fail(failure),
+            dispatch: job.dispatch,
+            span: job.span,
+        });
     }
 
     pub(super) fn finish_runtime_catalog(&mut self, finished: FinishedCatalog) {
         let FinishedCatalog {
             loaded,
-            client,
             dispatch,
             span,
         } = finished;
         let flight = loaded.flight();
-        let waiters = flight
-            .and_then(|flight| self.catalog_flights.remove(&flight))
-            .unwrap_or_default();
-        let clients: Vec<_> = client.into_iter().chain(waiters).collect();
+        let waiters = self.catalog_flights.remove(&flight).unwrap_or_default();
         tracing::dispatcher::with_default(&dispatch, || {
-            span.in_scope(|| self.apply_runtime_catalog(loaded, flight, clients))
+            span.in_scope(|| self.apply_runtime_catalog(loaded, waiters))
         });
     }
 
@@ -235,42 +192,19 @@ impl Owner {
     fn apply_runtime_catalog(
         &mut self,
         loaded: LoadedRuntimeCatalog,
-        flight: Option<u64>,
         clients: Vec<RuntimeCatalogReply>,
     ) {
         let live = clients
             .iter()
             .find(|client| self.views.is_current(&client.view, client.created))
             .cloned();
-        let remembered = loaded.remembered_as();
         let finished = match &live {
             Some(client) => self.with_view(&client.view, client.remote, |application| {
                 application.runtime.finish_observed_catalog(loaded)
             }),
             None => self.application.runtime.finish_observed_catalog(loaded),
         };
-        let finished = finished.map_err(Failure::from);
-        if clients.is_empty() {
-            // Every background refresh ends with one announcement, whether the list
-            // changed or not, so clients showing it as refreshing know it is over.
-            if let (Err(failure), Some((_, identity))) = (&finished, &remembered) {
-                self.application
-                    .runtime
-                    .record_catalog_failure(identity, failure.clone());
-            }
-            self.application
-                .runtime
-                .publish_data_change(velune_application_api::DataTopic::RuntimeModels);
-        }
-        let models = finished.map(|finished| RuntimeModelCatalog {
-            models: finished.models.into_parts().0,
-            observed_at_ms: finished.observed_at_ms,
-            refreshing: false,
-            refresh_failure: None,
-        });
-        if let Some(flight) = flight {
-            self.application.runtime.end_catalog_flight(flight);
-        }
+        let models = finished.map(|(catalog, _)| catalog).map_err(Failure::from);
         for client in clients {
             let result = if self.views.is_current(&client.view, client.created) {
                 models.clone().and_then(|models| {

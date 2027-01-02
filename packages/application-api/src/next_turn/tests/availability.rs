@@ -29,11 +29,11 @@ fn a_disabled_provider_model_leaves_the_picker_and_blocks_instead_of_falling_bac
     read.providers[0].enabled = false;
     let mut default = model(native("default"), "Default", &[]);
     default.is_default = true;
-    read.catalog = Some(vec![
+    read.catalog = Some(crate::RuntimeModelCatalog::from_models(vec![
         default,
         model(managed("key"), "gpt · Provider", &[]),
         model(managed("route"), "Route route", &[]),
-    ]);
+    ]));
 
     let next = resolve_next_turn(read);
     assert!(

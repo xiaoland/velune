@@ -22,9 +22,4 @@ extension ConversationStatusGroup {
         }
     }
 
-    static func classify(_ conversation: Conversation, activity: ConversationListActivity) -> Self {
-        if activity.waiting || (conversation.unread && conversation.failed && !activity.running) { return .attention }
-        if activity.running { return .running }
-        return conversation.unread ? .review : .idle
-    }
 }

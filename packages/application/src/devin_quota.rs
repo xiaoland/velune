@@ -140,8 +140,11 @@ pub(super) fn windows(plan: &Value, now: i64, ttl: i64) -> Result<Vec<QuotaWindo
     [("daily", 86400), ("weekly", 604800)]
         .into_iter()
         .map(|(period, seconds)| {
-            let remaining = plan[format!("{period}QuotaRemainingPercent")]
-                .as_f64()
+            // GetUserStatus uses ProtoJSON. A zero scalar can be omitted.
+            // Still require both reset timestamps and reject malformed values.
+            let remaining = plan
+                .get(format!("{period}QuotaRemainingPercent"))
+                .map_or(Some(0.0), Value::as_f64)
                 .filter(|p| (0.0..=100.0).contains(p))
                 .ok_or(())?;
             let reset = &plan[format!("{period}QuotaResetAtUnix")];
@@ -198,6 +201,27 @@ mod tests {
             assert!(windows(&invalid, now, 60_000).is_err(), "{invalid}");
         }
     }
+    #[test]
+    fn omitted_zero_remaining_preserves_both_resets_and_the_other_reading() {
+        let mut plan = json!({
+            "dailyQuotaRemainingPercent": 40, "dailyQuotaResetAtUnix": "1798876800",
+            "weeklyQuotaResetAtUnix": "1798963200",
+        });
+        let read = |plan: &Value| windows(plan, 1_798_862_579_048, 60_000);
+        let report = read(&plan).unwrap();
+        assert_eq!(report[0].used_percent, 60.);
+        assert_eq!(report[1].used_percent, 100.);
+        assert_eq!(report[1].reset_at_ms, Some(1_798_963_200_000));
+        plan.as_object_mut()
+            .unwrap()
+            .remove("dailyQuotaRemainingPercent");
+        assert!(read(&plan).unwrap().iter().all(|w| w.used_percent == 100.));
+        plan.as_object_mut()
+            .unwrap()
+            .remove("weeklyQuotaResetAtUnix");
+        assert!(read(&plan).is_err());
+    }
+
     #[test]
     fn an_explicit_agent_home_uses_its_own_login_only_on_the_official_server() {
         let home = tempfile::tempdir().unwrap();

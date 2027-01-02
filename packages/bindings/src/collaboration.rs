@@ -23,17 +23,20 @@ impl VeluneApplication {
         )
     }
 
+    #[uniffi::method(default(submission_id = None))]
     pub fn send_side_chat(
         &self,
         side_chat_id: String,
         target_runtime_id: String,
         selection: Option<ModelSelection>,
         turn: ComposedTurn,
+        submission_id: Option<String>,
     ) -> Result<SnapshotResult, BindingError> {
         request!(
             self,
             "send_side_chat",
             SendSideChat {
+                submission_id,
                 side_chat_id,
                 target_runtime_id,
                 selection,

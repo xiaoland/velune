@@ -4,7 +4,7 @@ import app.velune.bindings.application.ChangeNotice
 import app.velune.bindings.application.ConversationWatch
 import app.velune.bindings.application.DataCursor
 import app.velune.bindings.application.DataTopic
-import app.velune.bindings.application.SnapshotUpdate
+import app.velune.bindings.application.ConversationChange
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -36,7 +36,7 @@ internal data class DeviceChanges(
     val list: ULong? = null,
     val composer: ULong? = null,
     val topics: Map<DataTopic, ULong> = emptyMap(),
-    val transcripts: Map<ConversationWatch, SnapshotUpdate> = emptyMap(),
+    val transcripts: Map<ConversationWatch, ConversationChange> = emptyMap(),
 )
 
 internal sealed interface DeviceSubscription {
@@ -64,7 +64,7 @@ internal class DeviceChangeFeed(
         )
     }
 
-    private class Delivery(val watch: ConversationWatch, val update: SnapshotUpdate)
+    private class Delivery(val watch: ConversationWatch, val update: ConversationChange)
 
     private val feed = MutableStateFlow(Feed())
     private val visibleInterests = combine(feed, visibleEndpoint) { current, generation ->
@@ -171,10 +171,12 @@ internal class DeviceChangeFeed(
                     wait(list, composer, watches, topics, if (processing) 250u else 2_500u)
                 } ?: continue
                 val deliveries = targets.mapNotNull { (interest, watch) ->
-                    val delivered = notice.conversations.firstOrNull {
+                    val matching = notice.conversations.filter {
                         it.runtimeId == watch.runtimeId && it.conversationId == watch.conversationId && it.since == watch.since
                     }
-                    delivered?.let { interest to Delivery(watch, it.update) }
+                    val delivered = matching.firstOrNull { it.observation?.cursor?.let { cursor -> cursor != watch.observationCursor } == true }
+                        ?: matching.firstOrNull()
+                    delivered?.let { interest to Delivery(watch, it) }
                 }.toMap()
                 if (previous.mode != ChangeFeedMode.PUSH) epoch++
                 val status = DeviceChanges(

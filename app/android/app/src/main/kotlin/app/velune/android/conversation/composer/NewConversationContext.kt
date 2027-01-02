@@ -1,6 +1,7 @@
 package app.velune.android
 
 import app.velune.bindings.application.WorkingDirectoryProject
+import app.velune.bindings.application.ProjectLibraryResult
 
 data class NewConversationDestination(
     val peer: String,
@@ -21,6 +22,8 @@ data class NewSessionContext(
     val selectDestination: (NewConversationDestination) -> Boolean,
     val recentAgent: (String, String) -> String? = { _, _ -> null },
     val saveProject: suspend (String, String, String, String, String, List<String>) -> Unit = { _, _, _, _, _, _ -> },
+    val browseFolders: suspend (String, String, String?) -> ProjectLibraryResult.Folders = { _, _, _ -> error("browseFolders") },
+    val createProject: suspend (String, String, String, String) -> String = { _, _, _, _ -> error("createProject") },
 ) {
     private val listing get() = devices.firstOrNull { it.first.peerId == peer }?.second
     val destination get() = NewConversationDestination(

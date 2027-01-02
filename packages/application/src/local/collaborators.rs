@@ -180,6 +180,7 @@ mod tests {
                 phase: None,
                 delivery: Default::default(),
                 timestamp_unix_ms: None,
+                timestamp_is_observed: false,
                 blocks: vec![
                     MessageBlock::Tool {
                         tool_id: Some("tc1".into()),

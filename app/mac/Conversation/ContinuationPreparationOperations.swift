@@ -34,7 +34,7 @@ struct SummarySelection: Sendable {
 enum ContinuationRequirement: Sendable {
     case checking(String)
     case ready
-    case summary(NextTurnInput, String?)
+    case summary(NextTurnInput, VeluneBindings.RuntimeModelCatalog, String?)
     case failed(String)
 }
 
@@ -47,7 +47,7 @@ struct ContinuationPreparationOperations: Sendable {
             switch try transport.handoffRequirements(for: plan, requestID: requestID) {
             case .checking(let id): return .checking(id)
             case .ready: return .ready
-            case .portableSummaryRequired(let basis, let issue): return .summary(basis, issue)
+            case .portableSummaryRequired(let basis, let observation, let issue): return .summary(basis, observation, issue)
             case .failed(_, let detail): return .failed(detail)
             }
         }, queue: { plan, summary in

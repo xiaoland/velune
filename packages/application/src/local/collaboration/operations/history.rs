@@ -1,4 +1,5 @@
 use super::*;
+use std::borrow::Cow;
 
 impl CoreRuntime {
     pub(super) fn mcp_read_ref(
@@ -23,11 +24,15 @@ impl CoreRuntime {
         &'a self,
         id: &str,
         history: Option<&'a ConversationSnapshot>,
-    ) -> Result<&'a ConversationSnapshot> {
-        history
-            .filter(|snapshot| snapshot.conversation.id == id)
-            .or_else(|| self.mcp_session(id).and_then(Session::projected))
-            .ok_or_else(missing)
+    ) -> Result<Cow<'a, ConversationSnapshot>> {
+        if let Some(history) = history.filter(|snapshot| snapshot.conversation.id == id) {
+            return Ok(Cow::Borrowed(history));
+        }
+        self.mcp_session(id)
+            .ok_or_else(missing)?
+            .native_transcript_snapshot()
+            .map(Cow::Owned)
+            .ok_or_else(|| Error::new(Code::Unavailable, "会话消息尚未准备完成"))
     }
 
     pub(crate) fn prepare_mcp_history(
@@ -95,9 +100,11 @@ impl CoreRuntime {
             }
             !full_messages
                 && message.as_ref().is_none_or(|id| {
-                    session.projected().is_some_and(|snapshot| {
-                        snapshot.messages.iter().any(|message| &message.id == id)
-                    })
+                    session
+                        .native_transcript_snapshot()
+                        .is_some_and(|snapshot| {
+                            snapshot.messages.iter().any(|message| &message.id == id)
+                        })
                 })
         }) {
             return Ok(None);
@@ -126,7 +133,7 @@ impl CoreRuntime {
             if let Some(live) = self
                 .mcp_session(&history.conversation.id)
                 .filter(|session| session.history_window.is_some())
-                .and_then(Session::projected)
+                .and_then(Session::native_transcript_snapshot)
                 && let Some(first) = live.messages.first()
                 && let Some(start) = history
                     .messages
@@ -136,7 +143,7 @@ impl CoreRuntime {
                 let mut prefix = std::mem::take(&mut history.messages);
                 prefix.truncate(start);
                 prefix.extend_from_slice(&live.messages);
-                *history.snapshot = live.clone();
+                *history.snapshot = live;
                 history.messages = prefix;
             }
             return self.run_mcp_with_history(caller, request, revision, None, Some(&history));

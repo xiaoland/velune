@@ -18,6 +18,7 @@ struct Observation {
     occurred_at: Option<i64>,
     execution_id: Option<String>,
     decision: Decision,
+    upstream: Option<(RuntimeFailureKind, crate::Failure)>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -60,6 +61,15 @@ pub(super) fn failure_id(conversation: &str, event: &str) -> String {
         &hash[20..32]
     )
     .to_ascii_uppercase()
+}
+
+fn generic_upstream_detail(detail: &str) -> bool {
+    matches!(
+        detail,
+        "Pi 请求失败（上游未提供错误详情）。"
+            | "Codex 执行失败（上游未提供错误详情）。"
+            | "Claude Code 执行失败（上游未提供错误详情）。"
+    )
 }
 
 struct Candidate {
@@ -182,7 +192,27 @@ impl CoreRuntime {
         source: &'static str,
     ) -> Option<FailureNotice> {
         let summary = &snapshot.conversation;
-        let Some(candidate) = transcript_candidate(snapshot) else {
+        let scan = self.scan_candidate(snapshot);
+        let transcript = transcript_candidate(snapshot);
+        let candidate = match (transcript, scan) {
+            (Some(mut candidate), Some(scan)) => {
+                if candidate.notice.failure == RuntimeFailureKind::Other
+                    && scan.notice.failure != RuntimeFailureKind::Other
+                {
+                    candidate.notice.failure = scan.notice.failure;
+                }
+                let missing_detail = candidate.notice.detail.as_deref().is_none_or(|detail| {
+                    detail.trim().is_empty() || generic_upstream_detail(detail)
+                });
+                if missing_detail {
+                    candidate.notice.detail = scan.notice.detail;
+                }
+                Some(candidate)
+            }
+            (Some(candidate), None) => Some(candidate),
+            (None, scan) => scan,
+        };
+        let Some(mut candidate) = candidate else {
             self.retire_current_failure(summary, source);
             return None;
         };
@@ -196,11 +226,43 @@ impl CoreRuntime {
         } else {
             Decision::Terminal
         };
+        let upstream = self
+            .failure_notices
+            .borrow()
+            .observed
+            .get(&summary.id)
+            .filter(|previous| previous.id == candidate.notice.id)
+            .and_then(|previous| previous.upstream.clone())
+            .or_else(|| {
+                if self.session.conversation_id() != Some(summary.id.as_str())
+                    || !snapshot.executions.current.as_ref().is_some_and(|current| {
+                        candidate.execution_id.as_ref() == Some(&current.execution_id)
+                    })
+                {
+                    return None;
+                }
+                let cause = self.session.gateway()?.runner().turn_failure()?;
+                let class = if cause.kind == RuntimeFailureKind::Unauthorized {
+                    crate::FailureClass::NeedsAuth
+                } else {
+                    crate::FailureClass::Unavailable
+                };
+                let mut failure = crate::Failure::new(class, "上游请求失败")
+                    .with_code(format!("upstream_http_{}", cause.status));
+                failure.phase = "gateway".into();
+                failure.external_message = Some(cause.detail());
+                Some((cause.kind, failure))
+            });
+        if let Some((kind, failure)) = &upstream {
+            candidate.notice.failure = *kind;
+            candidate.notice.detail = failure.external_message.clone();
+        }
         let observation = Observation {
             id: candidate.notice.id.clone(),
             occurred_at: candidate.occurred_at,
             execution_id: candidate.execution_id,
             decision,
+            upstream,
         };
         self.observe_failure(summary, observation, source)
             .visible()
@@ -247,21 +309,53 @@ impl CoreRuntime {
             occurred_at: failure.occurred_at_unix_ms,
             execution_id: None,
             decision,
+            upstream: None,
         }
     }
 
-    fn scan_failure_material(&self, summary: &ConversationSummary) -> Option<String> {
+    fn scan_failure_evidence(
+        &self,
+        summary: &ConversationSummary,
+    ) -> Option<(String, velune_agent_runtime::activity::LastTurnFailure)> {
         let scan = self.turn_failure_scan(&summary.id).flatten()?;
         scan.failed.then(|| {
-            scan.event_key.unwrap_or_else(|| {
+            let material = scan.event_key.clone().unwrap_or_else(|| {
                 format!("updated:{}", summary.updated_at_unix_ms.unwrap_or_default())
-            })
+            });
+            (material, scan)
         })
+    }
+
+    fn scan_failure_material(&self, summary: &ConversationSummary) -> Option<String> {
+        self.scan_failure_evidence(summary)
+            .map(|(material, _)| material)
     }
 
     fn scan_failure_id(&self, summary: &ConversationSummary) -> Option<String> {
         let material = self.scan_failure_material(summary)?;
         Some(failure_id(&summary.id, &format!("tail-scan:{material}")))
+    }
+
+    fn scan_candidate(&self, snapshot: &ConversationSnapshot) -> Option<Candidate> {
+        let summary = &snapshot.conversation;
+        let (material, scan) = self.scan_failure_evidence(summary)?;
+        Some(Candidate {
+            notice: FailureNotice {
+                id: failure_id(&summary.id, &format!("tail-scan:{material}")),
+                message_id: None,
+                failure: scan.failure.unwrap_or(RuntimeFailureKind::Other),
+                detail: scan.detail,
+                retry: None,
+                active: false,
+            },
+            occurred_at: scan.occurred_unix_ms.or(summary.updated_at_unix_ms),
+            recovered: matches!(
+                snapshot.run_state,
+                RunState::Running | RunState::Stopping | RunState::Elsewhere
+            ),
+            pending: false,
+            execution_id: None,
+        })
     }
 
     fn scan_failure_current(&self, summary: &ConversationSummary) -> Option<bool> {
@@ -313,6 +407,7 @@ impl CoreRuntime {
                 }
                 next.execution_id = next.execution_id.or(prior.execution_id.clone());
                 next.occurred_at = next.occurred_at.or(prior.occurred_at);
+                next.upstream = next.upstream.or(prior.upstream.clone());
                 if next == prior {
                     return prior.decision;
                 }
@@ -442,8 +537,10 @@ impl CoreRuntime {
         trigger: &'static str,
     ) {
         let code = state.decision.code();
+        let failure = state.upstream.as_ref().map(|(_, failure)| failure);
+        let detail = failure.and_then(|failure| failure.external_message.as_deref());
         tracing::info!(target: "velune_application", event = "conversation_failure_lifecycle",
-            failure_id = %state.id, %conversation_id, %runtime_id, execution_id = state.execution_id.as_deref(), trigger, reason = code);
+            failure_id = %state.id, %conversation_id, %runtime_id, execution_id = state.execution_id.as_deref(), trigger, reason = code, upstream_reason = detail);
         let Some(telemetry) = &self.telemetry else {
             return;
         };
@@ -463,7 +560,8 @@ impl CoreRuntime {
                     .unwrap_or_else(crate::scheduled_tasks::now),
                 source: "执行会话".into(),
                 detail: format!(
-                    "{description} 会话 {conversation_id}，执行端 {runtime_id}。诊断编号：{}",
+                    "{description} {} 会话 {conversation_id}，执行端 {runtime_id}。诊断编号：{}",
+                    detail.unwrap_or_default(),
                     state.id
                 ),
                 code: Some(code.into()),
@@ -472,7 +570,8 @@ impl CoreRuntime {
                 peer_id: None,
                 activity_key: Some(format!("execution:{conversation_id}:{}", state.id)),
                 resolved_at_unix_ms: (!state.decision.visible()).then(crate::scheduled_tasks::now),
-                failure_class: crate::FailureClass::Unavailable,
+                failure_class: failure
+                    .map_or(crate::FailureClass::Unavailable, |failure| failure.class()),
                 title: None,
                 explanation: None,
                 recovery: None,

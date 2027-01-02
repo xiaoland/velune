@@ -91,8 +91,11 @@ fn send(client: &mut Client, model: &str, effort: Option<&str>) -> PromptOutcome
 fn discovery_is_ephemeral_and_only_the_current_model_owns_effort_choices() {
     let (root, mut client) = configured();
     let models = client.probe_models(root.path(), "fixture").unwrap();
-    assert_eq!(models[0].reasoning_efforts, ["brief", "full"]);
-    assert!(models[1].reasoning_efforts.is_empty());
+    assert_eq!(
+        models[0].reasoning_efforts.as_ref().unwrap(),
+        &["brief", "full"]
+    );
+    assert!(models[1].reasoning_efforts.is_none());
     assert!(!root.read("wire").contains("persistOnCreate"));
     client.create(root.path(), "fixture").unwrap();
     assert!(root.read("wire").contains("persistOnCreate"));
@@ -116,8 +119,11 @@ fn discovery_is_ephemeral_and_only_the_current_model_owns_effort_choices() {
         ]
     );
     let offered = client.models().unwrap();
-    assert!(offered[0].reasoning_efforts.is_empty());
-    assert_eq!(offered[1].reasoning_efforts, ["brief", "extra"]);
+    assert!(offered[0].reasoning_efforts.is_none());
+    assert_eq!(
+        offered[1].reasoning_efforts.as_ref().unwrap(),
+        &["brief", "extra"]
+    );
     assert!(matches!(
         send(&mut client, "opaque-medium", Some("full")),
         PromptOutcome::Rejected { .. }

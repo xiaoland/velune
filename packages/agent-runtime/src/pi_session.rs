@@ -50,6 +50,7 @@ struct HistoryRequest {
     runtime_id: String,
     model_record_key: Option<String>,
     snapshot: HistorySnapshot,
+    preserve_title: bool,
     deadline: Option<std::time::Instant>,
 }
 
@@ -106,6 +107,7 @@ struct ControlWait {
 impl Running {
     fn native_scope_changed(&mut self) -> Result<()> {
         self.client.advance_pi_session_generation()?;
+        self.projection.discard_unconfirmed_compactions();
         self.pending.clear();
         self.confirmed_model = None;
         self.edit_fallback = None;
@@ -261,7 +263,7 @@ impl PiSession {
             .and_then(|projection| projection.snapshot.as_ref())
     }
 
-    pub fn startup_model(&self) -> Option<(&velune_conversation::ModelSelection, bool)> {
+    pub fn startup_model(&self) -> Option<(&velune_conversation::ModelSelection, bool, i64)> {
         self.running.as_ref()?.client.startup_model()
     }
 
@@ -449,7 +451,6 @@ impl PiSession {
                                 }
                             }
                         };
-                        let installed = matches!(outcome, HistorySnapshot::Installed);
                         if let Some(PendingAction::HistoryMetadata(request)) = self
                             .running
                             .as_mut()
@@ -457,9 +458,10 @@ impl PiSession {
                         {
                             request.snapshot = outcome;
                         }
-                        if !installed {
-                            continue;
-                        }
+                        // The correlated snapshot already installed its authoritative
+                        // header and body. Reapplying the legacy header could restore
+                        // an older name and invalidate that same history.
+                        continue;
                     } else if frame.as_ref().is_some_and(|frame| {
                         frame.get("snapshotVersion").is_some() || frame.get("requestId").is_some()
                     }) {
@@ -538,6 +540,16 @@ impl PiSession {
         self.enqueue_name(name).map(drop)
     }
 
+    pub fn report_rename_failure(&mut self, error: &Error) {
+        let detail = velune_conversation::sanitize_upstream_explanation(&error.to_string());
+        tracing::warn!(target: "velune_agent_runtime", event = "pi_rename_failed", phase = "rename", code = error.code(), reason = %detail);
+        if let Some(running) = &mut self.running {
+            running.projection.apply_event(
+                &json!({"type":"extension_error","event":"Pi session rename","error":detail}),
+            );
+        }
+    }
+
     pub fn set_name_confirmed(&mut self, name: &str) -> Result<()> {
         let ticket = self.enqueue_name(name)?;
         self.wait_for_mutation_ticket(ticket)
@@ -586,6 +598,7 @@ impl PiSession {
             .enqueue_pi_with_dependency(operation, None, after)?;
         if changes_model {
             running.confirmed_model = None;
+            running.client.observe_model(&Value::Null);
         }
         running.pending.insert(ticket, action);
         Ok(ticket)
