@@ -47,8 +47,14 @@ fn a_blocked_remote_composer_plan_is_written_to_the_client_log() {
         validated_managed_effort: None,
         history_input: None,
     };
-    let failed = ComposerCatalog::Failed { retained: None };
-    let choices = ComposerTargetChoices {
+    let failed = Some(api::RuntimeModelCatalog {
+        failure: Some(api::RuntimeModelReadFailure {
+            cause: api::Failure::new(api::FailureClass::Unavailable, "offline"),
+            at_ms: 1,
+        }),
+        ..Default::default()
+    });
+    let mut choices = ComposerTargetChoices {
         choice_edited: true,
         choices: vec![api::ComposerRuntimeChoice {
             owner_id: "test-device".into(),
@@ -68,13 +74,35 @@ fn a_blocked_remote_composer_plan_is_written_to_the_client_log() {
         model: None,
         levels: vec!["low".into()],
     });
-    // A refresh recomputes the plan; the same block must not be logged again.
+    let continued = telemetry.resolve_composer_plan(basis.clone(), choices.clone(), failed, false);
+    assert!(continued.unwrap().next.can_start);
+    let selection = api::conversation::ModelSelection::Native {
+        provider_id: None,
+        model_id: "existing".into(),
+    };
+    choices.choices[0].choice.model = Some(selection.clone());
+    let fresh = Some(api::RuntimeModelCatalog {
+        last_good: Some(api::RuntimeModelKnown {
+            models: vec![api::RuntimeModel {
+                selection,
+                name: "Existing".into(),
+                reasoning_efforts: vec!["low".into()],
+                provider_model_id: None,
+                is_default: false,
+                managed_unavailable: None,
+            }],
+            observed_at_ms: 1,
+            fresh: true,
+        }),
+        ..Default::default()
+    });
+    // A refresh recomputes the plan; the same confirmed block must not be logged again.
     for _ in 0..3 {
         let blocked =
-            telemetry.resolve_composer_plan(basis.clone(), choices.clone(), failed.clone(), false);
+            telemetry.resolve_composer_plan(basis.clone(), choices.clone(), fresh.clone(), false);
         assert!(!blocked.unwrap().next.can_start);
     }
-    let allowed = telemetry.resolve_composer_plan(basis, Default::default(), failed, false);
+    let allowed = telemetry.resolve_composer_plan(basis, Default::default(), fresh, false);
     assert!(allowed.unwrap().next.can_start);
     assert!(telemetry.flush());
 
@@ -92,9 +120,9 @@ fn a_blocked_remote_composer_plan_is_written_to_the_client_log() {
         panic!("expected one event for the blocked decision, got {records:?}");
     };
     let fields = &record["fields"];
-    assert_eq!(fields["composer.model.source"], "follow_current");
+    assert_eq!(fields["composer.model.source"], "explicit");
     assert_eq!(fields["composer.effort.explicit"], true);
-    assert_eq!(fields["composer.catalog.state"], "failed");
+    assert_eq!(fields["composer.catalog.state"], "ready");
     assert_eq!(fields["composer.admitted"], false);
     assert_eq!(fields["composer.block.reason"], "effort_unavailable");
     let address = fields["composer.conversation"].as_str().unwrap();

@@ -267,12 +267,13 @@ extension DeviceStore {
     }
     func noteListedRead(_ id: String) { directory.reads.forget(id) }
 
-    func markRead(_ reference: ConversationReference, listedActivity: Int64? = nil, refocused: Bool = false) {
+    func markRead(_ reference: ConversationReference, visit: ConversationVisit, listedActivity: Int64? = nil,
+                  refocused: Bool = false) {
         guard !isPreview, !isShuttingDown, let transport,
-              directory.reads.begin(reference, listedActivity: listedActivity, refocused: refocused) else { return }
+              directory.reads.begin(reference, visit: visit, listedActivity: listedActivity, refocused: refocused) else { return }
         performOnQueue { [weak self] in
             let result = Result {
-                let receipt = try transport.organizeConversations([reference], .noteDisplayed)
+                let receipt = try transport.organizeConversations([reference], .noteDisplayed(viewingMs: visit.milliseconds))
                 if let error = receipt.items.first?.status.managementError { throw error }
                 return receipt.listing
             }

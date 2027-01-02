@@ -45,16 +45,12 @@ import AppKit
         return hit
     }
 
-    private var hoverTrackingArea: NSTrackingArea?
+    private lazy var hover = HoverTracking(self) { [weak self] in self?.reveal($0) }
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
-        if let hoverTrackingArea { removeTrackingArea(hoverTrackingArea) }
-        let area = NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .activeInActiveApp, .inVisibleRect], owner: self)
-        hoverTrackingArea = area
-        addTrackingArea(area)
+        hover.update()
     }
-    override func mouseEntered(with event: NSEvent) { reveal(true) }
-    override func mouseExited(with event: NSEvent) { reveal(false) }
+
     private func reveal(_ shown: Bool) {
         NSAnimationContext.runAnimationGroup { context in
             context.duration = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? 0 : 0.15

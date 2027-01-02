@@ -17,15 +17,25 @@ final class ConversationModel: ObservableObject {
     let target: ConversationTarget
     private var transcript = ConversationTranscript()
     private(set) var requests: [ConversationRequest] = []
+    private var retainedRequests: [ConversationRequest] = []
     private var settledRequestIDs: Set<String> = []
     private var opening = false
     private let intents = ConversationIntentQueue()
     private var olderHistory: Task<Void, Never>?
     @Published var busy = false
     @Published var pendingStop: String?
+    @Published var activeTakeover: ExternalController?
+    @Published var takeoverFailure: (runtimeID: String, conversationID: String, owner: ExternalController, message: String)?
+    var currentTakeoverFailure: String? {
+        guard let failure = takeoverFailure, let snapshot,
+              failure.runtimeID == snapshot.contextRuntimeId, failure.conversationID == snapshot.conversation.id,
+              failure.owner == snapshot.followUp.externalController else { return nil }
+        return failure.message
+    }
     @Published var loading = true
     @Published var failure: String? { didSet { clearFailureOnRead = false } }
     private var clearFailureOnRead = false
+    @Published private(set) var observationFailure: String?
     @Published private(set) var loadingOlderHistory = false
     @Published private(set) var historyFailure: String?
     @Published private(set) var historyNeedsRefresh = false
@@ -129,6 +139,7 @@ final class ConversationModel: ObservableObject {
         ProblemStore.shared.record(error, source: source, context: problemContext, origin: .conversation(target))
     }
     func resumeReading() { receipts.resume() }
+    func beginVisit() { receipts.beginVisit() }
 
     func markSeen(listed: ListedConversation?, displayed: ConversationReference?, listRevision: Int) async -> ConfigurationSnapshot? {
         await receipts.markSeen(in: self, listed: listed, displayed: displayed, listRevision: listRevision)
@@ -155,7 +166,7 @@ final class ConversationModel: ObservableObject {
             report(error, source: "读取会话")
         }
         loading = false
-        await composer.pollComposer()
+        await composer.pollComposer(recoverSubmission: true)
     }
 
     func loadOlderHistory() async {
@@ -333,10 +344,21 @@ final class ConversationModel: ObservableObject {
 
     // Install a delta before the next watch is built. Only a missing or unusable
     // delta needs a separate read, which the caller can schedule independently.
-    func applyChange(_ update: SnapshotUpdate, for watch: ConversationWatch) -> (@MainActor () async -> Void)? {
+    func applyChange(_ update: SnapshotUpdate, for watch: ConversationWatch, observation: ConversationObservation? = nil) -> (@MainActor () async -> Void)? {
         guard let current = snapshot, current.cursor == watch.since,
               current.contextRuntimeId == watch.runtimeId,
               current.conversation.id == watch.conversationId, !busy else { return nil }
+        if let observation, observation.cursor != transcript.observationCursor {
+            transcript.observationCursor = observation.cursor
+            let source = "观察会话"
+            if let failure = observation.failure {
+                observationFailure = L10n.text("会话内容可能过期") + "\n" + L10n.diagnostic(failure.message)
+                ProblemStore.shared.record(failure, source: source, context: problemContext, origin: .conversation(target))
+            } else {
+                observationFailure = nil
+                ProblemStore.shared.recover(source: source, origin: .conversation(target), through: .now)
+            }
+        }
         let requestedAt = transcript.requestVersion
         switch update {
         case .changed(let next):
@@ -389,13 +411,22 @@ final class ConversationModel: ObservableObject {
         if installed {
             if clearFailureOnRead { recoverReadFailure() }
             // Keep unfinished answers across tab changes, only for the original live request.
+            let previousRequests = requests + retainedRequests
             requests = next.pendingInteractions.compactMap { interaction in
                 guard !settledRequestIDs.contains(interaction.id) else { return nil }
-                return requests.first { $0.matches(interaction, in: next) } ?? ConversationRequest(interaction, in: next)
+                let request = (requests + retainedRequests).first { $0.matches(interaction, in: next) } ?? ConversationRequest(interaction, in: next)
+                request.updateAccess(in: next)
+                return request
+            }
+            let retainedIDs = Set(next.followUp.interactionReplies.map(\.interactionId))
+            retainedRequests = previousRequests.filter { request in
+                request.conversation == next.conversation.id && retainedIDs.contains(request.interaction.id)
+                    && !requests.contains { $0 === request }
             }
             composer.reconcileOutgoing()
         }
         if installed, previousOlder != next.olderCursor { historyNeedsRefresh = false; historyFailure = nil }
+        if installed, transcript.observationCursor == 0 { observationFailure = nil }
         if installed, previousID != next.conversation.id { onIdentityChange?(self) }
         return installed
     }
@@ -493,7 +524,7 @@ final class ConversationModel: ObservableObject {
             self.failure = nil
             do { try await body() } catch { self.report(error, source: source) }
             self.busy = false
-            await self.composer.pollComposer()
+            await self.composer.pollComposer(recoverSubmission: true)
         }
     }
 }

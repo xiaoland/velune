@@ -320,7 +320,8 @@ fn daily_limit_serializes_only_the_last_percentage_point_across_sessions() {
             QuotaSnapshot::Known {
                 available: Some(true),
                 windows: vec![QuotaWindow {
-                    observed_at_ms: now,
+                    // The scheduler reads its clock before asking for the quota.
+                    observed_at_ms: now - 1_000,
                     expires_at_ms: now + 60_000,
                     reset_at_ms: None,
                     ..window(30.)
@@ -352,5 +353,65 @@ fn daily_limit_serializes_only_the_last_percentage_point_across_sessions() {
         state
             .acquire("g", &test_candidate(&limits), &Remaining)
             .is_ok()
+    );
+}
+
+#[test]
+fn expiring_preview_and_dispatch_use_the_same_earliest_fresh_reset() {
+    struct Source(i64);
+    impl QuotaSource for Source {
+        fn snapshot(&self, provider: &str) -> QuotaSnapshot {
+            let period = |delay, used| QuotaWindow {
+                observed_at_ms: self.0 - 1000,
+                expires_at_ms: self.0 + 60_000,
+                reset_at_ms: Some(self.0 + delay),
+                ..window(used)
+            };
+            let windows = match provider {
+                "chat" => vec![period(500_000, 37.)],
+                "devin" => vec![
+                    QuotaWindow {
+                        id: "weekly".into(),
+                        ..period(100_000, 100.)
+                    },
+                    period(30_000, 60.),
+                ],
+                _ => return QuotaSnapshot::Unknown,
+            };
+            QuotaSnapshot::Known {
+                windows,
+                available: None,
+            }
+        }
+    }
+    let source = Source(crate::analytics::now_ms());
+    let state = SchedulingState::default();
+    let ids = ["api", "chat", "devin"];
+    let path = [Arc::new(crate::ModelRoute {
+        record_key: "pool".into(),
+        name: "pool".into(),
+        members: ids.map(String::from).into(),
+        weights: Default::default(),
+        sticky: None,
+        strategy: RoutingStrategy::Smart,
+        preference: Some(crate::RoutePreference::Expiring),
+        standby: vec![],
+        quota_limits: Default::default(),
+        enabled: true,
+    })];
+    let candidates = ids.map(|id| Candidate {
+        provider: id,
+        model: id,
+        path: &path,
+        ..test_candidate(&[])
+    });
+    let preview = state.plan("g", None, &candidates, &source, false);
+    assert_eq!(preview.order, [2, 1, 0]);
+    assert_eq!(preview.decisions[2].reset_at_ms, Some(source.0 + 30_000));
+    assert_eq!(preview.decisions[2].depleted_windows, ["weekly"]);
+    assert_eq!(preview.decisions[0].reset_at_ms, None);
+    assert_eq!(
+        state.rank("g", None, &candidates, &source).unwrap(),
+        preview.order
     );
 }

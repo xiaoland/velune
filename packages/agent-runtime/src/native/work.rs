@@ -82,11 +82,13 @@ impl NativeSession {
             NativeKind::ClaudeCode
                 if !self.failed
                     && !self.process_ended
-                    && self.claude.bound_session_id.is_some()
-                    && matches!(
-                        self.claude.session_state,
-                        claude::SessionState::Running | claude::SessionState::RequiresAction
-                    ) =>
+                    && (self.claude_later_pending()
+                        || self.claude.bound_session_id.is_some()
+                            && matches!(
+                                self.claude.session_state,
+                                claude::SessionState::Running
+                                    | claude::SessionState::RequiresAction
+                            )) =>
             {
                 WorkStatus::Settling
             }

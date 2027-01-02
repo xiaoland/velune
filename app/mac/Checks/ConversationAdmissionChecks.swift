@@ -101,7 +101,7 @@ extension ConversationStore {
         let queueInput = window.composer(for: window.focused)
         queueInput.fillIfEmpty("仅排队：尚未派发，不应进入消息列表。", attachments: [])
         let queuedDraft = queueInput.captureDraft()
-        let queued = store.checkAccess.outgoing.begin(text: queueInput.submission, attachments: [])
+        let queued = store.checkAccess.outgoing.begin(text: queueInput.submission, attachments: [], queued: true)
         let queuedDelivery = PendingDelivery(.queue)
         store.beginDelivery(queuedDelivery)
         precondition(store.pendingQueuedMessages.isEmpty && store.followUp.queue.isEmpty)
@@ -147,7 +147,7 @@ extension ConversationStore {
         assertTranscript([history, dispatched])
         inspect(window, "dispatched-late-ack")
 
-        let failure = store.checkAccess.outgoing.begin(text: "已由轮询确认受理，迟到错误不得恢复草稿。", attachments: [])
+        let failure = store.checkAccess.outgoing.begin(text: "已由轮询确认受理，迟到错误不得恢复草稿。", attachments: [], queued: true)
         let admitted = QueuedMessage(id: "queue-admitted", submissionId: failure, text: "已由轮询确认受理，迟到错误不得恢复草稿。", attachments: [])
         let releaseFailure = DispatchSemaphore(value: 0)
         var failureSettled = false, restoredDrafts = 0
@@ -167,7 +167,7 @@ extension ConversationStore {
                      "poll-confirmed admission must forbid draft restoration after a real RPC-lane failure")
         inspect(window, "admitted-before-rpc-failure")
 
-        let unavailable = store.checkAccess.outgoing.begin(text: "已受理，投影暂时不可用。", attachments: [])
+        let unavailable = store.checkAccess.outgoing.begin(text: "已受理，投影暂时不可用。", attachments: [], queued: true)
         receipt(unavailable, SnapshotResult(snapshot: nil, submissionReceipt: .queued(queueId: "queue-no-projection")))
         precondition(store.loadedConversationID == "queue-fixture" && store.checkAccess.snapshot?.cursor?.sequence == 6 && store.transcript.rows.count == 2,
                      "successful admission with unavailable projection must retain the current conversation and native transcript")
@@ -180,7 +180,7 @@ extension ConversationStore {
         let immediateInput = "空闲即时派发：原生消息先于受理回执到达。"
         queueInput.fillIfEmpty(immediateInput, attachments: [])
         let immediateDraft = queueInput.captureDraft()
-        let immediateToken = store.checkAccess.outgoing.begin(text: immediateInput, attachments: [])
+        let immediateToken = store.checkAccess.outgoing.begin(text: immediateInput, attachments: [], queued: true)
         let immediateDelivery = PendingDelivery(.queue)
         store.beginDelivery(immediateDelivery)
         let immediateNative = DeliveredMessage(id: "native-before-ack", role: .user, blocks: [.text(text: immediateInput)])
@@ -249,6 +249,9 @@ extension ConversationStore {
         let handoff = OutgoingSubmissions()
         var source = BindingMapping.snapshot(snapshot(13))
         source.transcriptOutline = [.init(id: "history-only", messageId: history.id)]
+        let creating = OutgoingSubmissions()
+        _ = creating.begin(text: immediateInput, attachments: [])
+        precondition(creating.previews.count == 1, "the first message must show before the new session has a snapshot")
         let token = handoff.begin(text: immediateInput, attachments: [], sendingFrom: source)
         guard case .accepted(_, .sending) = handoff.settle(token, result: .success(.init(snapshot: nil, submissionReceipt: .sending)),
                                                           conversationID: summary.id) else { preconditionFailure("missing admission") }

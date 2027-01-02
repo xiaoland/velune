@@ -41,7 +41,7 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
-import app.velune.bindings.conversation.AsyncQuestionDelivery
+import app.velune.bindings.conversation.InteractionReplyAccess
 import app.velune.bindings.conversation.InteractionAnswer
 import app.velune.bindings.conversation.ApprovalOptionKind
 import app.velune.bindings.conversation.InteractionKind
@@ -71,10 +71,10 @@ internal fun InteractionCard(
     draft: QuestionDraft,
     busy: Boolean,
     connected: Boolean,
-    childConversation: Boolean,
+    access: InteractionReplyAccess?,
     reply: (RuntimeInteractionReply) -> Unit,
 ) = BoxWithConstraints {
-    val enabled = !busy && connected
+    val enabled = !busy && connected && access?.allowed == true
     Surface(
         color = MaterialTheme.colorScheme.surfaceContainerHigh, shape = RoundedCornerShape(16.dp),
         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
@@ -101,6 +101,7 @@ internal fun InteractionCard(
                             )
                         }
                     }
+                    InteractionReason(access?.reason)
                     FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         kind.options.forEach { option ->
                             FilledTonalButton(enabled = enabled, onClick = { reply(RuntimeInteractionReply.Decision(option.id)) }) { Text(option.displayLabel) }
@@ -110,14 +111,22 @@ internal fun InteractionCard(
                         }
                     }
                 }
-                is InteractionKind.UserInput -> QuestionFields(draft, kind.questions, !busy, enabled, readOnly = false, reply = reply)
+                is InteractionKind.UserInput -> QuestionFields(draft, kind.questions, enabled, enabled, readOnly = false, reason = access?.reason, reply = reply)
                 is InteractionKind.AsyncUserInput -> QuestionFields(
-                    draft, kind.questions, !busy, enabled,
-                    readOnly = childConversation && kind.delivery == AsyncQuestionDelivery.CONVERSATION_INPUT,
+                    draft, kind.questions, enabled, enabled,
+                    readOnly = access?.answerInParent == true,
+                    reason = access?.reason,
                     reply = reply,
                 )
             }
         }
+    }
+}
+
+@Composable
+private fun InteractionReason(reason: String?) {
+    reason?.let {
+        Text(L10n.diagnostic(it), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
     }
 }
 
@@ -161,6 +170,7 @@ private fun QuestionFields(
     editable: Boolean,
     enabled: Boolean,
     readOnly: Boolean,
+    reason: String?,
     reply: (RuntimeInteractionReply) -> Unit,
 ) {
     val canAnswer = editable && !readOnly
@@ -168,7 +178,6 @@ private fun QuestionFields(
         Icon(Icons.AutoMirrored.Outlined.HelpOutline, contentDescription = null, modifier = Modifier.size(18.dp), tint = Tone.Attention.color())
         Text(L10n.text("需要你的回答"), style = MaterialTheme.typography.titleSmall, modifier = Modifier.padding(start = 8.dp).semantics { heading() })
     }
-    if (readOnly) Text(L10n.text("请回到父会话回答这个问题。"), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
         questions.forEachIndexed { index, question ->
             if (index > 0) HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
@@ -207,6 +216,7 @@ private fun QuestionFields(
             )
         }
     }
+    InteractionReason(reason)
     if (!readOnly) Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         Button(enabled = enabled && questions.isNotEmpty() && questions.all { draft.values(it).isNotEmpty() }, onClick = {
             reply(RuntimeInteractionReply.Answers(questions.map { InteractionAnswer(it.id, draft.values(it)) }))

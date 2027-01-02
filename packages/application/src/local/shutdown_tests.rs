@@ -80,6 +80,7 @@ fn shutdown_reports_cloud_work_queue_and_live_interactions_and_detaches() {
     for text in ["one", "two"] {
         app.runtime.queue_after_work(
             TurnRequest {
+                question_id: None,
                 submission_id: None,
                 cohub_source: velune_agent_runtime::cohub::CohubPromptSource::Human,
                 source_runtime_id: "cloud".into(),

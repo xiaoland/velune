@@ -340,3 +340,37 @@ fn preparation_makes_every_snapshot_steer_unavailable_for_the_same_reason_as_sub
         assert_eq!(reason.as_deref(), Some(failure.message.as_str()));
     }
 }
+
+#[test]
+fn external_queue_actions_report_the_holder_owns_the_message() {
+    let mut fixture = Fixture::new();
+    let core = &mut fixture.application.runtime;
+    native_prefixed(core);
+    let queue = &mut core.session.history_mut().unwrap().snapshot.follow_up.queue;
+    queue[0].id = "codex-queued:native".into();
+    queue[0].operation_id = None;
+    let follow = follow_json(core);
+    let item = queued_json(&follow, "codex-queued:native");
+    let result = core.send_queue(
+        "source:one",
+        SendQueueOperation::Remove {
+            id: "codex-queued:native".into(),
+            expected_revision: None,
+        },
+    );
+    let reason =
+        velune_application_api::Failure::from(&result.expect_err("external queue is read-only"))
+            .message
+            .clone();
+    for name in [
+        "edit",
+        "withdraw",
+        "remove",
+        "steer",
+        "retryUnknown",
+        "discardUnknown",
+    ] {
+        assert_eq!(action_state(&item, name), (false, Some(reason.clone())));
+    }
+    assert_eq!(item["actions"]["moves"], json!([]));
+}

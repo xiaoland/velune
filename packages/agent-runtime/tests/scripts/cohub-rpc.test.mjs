@@ -12,6 +12,28 @@ import { encodeCohubModelKey, readSessionHistoryPage } from "../../resources/coh
 import { extractSpaceMentions } from "../../resources/cohub_rpc.mjs";
 import { bridgeFor } from "./cohub-bridge.mjs";
 
+test("client message IDs become message identity confirmations when the input enters the session", async (t) => {
+  const frames = [];
+  const bridge = bridgeFor({}, {
+    async prompt(payload) {
+      return {
+        session: { id: "session", activeTurn: null },
+        turn: { id: "direct", status: "running", sequence: 1, userText: payload.text },
+      };
+    },
+  });
+  t.after(() => bridge.shutdown());
+  bridge.compactStream = true;
+  bridge.emit = (frame) => frames.push(frame);
+
+  await bridge.submitPrompt({ text: "direct evidence", clientMessageId: "submission:1:nonce" });
+
+  const expected = [{ previousId: "submission:1:nonce", currentId: "cohub-user:direct" }];
+  assert.deepEqual(frames.at(-1).update.messageIdentityConfirmations, expected);
+  assert.deepEqual(bridge.snapshot().messageIdentityConfirmations, expected);
+  assert.equal(bridge.snapshot().messages.at(-1).id, "cohub-user:direct");
+});
+
 test("streams a shared Cohub queue, promotes its head and controls it by server turn ID", async (t) => {
   const sent = [];
   const frames = [];

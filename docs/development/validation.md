@@ -7,7 +7,7 @@
 | 文档、链接或章节标题 | `python3 -B scripts/check-doc-links.py` |
 | 自有源码、测试或夹具 | 安装 `ast-grep` 后运行 `python3 -B scripts/check-source-size.py` |
 | [客户端文案与译文](../../CONTRIBUTING.md#客户端翻译) | `python3 -B scripts/check-client-i18n.py`。检查翻译后能否区分资源类别，用户输入、导入内容和已有规则名保留原文 |
-| 客户端显示核心状态或失败 | `python3 -B scripts/check-client-judgments.py`。拦下客户端新增的错误码解读和运行状态判断。已有的登记在 [client-judgments.json](../../scripts/client-judgments.json)，移入核心后同步改小，不增加登记 |
+| 客户端显示核心状态或失败 | `python3 -B scripts/check-client-judgments.py`。拦下客户端新增的错误码解读和运行状态判断。已有的登记在 [client-judgments.json](../../scripts/client-judgments.json)，移入核心后同步改小，不增加登记。同一脚本要求 Mac 的 hover 一律用 `HoverTracking`：手写监听区在滚动时会留下 hover 状态 |
 | Rust、执行流程或依赖 | [Rust 验证](#rust-验证) · [执行边界](#执行边界) · [依赖治理](#依赖治理) |
 | 原生客户端 | [三端验收场景](native-clients.md) · [界面状态](#界面状态) · [图标对齐](#图标对齐) · [iPad 与 iPhone 真机](#ipad-与-iphone-真机验收) |
 | 正文 Markdown | [共享语法、复制与查找](#正文-markdown) |
@@ -40,6 +40,10 @@ scripts/admit cargo test --locked --workspace --doc
 ## 执行边界
 
 改动发送、排队、停止、编辑、压缩、断线或重启恢复的执行语义时，交付前运行跨运行时[执行契约](../../packages/application/tests/runtime_contract.rs)。把客户端应看到的共同结果补到对应场景，原生事件的解码、落盘和重放由适配器测试覆盖。
+
+Claude 原生预交的适配器回归运行 `scripts/admit cargo test --locked -p velune-agent-runtime native_queue`，核对单槽、UUID 生命周期、同批执行交接、撤回回执、Stop 竞态、图片、确定未写出释放槽位、观察超时与真正写入不明、缺失 started 的历史补齐和 detached 回放。应用层运行 `scripts/admit cargo test --locked -p velune-application claude_native_queue`，核对运行中预交与队首配置屏障、延迟回执仍可撤回、撤回后编辑/移动/插入、过时编辑、停止竞态、未知交接、图片与宿主重启恢复、归属落盘失败回到本地派发。
+
+扩展 Claude 原生预交到托管会话时，应验证真实模型请求前的用户轮归属，包括预交后可用成员或额度变化、本轮后续模型请求和下一轮首个请求、每日额度例外及连接释放。现有[网关路由契约](../../packages/gateway/tests/dispatch/routing.rs)要求当前轮保持原可用成员，并在下一轮使用新配置。扩展到 Velune MCP 时，应从本地 MCP 入口验证原生 queued 后仍返回 queued、started 后激活对应轮次、重放幂等键、前轮失败或停止、撤回及宿主重启后轮次归属；现有[本地 MCP 契约](../../packages/application/src/service/execution_tests/collaboration/local.rs)覆盖本地排队、幂等重放、撤回及独立轮次跟踪，[账本回归](../../packages/application/src/local/collaboration/ledger/tests.rs)覆盖重开时的回执与不明状态。
 
 执行 `scripts/admit cargo test --locked -p velune-application --test runtime_contract`。只复现[追加输入](../../packages/application/tests/runtime_contract/input.rs)时在命令末尾加 `c08_`。接入其他代理时，先用它的原生事件走通支持的场景，再核对[分叉和交接](rust-interfaces.md#执行归属和分叉)。
 
@@ -75,6 +79,17 @@ VELUNE_REMOTE_BUILD_HOST=local VELUNE_TEST_PI_BINARY="$pi" VELUNE_TEST_NODE_BINA
 
 核对会话资源隔离时，运行 `node packages/agent-runtime/tests/scripts/pi_session_resources.mjs "$pi"`。脚本使用临时目录和本地模型，验证两个并发会话中只有指定会话会加载指令、技能和 MCP。
 
+## Codex 启动参数契约
+
+Codex 遇到不认识的 `-c` 配置项会直接拒绝启动，升级后删掉一个字段就足以让整项功能失效。Velune 只覆盖功能必需的字段，不照抄 Codex 内置提供商的完整定义。
+
+更新 Codex，或修改切换代理时的压缩启动参数后，用实际安装的 Codex 验证。测试使用临时 `CODEX_HOME`，不读取账户和会话，也不请求模型：
+
+```sh
+VELUNE_TEST_CODEX=/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex \
+  cargo nextest run -p velune-agent-runtime --run-ignored only compaction_overrides_start_the_installed_codex
+```
+
 ## 远控应用协议契约
 
 `cargo xtask wire-contract` 从 [远控应用请求和回复](../../packages/remote/src/protocol.rs) 及中继请求出发，递归读取 Rust 类型声明、实际 serde 属性和命令宏中的枚举定义，与 [已记录的应用协议契约](../../packages/remote/application-wire.json) 对比。PR Rust 检查和 xtask 测试都会执行。它覆盖会话历史（包括轮次、segments、增量结构）等静态类型；通用 JSON 值、第三方类型及手工序列化实现内部的格式需要按各自协议核对。
@@ -98,6 +113,8 @@ VELUNE_REMOTE_BUILD_HOST=local VELUNE_TEST_PI_BINARY="$pi" VELUNE_TEST_NODE_BINA
 
 Mac 在[隔离开发包](../deployment/development.md#apple-开发构建)上用 `scripts/admit python3 -B scripts/check-macos-composer.py <检查名> --offline` 运行对应场景。[退出确认检查](native-clients.md#检查-mac-退出确认)中的 `quit-refusal` 自行隔离退出助手，省略 `--offline`。检查用户最终看到的内容和操作对象。
 
+改动公用控件、共享夹具或核心投影后，合入前运行全部 Mac 检查，不要只跑本次场景。设备页的错位和几项过时断言曾因不在常跑列表而长期没有被发现。检查失败时，先分清是界面缺陷、夹具缺少前提，还是断言没有跟上产品规则，再决定改哪一处。偶发失败要让断言写出多余或缺少的对象，不能只靠重跑。
+
 | 要复现的故障 | 检查名 | 关键操作和结果 |
 | --- | --- | --- |
 | 文字裁切或阅读位置跳变 | `transcript`、`shell-motion` | 移除再挂载、等高更新、缩小再放大。在同一坐标系比较正文和视口 |
@@ -115,6 +132,7 @@ Mac 在[隔离开发包](../deployment/development.md#apple-开发构建)上用 
 
 - [关联路由](../../app/mac/Checks/RelatedRouteChecks.swift)和[关联规则](../../app/mac/Checks/RelatedRuleChecks.swift)删除前增加一条引用。重读配置及代理原生文件，核对实际删除范围。
 - 在两个节点上创建同名、同 ID 的代理。[更换环境目录](../../app/mac/Checks/NetworkEnvironmentChecks.swift)后重读完整路径。[跨设备启用资源](../../app/mac/Checks/NetworkResourceChecks.swift)前后核对两边文件。取消条件编辑或收到外部更新时，检查长文草稿、选区和滚动位置。
+- [逐来源资源库](../../app/mac/Checks/NetworkResourceChecks.swift)注入一个已有内容的代理读取失败、另一个代理新增内容、首次失败和明确不支持，检查旧项可选、错误原因与重试、部分刷新反馈，再恢复成功空。Android 的对应[模型回归](../../app/android/app/src/test/kotlin/app/velune/android/LibraryModelTest.kt)另覆盖逐项候选详情失败后继续读取。
 - [Git 来源](../../app/mac/Checks/GitLibraryChecks.swift)用两次本地提交验收。打开最近仓库，切换技能文件，再插入一项并刷新。检查正文实际可见区域、资源和文件选择、已收录与可更新操作，以及最窄详情栏切换文件后的草稿。
 - [订阅目录](../../app/mac/Checks/SubscriptionModelChecks.swift)重试登录后跨搜索追加模型。[选择路由模型](../../app/mac/Checks/RouteModelSelectionChecks.swift)时按列表逆序勾选同 ID 的提供商，收起分组并搜索，核对计数和保存顺序。
 - [编辑路由](../../app/mac/Checks/RouteEditorChecks.swift)时直接点未选中行的权重，核对编辑位置和实时占比。[重排模型](../../app/mac/Checks/RouteReorderChecks.swift)时分别用拖动、菜单、键盘和辅助功能，核对操作对象、选中行和权重。保存后用 `model-auto-compaction` 检查压缩设置。
@@ -122,7 +140,7 @@ Mac 在[隔离开发包](../deployment/development.md#apple-开发构建)上用 
 
 其他检查按入口选择。
 
-- 用 `device-settings` 对照[设备设置](../../app/mac/Checks/DeviceSettingsChecks.swift)。配对不承载会话的设备，建立转发，在接收端关闭权限后核对两端列表。另检查内置中继可用的操作。
+- 用 `device-settings` 对照[设备设置](../../app/mac/Checks/DeviceSettingsChecks.swift)。在 `pending-actions` 中核对同一会话的两条操作，未派发的消息可取消，结果未知的停止操作只能移除记录。配对不承载会话的设备，建立转发，在接收端关闭权限后核对两端列表。另检查内置中继可用的操作。
 - 用 `file-links` 点按[转录里的文件链接](../../app/mac/Checks/MessageExperienceChecks.swift)，确认通过核心打开文件。输入 `@document`，检查含空格的文件名和失焦后的补全面板。
 - 用 `wave3a-tools` 检查资源导入、子代理与 MCP 编辑。
 - 用 `runtime-editor` 检查[新会话设置](../../app/mac/Checks/RuntimeEditorChecks.swift)，切换权限再恢复「沿用上次」，核对模型与强度没有随之重置。

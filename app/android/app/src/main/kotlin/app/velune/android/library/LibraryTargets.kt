@@ -1,6 +1,7 @@
 package app.velune.android
 
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyListScope
@@ -51,7 +52,7 @@ internal fun LazyListScope.libraryTargets(
         item(key = "targets-empty") { ListItem(headlineContent = { Text(L10n.text("还没有代理。")) }) }
     }
     items(catalog.runtimes, key = { "target/${it.runtimeId}" }) { runtime ->
-        TargetRow(model, device, id, runtime.runtimeId, runtime.name, catalog.state(id, runtime.runtimeId), dirty, disable)
+        TargetRow(model, device, id, runtime.runtimeId, runtime.name, catalog.observation(id, runtime.runtimeId), dirty, disable)
     }
     if (available.size > 1) {
         item(key = "targets-all") {
@@ -71,25 +72,32 @@ private fun TargetRow(
     id: String,
     runtimeId: String,
     name: String,
-    state: ResourceSyncState,
+    observation: app.velune.bindings.application.ResourceSyncObservation?,
     dirty: Boolean,
     disable: (String) -> Unit,
 ) {
     val peer = device.connection.peer
     val idle = device.listedNow && !device.busy
+    val state = observation?.lastGood?.state
+    val failure = observation?.failure
     ListItem(
         headlineContent = { Text(name) },
         supportingContent = {
-            Text(state.title(), color = if (state.needsAttention) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant)
+            Column {
+                if (state != null) Text(state.title(), color = if (state.needsAttention) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant)
+                failure?.let { Text(it.message(observation?.lastGood?.observedAtMs), color = MaterialTheme.colorScheme.error) }
+                if (state == null && failure == null) Text(state.title())
+            }
         },
         trailingContent = {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                if (failure != null) TextButton(onClick = { model.requestRefresh(peer, manual = true) }, enabled = !device.loading && device.connected) { Text(L10n.text("重试")) }
                 if (state is ResourceSyncState.Pending) {
                     TextButton(onClick = { model.enable(peer, id, listOf(runtimeId)) }, enabled = idle) { Text(L10n.text("同步")) }
-                } else if (state.needsAttention) {
+                } else if (state != null && state.needsAttention) {
                     ResolveMenu(model, peer, id, runtimeId, state, dirty, idle)
                 }
-                Switch(
+                if (state != null) Switch(
                     checked = state.enabled,
                     onCheckedChange = { on -> if (on) model.enable(peer, id, listOf(runtimeId)) else disable(runtimeId) },
                     enabled = idle && state !is ResourceSyncState.Unsupported,

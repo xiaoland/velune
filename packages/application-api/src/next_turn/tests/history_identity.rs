@@ -110,3 +110,47 @@ fn confirmed_gateway_history_without_a_key_follows_only_a_unique_model() {
     target.providers.clear();
     assert_eq!(resolve_next_turn(target).model, None);
 }
+
+fn provided(provider: &str, id: &str) -> ModelSelection {
+    ModelSelection::Native {
+        provider_id: Some(provider.into()),
+        model_id: id.into(),
+    }
+}
+
+#[test]
+fn saved_choice_without_a_provider_finds_its_only_native_model() {
+    let catalog = vec![
+        model(provided("openai", "gpt"), "GPT", &["high"]),
+        model(managed("key"), "gpt", &["low"]),
+    ];
+    let mut target = input(Some(catalog), vec![]);
+    target.kept = Some(TurnChoice {
+        model: Some(native("gpt")),
+        effort: Some("high".into()),
+        ..Default::default()
+    });
+    let next = resolve_next_turn(target);
+    assert!(next.can_start);
+    let expected = Some(provided("openai", "gpt"));
+    assert_eq!(next.model, expected);
+    assert_eq!(next.delivery_model, expected);
+    assert_eq!(next.delivery_choice.unwrap().model, expected);
+    assert_eq!(next.effective_effort.as_deref(), Some("high"));
+}
+
+#[test]
+fn saved_choice_without_a_provider_does_not_pick_between_providers() {
+    let catalog = vec![
+        model(provided("one", "gpt"), "GPT", &[]),
+        model(provided("two", "gpt"), "GPT", &[]),
+    ];
+    let mut target = input(Some(catalog), vec![]);
+    target.kept = Some(TurnChoice {
+        model: Some(native("gpt")),
+        ..Default::default()
+    });
+    let next = resolve_next_turn(target);
+    assert!(next.chosen_model_unavailable);
+    assert_eq!(next.model, None);
+}

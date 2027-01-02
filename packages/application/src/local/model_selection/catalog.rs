@@ -1,21 +1,16 @@
 use super::*;
 
-impl CoreRuntime {
-    fn cohub_catalog_key(
-        &self,
-        runtime: &RuntimeInstance,
-        agent: Option<CohubAgent>,
-        conversation_id: Option<&str>,
-        project: Option<&str>,
-    ) -> Result<CatalogKey, RuntimeError> {
-        Ok(CatalogKey {
-            source: self.runtime_source_key(runtime)?,
-            space: self.cohub_model_space(runtime, agent.as_ref(), conversation_id, project)?,
-            agent,
-            catalog_model: None,
-        })
-    }
+/// What a catalog read is for: the runtime and agent it runs on, and the conversation,
+/// project and model that narrow it.
+struct CatalogTarget<'a> {
+    runtime: RuntimeInstance,
+    agent: Option<CohubAgent>,
+    conversation_id: Option<&'a str>,
+    project: Option<&'a str>,
+    model_id: Option<&'a str>,
+}
 
+impl CoreRuntime {
     pub(super) fn cohub_model_space(
         &self,
         runtime: &RuntimeInstance,
@@ -37,25 +32,16 @@ impl CoreRuntime {
         space: Option<String>,
         agent: Option<CohubAgent>,
         catalog_model: Option<String>,
-    ) -> CatalogLookup {
-        let (Ok(source), Ok(execution)) = (
-            self.runtime_source_key(runtime),
-            self.resolve_runtime_execution(runtime),
-        ) else {
-            return CatalogLookup::Unknown;
-        };
+    ) -> Option<RuntimeModelCatalog> {
         let key = CatalogKey {
-            source,
+            source: Some(self.runtime_source_key(runtime).ok()?),
             space,
             agent,
             catalog_model,
         };
+        let execution = self.resolve_runtime_execution(runtime).ok()?;
         let identity = Identity::new(runtime, &execution, &key);
-        let mut catalogs = self.model_catalogs.borrow_mut();
-        if catalogs.flight(&key).is_some() {
-            return CatalogLookup::Unknown;
-        }
-        catalogs.lookup(&key, &identity, std::time::Instant::now())
+        Some(self.model_catalogs.borrow_mut().snapshot(&key, &identity).0)
     }
 
     pub(crate) fn runtime_models(
@@ -75,6 +61,39 @@ impl CoreRuntime {
         match self.prepare_runtime_catalog(runtime_id, conversation_id, project, model_id)? {
             RuntimeCatalog::Ready(models) => Ok(models),
             RuntimeCatalog::Load(read) => self.finish_runtime_catalog(read.load()),
+        }
+    }
+
+    pub(crate) fn read_runtime_model_observation(
+        &self,
+        runtime_id: &str,
+        conversation_id: Option<&str>,
+        project: Option<&str>,
+        model_id: Option<&str>,
+        mode: RuntimeModelReadMode,
+    ) -> Result<RuntimeModelCatalog, RuntimeError> {
+        let (runtime, agent) = self
+            .resolve_runtime_address(runtime_id)
+            .require_available()?
+            .into_execution();
+        match self.prepare_target_catalog_with(
+            CatalogTarget {
+                runtime: runtime.instance().clone(),
+                agent,
+                conversation_id,
+                project,
+                model_id,
+            },
+            false,
+            mode,
+        )? {
+            SharedRuntimeCatalog::Ready(catalog) => Ok(catalog),
+            SharedRuntimeCatalog::Load(read) => self
+                .finish_observed_catalog(read.load())
+                .map(|(catalog, _)| catalog),
+            SharedRuntimeCatalog::Join(_) | SharedRuntimeCatalog::Refresh(..) => {
+                unreachable!("synchronous catalog read")
+            }
         }
     }
 
@@ -107,19 +126,29 @@ impl CoreRuntime {
         model_id: Option<&str>,
     ) -> Result<RuntimeCatalog, RuntimeError> {
         match self.prepare_target_catalog_with(
-            runtime,
-            agent,
-            conversation_id,
-            project,
-            model_id,
+            CatalogTarget {
+                runtime,
+                agent,
+                conversation_id,
+                project,
+                model_id,
+            },
             false,
+            RuntimeModelReadMode::Automatic,
         )? {
-            SharedRuntimeCatalog::Ready(models, _) => Ok(RuntimeCatalog::Ready(models)),
-            SharedRuntimeCatalog::Failed(_) => unreachable!("only shared reads see failures"),
-            SharedRuntimeCatalog::Load(read) => Ok(RuntimeCatalog::Load(read)),
-            SharedRuntimeCatalog::Probing(_) => {
-                unreachable!("only shared reads probe in the background")
+            SharedRuntimeCatalog::Ready(catalog) => {
+                if let Some(failure) = catalog.failure {
+                    return Err(failure.cause.into());
+                }
+                Ok(RuntimeCatalog::Ready(Retained::from_parts(
+                    catalog
+                        .last_good
+                        .map(|known| known.models)
+                        .unwrap_or_default(),
+                    DataRetention::default(),
+                )))
             }
+            SharedRuntimeCatalog::Load(read) => Ok(RuntimeCatalog::Load(read)),
             SharedRuntimeCatalog::Refresh(..) | SharedRuntimeCatalog::Join(_) => {
                 unreachable!("only shared reads refresh or join")
             }
@@ -134,38 +163,37 @@ impl CoreRuntime {
         conversation_id: Option<&str>,
         project: Option<&str>,
         model_id: Option<&str>,
+        mode: RuntimeModelReadMode,
     ) -> Result<SharedRuntimeCatalog, RuntimeError> {
         let (runtime, agent) = self
             .resolve_runtime_address(runtime_id)
             .require_available()?
             .into_execution();
         self.prepare_target_catalog_with(
-            runtime.instance().clone(),
-            agent,
-            conversation_id,
-            project,
-            model_id,
+            CatalogTarget {
+                runtime: runtime.instance().clone(),
+                agent,
+                conversation_id,
+                project,
+                model_id,
+            },
             true,
+            mode,
         )
-    }
-
-    /// A refresh nobody was waiting for failed: the remembered list stays, marked.
-    pub(crate) fn record_catalog_failure(
-        &self,
-        identity: &Identity,
-        failure: velune_application_api::Failure,
-    ) {
-        self.model_catalogs
-            .borrow_mut()
-            .record_failure(identity, failure);
     }
 
     pub(crate) fn publish_data_change(&self, topic: velune_application_api::DataTopic) {
         self.data_changes.publish(topic);
     }
 
-    pub(crate) fn end_catalog_flight(&self, id: u64) {
-        self.model_catalogs.borrow_mut().end_flight(id);
+    pub(in crate::local) fn invalidate_model_catalog(&self, id: &str) {
+        self.model_catalogs.borrow_mut().invalidate_runtime(id);
+        self.publish_data_change(velune_application_api::DataTopic::RuntimeModels);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_catalog_clock(&self, clock: (std::time::Instant, i64)) {
+        self.model_catalogs.borrow_mut().set_clock(clock);
     }
 
     pub(super) fn claude_catalog_model(
@@ -198,53 +226,17 @@ impl CoreRuntime {
 
     fn prepare_target_catalog_with(
         &self,
-        runtime: RuntimeInstance,
-        agent: Option<CohubAgent>,
-        conversation_id: Option<&str>,
-        project: Option<&str>,
-        model_id: Option<&str>,
+        target: CatalogTarget<'_>,
         shared: bool,
+        mode: RuntimeModelReadMode,
     ) -> Result<SharedRuntimeCatalog, RuntimeError> {
-        if runtime.type_id.uses_acp_client() {
-            let mut models = Vec::new();
-            if let ActiveState::Acp(session) = &self.session.active_state
-                && self.session.execution_runtime_id() == Some(&runtime.id)
-                && session.snapshot().is_some()
-                // A session may omit the model selector. It then says nothing about
-                // the agent's catalog. Keep the last observation or probe normally.
-                && session.config_options().iter().any(|option| {
-                    option.category.as_deref() == Some("model")
-                })
-            {
-                let native = session
-                    .models()
-                    .map_err(|error| RuntimeError::context("ACP 模型目录", error))?;
-                models.extend(
-                    native
-                        .into_iter()
-                        .map(|option| runtime_model(runtime.type_id, option)),
-                );
-                // What a live session offers is what the agent offers: keep it for the
-                // times no session is open.
-                if let Ok(source) = self.runtime_source_key(&runtime) {
-                    let key = CatalogKey {
-                        source,
-                        space: None,
-                        agent: None,
-                        catalog_model: None,
-                    };
-                    let execution = self.resolve_runtime_execution(&runtime)?;
-                    let identity = Identity::new(&runtime, &execution, &key);
-                    let mut catalogs = self.model_catalogs.borrow_mut();
-                    let permission = catalogs.default_permission(&runtime, &execution);
-                    catalogs.insert(key, identity, models.clone(), permission);
-                }
-                return Ok(SharedRuntimeCatalog::Ready(
-                    Retained::from_parts(models, DataRetention::default()),
-                    Observation::default(),
-                ));
-            }
-        }
+        let CatalogTarget {
+            runtime,
+            agent,
+            conversation_id,
+            project,
+            model_id,
+        } = target;
         let execution = self.resolve_runtime_execution(&runtime)?;
         let catalog_model = if runtime.type_id != RuntimeKind::ClaudeCode {
             None
@@ -256,82 +248,123 @@ impl CoreRuntime {
         } else {
             self.claude_catalog_model(&runtime, conversation_id)
         };
-        let key = if runtime.type_id == RuntimeKind::Cohub {
-            Some(self.cohub_catalog_key(&runtime, agent, conversation_id, project)?)
-        } else {
-            // Without a source identity the read still works, it just is not remembered.
-            self.runtime_source_key(&runtime)
-                .ok()
-                .map(|source| CatalogKey {
-                    source,
-                    space: None,
-                    agent: None,
-                    catalog_model: catalog_model.clone(),
-                })
+        let key = CatalogKey {
+            source: self.runtime_source_key(&runtime).ok(),
+            space: if runtime.type_id == RuntimeKind::Cohub {
+                self.cohub_model_space(&runtime, agent.as_ref(), conversation_id, project)?
+            } else {
+                None
+            },
+            agent,
+            catalog_model,
         };
-        let identity = key
-            .as_ref()
-            .map(|key| Identity::new(&runtime, &execution, key));
-        let mut stale = None;
-        if let (Some(key), Some(identity)) = (&key, &identity) {
-            let known = {
-                let mut catalogs = self.model_catalogs.borrow_mut();
-                match catalogs.lookup(key, identity, std::time::Instant::now()) {
-                    CatalogLookup::Fresh(observed) if shared || observed.failed.is_none() => {
-                        Known::Answer(observed, false)
-                    }
-                    CatalogLookup::Stale(observed) if shared => {
-                        if catalogs.flight(key).is_some() {
-                            Known::Answer(observed, true)
-                        } else {
-                            Known::Old(observed)
-                        }
-                    }
-                    CatalogLookup::Failed(failure) if shared => Known::Failed(failure),
-                    CatalogLookup::Fresh(_)
-                    | CatalogLookup::Stale(_)
-                    | CatalogLookup::Failed(_)
-                    | CatalogLookup::Unknown => match catalogs.flight(key).filter(|_| shared) {
-                        Some(id) => Known::Reading(id),
-                        None => Known::Nothing,
-                    },
-                }
-            };
-            match known {
-                Known::Answer(observed, refreshing) => {
-                    let observation = super::Observation {
-                        refreshing,
-                        ..observed.observation()
-                    };
-                    let models = self.with_managed_models(&runtime, observed.models)?;
-                    return Ok(SharedRuntimeCatalog::Ready(
-                        Retained::from_parts(models, DataRetention::default()),
-                        observation,
-                    ));
-                }
-                Known::Failed(failure) => return Ok(SharedRuntimeCatalog::Failed(failure)),
-                Known::Reading(_) if runtime.type_id.uses_acp_client() => {
-                    return Ok(SharedRuntimeCatalog::Probing(None));
-                }
-                Known::Reading(id) => return Ok(SharedRuntimeCatalog::Join(id)),
-                Known::Old(observed) => {
-                    let observation = observed.observation();
-                    stale = Some((
-                        self.with_managed_models(&runtime, observed.models)?,
-                        observation,
-                    ));
-                }
-                Known::Nothing => {}
-            }
+        let identity = Identity::new(&runtime, &execution, &key);
+        let (snapshot, cooling) = self.model_catalogs.borrow_mut().snapshot(&key, &identity);
+        if mode == RuntimeModelReadMode::Observe {
+            return Ok(SharedRuntimeCatalog::Ready(snapshot));
         }
+        if runtime.type_id.uses_acp_client()
+            && let ActiveState::Acp(session) = &self.session.active_state
+            && self.session.execution_runtime_id() == Some(&runtime.id)
+            && session.snapshot().is_some()
+            && session
+                .config_options()
+                .iter()
+                .any(|option| option.category.as_deref() == Some("model"))
+        {
+            let native = session
+                .models()
+                .map_err(|error| RuntimeError::context("ACP 模型目录", error));
+            let models = native.map(|native| {
+                native
+                    .into_iter()
+                    .map(|option| runtime_model(runtime.type_id, option))
+                    .collect::<Vec<_>>()
+            });
+            if mode != RuntimeModelReadMode::Refresh
+                && snapshot
+                    .fresh_models()
+                    .is_some_and(|known| models.as_ref().is_ok_and(|models| known == models))
+            {
+                return Ok(SharedRuntimeCatalog::Ready(snapshot));
+            }
+            let permission = self
+                .model_catalogs
+                .borrow()
+                .default_permission(&runtime, &execution);
+            let attempt = self.model_catalogs.borrow_mut().begin(&key, &identity);
+            let catalog = self.settle_catalog(
+                &runtime,
+                &key,
+                &identity,
+                attempt,
+                models.map_err(Into::into),
+                permission,
+            )?;
+            return Ok(SharedRuntimeCatalog::Ready(catalog));
+        }
+        if shared && snapshot.attempt.is_some() {
+            if snapshot.last_good.is_some()
+                || runtime.type_id.uses_acp_client()
+                || mode == RuntimeModelReadMode::Refresh
+            {
+                return Ok(SharedRuntimeCatalog::Ready(snapshot));
+            }
+            return Ok(SharedRuntimeCatalog::Join(snapshot));
+        }
+        if mode != RuntimeModelReadMode::Refresh
+            && (snapshot.fresh_models().is_some() || shared && cooling)
+        {
+            return Ok(SharedRuntimeCatalog::Ready(snapshot));
+        }
+        let attempt = self.model_catalogs.borrow_mut().begin(&key, &identity);
         self.refresh_remote_same_account(&runtime);
-        let (reader, preparation) = if runtime.type_id == RuntimeKind::Cohub {
-            let key = key.as_ref().expect("Cohub catalog key");
-            let reader = key.source.reader();
+        let prepared = self.prepare_catalog_reader(&runtime, &key);
+        let (reader, preparation) = match prepared {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                let catalog = self.settle_catalog(
+                    &runtime,
+                    &key,
+                    &identity,
+                    attempt,
+                    Err(error.into()),
+                    None,
+                )?;
+                return Ok(SharedRuntimeCatalog::Ready(catalog));
+            }
+        };
+        let background = shared
+            && (snapshot.last_good.is_some()
+                || runtime.type_id.uses_acp_client()
+                || mode == RuntimeModelReadMode::Refresh);
+        let reading = self.model_catalogs.borrow_mut().snapshot(&key, &identity).0;
+        let read = Box::new(RuntimeCatalogRead {
+            runtime: runtime.clone(),
+            execution,
+            preparation,
+            reader,
+            catalog: (key, identity, attempt),
+        });
+        if background {
+            Ok(SharedRuntimeCatalog::Refresh(reading, read))
+        } else {
+            Ok(SharedRuntimeCatalog::Load(read))
+        }
+    }
+
+    fn prepare_catalog_reader(
+        &self,
+        runtime: &RuntimeInstance,
+        key: &CatalogKey,
+    ) -> Result<(CatalogReader, runtime_execution::ExecutionPreparation), RuntimeError> {
+        Ok(if runtime.type_id == RuntimeKind::Cohub {
+            let source = self.runtime_source_key(runtime)?;
+            let reader = source.reader();
             let runtime_source::Reader::Cohub(config) = reader else {
                 unreachable!("Cohub catalog source");
             };
-            let preparation = self.history_preparation(&runtime, reader)?;
+            let preparation = self.history_preparation(runtime, reader)?;
             (
                 CatalogReader::Cohub(
                     config.as_ref().clone(),
@@ -341,66 +374,31 @@ impl CoreRuntime {
                 preparation,
             )
         } else if runtime.type_id.uses_acp_client() {
-            let config = self.acp_configuration(&runtime, Vec::new())?;
+            let config = self.acp_configuration(runtime, Vec::new())?;
             let preparation =
-                self.history_preparation(&runtime, &runtime_source::Reader::Acp(config.clone()))?;
+                self.history_preparation(runtime, &runtime_source::Reader::Acp(config.clone()))?;
             (
                 CatalogReader::Acp(config, self.options.home_directory.clone()),
                 preparation,
             )
         } else {
-            let (context, preparation) = self.execution_preparation(&runtime)?;
+            let (context, preparation) = self.execution_preparation(runtime)?;
             let reader = if runtime.type_id == RuntimeKind::Pi {
                 CatalogReader::Pi(
                     pi_composition::PiUse::Native
-                        .configuration(self.checked_runtime(&runtime)?.as_ref(), &context)?,
+                        .configuration(self.checked_runtime(runtime)?.as_ref(), &context)?,
                 )
             } else {
                 CatalogReader::Native(
-                    Self::native_config_at(
-                        self.checked_runtime(&runtime)?.as_ref(),
-                        context,
-                        None,
-                    )?,
-                    catalog_model,
+                    Self::native_config_at(self.checked_runtime(runtime)?.as_ref(), context, None)?,
+                    key.catalog_model.clone(),
                 )
             };
             (reader, preparation)
-        };
-        // Only interactive shared reads can publish a later update. One-shot
-        // callers need the read itself, not an empty placeholder.
-        let probing = shared && runtime.type_id.uses_acp_client();
-        let (generation, flight) = {
-            let mut catalogs = self.model_catalogs.borrow_mut();
-            let flight = key
-                .as_ref()
-                .filter(|_| shared)
-                .map(|key| catalogs.begin_flight(key.clone()));
-            (catalogs.generation, flight)
-        };
-        let read = Box::new(RuntimeCatalogRead {
-            runtime,
-            execution,
-            preparation,
-            reader,
-            cohub_cache: key
-                .zip(identity)
-                .map(|(key, identity)| (key, identity, generation)),
-            flight,
-        });
-        Ok(match stale {
-            Some((models, observation)) => SharedRuntimeCatalog::Refresh(
-                Retained::from_parts(models, DataRetention::default()),
-                observation,
-                read,
-            ),
-            None if probing => SharedRuntimeCatalog::Probing(Some(read)),
-            None => SharedRuntimeCatalog::Load(read),
         })
     }
 
-    /// The managed gateway's models join the runtime's own; they change with the
-    /// gateway, so they are added on every answer instead of being remembered.
+    /// The managed gateway's models join the runtime's own at settlement.
     pub(super) fn with_managed_models(
         &self,
         runtime: &RuntimeInstance,
@@ -427,7 +425,7 @@ impl CoreRuntime {
                 models.push(RuntimeModel::managed(
                     &provider.name,
                     &model.into(),
-                    self.reasoning_efforts(runtime, &model.record_key)?,
+                    self.configured_reasoning_efforts(runtime, &model.record_key)?,
                 ));
             }
             for route in &gateway.routes {
@@ -465,78 +463,125 @@ impl CoreRuntime {
         &self,
         loaded: LoadedRuntimeCatalog,
     ) -> Result<Retained<Vec<RuntimeModel>>, RuntimeError> {
-        self.finish_observed_catalog(loaded)
-            .map(|finished| finished.models)
+        let (catalog, retention) = self.finish_observed_catalog(loaded)?;
+        if let Some(failure) = catalog.failure {
+            return Err(failure.cause.into());
+        }
+        Ok(Retained::from_parts(
+            catalog
+                .last_good
+                .map(|known| known.models)
+                .unwrap_or_default(),
+            retention,
+        ))
     }
 
-    /// Like `finish_runtime_catalog`, also saying when the list was observed and
-    /// whether it differs from what the host knew before.
+    fn settle_catalog(
+        &self,
+        runtime: &RuntimeInstance,
+        key: &CatalogKey,
+        identity: &Identity,
+        attempt: u64,
+        result: Result<Vec<RuntimeModel>, crate::Failure>,
+        permission: Option<String>,
+    ) -> Result<RuntimeModelCatalog, RuntimeError> {
+        let result = result
+            .and_then(|models| {
+                self.with_managed_models(runtime, models)
+                    .map_err(Into::into)
+            })
+            .map_err(|mut failure| {
+                failure.message = velune_conversation::redact_credentials(&failure.message);
+                failure.external_message = failure
+                    .external_message
+                    .as_deref()
+                    .map(velune_conversation::redact_credentials);
+                failure.diagnostics = Default::default();
+                failure
+            });
+        let mut catalogs = self.model_catalogs.borrow_mut();
+        if !catalogs.settle(identity, attempt, result, permission) {
+            return Err(stale_catalog());
+        }
+        let snapshot = catalogs.snapshot(key, identity).0;
+        drop(catalogs);
+        self.data_changes
+            .publish(velune_application_api::DataTopic::RuntimeModels);
+        Ok(snapshot)
+    }
+
     pub(crate) fn finish_observed_catalog(
         &self,
         loaded: LoadedRuntimeCatalog,
-    ) -> Result<FinishedModels, RuntimeError> {
+    ) -> Result<(RuntimeModelCatalog, DataRetention), RuntimeError> {
+        let (key, identity, attempt) = loaded.catalog;
+        if !self.model_catalogs.borrow().is_current(&identity, attempt) {
+            return Err(stale_catalog());
+        }
+        let current = (|| {
+            let runtime = self
+                .resolve_runtime_address(&loaded.runtime.id)
+                .configured_instance()?;
+            if !self.runtime_execution_enabled(runtime)
+                || Identity::new(runtime, &loaded.execution, &key) != identity
+                || self.resolve_runtime_execution(runtime).ok().as_ref() != Some(&loaded.execution)
+            {
+                return Err(stale_catalog());
+            }
+            if let (Some(expected), Ok(current)) = (&key.source, self.runtime_source_key(runtime))
+                && *expected != current
+            {
+                return Err(stale_catalog());
+            }
+            if let Some(agent) = &key.agent {
+                self.resolve_runtime_address(&agent.id())
+                    .require_available()?;
+                self.check_cohub_space_registration(
+                    runtime,
+                    agent,
+                    key.space.as_deref().expect("derived catalog has a Space"),
+                )?;
+            }
+            Ok(runtime)
+        })();
+        let runtime = current.inspect_err(|_| {
+            self.model_catalogs
+                .borrow_mut()
+                .invalidate_matching(|id| *id == identity);
+            self.publish_data_change(velune_application_api::DataTopic::RuntimeModels);
+        })?;
         if let Some(key) = loaded.prepared_resources {
             self.prepared_remote_resources.borrow_mut().insert(key);
         }
-        if let Some((key, ..)) = &loaded.cohub_cache
-            && let Some(agent) = &key.agent
-        {
-            self.resolve_runtime_address(&agent.id())
-                .require_available()?;
-            let space = key.space.as_deref().expect("derived catalog has a Space");
-            self.check_cohub_space_registration(&loaded.runtime, agent, space)?;
-        }
-        let runtime = self
-            .resolve_runtime_address(&loaded.runtime.id)
-            .configured_instance()?;
-        if !self.runtime_availability_for(runtime).execution_enabled
-            || runtime.execution_configuration() != loaded.runtime.execution_configuration()
-            || self.resolve_runtime_execution(runtime).ok().as_ref() != Some(&loaded.execution)
-            || loaded
-                .cohub_cache
-                .as_ref()
-                .is_some_and(|(key, _, generation)| {
-                    self.model_catalogs.borrow().generation != *generation
-                        || !key.source.is_current(self)
-                })
-        {
-            return Err(RuntimeError::from(crate::Failure::new(
-                crate::FailureClass::Stale,
-                "读取期间运行时配置已改变，请重新读取模型目录",
-            )));
-        }
-        let native = loaded.models?;
-        let (native, retention) = native.into_parts();
-        let models: Vec<_> = native
-            .into_iter()
-            .map(|option| runtime_model(runtime.type_id, option))
-            .collect();
-        let mut observed_at_ms = None;
-        if let Some((key, identity, _)) = loaded.cohub_cache {
-            observed_at_ms = Some(self.model_catalogs.borrow_mut().insert(
-                key,
-                identity,
-                models.clone(),
-                loaded.permission_mode,
-            ));
-        }
-        let models = self.with_managed_models(runtime, models)?;
-        Ok(FinishedModels {
-            models: Retained::from_parts(models, retention),
-            observed_at_ms,
-        })
+        let mut retention = DataRetention::default();
+        let result = loaded.models.and_then(|native| {
+            if key.source.is_some() {
+                self.runtime_source_key(runtime)?;
+            }
+
+            let (native, held) = native.into_parts();
+            retention = held;
+            Ok(native
+                .into_iter()
+                .map(|option| runtime_model(runtime.type_id, option))
+                .collect())
+        });
+        let catalog = self.settle_catalog(
+            runtime,
+            &key,
+            &identity,
+            attempt,
+            result.map_err(Into::into),
+            loaded.permission_mode,
+        )?;
+        Ok((catalog, retention))
     }
 }
 
-pub(crate) struct FinishedModels {
-    pub(crate) models: Retained<Vec<RuntimeModel>>,
-    pub(crate) observed_at_ms: Option<u64>,
-}
-
-enum Known {
-    Answer(Observed, bool),
-    Old(Observed),
-    Failed(velune_application_api::Failure),
-    Reading(u64),
-    Nothing,
+fn stale_catalog() -> RuntimeError {
+    crate::Failure::new(
+        crate::FailureClass::Stale,
+        "读取期间运行时配置已改变，请重新读取模型目录",
+    )
+    .into()
 }

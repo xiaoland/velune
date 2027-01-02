@@ -1,16 +1,12 @@
 {
   "failure-code": {
     "app/android/app/src/main/kotlin/app/velune/android/conversation/composer/ConversationComposerSession.kt": 2,
-    "app/android/app/src/main/kotlin/app/velune/android/conversation/composer/ConversationSubmission.kt": 1,
     "app/android/app/src/main/kotlin/app/velune/android/conversation/transcript/DisplayedConversationRead.kt": 3,
     "app/android/app/src/main/kotlin/app/velune/android/devices/ConnectionRecovery.kt": 3,
     "app/ios/Sources/Conversation/Composer/ConversationComposerSession.swift": 2,
-    "app/ios/Sources/Conversation/Composer/ConversationComposerSubmission.swift": 1,
     "app/ios/Sources/Conversation/Transcript/ReadReceipts.swift": 1,
     "app/ios/Sources/Conversation/TurnActions.swift": 1,
-    "app/mac/Composer/ComposerDelivery.swift": 1,
     "app/mac/Conversation/MessageEdit.swift": 1,
-    "app/mac/Conversation/MessageSubmission.swift": 2,
     "app/mac/Conversation/Store/ConversationOpening.swift": 2,
     "app/mac/Conversation/Store/ConversationTargets.swift": 2,
     "app/mac/Device/DeviceDirectory.swift": 4,
@@ -26,7 +22,7 @@
     "app/android/app/src/main/kotlin/app/velune/android/conversation/ConversationModel.kt": 2,
     "app/android/app/src/main/kotlin/app/velune/android/conversation/ConversationState.kt": 2,
     "app/android/app/src/main/kotlin/app/velune/android/conversation/composer/ComposerSubmission.kt": 2,
-    "app/android/app/src/main/kotlin/app/velune/android/conversation/composer/ConversationComposer.kt": 3,
+    "app/android/app/src/main/kotlin/app/velune/android/conversation/composer/ConversationComposer.kt": 2,
     "app/android/app/src/main/kotlin/app/velune/android/conversation/composer/OutgoingMessage.kt": 2,
     "app/android/app/src/main/kotlin/app/velune/android/conversation/transcript/Transcript.kt": 1,
     "app/android/app/src/main/kotlin/app/velune/android/conversation/transcript/TranscriptEntries.kt": 2,
@@ -39,5 +35,8 @@
     "app/ios/Sources/Conversation/TurnActions.swift": 1,
     "app/mac/Conversation/Store/ConversationStatus.swift": 5,
     "app/mac/OutgoingSubmissions.swift": 2
+  },
+  "hover-tracking": {
+    "app/mac/HoverTracking.swift": 1
   }
 }

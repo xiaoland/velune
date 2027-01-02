@@ -312,8 +312,7 @@ fn linked_fork_respects_the_checked_native_segment_boundary() {
         let current = core.current_snapshot().unwrap();
         assert_eq!(
             context_text(
-                &core
-                    .translated_branch_context(&current, "segment-0:u1", ForkBoundary::ThroughTurn)
+                &branch_context(core, &current, "segment-0:u1", HistoryOperation::Fork)
                     .unwrap()
                     .context
             ),
@@ -321,25 +320,27 @@ fn linked_fork_respects_the_checked_native_segment_boundary() {
         );
         assert_eq!(
             context_text(
-                &core
-                    .translated_branch_context(&current, "segment-0:u2", ForkBoundary::BeforeTurn)
-                    .unwrap()
-                    .context
+                &branch_context(
+                    core,
+                    &current,
+                    "segment-0:u2",
+                    HistoryOperation::Edit(EditPlacement::Fork)
+                )
+                .unwrap()
+                .context
             ),
             ["first prompt", "first answer"]
         );
         assert_eq!(
             context_text(
-                &core
-                    .translated_branch_context(&current, "segment-1:u3", ForkBoundary::ThroughTurn)
+                &branch_context(core, &current, "segment-1:u3", HistoryOperation::Fork)
                     .unwrap()
                     .context
             ),
             ["active prompt", "active answer"]
         );
-        let through_seal = core
-            .translated_branch_context(&current, "segment-0:u2", ForkBoundary::ThroughTurn)
-            .unwrap();
+        let through_seal =
+            branch_context(core, &current, "segment-0:u2", HistoryOperation::Fork).unwrap();
         assert_eq!(
             context_text(&through_seal.context),
             [
@@ -360,7 +361,7 @@ fn linked_fork_respects_the_checked_native_segment_boundary() {
             .unwrap();
         last.replay_through = Some("hidden".into());
         let failure = crate::Failure::from(
-            core.translated_branch_context(&uncertain, "segment-0:u2", ForkBoundary::ThroughTurn)
+            branch_context(core, &uncertain, "segment-0:u2", HistoryOperation::Fork)
                 .err()
                 .expect("hidden endpoint"),
         );
@@ -376,8 +377,7 @@ fn linked_fork_respects_the_checked_native_segment_boundary() {
         .replace("first answer", "changed answer");
     std::fs::write(file(SOURCE), changed).unwrap();
     let current = core.current_snapshot().unwrap();
-    let error = core
-        .translated_branch_context(&current, "segment-0:u1", ForkBoundary::ThroughTurn)
+    let error = branch_context(core, &current, "segment-0:u1", HistoryOperation::Fork)
         .err()
         .expect("changed sealed prefix must be rejected");
     assert!(error.to_string().contains("会话来源已改变"));
@@ -512,4 +512,36 @@ fn deletion_links_keep_new_schema_and_refuse_unknown_or_corrupt_state() {
     }
     drop(application);
     std::fs::remove_dir_all(root).unwrap();
+}
+
+fn branch_context(
+    core: &CoreRuntime,
+    current: &ConversationSnapshot,
+    id: &str,
+    operation: HistoryOperation,
+) -> Result<planning::BranchExport, RuntimeError> {
+    use translation::{TranslatedEdit, TranslationAction};
+    let target = &current.context_runtime_id;
+    let action = match operation {
+        HistoryOperation::Fork => TranslationAction::Fork { selection: None },
+        HistoryOperation::Edit(_) => {
+            let turn = crate::ComposedTurn {
+                text: "replacement".into(),
+                attachments: vec![],
+                effort: None,
+                permission_mode: None,
+                ignore_daily_limit: false,
+            };
+            let options =
+                core.resolve_turn_request(target, &current.conversation.id, None, &turn)?;
+            TranslationAction::Edit(Box::new(TranslatedEdit {
+                options,
+                turn,
+                staged: None,
+            }))
+        }
+        _ => unreachable!(),
+    };
+    core.prepare_translation(current.clone(), id, target, action)?
+        .export_context_for_test()
 }

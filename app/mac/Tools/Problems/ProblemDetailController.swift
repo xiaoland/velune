@@ -68,7 +68,7 @@ import VeluneBindings
         var conversations: Set<String> = []
         for action in recovery {
             switch action {
-            case .retry where listRead, .refresh:
+            case .retry where listRead, .refresh, .reconnect:
                 refresh = true
             case .retry, .copyDiagnostics:
                 break

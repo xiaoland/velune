@@ -5,6 +5,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import app.velune.bindings.application.FailureClass
 import app.velune.bindings.application.ConversationWatch
+import app.velune.bindings.application.ConversationObservation
 import app.velune.bindings.application.DataTopic
 import app.velune.bindings.application.DeliveredSnapshot
 import app.velune.bindings.conversation.InputAccess
@@ -62,6 +63,7 @@ class ConversationModel(
     val state: StateFlow<ConversationState> = mutableState.asStateFlow()
     private var polling: Job? = null
     private val transcriptPollWake = Channel<Unit>(Channel.CONFLATED)
+    private val composerWake = Channel<Unit>(Channel.CONFLATED)
     internal val historyEditor = ConversationHistoryEditor(hub, peer) {
         snapshot?.conversation?.id ?: (target as? ConversationTarget.Existing)?.conversationId
     }
@@ -79,6 +81,7 @@ class ConversationModel(
     )
 
     internal fun requestTranscriptRefresh() { transcriptPollWake.trySend(Unit) }
+    internal fun requestComposerRefresh() { composerWake.trySend(Unit) }
 
     internal fun retarget(destination: ConversationTarget) {
         target = destination
@@ -125,7 +128,6 @@ class ConversationModel(
             launch { for (ignored in transcriptPollWake) readChange() }
             var lastComposer: ULong? = null
             var lastRuntimeModels: ULong? = null
-            val composerWake = Channel<Unit>(Channel.CONFLATED)
             launch {
                 // 正文先显示。让首读先用掉与正文并发取回的输入目录，再按版本核对
                 // 期间收到的推送，避免 loading 变为 false 时抢先重读整份目录。
@@ -145,7 +147,9 @@ class ConversationModel(
                 connection = change.connection
                 val expected = conversationWatch()
                 if (expected != null && expected in change.transcripts) {
-                    readChange(change.transcripts.getValue(expected))
+                    val delivered = change.transcripts.getValue(expected)
+                    delivered.observation?.let { acceptObservation(expected, it) }
+                    readChange(delivered.update)
                 } else if (restored) {
                     if (target is ConversationTarget.New) mutableState.updateTranscript {
                         it.copy(
@@ -162,7 +166,7 @@ class ConversationModel(
                 if (restored || lastComposer != change.composer || lastRuntimeModels != runtimeModels) {
                     lastComposer = change.composer
                     lastRuntimeModels = runtimeModels
-                    composerWake.trySend(Unit)
+                    requestComposerRefresh()
                 }
             }
         }
@@ -182,7 +186,17 @@ class ConversationModel(
         val current = snapshot ?: return null
         val state = mutableState.value
         if (state.busy || state.refreshing || state.loading || transcript.needsFullSnapshot) return null
-        return ConversationWatch(current.contextRuntimeId, current.conversation.id, current.cursor)
+        return ConversationWatch(current.contextRuntimeId, current.conversation.id, current.cursor, state.transcript.observationCursor)
+    }
+
+    private fun acceptObservation(watch: ConversationWatch, observation: ConversationObservation) {
+        val location = ProblemLocation(peer, watch.conversationId)
+        val source = "观察会话"
+        if (mutableState.value.transcript.observationCursor == observation.cursor) return
+        mutableState.updateTranscript { it.withObservation(observation) }
+        val failure = observation.failure
+        if (failure == null) hub.problems.resolved(source, location)
+        else hub.problems.record(source, location, failure)
     }
 
     private suspend fun readChange(delivered: SnapshotUpdate? = null) {
@@ -419,6 +433,11 @@ class ConversationModel(
                         ready = composerState.composer.ready && previous?.contextRuntimeId == next.contextRuntimeId,
                     ),
                     transcript = composerState.transcript.copy(
+                        observationCursor = if (previous?.conversation?.id == next.conversation.id &&
+                            previous?.contextRuntimeId == next.contextRuntimeId) state.transcript.observationCursor else 0uL,
+                        observationFailure = state.transcript.observationFailure?.takeIf {
+                            previous?.conversation?.id == next.conversation.id && previous?.contextRuntimeId == next.contextRuntimeId
+                        },
                         historyPaging = next.olderCursor?.let { cursor ->
                             state.transcript.historyPaging?.takeIf {
                                 cursor == previous?.olderCursor && !state.refreshing
@@ -433,6 +452,10 @@ class ConversationModel(
         val conversation = next.conversation
         val nativeId = (target as? ConversationTarget.Existing)?.takeIf { it.conversationId == conversation.id }?.nativeId
         target = ConversationTarget.Existing(next.contextRuntimeId, conversation.id, conversation.title.localizedText, nativeId)
+        // Access can return without a new message or a composer revision.
+        if (previous != null && previous.actions.inputAccess != InputAccess.EDITABLE &&
+            next.actions.inputAccess == InputAccess.EDITABLE && !mutableState.value.readyForNewTurn
+        ) requestComposerRefresh()
         backgroundTasks.onTranscriptChanged(
             runtimeChanged = previous != null && previous.contextRuntimeId != next.contextRuntimeId,
             turnFinished = previous?.runState == RunState.RUNNING && next.runState != RunState.RUNNING,
@@ -453,11 +476,6 @@ class ConversationModel(
             requestTranscriptRefresh()
             false
         }
-    }
-
-    internal fun acceptFollowUp(result: SnapshotResult?, requestedFrom: DeliveredSnapshot?) {
-        result?.let { apply(it, requestedFrom) }
-        mutableState.update { it.finishFollowUp() }
     }
 
     internal fun acceptOutgoing(result: SnapshotResult?, requestedFrom: DeliveredSnapshot?) {
@@ -517,15 +535,13 @@ class ConversationModel(
                 val failure = error.describe()
                 if (onFailure != null) onFailure(failure) else mutableState.update { it.copy(failure = failure) }
             } finally {
-                mutableState.update { state ->
-                    state.copy(
-                        busy = false,
-                        submittingFollowUp = null,
-                        submittingTurn = state.submittingTurn && !turnSubmission,
-                    )
-                }
+                mutableState.update { it.finishAction(turnSubmission) }
                 requestTranscriptRefresh()
-                if (currentCoroutineContext().isActive) composer.pollComposer()
+                // The last directory push can precede the receipt. Never drop this check
+                // when a save or a pre-send directory read still holds the composer lock.
+                if (turnSubmission && polling?.isActive == true) requestComposerRefresh()
+                else if (turnSubmission) scope.launch { composer.synchronizeComposer() }
+                else if (currentCoroutineContext().isActive) composer.pollComposer()
             }
         }
     }

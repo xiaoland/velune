@@ -2,6 +2,7 @@ use super::*;
 #[test]
 fn returned_claude_input_goes_to_the_queue_head_with_its_attachments_and_pauses_it() {
     let request = |text: &str, attachments: Vec<String>| TurnRequest {
+        question_id: None,
         submission_id: None,
         cohub_source: velune_agent_runtime::cohub::CohubPromptSource::Human,
         source_runtime_id: "claude".into(),

@@ -24,7 +24,7 @@ import VeluneBindings
     }
     if CommandLine.arguments.contains("--composer-check-tab-state") { composerTabStateCheck() }
     if CommandLine.arguments.contains("--composer-check-content-target") { composerContentTargetCheck() }
-    func wait(_ condition: () -> Bool) {
+    func wait(line: UInt = #line, _ condition: () -> Bool) {
         let deadline = Date().addingTimeInterval(15)
         while !condition(), Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.02)) }
         if !condition() {
@@ -34,7 +34,7 @@ import VeluneBindings
                 }
             }
         }
-        precondition(condition(), "等待共享输入超时")
+        precondition(condition(), "等待共享输入超时（第 \(line) 行）")
     }
     func note(_ value: String) { FileHandle.standardError.write(Data((value + "\n").utf8)) }
     if CommandLine.arguments.contains("--check-new-tab") {
@@ -110,10 +110,12 @@ import VeluneBindings
     let sending = raceWindow.focused
     let sentInput = raceWindow.composer(for: sending)
     sentInput.fillIfEmpty("FIRST MESSAGE IN FLIGHT", attachments: [])
-    raceDevice.composerInputs.saveTarget(ConversationStore.legacyNewConversationID, choices: .init(runtimeId: "synthetic-runtime", runtimeOwnerId: raceDevice.composerInputs.ownerID, choices: [], choiceEdited: true))
-    wait { raceDevice.composerInputs.inputID(for: ConversationStore.legacyNewConversationID) == sentInput.id }
+    raceDevice.composerInputs.poll(force: true)
+    wait { raceDevice.composerInputs.ownerID != nil }
+    let sendingContext = sending.store.unsentContextID
+    raceDevice.composerInputs.saveTarget(sendingContext, choices: .init(runtimeId: "synthetic-runtime", runtimeOwnerId: raceDevice.composerInputs.ownerID, choices: [], choiceEdited: true))
+    wait { raceDevice.composerInputs.inputID(for: sendingContext) == sentInput.id }
     sentInput.captureDraft().clearIfUnchanged()
-    raceDevice.composerInputs.consumeNewConversationInput(sentInput)
     wait { !raceDevice.enabledRuntimeInstances.isEmpty }
     let paneID = UUID(), frontTabID = UUID(), backTabID = UUID()
     let arrangement = SavedWindowLayout(layout: .pane(paneID), panes: [paneID: .init(tabs: [frontTabID, backTabID], selected: frontTabID)], conversations: [backTabID: "synthetic-restored-b"], focused: paneID, tools: ToolWindowLayout(), pinned: false)
@@ -128,36 +130,15 @@ import VeluneBindings
     wait { blank.store.isUnsentConversation }
     wait { raceWindow.composer(for: blank).id != sentInput.id }
     let freshInput = raceWindow.composer(for: blank)
-    precondition(freshInput.submission.isEmpty && raceDevice.composerInputs.targetChoices(for: ConversationStore.legacyNewConversationID)?.runtimeId == "synthetic-runtime", "发送期间新建的标签应取到下一份空输入并保留选择")
-    let entryID = ConversationStore.legacyNewConversationID
-    raceDevice.composerInputs.restoreConsumedNewConversationInput(sentInput, whileCreating: sending.store)
-    precondition(raceDevice.composerInputs.inputID(for: entryID) == sentInput.id, "原生创建前失败应换回原输入")
-    raceDevice.composerInputs.consumeNewConversationInput(sentInput)
-    let fresh2 = raceDevice.composerInputs.inputID(for: entryID)!
-    precondition(fresh2 != sentInput.id, "再次消费应换入另一份输入")
-    wait { !raceDevice.composerInputs.isDirty(fresh2) }
-    raceDevice.composerInputs.restorePending(fresh2, draft: SavedComposerDraft(text: "USER TYPED", attachments: []), revision: nil)
-    raceDevice.composerInputs.restoreConsumedNewConversationInput(sentInput, whileCreating: sending.store)
-    precondition(raceDevice.composerInputs.inputID(for: entryID) == fresh2, "新输入已有内容时发送失败不得顶替")
+    precondition(freshInput.submission.isEmpty, "发送期间新建的标签应取到自己的空输入")
     _ = try! raceTransport.composerInputs(.promote(inputId: sentInput.id.uuidString.lowercased(), ownerId: raceDevice.composerInputs.ownerID!, conversationId: "synthetic-created-race", runtimeId: "synthetic-runtime"))
     raceDevice.composerInputs.poll(force: true)
     wait { raceDevice.composerInputs.state?.creations.contains(where: { $0.conversationId == "synthetic-created-race" }) == true }
-    precondition(blank.store.isUnsentConversation && blank.store.loadedConversationID == ConversationStore.legacyNewConversationID, "发送期间新建的空白标签不得变成刚创建的会话")
-    let afterCreation = ComposerModel()
-    raceDevice.composerInputs.bind(entryID, input: afterCreation)
+    precondition(blank.store.isUnsentConversation && blank.store.loadedConversationID == blank.store.unsentContextID && blank.store.unsentContextID != sendingContext, "发送期间新建的空白标签不得变成刚创建的会话")
     let creation = raceDevice.composerInputs.state!.creations.first { $0.conversationId == "synthetic-created-race" }!
     sending.store.followComposerCreation(creation)
     precondition(!sending.store.isUnsentConversation, "原生交接立即保留创建身份，不等待首次发送")
-    raceDevice.composerInputs.restoreConsumedNewConversationInput(sentInput, whileCreating: sending.store)
-    precondition(raceDevice.composerInputs.inputID(for: entryID) == afterCreation.id, "原生已创建后首发失败应留在已有会话，不得重新占用全局新建输入")
-    let reusedStore = ConversationStore(device: raceDevice)
-    reusedStore.start(.restoreDraft(Conversation(id: entryID, title: "新会话", updatedAtUnixMs: nil, runtimeID: "synthetic-runtime", cwd: nil, canRename: false, canDelete: false)))
-    raceDevice.composerInputs.bind(entryID, input: sentInput)
-    raceDevice.composerInputs.consumeNewConversationInput(sentInput)
-    precondition(raceDevice.composerInputs.inputID(for: entryID) != sentInput.id)
-    raceDevice.composerInputs.restoreConsumedNewConversationInput(sentInput, whileCreating: reusedStore)
-    precondition(raceDevice.composerInputs.inputID(for: entryID) == sentInput.id, "复用同一输入创建后续会话时，旧交接记录不能禁止当前创建失败恢复")
-    note("PASS new conversation: own tab after the current one; source tab untouched; global input restored; group target applied; unavailable runtime is a no-op; unsent tab restored in place; restored background tabs keep titles; in-flight send does not capture a later blank tab; reopen closed tab restores conversations, drafts and skips deleted")
+    note("PASS new conversation: own tab after the current one; source tab untouched; group target applied; unavailable runtime is a no-op; unsent tab restored in place; restored background tabs keep titles; in-flight send does not capture a later blank tab; reopen closed tab restores conversations, drafts and skips deleted")
     exit(0)
     }
     if !CommandLine.arguments.contains("--composer-check-sync-only"), !CommandLine.arguments.contains("--composer-check-reopen"), !CommandLine.arguments.contains("--composer-check-targets") {

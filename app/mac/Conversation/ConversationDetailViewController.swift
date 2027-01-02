@@ -269,7 +269,7 @@ import VeluneBindings
             return .failure(failure.localizedDetail, failure.operationID, store.canRetryFailedOpening)
         } else if store.isOpeningConversation || store.retriesOpeningQuietly {
             return .opening
-        } else if previewEmpty || (store.transcript.rows.isEmpty && store.workStatus == nil && store.olderHistory == nil) {
+        } else if previewEmpty || (store.transcript.rows.isEmpty && store.transcript.previews.isEmpty && store.workStatus == nil && store.olderHistory == nil) {
             let needsSettings = !store.isSideChat && !store.canSend
             return .empty(store.isSideChat ? tab.title : L10n.text("新会话"),
                           needsSettings ? L10n.text("先在设置中配置 AI 提供商、模型与代理。") : L10n.text("输入消息，开始工作。"), needsSettings)

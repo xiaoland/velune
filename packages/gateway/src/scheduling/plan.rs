@@ -29,6 +29,8 @@ pub struct Decision {
     pub active: usize,
     pub latency_ms: Option<u64>,
     pub margin: Option<f64>,
+    pub reset_at_ms: Option<i64>,
+    pub depleted_windows: Vec<String>,
     pub daily_used: Option<f64>,
     pub cents: Option<u64>,
     pub blocked_limit: Option<crate::QuotaLimit>,
@@ -49,7 +51,7 @@ struct Planner<'a> {
     candidates: &'a [Candidate<'a>],
     session: Option<&'a SessionIdentity>,
     state: &'a State,
-    facts: &'a [Result<quota::Facts, ScheduleUnavailable>],
+    facts: &'a [quota::Facts],
     changes: BTreeMap<(String, bool), RouteState>,
     reasons: Vec<String>,
 }
@@ -60,8 +62,8 @@ impl<'a> Planner<'a> {
     fn compare(&self, a: usize, b: usize, preference: Preference) -> Ordering {
         let ca = &self.candidates[a];
         let cb = &self.candidates[b];
-        let x = self.facts[a].as_ref().unwrap();
-        let y = self.facts[b].as_ref().unwrap();
+        let x = &self.facts[a];
+        let y = &self.facts[b];
         let pa = &self.state.providers[&(self.gateway.into(), ca.provider.into())];
         let pb = &self.state.providers[&(self.gateway.into(), cb.provider.into())];
         let margin = || y.margin.partial_cmp(&x.margin).unwrap_or(Ordering::Equal);
@@ -245,10 +247,10 @@ impl SchedulingState {
     ) -> Plan {
         let ms = crate::analytics::now_ms();
         let mut info = vec![quota::Facts::default(); candidates.len()];
-        let facts: Vec<_> = candidates
+        let admissions: Vec<_> = candidates
             .iter()
             .zip(&mut info)
-            .map(|(c, f)| quota::observe(c, quotas, ms, f).map(|_| *f))
+            .map(|(c, f)| quota::observe(c, quotas, ms, f))
             .collect();
         let mut state = self.0.lock().expect("scheduling state");
         let mut order = Vec::new();
@@ -260,7 +262,8 @@ impl SchedulingState {
                 .entry((gateway.into(), c.provider.into()))
                 .or_default();
             let available = provider.admission(c.epoch, Instant::now()).and_then(|_| {
-                if facts[index]?.tight && provider.active > 0 {
+                admissions[index]?;
+                if info[index].tight && provider.active > 0 {
                     return Err(ScheduleUnavailable::new(
                         AdmissionReason::Busy,
                         Some(Duration::from_secs(1)),
@@ -280,7 +283,7 @@ impl SchedulingState {
                     e.reason.code().into()
                 }
             };
-            let details = info[index];
+            let details = &info[index];
             decisions.push(Decision {
                 rank: None,
                 model: c.model.into(),
@@ -289,12 +292,14 @@ impl SchedulingState {
                 active: provider.active,
                 latency_ms: provider.speeds.get(c.model).map(|v| *v as u64),
                 margin: details.margin,
+                reset_at_ms: details.reset,
+                depleted_windows: details.depleted_windows.clone(),
                 daily_used: details.daily_used,
                 cents: details.cents,
                 blocked_limit: details
                     .window_index
                     .filter(|_| {
-                        facts[index].as_ref().err().map(|v| v.reason)
+                        admissions[index].as_ref().err().map(|v| v.reason)
                             == available.err().map(|v| v.reason)
                     })
                     .map(|i| c.limits[i].clone()),
@@ -310,7 +315,7 @@ impl SchedulingState {
                 candidates,
                 session,
                 state: &state,
-                facts: &facts,
+                facts: &info,
                 changes: BTreeMap::new(),
                 reasons: vec![String::new(); candidates.len()],
             };

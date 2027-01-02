@@ -72,7 +72,7 @@ import QuartzCore
 @MainActor class FullRowButton: NSButton {
     private var hovering = false { didSet { needsDisplay = true } }
     weak var card: NSView?
-    private var tracking: NSTrackingArea?
+    private lazy var hover = HoverTracking(self, active: .activeInKeyWindow) { [weak self] in self?.hovering = $0 }
     var drawsRowState = true
 
     override init(frame: NSRect) {
@@ -99,14 +99,8 @@ import QuartzCore
 
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
-        if let tracking { removeTrackingArea(tracking) }
-        let area = NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect], owner: self)
-        tracking = area
-        addTrackingArea(area)
+        hover.update()
     }
-
-    override func mouseEntered(with event: NSEvent) { hovering = true }
-    override func mouseExited(with event: NSEvent) { hovering = false }
 
     override func draw(_ dirtyRect: NSRect) {
         guard drawsRowState, isEnabled else { return }

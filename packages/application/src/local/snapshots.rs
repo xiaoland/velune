@@ -52,6 +52,7 @@ impl CoreRuntime {
         if let ActiveState::Native(native) = &self.session.active_state {
             native.apply_retained_usage(&mut snapshot);
         }
+        self.session.apply_legacy_inputs(&mut snapshot);
         snapshot.model_record_key = self.session.model_record_key.clone();
         Ok(Some(snapshot))
     }
@@ -127,6 +128,7 @@ impl CoreRuntime {
             if let ActiveState::Native(native) = &self.session.active_state {
                 native.apply_retained_usage(&mut snapshot);
             }
+            self.session.apply_legacy_inputs(&mut snapshot);
             snapshot.model_record_key = self.session.model_record_key.clone();
             snapshot
         })
@@ -330,6 +332,23 @@ impl CoreRuntime {
             .any(|session| session.observes(&address.context_runtime_id, &address.logical_id))
     }
 
+    pub(crate) fn retained_history_failure(
+        &self,
+        runtime_id: &str,
+        conversation_id: &str,
+    ) -> Option<crate::Failure> {
+        let address = self
+            .conversation_read_address(runtime_id, conversation_id)
+            .ok()?;
+        let session = std::iter::once(&self.session)
+            .chain(&self.parked)
+            .find(|session| session.observes(&address.context_runtime_id, &address.logical_id))?;
+        session.history_validation_failure.clone().or_else(|| {
+            self.cage_history_outage(runtime_id)
+                .map(|outage| outage.failure.clone())
+        })
+    }
+
     /// Publish from the same projection as a direct read. A source-less watch is
     /// left to the history loader, which runs outside the owner.
     pub(crate) fn publish_retained_transcript(
@@ -460,12 +479,6 @@ impl CoreRuntime {
     ) -> Result<Option<crate::conversation::ConversationSnapshot>, RuntimeError> {
         let address = self.conversation_read_address(runtime_id, conversation_id)?;
         let conversation_id = address.logical_id.as_str();
-        if self.session.presents(conversation_id)
-            && matches!(self.session.active_state, ActiveState::History(_))
-            && let Some(failure) = &self.session.history_validation_failure
-        {
-            return Err(RuntimeError::Contract(failure.clone()));
-        }
         if matches!(self.session.active_state, ActiveState::Empty) {
             if !self
                 .resolve_runtime_address(&address.context_runtime_id)

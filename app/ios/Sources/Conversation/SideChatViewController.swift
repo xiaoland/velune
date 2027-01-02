@@ -270,7 +270,7 @@ final class SideChatViewController: UIViewController, UITextViewDelegate {
                     let change = notice.conversations.first {
                         $0.runtimeId == current.runtimeId && $0.conversationId == current.conversationId && $0.since == current.since
                     }
-                    if submission == nil, let change, let repair = model.applyChange(change.update, for: current) {
+                    if submission == nil, let change, let repair = model.applyChange(change.update, for: current, observation: change.observation) {
                         await repair()
                     }
                     watch = model.watch ?? current
@@ -337,7 +337,7 @@ final class SideChatViewController: UIViewController, UITextViewDelegate {
 
     private func render() {
         let transcriptShowsFailure = model?.snapshot?.transcriptItems.isEmpty == true
-        status.text = openingFailure ?? (transcriptShowsFailure ? nil : model?.failure)
+        status.text = openingFailure ?? (transcriptShowsFailure ? nil : (model?.observationFailure ?? model?.failure))
             ?? (model == nil ? L10n.text("正在打开侧聊…") : nil)
         status.isHidden = status.text == nil
         composer?.isHidden = model == nil

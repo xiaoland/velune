@@ -381,6 +381,27 @@ impl Client {
             blocks: vec![MessageBlock::Notice { text: text.into() }],
         });
     }
+
+    pub fn failure(&mut self, failure: crate::conversation::RuntimeFailureKind, detail: String) {
+        let id = self.next_id("failure");
+        self.message(Message {
+            turn_settings: None,
+            turn_usage: None,
+            branch_point: None,
+            agent_source: None,
+            phase: None,
+            delivery: Default::default(),
+            id,
+            completed: true,
+            role: MessageRole::System,
+            timestamp_unix_ms: None,
+            blocks: vec![MessageBlock::RuntimeFailure {
+                failure,
+                detail,
+                retry: None,
+            }],
+        });
+    }
     pub(super) fn state(&mut self, run_state: RunState, can_send: bool, can_cancel: bool) {
         if let Some(snapshot) = &mut self.snapshot {
             snapshot.run_state = run_state;

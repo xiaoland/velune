@@ -95,6 +95,15 @@ def log_dir() -> Path:
 
 
 
+def user_idle_seconds() -> float | None:
+    try:
+        text = subprocess.check_output(["/usr/sbin/ioreg", "-c", "IOHIDSystem", "-r", "-d", "1", "-k", "HIDIdleTime"],
+                                       text=True, timeout=5)
+        return int(re.search(r'"HIDIdleTime" = (\d+)', text)[1]) / 1e9
+    except (OSError, TypeError, subprocess.SubprocessError):
+        return None
+
+
 def memory() -> dict:
     if platform.system() == "Darwin":
         stats = subprocess.check_output(["/usr/bin/vm_stat"], text=True)
@@ -241,6 +250,8 @@ def admit(label: str, cost: float, directory: Path, *, gated=False, shared_lock=
                 waiting = tickets(directory, reap=True, identities=identities)
                 try:
                     mem = memory()
+                    if darwin and gated and (idle := user_idle_seconds()) is not None:
+                        mem["user_idle_s"] = idle
                     now = time.monotonic()
                     measured = policy.rates(mem, previous, now - previous_at if previous_at is not None else 0)
                     previous, previous_at = mem, now
@@ -431,7 +442,9 @@ def run(args) -> int:
         args.force_gate = True
     direct = (direct_command(args.command) if not args.user_priority and args.cost is None and args.label is None
               and not args.force_gate else None)
-    if not args.user_priority and not direct and build_gate.agent_build_banned(" ".join(args.command[:2])):
+    # The Mac build admits itself after preflight and remote work, so refuse it here before either starts.
+    builds = not direct or direct[-1] == "--admit"
+    if not args.user_priority and builds and build_gate.agent_build_banned(" ".join(args.command[:2])):
         return build_gate.BANNED
     if not args.user_priority and not os.environ.get("VELUNE_BUILD_QUEUE_ID"):
         _queue_record, merged = register_velune_build(args.command)

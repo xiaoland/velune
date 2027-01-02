@@ -1,5 +1,19 @@
 use super::*;
 
+fn normalize_stream_update(update: &mut StreamUpdate) {
+    for message in [
+        update.user_message.as_mut(),
+        update.live_assistant_message.as_mut(),
+        update.turn_error_message.as_mut(),
+        update.transient_error_message.as_mut(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        super::super::failures::normalize_message(message);
+    }
+}
+
 impl CohubSession {
     pub fn update_resume_basis(&self, basis: &mut super::super::history::CohubResumeBasis) {
         basis.head_sequence = self.head_sequence.or(basis.head_sequence);
@@ -55,8 +69,10 @@ impl CohubSession {
         }
         match record["event"].as_str() {
             Some("snapshot") => {
-                let parsed: RpcSnapshot = serde_json::from_value(record["snapshot"].take())
+                let mut parsed: RpcSnapshot = serde_json::from_value(record["snapshot"].take())
                     .map_err(|error| Error::new(format!("Cohub 快照格式无效：{error}")))?;
+                super::super::failures::normalize_messages(&mut parsed.messages);
+                normalize_stream_update(&mut parsed.update);
                 self.base_messages = parsed.messages;
                 self.base_executions = parsed.executions;
                 self.dirty_message = 0;
@@ -64,8 +80,9 @@ impl CohubSession {
                 self.apply_stream_update(parsed.update);
             }
             Some("stream_update") => {
-                let update = serde_json::from_value(record["update"].take())
+                let mut update = serde_json::from_value(record["update"].take())
                     .map_err(|error| Error::new(format!("Cohub 流式更新格式无效：{error}")))?;
+                normalize_stream_update(&mut update);
                 self.apply_stream_update(update);
             }
             _ => {}
@@ -90,6 +107,7 @@ impl CohubSession {
             self.native_id = Some(native_id);
         }
         self.turn_running = parsed.turn_running;
+        let message_identity_confirmations = parsed.message_identity_confirmations;
         let run_state = match (parsed.turn_running, parsed.active_turn_status.as_deref()) {
             (true, Some("abort_requested")) => RunState::Stopping,
             (true, _) => RunState::Running,
@@ -264,7 +282,7 @@ impl CohubSession {
             transcript_items,
             transcript_outline,
             transcript_message_identities,
-            message_identity_confirmations: Vec::new(),
+            message_identity_confirmations,
             pending_interactions: parsed.pending_interactions,
             actions: ConversationActions {
                 input_access: Default::default(),

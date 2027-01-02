@@ -115,7 +115,7 @@ test("projects a billing interruption as a failed execution with its balance and
 test("preserves diagnostic text and classifies error-driven interruptions", async (t) => {
   const cases = [
     { name: "explicit rate limit", status: "cancelled", errorMessage: "  Provider rate limit reached  ",
-      summary: { reason: "abort" }, detail: "Provider rate limit reached", failure: "rateLimited" },
+      summary: { reason: "abort" }, detail: "Provider rate limit reached" },
     { name: "summary text", status: "interrupted", summary: { text: "The provider closed the connection." },
       detail: "The provider closed the connection." },
     { name: "summary reason", status: "interrupted", summary: { reason: "provider_unavailable" },

@@ -4,8 +4,9 @@ use crate::{
     conversation::{
         Activity, ConversationActions, ConversationInitiator, ConversationSnapshot,
         ConversationSummary, ConversationTitle, ExecutionKind, ExecutionRecord, Executions,
-        FollowUp, Message, MessageRole, QueuedMessage, RunState, RuntimeInteraction,
-        RuntimeInteractionReply, TurnSettings, conversation_title, first_user_text,
+        FollowUp, Message, MessageIdentityConfirmation, MessageRole, QueuedMessage, RunState,
+        RuntimeInteraction, RuntimeInteractionReply, TurnSettings, conversation_title,
+        first_user_text,
     },
     creation::{DataRetention, Retained},
     native::{Error, Result},
@@ -138,6 +139,8 @@ struct StreamUpdate {
     queued_messages: Vec<QueuedMessage>,
     #[serde(default)]
     pending_interactions: Vec<RuntimeInteraction>,
+    #[serde(default)]
+    message_identity_confirmations: Vec<MessageIdentityConfirmation>,
     #[serde(default)]
     retained_usage: std::collections::BTreeMap<String, crate::conversation::TurnUsage>,
     session_cost_micro_usd: Option<u64>,

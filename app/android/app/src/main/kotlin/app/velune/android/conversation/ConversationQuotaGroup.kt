@@ -32,7 +32,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.sp
-import app.velune.bindings.application.LocalizedText
+import app.velune.bindings.conversation.LocalizedText
 import app.velune.bindings.application.QuotaFreshness
 import app.velune.bindings.application.QuotaGroupDisplay
 import app.velune.bindings.application.QuotaLimit

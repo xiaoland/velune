@@ -124,7 +124,7 @@ sys.stdin.read() # The observation owns this process and must release it.
             history_completion: app.sender.clone(),
             dispatch: tracing::dispatcher::get_default(Clone::clone),
             span: tracing::Span::none(),
-            reply,
+            reply: reply.into(),
         }))
         .unwrap();
     let other = receipt.recv_timeout(Duration::from_secs(2));
@@ -300,8 +300,8 @@ sys.stdin.read() # The observation owns this process and must release it.
     app.close(false).unwrap();
 }
 
-#[test]
-fn cohub_forked_history_page_preserves_the_anchor_across_older_cursors() {
+#[tokio::test]
+async fn cohub_forked_history_page_preserves_the_anchor_across_older_cursors() {
     let root = TempRoot::new("cohub-forked-history-page");
     fs::write(root.join("cohub_history.mjs"), r#"
 import json, sys
@@ -314,16 +314,30 @@ if request["operation"] == "list":
 elif request["operation"] == "list_active":
     result = {"activeConversationIds":[]}
 else:
-    assert request["operation"] == "read_page" and request["nativeId"] == "space/child", request
-    before = request.get("before")
     def message(id, role, kind, text):
         return {"id":id,"role":role,"completed":True,"blocks":[{"kind":kind,"text":text}]}
+    def user(turn):
+        return dict(message("cohub-user:"+turn, "user", "text", turn),branch_point=turn)
     origin = message("cohub-fork-origin:child", "system", "notice", "分叉自 [Parent](cohub://spaces/space/sessions/parent)")
-    turn, cursor = {None: ("new", "4"), "4": ("anchor", "3"), "3": ("old", None)}[before]
-    user = message("cohub-user:"+turn, "user", "text", turn)
-    result = {"summary":summary,"history":{"nativeId":"space/child","title":summary["title"],
-              "messages":[user, origin] if turn == "anchor" else [user]},
-              "olderCursor":cursor}
+    if request["operation"] == "read_page":
+        assert request["nativeId"] == "space/child", request
+        before = request.get("before")
+        turn, cursor = {None: ("new", "4"), "4": ("anchor", "3"), "3": ("old", None)}[before]
+        result = {"summary":summary,"history":{"nativeId":"space/child","title":summary["title"],
+                  "messages":[user(turn), origin] if turn == "anchor" else [user(turn)]},
+                  "olderCursor":cursor}
+    elif request["operation"] == "read":
+        assert request["nativeId"] == "space/child", request
+        result = {"summary":summary,"history":{"nativeId":"space/child","title":summary["title"],
+                  "messages":[user("old"),user("anchor"),origin,user("new")]}}
+    elif request["operation"] == "fork":
+        assert request["nativeId"] == "space/child" and request["turnId"] in ("new","old"), request
+        turn = request["turnId"]
+        target = "space/fork-"+turn
+        copy = dict(summary,id=runtime+":"+target)
+        result = {"summary":copy,"spaceId":"space","history":{"nativeId":target,"title":copy["title"],"messages":[user(turn)]}}
+    else:
+        raise AssertionError(request)
 print(json.dumps(result))
 "#).unwrap();
     let app = ApplicationService::open(Options {
@@ -357,8 +371,8 @@ print(json.dumps(result))
         page
     };
     let newest = read(None);
-    let anchor = read(newest.older_cursor);
-    let oldest = read(anchor.older_cursor);
+    let anchor = read(newest.older_cursor.clone());
+    let oldest = read(anchor.older_cursor.clone());
     assert!(oldest.older_cursor.is_none());
     assert_eq!(newest.snapshot.message_ids, ["cohub-user:new"]);
     assert_eq!(
@@ -370,6 +384,65 @@ print(json.dumps(result))
         anchor.snapshot.transcript_turns[0].segments[0].work_message_ids,
         Vec::<String>::new()
     );
+    for page in [&newest, &oldest] {
+        assert!(page.snapshot.transcript_turns[0].can_fork);
+    }
+    let retain = || {
+        app.execute(
+            view.clone(),
+            Command::ReadConversationHistoryPage {
+                runtime_id: "cloud".into(),
+                conversation_id: "cloud:space/child".into(),
+                before: None,
+                retain: true,
+            },
+        )
+        .unwrap()
+    };
+    retain();
+    let Response::ForkConversation(forked) = app
+        .execute(
+            view.clone(),
+            Command::ForkConversation {
+                runtime_id: "cloud".into(),
+                conversation_id: "cloud:space/child".into(),
+                message_id: "cohub-user:new".into(),
+            },
+        )
+        .unwrap()
+    else {
+        panic!("new page fork response")
+    };
+    assert_eq!(
+        forked.snapshot.unwrap().conversation.id,
+        "cloud:space/fork-new"
+    );
+    retain();
+    use velune_mcp::{Object, Reference, Scope};
+    app.bind_mcp_device("cohub-fork-plan".into()).unwrap();
+    let reference = Reference::new(
+        "cohub-fork-plan",
+        Object::Conversation("cloud:space/child".into()),
+    )
+    .to_string();
+    let request = serde_json::from_value(serde_json::json!({"type":"conversation","arguments":{
+        "action":"fork","conversation_ref":reference,"message_id":"cohub-user:old","idempotency_key":"old-page"
+    }})).unwrap();
+    let forked = app
+        .call_mcp(
+            crate::McpCaller::remote("manager".into(), Scope::SessionControl),
+            request,
+        )
+        .await
+        .unwrap();
+    assert!(
+        forked["conversation_ref"]
+            .as_str()
+            .unwrap()
+            .contains("fork-old"),
+        "{forked:?}"
+    );
+    app.close(false).unwrap();
 }
 
 const IN_FLIGHT_FORK_HISTORY: &str = r#"

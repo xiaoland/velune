@@ -252,15 +252,26 @@ impl CoreRuntime {
         source_runtime_id: &str,
         source_model_id: &str,
         source_provider_id: &str,
-        models: Vec<crate::RuntimeModel>,
     ) -> velune_application_api::NextTurnInput {
+        let gateway = self
+            .resolve_runtime_address(source_runtime_id)
+            .configured_instance()
+            .ok()
+            .and_then(|runtime| {
+                self.public_gateways()
+                    .into_iter()
+                    .find(|gateway| gateway.id == runtime.gateway_id)
+            });
+        let (providers, routes) = gateway
+            .map(|gateway| (gateway.providers, gateway.routes))
+            .unwrap_or_default();
         velune_application_api::NextTurnInput {
             runtime_id: source_runtime_id.to_owned(),
             runtime_type: runtime_types()
                 .into_iter()
                 .find(|descriptor| descriptor.id == RuntimeKind::Codex166),
-            providers: Vec::new(),
-            catalog: Some(models),
+            providers,
+            catalog: None,
             known_efforts: None,
             permission_options: None,
             turn_settings: vec![crate::conversation::TurnSettings {
@@ -281,8 +292,148 @@ impl CoreRuntime {
             runtime_choices: None,
             agent_permission: None,
             new_conversation: Default::default(),
-            routes: Vec::new(),
+            routes,
         }
+    }
+
+    /// The source provider must remain able to decrypt its thread. Project only
+    /// choices which can be executed with that provider from the shared observation.
+    pub(crate) fn handoff_summary_observation(
+        &self,
+        runtime_id: &str,
+        conversation_id: &str,
+        source_provider_id: &str,
+    ) -> Result<velune_application_api::RuntimeModelCatalog, RuntimeError> {
+        let mut observation = self.read_runtime_model_observation(
+            runtime_id,
+            Some(conversation_id),
+            None,
+            None,
+            velune_application_api::RuntimeModelReadMode::Observe,
+        )?;
+        if let Some(known) = &mut observation.last_good {
+            let runtime = self
+                .resolve_runtime_address(runtime_id)
+                .require_available()?
+                .into_execution()
+                .0;
+            known.models.retain(|model| {
+                self.handoff_summary_native_model(
+                    runtime.instance(),
+                    conversation_id,
+                    source_provider_id,
+                    &model.selection,
+                    true,
+                )
+                .is_some()
+            });
+        }
+        Ok(observation)
+    }
+
+    pub(crate) fn handoff_summary_native_model(
+        &self,
+        runtime: &RuntimeInstance,
+        conversation_id: &str,
+        source_provider_id: &str,
+        selection: &crate::ModelSelection,
+        observed_only: bool,
+    ) -> Option<velune_agent_runtime::native::RuntimeModel> {
+        use crate::ModelSelection;
+        let mapped = match selection {
+            ModelSelection::Managed { model_record_key }
+                if source_provider_id == "velune"
+                    && self
+                        .following_model_selection(&runtime.id, conversation_id, None)
+                        .ok()
+                        .flatten()
+                        .as_ref()
+                        == Some(selection) =>
+            {
+                let gateway = self
+                    .gateways
+                    .iter()
+                    .find(|gateway| gateway.id == runtime.gateway_id)?;
+                let resolved = gateway.resolve_dispatch(model_record_key).ok()?;
+                ModelSelection::Native {
+                    provider_id: Some(source_provider_id.into()),
+                    model_id: resolved.model().provider_model_id.clone(),
+                }
+            }
+            ModelSelection::Managed { .. } => self
+                .codex_same_account_selection(runtime, conversation_id, selection, observed_only)
+                .ok()
+                .flatten()?,
+            _ => selection.clone(),
+        };
+        match mapped {
+            ModelSelection::Native {
+                provider_id: Some(provider),
+                model_id,
+            } if provider == source_provider_id => {
+                Some(velune_agent_runtime::native::RuntimeModel {
+                    provider_id: Some(provider),
+                    name: model_id.clone(),
+                    id: model_id,
+                })
+            }
+            ModelSelection::Native {
+                provider_id: None,
+                model_id,
+            } => Some(velune_agent_runtime::native::RuntimeModel {
+                provider_id: Some(source_provider_id.to_owned()),
+                name: model_id.clone(),
+                id: model_id,
+            }),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn handoff_summary_selection(
+        &self,
+        runtime_id: &str,
+        conversation_id: &str,
+        provider: &str,
+        selection: Option<crate::ModelSelection>,
+        effort: Option<&str>,
+    ) -> Result<Option<velune_agent_runtime::native::RuntimeModel>, RuntimeError> {
+        let observation = self
+            .handoff_summary_observation(runtime_id, conversation_id, provider)
+            .unwrap_or_default();
+        let Some(selection) = velune_application_api::identify_runtime_model(
+            selection,
+            observation.retained_models().unwrap_or_default().to_vec(),
+        ) else {
+            return Ok(None);
+        };
+        if let Some(models) = observation.fresh_models() {
+            let candidate = models
+                .iter()
+                .find(|candidate| candidate.selection == selection)
+                .ok_or_else(|| RuntimeError::invalid("所选摘要模型不可用"))?;
+            if let Some(effort) = effort
+                && !candidate.reasoning_efforts.is_empty()
+                && !candidate
+                    .reasoning_efforts
+                    .iter()
+                    .any(|level| level == effort)
+            {
+                return Err(RuntimeError::invalid("所选摘要模型不支持此推理强度"));
+            }
+        }
+        let (runtime, _) = self
+            .resolve_runtime_address(runtime_id)
+            .require_available()?
+            .into_execution();
+        self.handoff_summary_native_model(
+            runtime.instance(),
+            conversation_id,
+            provider,
+            &selection,
+            false,
+        )
+        .map(Some)
+        .ok_or_else(|| RuntimeError::invalid("摘要模型必须能使用来源会话当前 provider"))
     }
 
     pub(crate) fn validate_handoff_addresses(

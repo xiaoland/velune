@@ -1,4 +1,4 @@
-import Foundation
+import UIKit
 
 extension ConversationModel {
     var isRunning: Bool { snapshot?.actions.canCancel == true }
@@ -38,18 +38,21 @@ extension ConversationModel {
     }
 
     var canSendTemporaryMessage: Bool {
-        guard !loading, !busy, let current = snapshot, let next = composer.nextTurn,
-              !composer.needsAgentSelection, composer.composerFailure == nil,
+        guard !loading, !busy, activeTakeover == nil, let current = snapshot else { return false }
+        if current.actions.inputAccess == .externalQueue { return current.followUp.canQueue }
+        guard let next = composer.nextTurn, !composer.needsAgentSelection, composer.composerFailure == nil,
               next.canStart else { return false }
         return current.followUp.canQueue || current.actions.canSend
     }
 
     func sendTemporaryMessage(_ input: String, delivered: @escaping () -> Void) {
         let text = input.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty, canSendTemporaryMessage, let current = snapshot, let next = composer.nextTurn else { return }
-        let turn = ComposedTurn(text: text, effort: next.deliveryChoice?.effort, permissionMode: next.deliveryChoice?.permissionMode, attachments: [])
-        let submission = TurnSubmission(current.followUp.canQueue ? .queue : .send, runtime: next.runtimeId,
-                                        selection: next.deliveryModel, turn: turn)
+        guard !text.isEmpty, canSendTemporaryMessage, let current = snapshot else { return }
+        let external = current.actions.inputAccess == .externalQueue
+        let next = external ? nil : composer.nextTurn
+        let turn = ComposedTurn(text: text, effort: next?.deliveryChoice?.effort, permissionMode: next?.deliveryChoice?.permissionMode, attachments: [])
+        let submission = TurnSubmission(current.followUp.canQueue ? .queue : .send, runtime: next?.runtimeId ?? current.contextRuntimeId,
+                                        selection: next?.deliveryModel, turn: turn)
         act("发送消息") {
             let requestedAt = self.transcriptVersion
             do {
@@ -106,10 +109,23 @@ extension ConversationModel {
         }
     }
 
-    func stop(_ observed: DeliveredSnapshot? = nil) {
+    func stop(_ observed: DeliveredSnapshot? = nil, deferred: Bool = false) {
         guard let current = observed ?? snapshot, let target = current.stopTarget, target != pendingStop else { return }
         let source = Self.stopAction(for: current)?.kind == .forceEnd ? "强制结束" : "停止"
         pendingStop = target
+        if deferred {
+            let id = peer, title = current.conversation.title.localizedText
+            Task {
+                defer { if self.pendingStop == target { self.pendingStop = nil } }
+                do {
+                    _ = try await self.client.service {
+                        try $0.enqueueOperation(peerId: id, title: title, command: .cancelObservedTurn(
+                            runtimeId: current.contextRuntimeId, conversationId: current.conversation.id, turnId: target))
+                    }
+                } catch { self.report(error, source: source) }
+            }
+            return
+        }
         act(source) {
             defer { if self.pendingStop == target { self.pendingStop = nil } }
             let version = self.transcriptVersion
@@ -120,8 +136,74 @@ extension ConversationModel {
         }
     }
 
+    var controlMenuAction: String? {
+        if let owner = activeTakeover ?? snapshot?.followUp.externalController {
+            return owner.takeover.method == nil ? nil : L10n.text("接管会话")
+        }
+        if snapshot?.followUp.controlHandoff == .canRelease { return L10n.text("释放会话控制权") }
+        return nil
+    }
+
+    func requestTakeover(from presenter: UIViewController?) {
+        guard !busy, activeTakeover == nil, let current = snapshot,
+              let owner = current.followUp.externalController,
+              let method = owner.takeover.method else { return }
+        if method == .processConfirmed {
+            guard let confirmation = owner.takeover.confirmation, let presenter,
+                  presenter.presentedViewController == nil else { return }
+            let alert = UIAlertController(title: L10n.text(confirmation.title),
+                message: confirmation.paragraphs.map(L10n.text).joined(separator: "\n\n"), preferredStyle: .alert)
+            alert.addAction(UIAlertAction(title: L10n.text("取消"), style: .cancel))
+            alert.addAction(UIAlertAction(title: L10n.text(confirmation.action), style: .destructive) { [weak self] _ in
+                self?.performTakeover(owner, method: method, observed: current)
+            })
+            presenter.present(alert, animated: true)
+        } else {
+            performTakeover(owner, method: method, observed: current)
+        }
+    }
+
+    private func performTakeover(_ owner: ExternalController, method: TakeoverMethod, observed: DeliveredSnapshot) {
+        guard !busy, activeTakeover == nil, let current = snapshot,
+              current.contextRuntimeId == observed.contextRuntimeId, current.conversation.id == observed.conversation.id,
+              current.followUp.externalController == owner else {
+            takeoverFailure = (observed.contextRuntimeId, observed.conversation.id, owner, L10n.text("会话状态已变化，请重新确认"))
+            return
+        }
+        takeoverFailure = nil
+        activeTakeover = owner
+        act("接管会话") {
+            defer { self.activeTakeover = nil }
+            do {
+                let version = self.transcriptVersion
+                let result = try await self.client.application(self.peer, operation: .conversationWrite) {
+                    try $0.takeoverConversation(runtimeId: current.contextRuntimeId, conversationId: current.conversation.id,
+                        ownerToken: owner.takeover.ownerToken, method: method)
+                }
+                self.apply(result, requestedAt: version)
+            } catch {
+                self.takeoverFailure = (current.contextRuntimeId, current.conversation.id, owner, conversationFailure(error))
+                ProblemStore.shared.record(error, source: "接管会话", context: self.problemContext, origin: .conversation(self.target))
+            }
+        }
+    }
+
+    func conversationControlAction(from presenter: UIViewController?) -> UIAction? {
+        guard let title = controlMenuAction else { return nil }
+        return UIAction(title: title, image: UIImage(systemName: "lock.open"),
+                        attributes: busy || activeTakeover != nil ? .disabled : []) { [weak self, weak presenter] _ in
+            guard let self, self.controlMenuAction == title else { return }
+            self.requestSessionControl(from: presenter)
+        }
+    }
+
+    func requestSessionControl(from presenter: UIViewController?) {
+        if snapshot?.followUp.externalController != nil { requestTakeover(from: presenter) }
+        else { releaseControl() }
+    }
+
     func releaseControl() {
-        guard let current = snapshot, current.followUp.controlHandoff == .canRelease else { return }
+        guard !busy, let current = snapshot, current.followUp.controlHandoff == .canRelease else { return }
         updateTurn("释放会话控制权", operation: .conversationWrite) {
             try $0.setConversationHandoff(runtimeId: current.contextRuntimeId, conversationId: current.conversation.id, release: true)
         }
@@ -150,7 +232,7 @@ extension ConversationModel {
     }
 
     func reply(_ request: ConversationRequest, _ reply: RuntimeInteractionReply) {
-        guard requests.contains(where: { $0 === request }), !request.parentOnly, !request.submitted else { return }
+        guard requests.contains(where: { $0 === request }), request.canReply, !request.submitted else { return }
         request.beginReply(reply)
         let runtime = request.runtime, conversation = request.conversation, id = request.interaction.id
         objectWillChange.send()
@@ -161,11 +243,11 @@ extension ConversationModel {
                     try $0.replyRuntimeInteraction(runtimeId: runtime, conversationId: conversation, interactionId: id, reply: reply)
                 }
                 request.finishReply()
-                self.settleRequest(request)
+                if !request.sendsMessage { self.settleRequest(request) }
                 self.apply(result, requestedAt: requestedAt)
             } catch {
                 if case .Diagnostic(_, let code, _, _, _, let failureClass, _)? = error as? BindingError,
-                   failureClass == .stale || code == "runtime_operation_completed" {
+                   !request.sendsMessage && (failureClass == .stale || code == "runtime_operation_completed") {
                     request.finishReply()
                     self.settleRequest(request)
                 } else {

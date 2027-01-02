@@ -5,6 +5,25 @@ use std::{
     collections::{HashMap, HashSet},
 };
 
+/// Codex prefixes agent messages with a routing header that repeats the native
+/// author. Encrypted messages keep only that header in readable form, so their
+/// body is empty.
+fn message_body<'a>(text: &'a str, author: &str) -> &'a str {
+    let Some((header, body)) = text
+        .strip_prefix("Message Type: ")
+        .and_then(|rest| rest.split_once("\nPayload:"))
+    else {
+        return text;
+    };
+    let mut fields = header.lines().skip(1);
+    let routed = fields
+        .next()
+        .is_some_and(|line| line.starts_with("Task name: "))
+        && fields.next().and_then(|line| line.strip_prefix("Sender: ")) == Some(author)
+        && fields.next().is_none();
+    if routed { body.trim() } else { text }
+}
+
 /// Follow the native rollout in order. A marked envelope is only valid for
 /// the next response item, never across a turn boundary.
 #[derive(Default)]
@@ -99,6 +118,7 @@ impl InputScan {
                 })
             });
         let text = text.filter(|t| !t.trim().is_empty())?;
+        let text = message_body(&text, communication["author"].as_str()?);
         let turn = payload["internal_chat_message_metadata_passthrough"]["turn_id"]
             .as_str()
             .or_else(|| {
@@ -173,12 +193,13 @@ pub(super) fn supplement<'a>(
                 }
                 // Insert before an undated native item, but after earlier agent inputs
                 // at the same (or unknown) time. Legacy timestamps have second precision.
+                // An undated user message opened the turn, so an input never precedes it.
                 let prior_input = entry["item"]["type"] == "agentInput";
                 match at.zip(entry["startedAtMs"].as_i64()) {
                     Some((incoming, existing)) => {
                         existing > incoming || (existing == incoming && !prior_input)
                     }
-                    None => !prior_input,
+                    None => !prior_input && entry["item"]["type"] != "userMessage",
                 }
             })
             .unwrap_or(items.len());
@@ -190,6 +211,51 @@ pub(super) fn supplement<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn routing_headers_are_removed_only_when_they_match_the_native_author() {
+        let header = "Message Type: FINAL_ANSWER\nTask name: /root\nSender: /root/worker\nPayload:";
+        let result = format!("{header}\nDone.\n\nPayload: kept");
+        assert_eq!(
+            message_body(&result, "/root/worker"),
+            "Done.\n\nPayload: kept"
+        );
+        assert_eq!(message_body(&format!("{header}\n"), "/root/worker"), "");
+        assert_eq!(message_body(&result, "/root/other"), result);
+        assert_eq!(
+            message_body("Message Type: note", "/root"),
+            "Message Type: note"
+        );
+    }
+
+    #[test]
+    fn encrypted_messages_keep_their_turn_role_without_showing_an_empty_header() {
+        let record = json!({"type":"response_item","payload":{"type":"agent_message","id":"secret",
+            "author":"/root","recipient":"/root/worker",
+            "content":[{"type":"input_text","text":"Message Type: NEW_TASK\nTask name: /root/worker\nSender: /root\nPayload:\n"},
+                {"type":"encrypted_content","encrypted_content":"opaque"}],
+            "internal_chat_message_metadata_passthrough":{"turn_id":"turn"}}});
+        let input = InputScan::default().observe(&record, 0).unwrap();
+        assert_eq!(input["item"]["type"], "agentInput");
+        assert_eq!(input["item"]["text"], "");
+        assert!(super::super::codex::project_item(&input["item"], "codex").is_none());
+    }
+
+    #[test]
+    fn undated_history_keeps_agent_results_after_the_user_message_of_their_turn() {
+        let items = [
+            json!({"turnId":"turn","item":{"id":"user","type":"userMessage"}}),
+            json!({"turnId":"turn","item":{"id":"answer","type":"agentMessage"}}),
+        ];
+        let mut turns = HashMap::<String, RolloutTurn>::new();
+        turns.entry("turn".to_owned()).or_default().inputs.push(
+            json!({"turnId":"turn","startedAtMs":1,"item":{"id":"result","type":"agentInput"}}),
+        );
+        let items = supplement(&items, &[json!({"id":"turn"})], &turns);
+        let order: Vec<_> = items.iter().map(|entry| &entry["item"]["id"]).collect();
+        assert_eq!(order, ["user", "result", "answer"]);
+    }
+
     #[test]
     fn only_native_agent_inputs_in_surviving_turns_are_projected() {
         let items = vec![

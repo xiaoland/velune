@@ -10,6 +10,7 @@ import Combine
         let devices: [DeviceSettingsItem]
         let connection: String
         let forwardCount: Int
+        let outboxCount: Int
         let sharing: String
         let failure: String?
     }
@@ -71,23 +72,31 @@ import Combine
         ToolUI.availability(connection, blocked: next.ready ? nil : L10n.text("正在启动远程控制服务"))
         connection.alphaValue = next.ready ? 1 : 0.5
         connection.setAccessibilityIdentifier("devices.connection")
-        form.add(ToolUI.row(connection))
+        form.add(connection)
+        let actions = DeviceLink(L10n.text("待执行操作"),
+                                 note: next.outboxCount == 0 ? L10n.text("没有待执行的操作") : L10n.text("待执行操作（{value}）", next.outboxCount),
+                                 symbol: "tray.full") { [weak self] in
+            guard let self else { return }
+            SettingsControls.sheet(self, OutboxController(hub: self.hub), title: L10n.text("待执行操作"))
+        }
+        actions.setAccessibilityIdentifier("devices.outbox")
+        form.add(actions)
         let ports = DeviceLink(L10n.text("端口转发"),
                                note: next.forwardCount == 0 ? L10n.text("在两台设备间访问本地服务") : L10n.text("正在转发 {value} 个端口", next.forwardCount),
                                symbol: "arrow.left.arrow.right") { [weak self] in self?.showPorts() }
         ToolUI.availability(ports, blocked: next.ready ? nil : L10n.text("正在启动远程控制服务"))
         ports.setAccessibilityIdentifier("devices.ports")
-        form.add(ToolUI.row(ports))
+        form.add(ports)
         let sharing = DeviceLink(L10n.text("会话共享"), note: next.sharing, symbol: "rectangle.stack") { [weak self] in self?.showSharing() }
         sharing.setAccessibilityIdentifier("devices.sharing")
-        form.add(ToolUI.row(sharing))
+        form.add(sharing)
         let telemetry = DeviceLink(L10n.text("设备遥测"), note: L10n.text("可信设备可相互查看和修改遥测配置及凭据"), symbol: "waveform.path.ecg") { [weak self] in
             self?.showTelemetry()
         }
         telemetry.toolTip = L10n.text("可信设备可相互读取和修改遥测配置及认证信息")
         telemetry.setAccessibilityHelp(telemetry.toolTip)
         telemetry.setAccessibilityIdentifier("devices.telemetry")
-        form.add(ToolUI.row(telemetry))
+        form.add(telemetry)
     }
 
     private func localStatus(_ snapshot: Snapshot) -> String {
@@ -104,7 +113,7 @@ import Combine
             let open = DeviceLink(name, note: device.status) { [hub] in hub.openDevice(device.id) }
             open.setAccessibilityLabel(L10n.text("打开 {value}", name))
             open.toolTip = L10n.text("打开 {value}", name)
-            row = ToolUI.row(open)
+            row = ListValueRow(open, value: nil)
         } else {
             row = ToolUI.row(DeviceRows.details(name, device.status), NSView())
         }
@@ -210,7 +219,7 @@ import Combine
                                                    status: hub.statusText, requestSummary: requestSummary)
         return Snapshot(localName: name, ingress: state?.controlIngress ?? false, ready: state != nil,
                         trustedCount: Set(state?.members.map(\.peerId) ?? []).count, devices: items,
-                        connection: connectionSummary, forwardCount: state?.portForwards.count ?? 0, sharing: sharingSummary,
+                        connection: connectionSummary, forwardCount: state?.portForwards.count ?? 0, outboxCount: state?.outbox.count ?? 0, sharing: sharingSummary,
                         failure: setupFailure ?? hub.failure)
     }
 

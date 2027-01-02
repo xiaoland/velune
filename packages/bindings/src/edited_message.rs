@@ -10,6 +10,7 @@ pub struct EditedTarget {
 pub struct EditedMessage {
     pub result: SnapshotResult,
     pub target: Option<EditedTargetSync>,
+    pub outcome: FirstTurnOutcome,
 }
 
 #[derive(Debug, Clone, uniffi::Record)]
@@ -19,6 +20,10 @@ pub struct EditedTargetSync {
 }
 
 #[derive(Debug, Clone, uniffi::Enum)]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "The by-value edit target receipt is shared with the generated bindings"
+)]
 pub enum EditedTargetOutcome {
     Saved { update: ComposerInputUpdate },
     Pending { detail: String },
@@ -44,10 +49,11 @@ impl VeluneApplication {
             turn,
             expected_revision,
             target,
+            None,
         )
     }
 
-    #[uniffi::method(default(target = None))]
+    #[uniffi::method(default(target = None, submission_id = None))]
     #[allow(
         clippy::too_many_arguments,
         reason = "Preserve the native callers’ existing binding signature"
@@ -61,6 +67,7 @@ impl VeluneApplication {
         turn: ComposedTurn,
         expected_revision: String,
         target: Option<EditedTarget>,
+        submission_id: Option<String>,
     ) -> Result<EditedMessage, BindingError> {
         let BindingMessageReference {
             runtime_id,
@@ -72,6 +79,7 @@ impl VeluneApplication {
             self,
             "edit_message",
             EditMessage {
+                submission_id,
                 runtime_id,
                 conversation_id,
                 message_id,
@@ -82,17 +90,18 @@ impl VeluneApplication {
                 turn
             }
         )?;
-        let dispatched = result
-            .continuation
-            .as_ref()
-            .is_none_or(|receipt| receipt.input_failure().is_none());
+        let outcome = FirstTurnOutcome::of_result(result.clone());
         let target = match (target, &result.snapshot) {
-            (Some(target), Some(snapshot)) if dispatched => {
+            (Some(target), Some(snapshot)) if outcome.accepted() => {
                 Some(self.save_edited_target(snapshot.conversation.id.clone(), placement, target))
             }
             _ => None,
         };
-        Ok(EditedMessage { result, target })
+        Ok(EditedMessage {
+            result,
+            target,
+            outcome,
+        })
     }
 
     pub(super) fn save_edited_target(

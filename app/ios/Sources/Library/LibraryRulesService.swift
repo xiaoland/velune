@@ -23,11 +23,11 @@ extension LibraryService {
     }
 
     /// The same model catalog the composer offers, for one agent.
-    func models(_ peer: String, runtime: String) async throws -> [RuntimeModel] {
+    func models(_ peer: String, runtime: String, mode: RuntimeModelReadMode = .automatic) async throws -> RuntimeModelCatalog {
         #if DEBUG
-        if isPreview { return try previewModels.models(runtime) }
+        if isPreview { return .init(lastGood: .init(models: try previewModels.models(runtime), observedAtMs: 0, fresh: true)) }
         #endif
-        return try await query(peer) { try $0.runtimeModels(runtimeId: runtime) }
+        return try await query(peer) { try $0.runtimeModelObservation(runtimeId: runtime, conversationId: nil, project: nil, modelId: nil, mode: mode) }
     }
 
     func saveRule(_ peer: String, _ rule: AssemblyRule) async throws { try await mutate(peer) { try $0.saveAssemblyRule(rule: rule) } }

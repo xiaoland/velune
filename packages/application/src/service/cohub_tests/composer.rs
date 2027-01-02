@@ -1,10 +1,8 @@
 use super::*;
-
 fn send_from_cohub_composer(use_agent: bool, permission: ComposerPermission) {
     use velune_application_api::{
         ComposerTargetRequest, TurnChoiceChange, change_next_turn, resolve_next_turn,
     };
-
     let root = TempRoot::new("cohub-composer-permission");
     root.touch("settled-address-prompts");
     if matches!(permission, ComposerPermission::DefaultOnly) {
@@ -56,7 +54,7 @@ fn send_from_cohub_composer(use_agent: bool, permission: ComposerPermission) {
     else {
         panic!("composer model catalog response");
     };
-    basis.input.catalog = Some(models.models);
+    basis.input.catalog = models.fresh_models().map(<[_]>::to_vec);
     let next = resolve_next_turn(basis.input.clone());
     if !use_agent || matches!(permission, ComposerPermission::DefaultOnly) {
         assert!(next.permission_modes.is_empty());
@@ -124,7 +122,6 @@ fn send_from_cohub_composer(use_agent: bool, permission: ComposerPermission) {
         assert_eq!(prompt["approvalMode"].as_str(), selected.as_deref());
     }
 }
-
 fn save_scoped_draft(
     app: &ApplicationService,
     view: &ClientViewId,
@@ -184,12 +181,10 @@ fn save_scoped_draft(
     else {
         panic!("saved composer inputs")
     };
-
     before
 }
 fn read_scoped_cohub_composer(split: bool) {
     use velune_application_api::{ComposerContextKey, ComposerInputOperation};
-
     let root = TempRoot::new("cohub-composer-space");
     root.touch("settled-address-prompts");
     root.touch("shared-address-registration");
@@ -276,7 +271,7 @@ fn read_scoped_cohub_composer(split: bool) {
     }
     let models = execute(composer_models(agent.id.clone(), Some(conversation.into())));
     let observed_selection = if let Ok(Response::ReadRuntimeModels(models)) = &models {
-        Some(models[0].selection.clone())
+        Some(models.retained_models().unwrap()[0].selection.clone())
     } else {
         None
     };
@@ -409,7 +404,7 @@ fn read_scoped_cohub_composer(split: bool) {
             source_runtime_id: account.into(),
             conversation_id: conversation.into(),
             target_runtime_id: current.id.clone(),
-            selection: Some(models[0].selection.clone()),
+            selection: Some(models.retained_models().unwrap()[0].selection.clone()),
             turn: crate::ComposedTurn {
                 ignore_daily_limit: false,
                 text: draft.content.text.clone(),
@@ -452,6 +447,7 @@ fn composer_models(runtime_id: String, conversation_id: Option<String>) -> Comma
         conversation_id,
         project: None,
         model_id: None,
+        mode: Default::default(),
     }
 }
 
@@ -602,7 +598,7 @@ fn cohub_unknown_permissions_leave_composer_models_and_effort_available() {
         else {
             panic!("composer model catalog response");
         };
-        basis.input.catalog = Some(models.models);
+        basis.input.catalog = models.fresh_models().map(<[_]>::to_vec);
         let next = resolve_next_turn(basis.input);
         assert_eq!(next.runtime_id, target);
         assert!(matches!(
@@ -640,21 +636,25 @@ fn cohub_space_read_failure_reaches_catalog_consumer() {
             composer_models(agent.id.clone(), Some("cohub-1:space/session".into())),
         )
     };
-    assert!(matches!(read(&app), Ok(Response::ReadRuntimeModels(models)) if !models.is_empty()));
+    assert!(
+        matches!(read(&app), Ok(Response::ReadRuntimeModels(models)) if !models.retained_models().unwrap_or_default().is_empty())
+    );
     app.close(false).unwrap();
     root.touch("unreadable-address-space");
     let app = open_cohub_agent_fixture(&root);
     // The refresh behind the remembered list fails: the list stays, the failure beside it.
-    assert!(matches!(read(&app), Ok(Response::ReadRuntimeModels(models)) if models.refreshing));
+    assert!(
+        matches!(read(&app), Ok(Response::ReadRuntimeModels(models)) if models.attempt.is_some())
+    );
     let kept = until(|| match read(&app) {
-        Ok(Response::ReadRuntimeModels(models)) if !models.refreshing => Some(models),
+        Ok(Response::ReadRuntimeModels(models)) if !models.attempt.is_some() => Some(models),
         _ => None,
     });
-    let failed = kept
-        .refresh_failure
-        .as_ref()
-        .expect("failure beside the list");
-    assert!(!kept.models.is_empty() && failed.message.contains("访问权限"));
+    let failed = kept.failure.as_ref().expect("failure beside the list");
+    assert!(
+        !kept.retained_models().unwrap_or_default().is_empty()
+            && failed.cause.message.contains("访问权限")
+    );
     app.execute(
         view.clone(),
         Command::OpenConversation {

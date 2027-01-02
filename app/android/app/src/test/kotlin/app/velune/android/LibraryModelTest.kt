@@ -8,7 +8,15 @@ import app.velune.bindings.application.ResourceDriftFile
 import app.velune.bindings.application.ResourceRuntime
 import app.velune.bindings.application.ResourceSaveResult
 import app.velune.bindings.application.ResourceSyncState
-import app.velune.bindings.application.ResourceSyncStatus
+import app.velune.bindings.application.ResourceSyncKnown
+import app.velune.bindings.application.ResourceSyncObservation
+import app.velune.bindings.application.ResourceReadFailure
+import app.velune.bindings.application.ResourceSourceContents
+import app.velune.bindings.application.ResourceSourceKnown
+import app.velune.bindings.application.ResourceSourceObservation
+import app.velune.bindings.application.UnmanagedRuntimeResource
+import app.velune.bindings.application.Failure
+import app.velune.bindings.application.FailureClass
 import app.velune.bindings.application.ResourceTemplate
 import app.velune.bindings.application.ResourceTemplateContent
 import app.velune.bindings.application.ResourceTemplateImport
@@ -39,6 +47,7 @@ private class FakeLibraryRemote : LibraryRemote {
     var applied = mutableListOf<List<TemplateApplyTarget>>()
     var saved = mutableListOf<Pair<String, ResourceTemplate>>()
     var saveFailure: Exception? = null
+    var previewFailure: String? = null
 
     override suspend fun catalog(peer: String): ResourceCatalogSnapshot {
         catalogFailure?.let { throw it }
@@ -60,8 +69,10 @@ private class FakeLibraryRemote : LibraryRemote {
     override suspend fun drift(peer: String, runtimeId: String, id: String): List<ResourceDriftFile> = emptyList()
     override suspend fun nativeImport(peer: String, runtimeId: String, id: String) =
         ResourceTemplateImport(ResourceTemplate(id, "n", ResourceTemplateContent.Instructions("")), emptyList())
-    override suspend fun preview(peer: String, runtimeId: String, kind: RuntimeResourceKind, path: String) =
-        ResourceTemplateImport(ResourceTemplate("", path, ResourceTemplateContent.Instructions("")), emptyList())
+    override suspend fun preview(peer: String, runtimeId: String, kind: RuntimeResourceKind, path: String): ResourceTemplateImport {
+        check(path != previewFailure) { "fixture candidate failure" }
+        return ResourceTemplateImport(ResourceTemplate("", path, ResourceTemplateContent.Instructions("")), emptyList())
+    }
     override suspend fun adopt(peer: String, runtimeId: String, kind: RuntimeResourceKind, path: String): ResourceSaveResult =
         throw IllegalStateException("not used")
     override suspend fun rules(peer: String) = emptyList<app.velune.bindings.application.AssemblyRule>()
@@ -69,7 +80,7 @@ private class FakeLibraryRemote : LibraryRemote {
     override suspend fun deleteRule(peer: String, ruleId: String) = Unit
     override suspend fun loaded(peer: String) = emptyList<app.velune.bindings.application.LoadedResource>()
     override suspend fun setOverride(peer: String, templateId: String, enabled: Boolean?) = Unit
-    override suspend fun models(peer: String, runtimeId: String) = emptyList<app.velune.bindings.application.RuntimeModel>()
+    override suspend fun models(peer: String, runtimeId: String, mode: app.velune.bindings.application.RuntimeModelReadMode) = app.velune.bindings.application.RuntimeModelCatalog()
 }
 
 private fun report(runtime: String, outcome: TemplateApplyOutcome) =
@@ -77,7 +88,8 @@ private fun report(runtime: String, outcome: TemplateApplyOutcome) =
 
 private fun snapshot(vararg states: Pair<String, ResourceSyncState>) = ResourceCatalogSnapshot(
     templates = listOf(ResourceTemplateSummary("t1", "共享", RuntimeResourceKind.USER_INSTRUCTIONS)),
-    statuses = states.map { (runtime, state) -> ResourceSyncStatus("t1", runtime, state) },
+    statuses = emptyList(),
+    syncObservations = states.map { (runtime, state) -> ResourceSyncObservation("t1", runtime, 1uL, 1uL, ResourceSyncKnown(state, 100), null) },
     unmanaged = emptyList(),
     runtimes = listOf(ResourceRuntime("claude", "Claude Code", "claude"), ResourceRuntime("codex", "Codex", "codex")),
 )
@@ -93,6 +105,58 @@ class LibraryModelTest {
 
     private suspend fun idle(peer: String) = withTimeout(5_000) {
         model.devices.first { all -> all[peer]?.let { !it.busy && !it.loading } == true }[peer]!!
+    }
+
+    @Test
+    fun sourceFailureKeepsOldCandidatesAndAnotherSourceUpdatesUntilRecovery() = runBlocking {
+        val kind = RuntimeResourceKind.SKILLS
+        val failure = ResourceReadFailure(200, Failure("fixture read failure", "unavailable", "application", null, FailureClass.UNAVAILABLE))
+        fun source(runtime: String, paths: List<String>, version: ULong, at: Long, error: ResourceReadFailure? = null) =
+            ResourceSourceObservation(runtime, kind, 1uL, version,
+                ResourceSourceKnown(ResourceSourceContents.Supported(paths.map { UnmanagedRuntimeResource(runtime, kind, it) }), at), error)
+        val old = source("codex", listOf("old", "still-selectable"), 1uL, 100)
+        remote.catalogs["mac"] = snapshot().copy(sources = listOf(old, source("claude", emptyList(), 1uL, 100)))
+        connect(Triple("mac", "Mac", 1uL)); idle("mac")
+        remote.catalogs["mac"] = snapshot().copy(sources = listOf(
+            old.copy(version = 2uL, failure = failure), source("claude", listOf("new"), 2uL, 200),
+            ResourceSourceObservation("codex", RuntimeResourceKind.COMMANDS, 1uL, 2uL, null, failure),
+            ResourceSourceObservation("claude", RuntimeResourceKind.OUTPUT_STYLES, 1uL, 2uL,
+                ResourceSourceKnown(ResourceSourceContents.Unsupported("unsupported fixture"), 200), null),
+        ), syncObservations = listOf(
+            ResourceSyncObservation("t1", "codex", 1uL, 2uL, ResourceSyncKnown(ResourceSyncState.Synced, 100), failure),
+            ResourceSyncObservation("t1", "claude", 1uL, 2uL, null, failure),
+        ))
+        model.refresh("mac")
+        val partial = model.device("mac")!!.catalog!!
+        assertTrue(partial.hasFailures)
+        assertEquals(ResourceSyncState.Synced, partial.state("t1", "codex"))
+        assertNull(partial.state("t1", "claude"))
+        assertEquals(LibraryBadge.ATTENTION, partial.badge("t1"))
+        assertEquals(listOf("old", "still-selectable"), partial.entries("codex").map { it.path })
+        assertEquals(listOf("new"), partial.entries("claude").map { it.path })
+        assertEquals(100L, partial.sources("codex").first().lastGood!!.observedAtMs)
+        assertTrue(partial.sources("codex").last().caption()!!.contains("fixture read failure"))
+        assertTrue(partial.sources("claude").last().caption()!!.contains("unsupported fixture"))
+        remote.previewFailure = "old"
+        model.loadImports("mac", "codex")
+        val imports = withTimeout(5_000) {
+            model.devices.first { it["mac"]?.imports?.get("codex")?.candidates != null }.getValue("mac").imports.getValue("codex")
+        }
+        assertEquals(listOf("still-selectable"), imports.candidates!!.map { it.path })
+        assertEquals(1, imports.skipped.size)
+        assertEquals(setOf(checkNotNull(imports.candidates).single().id), imports.chosen)
+        remote.catalogs["mac"] = snapshot().copy(sources = listOf(source("codex", emptyList(), 3uL, 300), source("claude", listOf("new"), 3uL, 300)))
+        model.refresh("mac")
+        val recovered = model.device("mac")!!.catalog!!
+        assertFalse(recovered.hasFailures)
+        assertTrue(recovered.entries("codex").isEmpty())
+        assertNull(recovered.sources("codex").single().caption())
+        model.loadImports("mac", "codex")
+        val empty = withTimeout(5_000) {
+            model.devices.first { it["mac"]?.imports?.get("codex")?.candidates?.isEmpty() == true }
+        }.getValue("mac").imports.getValue("codex")
+        assertTrue(empty.chosen.isEmpty())
+        assertTrue(empty.skipped.isEmpty())
     }
 
     @Test

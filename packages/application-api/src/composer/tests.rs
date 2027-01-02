@@ -17,12 +17,17 @@ fn retained_catalog_is_displayed_without_rejecting_a_choice() {
         model.reasoning_efforts = vec!["low".into()];
     }
     for observation in [
-        ComposerCatalog::Loading {
-            retained: Some(models.clone()),
-        },
-        ComposerCatalog::Failed {
-            retained: Some(models.clone()),
-        },
+        Some(crate::RuntimeModelCatalog {
+            attempt: Some(1),
+            ..crate::RuntimeModelCatalog::from_models(models.clone())
+        }),
+        Some(crate::RuntimeModelCatalog {
+            failure: Some(crate::RuntimeModelReadFailure {
+                cause: crate::Failure::new(crate::FailureClass::Unavailable, "offline"),
+                at_ms: 1,
+            }),
+            ..crate::RuntimeModelCatalog::from_models(models.clone())
+        }),
     ] {
         let plan =
             prepare_composer_plan(prepared(), Some(choices.clone()), observation, false).unwrap();
@@ -38,7 +43,7 @@ fn retained_catalog_is_displayed_without_rejecting_a_choice() {
     let current = prepare_composer_plan(
         prepared(),
         Some(choices),
-        ComposerCatalog::Ready { models },
+        Some(crate::RuntimeModelCatalog::from_models(models)),
         false,
     )
     .unwrap();
@@ -124,8 +129,15 @@ fn an_existing_claude_session_can_send_with_an_unlisted_historical_alias() {
     });
     let mut draft = target.clone();
     draft.request.conversation_id = Some("draft:claude".into());
-    let first =
-        prepare_window_composer_plan(draft, None, Some(vec![]).into(), None, None, false).unwrap();
+    let first = prepare_window_composer_plan(
+        draft,
+        None,
+        Some(crate::RuntimeModelCatalog::from_models(vec![])),
+        None,
+        None,
+        false,
+    )
+    .unwrap();
     assert_eq!(first.claude_catalog_model.as_deref(), Some("current"));
     target.basis.conversation_runtime_id = Some("runtime".into());
     target.basis.turn_settings = vec![crate::conversation::TurnSettings {
@@ -139,8 +151,13 @@ fn an_existing_claude_session_can_send_with_an_unlisted_historical_alias() {
     models[0].is_default = true;
     models[1].reasoning_efforts.clear();
 
-    let continued =
-        prepare_composer_plan(target.clone(), None, Some(models.clone()).into(), false).unwrap();
+    let continued = prepare_composer_plan(
+        target.clone(),
+        None,
+        Some(crate::RuntimeModelCatalog::from_models(models.clone())),
+        false,
+    )
+    .unwrap();
     assert_eq!(
         continued.claude_catalog_model.as_deref(),
         Some("historical-alias")
@@ -158,7 +175,7 @@ fn an_existing_claude_session_can_send_with_an_unlisted_historical_alias() {
     let replacement = prepare_composer_plan(
         target.clone(),
         Some(changed.choices),
-        Some(models.clone()).into(),
+        Some(crate::RuntimeModelCatalog::from_models(models.clone())),
         false,
     )
     .unwrap();
@@ -371,8 +388,13 @@ fn refreshed_catalog() -> Vec<RuntimeModel> {
 fn a_reusable_preference_is_repaired_once_for_display_delivery_and_promotion() {
     let target = retired_target();
     let original = target.target.choices.clone();
-    let plan = prepare_composer_plan(target.clone(), None, Some(refreshed_catalog()).into(), true)
-        .unwrap();
+    let plan = prepare_composer_plan(
+        target.clone(),
+        None,
+        Some(crate::RuntimeModelCatalog::from_models(refreshed_catalog())),
+        true,
+    )
+    .unwrap();
     let choice = &plan.choices.choices[0].choice;
     assert_eq!(choice.model, Some(model("selected")));
     assert_eq!(plan.next.model, choice.model);
@@ -383,11 +405,16 @@ fn a_reusable_preference_is_repaired_once_for_display_delivery_and_promotion() {
     assert_eq!(choice.permission_mode.as_deref(), Some("read_only"));
     assert_eq!(plan.choices.choices[1], original.choices[1]);
 
-    let pending =
-        prepare_composer_plan(target.clone(), None, ComposerCatalog::Unrequested, true).unwrap();
+    let pending = prepare_composer_plan(target.clone(), None, None, true).unwrap();
     assert_eq!(pending.choices, original);
     assert_eq!(pending.next.model, Some(model("retired")));
-    let offered = prepare_composer_plan(target, None, Some(catalog()).into(), true).unwrap();
+    let offered = prepare_composer_plan(
+        target,
+        None,
+        Some(crate::RuntimeModelCatalog::from_models(catalog())),
+        true,
+    )
+    .unwrap();
     assert_eq!(offered.choices, original);
     assert!(offered.next.chosen_model_unavailable);
 }
@@ -424,7 +451,13 @@ fn rejection_never_substitutes_a_manual_model_provider_route_draft_or_policy() {
         (retired_target(), true, ambiguous),
     ] {
         let original = target.target.choices.clone();
-        let plan = prepare_composer_plan(target, None, Some(catalog).into(), reuse).unwrap();
+        let plan = prepare_composer_plan(
+            target,
+            None,
+            Some(crate::RuntimeModelCatalog::from_models(catalog)),
+            reuse,
+        )
+        .unwrap();
         assert_eq!(plan.choices, original);
         assert!(plan.next.chosen_model_unavailable);
         assert!(!plan.next.effort_ready);
@@ -439,7 +472,13 @@ fn a_retired_explicit_effort_blocks_the_plan() {
     target.target.choices.choices[0].choice.model = Some(model("selected"));
     let mut models = refreshed_catalog();
     models[1].reasoning_efforts = vec!["low".into()];
-    let plan = prepare_composer_plan(target, None, Some(models).into(), false).unwrap();
+    let plan = prepare_composer_plan(
+        target,
+        None,
+        Some(crate::RuntimeModelCatalog::from_models(models)),
+        false,
+    )
+    .unwrap();
     assert!(!plan.next.can_start);
     assert!(plan.next.chosen_effort_unavailable);
     assert_eq!(plan.next.choice.effort, plan.next.effective_effort);
@@ -486,7 +525,7 @@ fn window_choice_stays_stable_when_the_application_last_choice_changes() {
     let plan = prepare_window_composer_plan(
         target.clone(),
         None,
-        Some(catalog()).into(),
+        Some(crate::RuntimeModelCatalog::from_models(catalog())),
         Some(window.clone()),
         Some(application.clone()),
         false,
@@ -498,7 +537,7 @@ fn window_choice_stays_stable_when_the_application_last_choice_changes() {
     let untouched = prepare_window_composer_plan(
         target,
         None,
-        Some(catalog()).into(),
+        Some(crate::RuntimeModelCatalog::from_models(catalog())),
         None,
         Some(application),
         false,
@@ -537,7 +576,7 @@ fn the_effective_permission_and_delivery_agree_through_inheritance_edits_and_res
         prepare_window_composer_plan(
             target.clone(),
             choices,
-            ComposerCatalog::Unrequested,
+            None,
             Some(window(permission)),
             None,
             false,
@@ -615,7 +654,7 @@ fn resetting_a_draft_model_survives_saving_the_effective_window_choice() {
         prepare_window_composer_plan(
             target.clone(),
             choices,
-            Some(models.clone()).into(),
+            Some(crate::RuntimeModelCatalog::from_models(models.clone())),
             Some(window),
             None,
             false,
@@ -670,7 +709,7 @@ fn window_history_repairs_a_retired_model_on_a_mac_draft_but_preserves_an_explic
     let inherited = prepare_window_composer_plan(
         target.clone(),
         None,
-        Some(refreshed_catalog()).into(),
+        Some(crate::RuntimeModelCatalog::from_models(refreshed_catalog())),
         Some(window.clone()),
         None,
         false,
@@ -685,7 +724,7 @@ fn window_history_repairs_a_retired_model_on_a_mac_draft_but_preserves_an_explic
     let explicit = prepare_window_composer_plan(
         target,
         Some(explicit),
-        Some(refreshed_catalog()).into(),
+        Some(crate::RuntimeModelCatalog::from_models(refreshed_catalog())),
         Some(window),
         None,
         false,

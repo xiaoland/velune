@@ -2,12 +2,12 @@ package app.velune.android
 
 import app.velune.bindings.application.ContinuationAssociation
 import app.velune.bindings.application.ContinuationDispatch
-import app.velune.bindings.application.continuationInputFailure
+import app.velune.bindings.application.FirstTurnOutcome
+import app.velune.bindings.application.submissionOutcome
 import app.velune.bindings.application.ComposerAttachment
-import app.velune.bindings.application.ComposerInputContent
+import app.velune.bindings.application.ComposerSubmissionStatus
 import app.velune.bindings.application.SnapshotResult
-import app.velune.bindings.BindingException
-import app.velune.bindings.application.FailureClass
+import app.velune.bindings.conversation.InputAccess
 import kotlinx.coroutines.CancellationException
 
 internal fun List<ComposerAttachment>.turnReferences(): List<String> =
@@ -30,7 +30,11 @@ internal class ConversationSubmission(private val conversation: ConversationMode
             hub.problems.record(NativeOperation.SEND.wireName, ProblemLocation(peer, receipt.conversationId),
                 IllegalStateException(L10n.diagnostic(it.message)))
         }
-        val failure = continuationInputFailure(receipt) ?: return null
+        val failure = when (val outcome = submissionOutcome(result)) {
+            is FirstTurnOutcome.NotSent -> outcome.failure
+            is FirstTurnOutcome.Unknown -> outcome.failure
+            else -> return null
+        }
         val recovery = (receipt.association as? ContinuationAssociation.Pending)?.recoveryId
         if (recovery != null) {
             associationRecovery = PendingAssociation(receipt.conversationId, recovery)
@@ -42,8 +46,9 @@ internal class ConversationSubmission(private val conversation: ConversationMode
     fun send(text: String) {
         val current = state.value
         if (recoverAssociation() || current.running || !current.controls.canSend) return
-        val destination = snapshot?.let { TurnDestination.Send(it) }
-            ?: (conversation.target as? ConversationTarget.New)?.let { TurnDestination.Create(it) } ?: return
+        val id = newComposerSubmissionId()
+        val destination = snapshot?.let { TurnDestination.Send(it, id) }
+            ?: (conversation.target as? ConversationTarget.New)?.let { TurnDestination.Create(it, id) } ?: return
         if (destination is TurnDestination.Create) logLoad("new_send_clicked")
         submitDraft(text, destination)
     }
@@ -51,14 +56,14 @@ internal class ConversationSubmission(private val conversation: ConversationMode
     fun queue(text: String) {
         val existing = snapshot ?: return
         if (recoverAssociation() || !state.value.controls.canQueue) return
-        submitDraft(text, TurnDestination.Queue(existing))
+        submitDraft(text, TurnDestination.Queue(existing, newComposerSubmissionId()))
     }
 
     fun steer(text: String) {
         val existing = snapshot ?: return
         val current = state.value
         if (!current.running || !current.controls.canSteer || !current.usesCurrentRuntime) return
-        submitDraft(text, TurnDestination.Steer(existing))
+        submitDraft(text, TurnDestination.Steer(existing, newComposerSubmissionId()))
     }
 
     private fun recoverAssociation(): Boolean {
@@ -79,12 +84,19 @@ internal class ConversationSubmission(private val conversation: ConversationMode
 
     private fun submitDraft(text: String, destination: TurnDestination) {
         val optimisticId = destination.optimisticSubmissionId
-        if (!hub.canSubmitTurn()) return
         val current = state.value
         if (!current.inputReady || !current.composer.hasInput || current.composer.draft.trim() != text) return
-        val next = current.execution.nextTurn ?: return
-        if (destination.startsNewTurn && !next.canStart) return
-        val submitted = composer.stageForDelivery() ?: return
+        val externalQueue = destination is TurnDestination.Queue && current.controls.inputAccess == InputAccess.EXTERNAL_QUEUE
+        val next = current.execution.nextTurn.takeUnless { externalQueue }
+        if (!externalQueue && (next == null || destination.startsNewTurn && !next.canStart)) return
+        if (conversation.deferSubmission()) {
+            val existing = destination as? TurnDestination.Existing ?: return
+            val turn = composeTurnRequest(text, current.composer.attachments.turnReferences(), current.execution.explicitTurnChoice.takeUnless { externalQueue })
+            val command = existing.deferred(next, turn) ?: return
+            conversation.enqueueLocal(command, current.composer)
+            return
+        }
+        val submitted = composer.stageForDelivery(destination.submissionId) ?: return
         val outgoing = optimisticId?.let { id ->
             val outline = snapshot?.transcriptOutline
             OutgoingMessage(
@@ -96,15 +108,12 @@ internal class ConversationSubmission(private val conversation: ConversationMode
             val requestedFrom = snapshot
             val dispatch = TurnDispatch(conversation)
             val result = try {
-                val input = composer.prepareDelivery() ?: run {
-                    composer.restoreFailedInput(submitted, DeliveryFailure.NOT_SENT)
-                    return@act
-                }
+                val input = composer.prepareDelivery(destination.submissionId, submitted)
                 val turn = composeTurnRequest(text, submitted.attachments.turnReferences(),
-                    current.execution.explicitTurnChoice, destination.startsNewTurn)
+                    current.execution.explicitTurnChoice.takeUnless { externalQueue }, destination.startsNewTurn)
                 when (destination) {
-                    is TurnDestination.Create -> composer.createConversation(
-                        destination, input, checkNotNull(current.execution.firstTurnChoices), next, turn, dispatch,
+                    is TurnDestination.Create -> composer.creation.create(
+                        destination, input, checkNotNull(composer.ownerForDelivery), checkNotNull(current.execution.firstTurnChoices), checkNotNull(next), turn, dispatch,
                     )
                     is TurnDestination.Existing -> dispatch.send {
                         destination.submit(it, next, turn)
@@ -114,31 +123,36 @@ internal class ConversationSubmission(private val conversation: ConversationMode
                 throw error
             } catch (error: Exception) {
                 composer.reportDeliveryFailure(error)
-                val diagnostic = error as? BindingException.Diagnostic
-                if (!dispatch.started || diagnostic?.code != "message_delivery_accepted") {
-                    val failure = if (dispatch.started && diagnostic?.failureClass == FailureClass.OUTCOME_UNKNOWN)
-                        DeliveryFailure.UNKNOWN else DeliveryFailure.NOT_SENT
-                    composer.restoreFailedInput(submitted, failure)
-                    throw error
+                val receipt = try {
+                    composer.querySubmission(destination.submissionId)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    null
+                }
+                if (receipt?.status != ComposerSubmissionStatus.ACCEPTED) {
+                    when (receipt?.status) {
+                        ComposerSubmissionStatus.NOT_SENT -> throw error
+                        ComposerSubmissionStatus.UNKNOWN -> error(L10n.text("发送结果未知，请先核对会话和草稿。不会自动重发。"))
+                        else -> error(L10n.text("发送结果待核对；不会自动重发。"))
+                    }
                 }
                 hub.problems.record(
                     NativeOperation.SEND.wireName, ProblemLocation(peer, snapshot?.conversation?.id), error,
                 )
                 null
+            } finally {
+                composer.completeSubmissionAttempt(destination.submissionId)
             }
-            conversation.onListChanged()
             val incomplete = result?.let(::continuationFailure)
             if (incomplete != null) {
                 if (result.snapshot != null) conversation.apply(result, requestedFrom)
-                val failure = if (result.continuation?.dispatch is ContinuationDispatch.Unknown)
-                    DeliveryFailure.UNKNOWN else DeliveryFailure.NOT_SENT
-                composer.restoreFailedInput(submitted, failure)
-                composer.flushComposer()
+                conversation.onListChanged()
                 throw IllegalStateException(incomplete)
             }
             if (outgoing != null) conversation.acceptOutgoing(result, requestedFrom)
-            else conversation.acceptFollowUp(result, requestedFrom)
-            composer.finishDelivery()
+            else result?.let { conversation.apply(it, requestedFrom) }
+            conversation.onListChanged()
             if (destination is TurnDestination.Create) conversation.onFirstSend(destination.target)
         }
     }

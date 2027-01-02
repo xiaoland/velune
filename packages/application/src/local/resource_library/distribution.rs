@@ -130,6 +130,15 @@ impl CoreRuntime {
             .cloned()
             .collect();
         self.repository.store_resource_templates(&templates)?;
+        for template in self
+            .resource_templates
+            .iter()
+            .filter(|template| unused(template))
+        {
+            self.resource_observations
+                .borrow_mut()
+                .invalidate_template(&template.id);
+        }
         self.resource_templates = templates;
         Ok(())
     }

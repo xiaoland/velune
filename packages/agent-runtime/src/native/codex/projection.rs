@@ -1,7 +1,7 @@
 use super::*;
 use crate::conversation::{
     AgentCall, AgentMessageSource, AgentOperation, AgentTarget, ReplyPhase, ToolAction,
-    ToolActivity,
+    ToolActivity, codex_failure_kind, sanitize_upstream_failure_text,
 };
 
 pub(in crate::native) fn turn_outcome(status: Option<&str>) -> Option<TurnOutcome> {
@@ -67,7 +67,7 @@ pub(super) fn project_error(
                 .unwrap_or_else(|| info.to_string()),
         );
     }
-    let failure = failure_kind(error);
+    let failure = codex_failure_kind(error);
     if let Some(hint) = failure_hint(failure) {
         text.push('\n');
         text.push_str(hint);
@@ -75,6 +75,7 @@ pub(super) fn project_error(
     if retrying {
         text.push_str(NATIVE_RETRY_DETAIL);
     }
+    let text = sanitize_upstream_failure_text(&text);
     Ok(Message {
         id: error_id(turn),
         role: MessageRole::System,
@@ -92,42 +93,6 @@ pub(super) fn project_error(
         phase: None,
         delivery: Default::default(),
     })
-}
-
-const HTTP_VARIANTS: [&str; 4] = [
-    "httpConnectionFailed",
-    "responseStreamConnectionFailed",
-    "responseStreamDisconnected",
-    "responseTooManyFailedAttempts",
-];
-
-fn http_status_is(info: &Value, status: u64) -> bool {
-    HTTP_VARIANTS
-        .iter()
-        .any(|variant| info[variant]["httpStatusCode"] == status)
-}
-
-fn failure_kind(error: &Value) -> RuntimeFailureKind {
-    let info = &error["codexErrorInfo"];
-    if info == "serverOverloaded" {
-        return RuntimeFailureKind::ServerOverloaded;
-    }
-    if info == "rateLimitExceeded" || http_status_is(info, 429) {
-        return RuntimeFailureKind::RateLimited;
-    }
-    if info == "usageLimitExceeded" {
-        return RuntimeFailureKind::QuotaExceeded;
-    }
-    if info == "unauthorized" || http_status_is(info, 401) {
-        return RuntimeFailureKind::Unauthorized;
-    }
-    if info == "modelNotFound" || http_status_is(info, 404) {
-        return RuntimeFailureKind::ModelUnavailable;
-    }
-    if info == "contextWindowExceeded" {
-        return RuntimeFailureKind::InputTooLarge;
-    }
-    RuntimeFailureKind::Other
 }
 
 /// 给出可自解释的原因与下一步，让问题记录不依赖原始错误码。
@@ -184,15 +149,14 @@ pub(in crate::native) fn project_item(item: &Value, runtime_id: &str) -> Option<
             (MessageRole::User, blocks)
         }
         "agentInput" => {
+            let text = item["text"].as_str().filter(|text| !text.is_empty())?;
             agent_source = Some(AgentMessageSource {
                 author: item["author"].as_str()?.into(),
                 recipient: item["recipient"].as_str()?.into(),
             });
             (
                 MessageRole::Client,
-                vec![MessageBlock::Text {
-                    text: item["text"].as_str()?.into(),
-                }],
+                vec![MessageBlock::Text { text: text.into() }],
             )
         }
         "agentMessage" => {

@@ -134,7 +134,15 @@ impl RemoteApplication {
     fn request_reply(&self, command: Command) -> Result<ApplicationReply, BindingError> {
         let context = self.context()?;
         if !transcript::tracks(&command) {
-            return self.request_at(&context, command);
+            let is_catalog = matches!(
+                command,
+                Command::ReadResourceCatalog | Command::ReadRuntimeModels { .. }
+            );
+            let reply = self.request_at(&context, command)?;
+            if is_catalog {
+                self.check_catalog_connection(&context)?;
+            }
+            return Ok(reply);
         }
         let retry = matches!(
             command,
@@ -150,6 +158,15 @@ impl RemoteApplication {
             return Ok(reply);
         }
         Err(BindingError::unavailable())
+    }
+
+    fn check_catalog_connection(&self, context: &RequestContext) -> Result<(), BindingError> {
+        if self.controller.connection_info()?.epoch != context.connection_epoch
+            || self.state()?.closed
+        {
+            return Err(BindingError::unavailable());
+        }
+        Ok(())
     }
 
     fn transcript_view(&self, context: &RequestContext) -> transcript::View {
@@ -320,7 +337,7 @@ fn timed_out_reads_offer_retry_without_suggesting_a_pending_write() {
         ..
     } = request_transport_failure(timeout, None, false);
     assert_eq!(user_facing.explanation, LocalizedText::plain(&detail));
-    assert_eq!(user_facing.recovery, [RecoveryAction::Retry]);
+    assert_eq!(user_facing.recovery, [RecoveryAction::Reconnect]);
     assert!(!detail.contains("仍在执行"));
 
     let BindingError::Diagnostic { detail, .. } = request_transport_failure(timeout, None, true);

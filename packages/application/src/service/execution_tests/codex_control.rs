@@ -61,6 +61,7 @@ fn codex_control_owner_polls_output_and_reply_during_ack_then_preserves_partial_
     app.execute(
         ClientViewId("control-view".into()),
         Command::SteerTurn {
+            submission_id: None,
             runtime_id: "synthetic".into(),
             conversation_id: id.clone(),
             target_runtime_id: None,
@@ -208,6 +209,7 @@ fn codex_stop_child_is_exact_and_stop_background_preserves_each_delivery() {
             app.execute(
                 ClientViewId("control-view".into()),
                 Command::SteerTurn {
+                    submission_id: None,
                     runtime_id: "synthetic".into(),
                     conversation_id: id.clone(),
                     target_runtime_id: None,

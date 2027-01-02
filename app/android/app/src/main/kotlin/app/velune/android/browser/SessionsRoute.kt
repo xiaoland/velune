@@ -33,6 +33,8 @@ internal data class SessionsActions(
     val preferences: ((SessionBrowserPreferences) -> Unit)? = null,
     val archive: (() -> Unit)? = null,
     val scheduledTasks: (() -> Unit)? = null,
+    val outbox: (() -> Unit)? = null,
+    val outboxCount: Int = 0,
     val library: (() -> Unit)? = null,
     val back: (() -> Unit)? = null,
     val loadMore: suspend (SessionGroupId) -> Unit = {},
@@ -88,6 +90,8 @@ internal fun SessionsScreen(
             device.copy(status = status) to listing
         }
     }
+    var showOutbox by remember { mutableStateOf(false) }
+    if (showOutbox) OutboxSheet(hub) { showOutbox = false }
     SessionsContent(
         devices = if (snapshot == null) null else listings.map { it.first },
         listings = listings,
@@ -98,6 +102,7 @@ internal fun SessionsScreen(
         search = { peer, query, intent -> browser.workspace(peer).search(query, intent) },
         searches = browser.searches,
         actions = actions.copy(
+            outbox = { showOutbox = true }, outboxCount = state?.outbox.orEmpty().size,
             // 入口只依赖可用的设备，打开对应页面时才读取资源库和定时任务。
             scheduledTasks = actions.scheduledTasks.takeIf { !archived && contacts.isNotEmpty() },
             library = actions.library.takeIf { !archived && contacts.isNotEmpty() },

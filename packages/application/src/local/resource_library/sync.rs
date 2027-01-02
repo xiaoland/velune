@@ -58,7 +58,10 @@ impl CoreRuntime {
                 continue;
             }
             if !targets.iter().any(|target| target.runtime_id == runtime_id)
-                && self.sync_state(template, &runtime_id) == ResourceSyncState::Pending
+                && matches!(
+                    self.sync_state(template, &runtime_id),
+                    Ok(ResourceSyncState::Pending)
+                )
             {
                 targets.push(TemplateApplyTarget {
                     runtime_id,
@@ -90,99 +93,52 @@ impl CoreRuntime {
             .map(|result| result.imported)
     }
 
-    /// 一次读取内的一致视图：模板、同步状态、未托管的原生资源与可选目标。
-    pub(crate) fn resource_catalog(&self) -> Result<crate::ResourceCatalogSnapshot, RuntimeError> {
-        Ok(crate::ResourceCatalogSnapshot {
-            templates: self.list_resource_templates()?,
-            rules: self.read_assembly_rules()?,
-            statuses: self.resource_sync_status()?,
-            unmanaged: crate::RuntimeResourceKind::ALL
-                .into_iter()
-                .flat_map(|kind| {
-                    self.runtime_instances.iter().flat_map(move |r| {
-                        self.unmanaged_resources(&r.id, kind).unwrap_or_default()
-                    })
-                })
-                .collect(),
-            runtimes: self
-                .runtime_instances
-                .iter()
-                .map(|runtime| crate::ResourceRuntime {
-                    runtime_id: runtime.id.clone(),
-                    name: runtime.name.clone(),
-                    kind: runtime.type_id.to_string(),
-                })
-                .collect(),
-        })
-    }
-
-    pub(in crate::local) fn filtered_sync_status(
+    pub(super) fn sync_state(
         &self,
-        runtime_id: Option<&str>,
-        template_id: Option<&str>,
-    ) -> Result<Vec<ResourceSyncStatus>, RuntimeError> {
-        if let Some(id) = template_id {
-            self.template(id)?;
-        }
-        if let Some(id) = runtime_id {
-            self.resolve_runtime_address(id).require_configured()?;
-        }
-        let mut statuses = Vec::new();
-        for template in &self.resource_templates {
-            if template_id.is_some_and(|id| id != template.id) {
-                continue;
-            }
-            for runtime in &self.runtime_instances {
-                if runtime_id.is_some_and(|id| id != runtime.id) {
-                    continue;
-                }
-                statuses.push(ResourceSyncStatus {
-                    template_id: template.id.clone(),
-                    runtime_id: runtime.id.clone(),
-                    state: self.sync_state(template, &runtime.id),
-                });
-            }
-        }
-        Ok(statuses)
+        template: &ResourceTemplate,
+        runtime_id: &str,
+    ) -> Result<ResourceSyncState, RuntimeError> {
+        let config = self.management_config(runtime_id)?;
+        self.sync_state_for_config(template, runtime_id, &config)
     }
 
-    fn sync_state(&self, template: &ResourceTemplate, runtime_id: &str) -> ResourceSyncState {
-        let unsupported = |reason: String| ResourceSyncState::Unsupported { reason };
-        let config = match self.management_config(runtime_id) {
-            Ok(config) => config,
-            Err(error) => return unsupported(error.to_string()),
-        };
+    pub(super) fn sync_state_for_config(
+        &self,
+        template: &ResourceTemplate,
+        runtime_id: &str,
+        config: &management::Config,
+    ) -> Result<ResourceSyncState, RuntimeError> {
         let kind = template.content.kind();
-        let bridge = self.collaboration.mcp_bridge(runtime_id, &config);
-        let rendered = match render_for_agent(&config, template, bridge) {
-            Ok(Some(Rendering::Skipped { reason })) => return unsupported(reason),
-            Ok(Some(Rendering::Files { files, .. })) => Some(files),
-            Ok(None) => None,
-            Err(error) => return unsupported(error.to_string()),
+        let bridge = self.collaboration.mcp_bridge(runtime_id, config);
+        let rendered = match render_for_agent(config, template, bridge)? {
+            Some(Rendering::Skipped { reason }) => {
+                return Ok(ResourceSyncState::Unsupported { reason });
+            }
+            Some(Rendering::Files { files, .. }) => Some(files),
+            None => None,
         };
         let Some(index) = self.binding_index(runtime_id, &template.id) else {
-            return ResourceSyncState::NotEnabled;
+            return Ok(ResourceSyncState::NotEnabled);
         };
         let binding = &self.resource_bindings[index];
         let (mut drifted, mut missing) = (Vec::new(), Vec::new());
         for entry in &binding.entries {
-            match read_native(&config, &user_key(kind, &entry.key.path)) {
-                Ok(Native::Absent) => missing.push(entry.key.path.clone()),
-                Ok(Native::Present { fingerprint, .. }) if fingerprint != entry.fingerprint => {
+            match read_native(config, &user_key(kind, &entry.key.path))? {
+                Native::Absent => missing.push(entry.key.path.clone()),
+                Native::Present { fingerprint, .. } if fingerprint != entry.fingerprint => {
                     drifted.push(entry.key.path.clone())
                 }
-                Ok(Native::Present { .. }) => {}
-                Err(error) => return unsupported(error.to_string()),
+                Native::Present { .. } => {}
             }
         }
         if !drifted.is_empty() {
-            return ResourceSyncState::Drifted { paths: drifted };
+            return Ok(ResourceSyncState::Drifted { paths: drifted });
         }
         if !missing.is_empty() {
-            return ResourceSyncState::Missing { paths: missing };
+            return Ok(ResourceSyncState::Missing { paths: missing });
         }
         let Some(rendered) = rendered else {
-            return ResourceSyncState::Pending;
+            return Ok(ResourceSyncState::Pending);
         };
         let rendered: BTreeMap<_, _> = rendered
             .iter()
@@ -198,11 +154,11 @@ impl CoreRuntime {
             .iter()
             .map(|entry| (entry.key.path.as_str(), entry.fingerprint.clone()))
             .collect();
-        if rendered == bound {
+        Ok(if rendered == bound {
             ResourceSyncState::Synced
         } else {
             ResourceSyncState::Pending
-        }
+        })
     }
 
     fn drift(
@@ -272,14 +228,21 @@ impl CoreRuntime {
         Ok(files)
     }
 
-    pub(in crate::local) fn unmanaged_resources(
+    pub(super) fn read_unmanaged_source(
         &self,
+        config: &management::Config,
         runtime_id: &str,
         kind: RuntimeResourceKind,
-    ) -> Result<Vec<UnmanagedRuntimeResource>, RuntimeError> {
+    ) -> Result<velune_application_api::ResourceSourceContents, RuntimeError> {
+        use velune_application_api::ResourceSourceContents;
         let mut found = Vec::new();
-        let config = self.management_config(runtime_id)?;
-        let catalog = management::catalog(&config, kind, management::ResourceScope::User)?;
+        let catalog = management::catalog(config, kind, management::ResourceScope::User)?;
+        match catalog.support {
+            management::Support::Supported => {}
+            management::Support::Unsupported { reason } => {
+                return Ok(ResourceSourceContents::Unsupported { reason });
+            }
+        }
         let managed: Vec<&str> = self
             .resource_bindings
             .iter()
@@ -320,7 +283,18 @@ impl CoreRuntime {
                 path,
             });
         }
-        Ok(found)
+        Ok(ResourceSourceContents::Supported { items: found })
+    }
+
+    pub(in crate::local) fn unmanaged_resources(
+        &self,
+        runtime_id: &str,
+        kind: RuntimeResourceKind,
+    ) -> Result<Vec<UnmanagedRuntimeResource>, RuntimeError> {
+        Ok(self
+            .read_unmanaged_source(&self.management_config(runtime_id)?, runtime_id, kind)?
+            .items()
+            .to_vec())
     }
 
     pub(super) fn native_import(

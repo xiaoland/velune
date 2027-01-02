@@ -1,5 +1,6 @@
 package app.velune.android
 
+import app.velune.bindings.application.Command
 import app.velune.bindings.conversation.ControlHandoff
 import app.velune.bindings.conversation.RuntimeInteractionReply
 import kotlinx.coroutines.CancellationException
@@ -75,6 +76,10 @@ internal fun ConversationModel.compact() {
 internal fun ConversationModel.stop(target: String) {
     val current = snapshot ?: return
     if (current.stopTarget != target || mutableState.value.pendingStop == target) return
+    if (deferSubmission()) {
+        enqueueLocal(Command.CancelObservedTurn(current.contextRuntimeId, current.conversation.id, target), stop = target)
+        return
+    }
     mutableState.update { it.copy(pendingStop = target) }
     act {
         try {
@@ -97,7 +102,8 @@ internal fun ConversationModel.setConversationHandoff(release: Boolean) = act {
 
 internal fun ConversationModel.reply(interactionId: String, reply: RuntimeInteractionReply) {
     val current = snapshot ?: return
-    if (mutableState.value.replyingInteractionId == interactionId) return
+    if (mutableState.value.replyingInteractionId == interactionId ||
+        current.followUp.interactionReplies.none { it.interactionId == interactionId && it.allowed }) return
     mutableState.update { it.copy(replyingInteractionId = interactionId) }
     act(submittingFollowUp = FollowUpSubmission.REPLY) {
         try {

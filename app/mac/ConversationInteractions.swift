@@ -42,15 +42,16 @@ final class ConversationInteractions: ObservableObject {
         }
     }
 
-    func reconcile(conversationID: String, pending: [RuntimeInteraction]) {
-        for (key, draft) in interactionDrafts where key.conversationID == conversationID && !pending.contains(where: { $0.id == key.interactionID }) {
+    func reconcile(conversationID: String, pending: [RuntimeInteraction], retainedIDs: Set<String> = []) {
+        let ids = Set(pending.map(\.id)).union(retainedIDs)
+        for (key, draft) in interactionDrafts where key.conversationID == conversationID && !ids.contains(key.interactionID) {
             draft.clear()
         }
         interactionDrafts = interactionDrafts.filter { key, _ in
-            key.conversationID != conversationID || pending.contains { $0.id == key.interactionID }
+            key.conversationID != conversationID || ids.contains(key.interactionID)
         }
         interactionReplyFailures = interactionReplyFailures.filter { key, _ in
-            key.conversationID != conversationID || pending.contains { $0.id == key.interactionID }
+            key.conversationID != conversationID || ids.contains(key.interactionID)
         }
     }
 

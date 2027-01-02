@@ -7,13 +7,16 @@ import VeluneBindings
 @MainActor final class ResourceAssemblyModel: ObservableObject {
     @Published private(set) var rules: [AssemblyRule] = []
     @Published private(set) var loaded: [LoadedResource] = []
-    @Published private(set) var models: [String: [RuntimeModel]] = [:]
+    @Published private(set) var modelObservations: [String: RuntimeModelCatalog] = [:]
+    var models: [String: [RuntimeModel]] { modelObservations.compactMapValues(\.models) }
     @Published private(set) var isWorking = false
     @Published var failure: String?
     private let transport: Transport?
     private let queue = DispatchQueue(label: "local.velune.resource-assembly", qos: .userInitiated)
     private var generation = 0
-    private var requestedModels = Set<String>()
+    private var modelChanges: Task<Void, Never>?
+    private var pendingModels = Set<String>()
+    private var pendingModelModes: [String: RuntimeModelReadMode] = [:]
     private var previewGeneration = 0
 
     func preview(_ context: AssemblyContext, done: @escaping ([AssemblyDecision]) -> Void) {
@@ -32,7 +35,19 @@ import VeluneBindings
         }
     }
 
-    init(transport: Transport?) { self.transport = transport }
+    init(transport: Transport?, store: DeviceStore? = nil) {
+        self.transport = transport
+        if let store {
+            let changes = store.dataChanges([.runtimeModels])
+            modelChanges = Task { [weak self] in
+                for await _ in changes {
+                    guard let self else { return }
+                    for id in Array(modelObservations.keys) { loadModels(runtimeID: id, mode: .observe) }
+                }
+            }
+        }
+    }
+    deinit { modelChanges?.cancel() }
 
     func reload() {
         guard let transport else { return }
@@ -74,14 +89,27 @@ import VeluneBindings
     }
 
     /// The same model catalog the composer offers, for one agent.
-    func loadModels(runtimeID: String) {
-        guard let transport, requestedModels.insert(runtimeID).inserted else { return }
+    func loadModels(runtimeID: String, mode: RuntimeModelReadMode = .automatic) {
+        guard let transport, mode != .automatic || modelObservations[runtimeID] == nil else { return }
+        guard pendingModels.insert(runtimeID).inserted else {
+            if mode == .refresh || (mode == .observe && pendingModelModes[runtimeID] != .refresh) {
+                pendingModelModes[runtimeID] = mode
+            }
+            return
+        }
+        if modelObservations[runtimeID] == nil { modelObservations[runtimeID] = .unread }
         queue.async { [weak self] in
-            let result = Result { try transport.runtimeModels(runtimeID: runtimeID) }
-            DispatchQueue.main.async {
+            let result = Result { try transport.runtimeModelSnapshot(runtimeID: runtimeID, mode: mode) }
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                pendingModels.remove(runtimeID)
                 switch result {
-                case .success(let list): self?.models[runtimeID] = list
-                case .failure(let error): self?.failure = L10n.text("无法读取模型目录：{value}", ResourceFailure(error).message)
+                case .success(let observation): modelObservations[runtimeID] = RuntimeModelCatalog(observation)
+                case .failure(let error):
+                    modelObservations[runtimeID] = RuntimeModelCatalog(modelObservations[runtimeID]?.observation, transportFailure: ResourceFailure(error).message)
+                }
+                if let pending = pendingModelModes.removeValue(forKey: runtimeID) {
+                    loadModels(runtimeID: runtimeID, mode: pending)
                 }
             }
         }

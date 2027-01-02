@@ -8,6 +8,7 @@ pub(in crate::local) struct ContextPreparationGate {
     pub(in crate::local) state: PreparationState,
     pub(in crate::local) dispatching: bool,
     pub(in crate::local) request_bound: bool,
+    pub(in crate::local) failure: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -142,6 +143,7 @@ impl CoreRuntime {
             state: PreparationState::Running,
             dispatching: false,
             request_bound: false,
+            failure: None,
         });
         queue.paused = None;
         let result = self.accepted_submission_result(crate::SubmissionReceipt::Queued {
@@ -166,6 +168,18 @@ impl CoreRuntime {
                     .filter(|gate| gate.work_id == work_id)
                     .map(|gate| gate.state)
             })
+    }
+
+    pub(crate) fn record_queued_preparation_failure(&mut self, work_id: &str, detail: &str) {
+        for session in std::iter::once(&mut self.session).chain(&mut self.parked) {
+            if let Some(gate) =
+                session.send_queue.preparation.as_mut().filter(|gate| {
+                    gate.work_id == work_id && gate.state == PreparationState::Failed
+                })
+            {
+                gate.failure = Some(detail.to_owned());
+            }
+        }
     }
 
     pub(crate) fn sync_queued_preparation(&mut self, work_id: &str, state: PreparationState) {

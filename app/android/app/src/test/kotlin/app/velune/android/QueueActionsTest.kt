@@ -5,6 +5,7 @@ import androidx.compose.foundation.text.input.setTextAndPlaceCursorAtEnd
 import app.velune.bindings.application.FailureClass
 import app.velune.bindings.application.ComposerAttachment
 import app.velune.bindings.application.ComposerInputContent
+import app.velune.bindings.application.ComposerContextKey
 import app.velune.bindings.application.ComposerDraftAction
 import app.velune.bindings.application.ComposerDraftEntry
 import app.velune.bindings.application.ComposerDraftSource
@@ -233,12 +234,11 @@ class QueueActionsTest {
         )
         val withdrawn = ComposerInputContent("撤回的内容", listOf(ComposerAttachment("new", "说明.txt", 32uL)))
 
-        val retained = ComposerDraftEntry("old-input", ComposerDraftSource.RETAINED, null, null, old.composer.draft, 1L, ComposerDraftAction.BindInput("old-input"))
+        val retained = ComposerDraftEntry("old-input", ComposerContextKey.Conversation("test", "queue"), ComposerDraftSource.RETAINED, null, null, old.composer.draft, 1L, ComposerDraftAction.BindInput("old-input"))
         val restored = old.installWithdrawnDraft(withdrawn, listOf(retained))
         assertEquals(withdrawn.text, restored.composer.draft)
         assertEquals(withdrawn.attachments, restored.composer.attachments)
         assertEquals(listOf(retained), restored.composer.drafts)
-        assertTrue(restored.composer.retainedInputs.isEmpty())
         assertEquals(QueueWithdrawal(1L, retainedPreviousInput = true), restored.queue.withdrawal)
         assertFalse(restored.queue.withdrawSyncing)
         assertEquals(QueueWithdrawal(1L, retainedPreviousInput = false), state.installWithdrawnDraft(withdrawn, emptyList()).queue.withdrawal)

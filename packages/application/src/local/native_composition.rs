@@ -1,12 +1,7 @@
 use super::*;
 use velune_agent_runtime::native::SessionAgent;
 pub(super) fn fork_failure(error: velune_agent_runtime::native::Error) -> RuntimeError {
-    let mut failure = crate::Failure::new(
-        RuntimeError::native_class(&error),
-        format!("会话分叉：{error}"),
-    );
-    failure.code = error.code().into();
-    RuntimeError::from(failure)
+    RuntimeError::native_copy_failure(error)
 }
 
 impl CoreRuntime {
@@ -15,7 +10,18 @@ impl CoreRuntime {
         conversation_id: &str,
         interaction: &crate::conversation::RuntimeInteraction,
     ) -> bool {
-        !self
+        !matches!(
+            self.question_queue_delivery(conversation_id, &interaction.id),
+            Some(
+                super::follow_up::QueueDelivery::Ready
+                    | super::follow_up::QueueDelivery::Awaiting { .. }
+                    | super::follow_up::QueueDelivery::Native {
+                        state: velune_agent_runtime::native::ClaudeLaterState::Pending
+                            | velune_agent_runtime::native::ClaudeLaterState::Queued,
+                        ..
+                    }
+            )
+        ) && !self
             .organization
             .conversations
             .iter()
@@ -47,7 +53,7 @@ impl CoreRuntime {
         let resolved = gateway
             .config()
             .resolve_dispatch(key)
-            .map_err(|error| RuntimeError::invalid(error))?;
+            .map_err(|reason| reason.failure())?;
         let provider = resolved.provider();
         let model = resolved.model();
         let ingress = crate::config::runtime_ingress(runtime.type_id, &provider.protocol)
@@ -88,7 +94,7 @@ impl CoreRuntime {
             .ok_or_else(|| RuntimeError::not_found("网关", &runtime.gateway_id))?;
         let model = gateway
             .resolve_dispatch(key)
-            .map_err(|error| RuntimeError::invalid(error))?
+            .map_err(|reason| reason.failure())?
             .model();
         let mut aliases = BTreeMap::from([(model.provider_model_id.clone(), key.into())]);
         for template in self.enabled_subagents(runtime) {
@@ -328,79 +334,32 @@ impl CoreRuntime {
         id: &str,
         reply: velune_conversation::RuntimeInteractionReply,
     ) -> Result<crate::SnapshotResult, RuntimeError> {
-        self.ensure_active(runtime_id)?;
-        if let Some(snapshot) = self.submission_context()
-            && let Some(interaction) = snapshot
-                .pending_interactions
-                .iter()
-                .find(|interaction| interaction.id == id)
-            && let velune_conversation::InteractionKind::AsyncUserInput {
-                questions,
-                delivery: velune_conversation::AsyncQuestionDelivery::ConversationInput,
-            } = &interaction.kind
+        let snapshot = self
+            .submission_context()
+            .ok_or_else(|| RuntimeError::invalid("当前会话没有待回复的请求"))?;
+        let address = self.conversation_read_address(runtime_id, &snapshot.conversation.id)?;
+        self.ensure_active(&address.context_runtime_id)?;
+        let interaction = snapshot
+            .pending_interactions
+            .iter()
+            .find(|interaction| interaction.id == id)
+            .ok_or_else(|| RuntimeError::invalid("请求已处理或所属会话已改变"))?;
+        if let velune_conversation::InteractionKind::AsyncUserInput {
+            questions,
+            delivery: velune_conversation::AsyncQuestionDelivery::ConversationInput,
+        } = &interaction.kind
         {
-            if self.async_question_answer_pending(id) {
-                return Err(RuntimeError::busy());
+            if let Some(text) = async_answer_text(id, questions, &reply)? {
+                let mut request = async_turn_request(&snapshot, text);
+                request.question_id = Some(id.to_owned());
+                request.submission_id = Some(question_submission_id(&request.conversation_id, id));
+                return self.send_turn(request);
             }
-            let text = async_answer_text(id, questions, &reply)?;
-            let admission = Self::submission_admission(&self.session, &snapshot);
-            let mut accepted_error = None;
-            if let Some(text) = text {
-                let running = self.turn_running();
-                let dispatched = if running && admission.can_steer && !self.session.compacting {
-                    self.steer_turn(
-                        &crate::ComposedTurn {
-                            text,
-                            effort: None,
-                            permission_mode: None,
-                            attachments: Vec::new(),
-                            ignore_daily_limit: false,
-                        },
-                        None,
-                        None,
-                    )
-                } else {
-                    let queued = running || self.session.compacting;
-                    if queued && !admission.offer_queue {
-                        return Err(RuntimeError::invalid("当前会话暂时不能接收回答"));
-                    }
-                    let request = async_turn_request(&snapshot, text);
-                    if queued {
-                        self.send_queue(
-                            &request.conversation_id,
-                            crate::SendQueueOperation::Add {
-                                source_runtime_id: request.source_runtime_id,
-                                target_runtime_id: request.runtime_id,
-                                selection: request.selection,
-                                turn: request.turn,
-                            },
-                        )
-                    } else {
-                        self.send_question_turn(request)
-                    }
-                };
-                if self.defer_async_question_mark(&snapshot.conversation.id, id) {
-                    return dispatched;
-                }
-                if let Err(error) = dispatched {
-                    if !error.delivery_accepted() {
-                        return Err(error);
-                    }
-                    accepted_error = Some(error);
-                }
-            }
-            self.mark_async_question_resolved(&snapshot.conversation.id, id)
-                .map_err(|error| {
-                    RuntimeError::operation_completed(RuntimeError::context(
-                        "回答已处理，但无法保存问题卡片状态，请勿重复发送",
-                        error,
-                    ))
-                })?;
-            if let Some(error) = accepted_error {
-                return Err(error);
-            }
+            self.mark_async_question_resolved(&snapshot.conversation.id, id)?;
             return self.snapshot_result();
         }
+        self.interaction_reply_admission(&snapshot, interaction)
+            .map_err(RuntimeError::invalid_message)?;
         if self.try_start_pi_control(Some((id, reply.clone())), false)? {
             return self.snapshot_result();
         }
@@ -465,9 +424,16 @@ impl CoreRuntime {
     }
 }
 
+fn question_submission_id(conversation_id: &str, question_id: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let identity = serde_json::to_vec(&(conversation_id, question_id)).expect("string tuple");
+    format!("question:{:x}", Sha256::digest(identity))
+}
+
 pub(super) fn async_turn_request(snapshot: &ConversationHead, text: String) -> TurnRequest {
     let settings = snapshot.settings.latest(&snapshot.context_runtime_id);
     TurnRequest {
+        question_id: None,
         submission_id: None,
         cohub_source: velune_agent_runtime::cohub::CohubPromptSource::Human,
         source_runtime_id: snapshot.conversation.runtime_id.clone(),
@@ -574,7 +540,7 @@ mod async_question_tests {
         );
         assert_eq!(
             velune_agent_runtime::native::codex_question_reply_text(&text).unwrap(),
-            "Choose\n回答：A\n\nDetails\n回答：my own answer"
+            "Choose\n→ A\n\nDetails\n→ my own answer"
         );
         assert!(
             async_answer_text(

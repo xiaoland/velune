@@ -85,12 +85,20 @@ import VeluneBindings
     let snapshot = RemoteServiceSnapshot(
         version: 1, deviceId: "synthetic-local", controlIngress: true, portForwardIngress: false, portForwards: [], descriptor: descriptor,
         contacts: contacts, members: members,
-        incomingPairings: [], outgoingPairings: [], pending: [], controllers: [
+        incomingPairings: [], outgoingPairings: [], pending: [], outbox: [
+            OutboxItem(id: "message", peerId: "synthetic-rt3", conversationId: "docs", title: "更新文档", kind: .send,
+                       phase: .waiting, preview: "先核对本周的改动，再更新说明。", detail: nil, attempts: 0,
+                       maxAttempts: 4, canCancel: true, needsAttention: false),
+            OutboxItem(id: "stop", peerId: "synthetic-rt3", conversationId: "docs", title: "更新文档", kind: .stop,
+                       phase: .uncertain, preview: "", detail: nil, attempts: 4,
+                       maxAttempts: 4, canCancel: false, needsAttention: true)
+        ], controllers: [
             ControllerStatus(peerId: "synthetic-ipad", phase: .connected, selected: true, foreground: false, paused: false,
                              intentRevision: 1, connectionEpoch: 1, viaDeviceIds: [], errorCode: nil, errorDetail: nil)
         ], network: sampleNetwork, mcpGateway: gateway, resetNotice: nil
     )
     previewHub.installForCheck(snapshot)
+    capture(OutboxController(hub: previewHub), name: "pending-actions", width: 560, height: 480)
     let overview = RemoteDevicesController(hub: previewHub)
     capture(overview, name: "device-settings-light", width: 690, height: 480)
     precondition(deviceButton("安装到 iPad…", in: overview.view) != nil, "设备总览缺少 iPad 安装入口")
@@ -476,7 +484,10 @@ import VeluneBindings
         precondition(menu.itemTitles.contains(L10n.text("在本机撤销信任…")) && menu.itemTitles.contains(L10n.text("在本机移除此设备…")))
     }
     let links = views.compactMap { $0 as? DeviceLink }
-    precondition(links.map(\.title) == ["iPad Air", L10n.text("连接设置"), L10n.text("端口转发"), L10n.text("会话共享"), L10n.text("设备遥测")])
+    precondition(links.map(\.title) == ["iPad Air", L10n.text("连接设置"), L10n.text("待执行操作"), L10n.text("端口转发"), L10n.text("会话共享"), L10n.text("设备遥测")])
+    let arrows = links.dropFirst().compactMap { ($0.subviews.first as? ListValueRow)?.arrangedSubviews.last }
+    precondition(arrows.count == links.count - 1)
+    checkTrailingColumn(arrows, in: view)
     for link in links {
         precondition(link.bounds.width > view.bounds.width * 0.7)
         for x in [2, link.bounds.midX, link.bounds.maxX - 2] {

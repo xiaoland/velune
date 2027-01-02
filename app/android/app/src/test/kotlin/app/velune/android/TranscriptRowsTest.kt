@@ -39,6 +39,49 @@ class TranscriptRowsTest {
     }
 
     @Test
+    fun changingTheTailOfAnIdleReplyPreservesTheParagraphBeingRead() {
+        val rows = transcriptRows(listOf(user, work, reply), emptyMap())
+        // The answer grows below the viewport. Its heading stays in place.
+        fun position(height: Int) = TranscriptReadingPosition().resolve(
+            listOf(VisibleTranscriptRow(reply.key, 820 - height, height), VisibleTranscriptRow(work.key, 820, 110)),
+            0, 930, rows, leading = 1,
+        )
+        assertEquals(2 to -820, position(1000))
+        assertEquals(position(1000), position(1196))
+    }
+
+    @Test
+    fun alternatingShortAndLongAnswersCannotWalkAwayFromTheChosenParagraph() {
+        val position = TranscriptReadingPosition()
+        val previous = reply.copy(key = "previous")
+        val next = reply.copy(key = "next")
+        val rows = transcriptRows(listOf(previous, user, reply, next), emptyMap())
+        fun locate(key: String, offset: Int) = position.resolve(
+            listOf(VisibleTranscriptRow(key, offset, 5200)), 0, 1400, rows, 0,
+        )
+        val chosen = locate(reply.key, -3350)
+        assertEquals(2 to -1850, chosen)
+        repeat(4) {
+            // Reflow leaves only a neighbouring answer visible for a moment.
+            assertEquals(chosen, locate(next.key, -3900))
+            assertEquals(chosen, locate(reply.key, -3350))
+        }
+        position.reset()
+        assertEquals(1 to -1300, locate(next.key, -3900))
+    }
+
+    @Test
+    fun replacingVisibleWorkUsesTheSurvivingMessageAndNeverAnUnrelatedIndex() {
+        val visible = listOf(VisibleTranscriptRow(work.key, -120, 1000), VisibleTranscriptRow(user.key, 880, 210))
+        val next = transcriptRows(listOf(user, reply), emptyMap())
+        assertEquals(1 to -880, TranscriptReadingPosition().resolve(visible, 0, 1080, next, 0))
+        assertEquals(null, TranscriptReadingPosition().resolve(visible, 0, 1080, next.take(1), 0))
+        assertEquals(1 to -1590, TranscriptReadingPosition().resolve(
+            listOf(VisibleTranscriptRow(reply.key, -810, 2400)), 0, 1080, next, 0,
+        ))
+    }
+
+    @Test
     fun answeredWorkRetainsItsOpenOrClosedReadingState() {
         val running = work.copy(running = true, outcome = null)
         val answered = work.copy(replyMessageId = reply.message.id)

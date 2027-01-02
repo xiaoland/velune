@@ -150,7 +150,7 @@ impl Diagnostics {
                     copy.recovery =
                         UserFacing::for_class(copy.title.clone(), class, None, context).recovery;
                 }
-                copy.apply_outcome(&code, context);
+                copy.apply_outcome(class, &code, &phase, context);
                 if code != DISPLAYED_ACTIVITY_CONFLICT {
                     let user_facing = serde_json::to_string(&copy).expect("serialize user-facing text");
                     let origin = diagnostics.origin();

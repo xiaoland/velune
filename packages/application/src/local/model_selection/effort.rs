@@ -1,5 +1,20 @@
 use super::*;
 
+fn reasoning_levels(runtime: &RuntimeInstance, model: &ProviderModel) -> Vec<String> {
+    if runtime.type_id == RuntimeKind::Cohub {
+        return Vec::new();
+    }
+    let declared = if runtime.type_id == RuntimeKind::Pi {
+        pi_declared_levels(model)
+    } else {
+        model.reasoning_levels.clone().unwrap_or_default()
+    };
+    declared
+        .into_iter()
+        .filter(|level| accepts_effort(runtime.type_id, level))
+        .collect()
+}
+
 impl CoreRuntime {
     pub(crate) fn runtime_reasoning_efforts(
         &self,
@@ -17,25 +32,33 @@ impl CoreRuntime {
         runtime: &RuntimeInstance,
         key: &str,
     ) -> Result<Vec<String>, RuntimeError> {
-        let model = self
+        let gateway = self
             .gateways
             .iter()
             .find(|gateway| gateway.id == runtime.gateway_id)
-            .and_then(|gateway| gateway.resolve_configured(key).ok())
-            .map(|resolved| resolved.model())
-            .ok_or_else(|| RuntimeError::invalid("所选会话模型已不存在，请重新选择"))?;
-        if runtime.type_id == RuntimeKind::Cohub {
-            return Ok(Vec::new());
-        }
-        let declared = if runtime.type_id == RuntimeKind::Pi {
-            pi_declared_levels(model)
-        } else {
-            model.reasoning_levels.clone().unwrap_or_default()
-        };
-        Ok(declared
-            .into_iter()
-            .filter(|level| accepts_effort(runtime.type_id, level))
-            .collect())
+            .ok_or_else(|| RuntimeError::not_found("网关", &runtime.gateway_id))?;
+        let model = gateway
+            .resolve_dispatch(key)
+            .map_err(|reason| reason.failure())?
+            .model();
+        Ok(reasoning_levels(runtime, model))
+    }
+
+    pub(in crate::local) fn configured_reasoning_efforts(
+        &self,
+        runtime: &RuntimeInstance,
+        key: &str,
+    ) -> Result<Vec<String>, RuntimeError> {
+        let gateway = self
+            .gateways
+            .iter()
+            .find(|gateway| gateway.id == runtime.gateway_id)
+            .ok_or_else(|| RuntimeError::not_found("网关", &runtime.gateway_id))?;
+        let model = gateway
+            .resolve_configured(key)
+            .map_err(RuntimeError::invalid)?
+            .model();
+        Ok(reasoning_levels(runtime, model))
     }
 
     fn cached_effort_levels(
@@ -60,13 +83,9 @@ impl CoreRuntime {
             }
             _ => None,
         };
-        match self.observed_model_catalog(runtime, space, agent.cloned(), catalog_model) {
-            CatalogLookup::Fresh(observed) if observed.failed.is_none() => levels(&observed.models),
-            CatalogLookup::Fresh(_)
-            | CatalogLookup::Stale(_)
-            | CatalogLookup::Failed(_)
-            | CatalogLookup::Unknown => None,
-        }
+        let observed =
+            self.observed_model_catalog(runtime, space, agent.cloned(), catalog_model)?;
+        levels(observed.fresh_models()?)
     }
 
     pub(in crate::local) fn known_effort_levels(

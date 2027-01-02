@@ -81,8 +81,11 @@ extension ConversationStore {
     func enqueueSnapshot(_ name: Operation, _ operation: @escaping () throws -> SnapshotResult, scope: ProjectionScope,
                                  prepare: () -> Void = {}, consumeReceipt: ((Result<SnapshotResult, Error>) -> Void)? = nil,
                                  onRejected: ((Error) -> Void)? = nil, onFailure: ((Error) -> Void)? = nil,
+                                 presentFailure: ((Error) -> Bool)? = nil,
+                                 reportsFailure: Bool = true,
                                  completion: @escaping (SnapshotResult) -> Void = { _ in }) -> Bool {
-        enqueue(name, operation, prepare: prepare, consumeReceipt: consumeReceipt, onRejected: onRejected, onFailure: onFailure) { [weak self] value in
+        enqueue(name, operation, prepare: prepare, consumeReceipt: consumeReceipt, onRejected: onRejected, onFailure: onFailure,
+                presentFailure: presentFailure, reportsFailure: reportsFailure) { [weak self] value in
             self?.applySnapshotResult(value, scope: scope)
             completion(value)
         }
@@ -127,11 +130,13 @@ extension ConversationStore {
 
     /// Rejection is synchronous. An admitted request delivers its receipt even after the tab
     /// is gone. Only the current view may apply the result or present an error.
+    /// Pass `reportsFailure: false` when the receipt consumer settles and reports the failure itself.
     @discardableResult
     func enqueue<T: Sendable>(_ name: Operation, _ operation: @escaping () throws -> T,
                                       prepare: () -> Void = {}, consumeReceipt: ((Result<T, Error>) -> Void)? = nil,
                                       onRejected: ((Error) -> Void)? = nil, onFailure: ((Error) -> Void)? = nil,
-                                      presentFailure: ((Error) -> Bool)? = nil, apply: @escaping (T) -> Void) -> Bool {
+                                      presentFailure: ((Error) -> Bool)? = nil,
+                                      reportsFailure: Bool = true, apply: @escaping (T) -> Void) -> Bool {
         guard checkAdmission(name, onRejected: onRejected) else { return false }
         prepare()
         let revision = generation
@@ -150,7 +155,7 @@ extension ConversationStore {
                 switch result {
                 case .success(let value): apply(value)
                 case .failure(let failure):
-                    if (failure as? TransportError)?.isSubmissionCancelled != true {
+                    if (failure as? TransportError)?.isSubmissionCancelled != true, reportsFailure {
                         self.recordProblem(failure, source: L10n.text(name.rawValue), presentWindow: presentFailure?(failure))
                     }
                     onFailure?(failure)

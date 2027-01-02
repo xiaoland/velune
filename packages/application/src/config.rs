@@ -2,7 +2,14 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use velune_agent_runtime::model_projection::PiModelProjection;
+use velune_application_api::ManagedModelUnavailableReason as Reason;
 pub use velune_application_api::config::*;
+
+mod mapping;
+pub(crate) use mapping::*;
+
+#[cfg(test)]
+mod tests;
 
 fn enabled_by_default() -> bool {
     true
@@ -285,7 +292,7 @@ impl GatewayConfig {
     pub fn resolve_dispatch(
         &self,
         model_record_key: &str,
-    ) -> Result<ResolvedProviderModel<'_>, &'static str> {
+    ) -> Result<ResolvedProviderModel<'_>, Reason> {
         let summary = crate::GatewaySummary::from(self);
         let unavailable = |key: &str| {
             velune_application_api::managed_model_unavailability(
@@ -294,11 +301,14 @@ impl GatewayConfig {
                 key,
             )
         };
-        use velune_application_api::ManagedModelUnavailableReason as Reason;
         match unavailable(model_record_key) {
-            Some(Reason::ProviderDisabled) => return Err("provider is disabled"),
-            Some(Reason::RouteDisabled) => return Err("model route is disabled"),
-            Some(Reason::NoAvailableMembers) => return Err("model route has no available target"),
+            Some(
+                reason @ (Reason::ProviderDisabled
+                | Reason::RouteDisabled
+                | Reason::NoAvailableMembers),
+            ) => {
+                return Err(reason);
+            }
             Some(Reason::Missing) | None => {}
         }
         // A route may lead with a member whose provider is disabled.
@@ -307,8 +317,8 @@ impl GatewayConfig {
             .iter()
             .find(|key| unavailable(key).is_none())
             .or(keys.first())
-            .ok_or("model route has no target")?;
-        self.configured_member(key)
+            .ok_or(Reason::NoAvailableMembers)?;
+        self.configured_member(key).map_err(|_| Reason::Missing)
     }
 
     /// The model a key names, whether or not it may run now. Descriptions and stable
@@ -747,49 +757,4 @@ impl From<velune_application_api::ProviderModel> for ProviderModel {
             pi_projection: None,
         }
     }
-}
-pub(crate) fn gateway_execution_backend(
-    value: &ExecutionBackend,
-) -> velune_gateway::ExecutionBackend {
-    match value {
-        ExecutionBackend::Http => velune_gateway::ExecutionBackend::Http,
-        ExecutionBackend::ClaudeCli { binary } => velune_gateway::ExecutionBackend::ClaudeCli {
-            binary: binary.clone(),
-        },
-        ExecutionBackend::AntigravityCli { .. } | ExecutionBackend::DevinCli { .. } => {
-            velune_gateway::ExecutionBackend::AcpCli
-        }
-    }
-}
-pub(crate) fn gateway_request_profile(value: RequestProfile) -> velune_gateway::RequestProfile {
-    match value {
-        RequestProfile::Native => velune_gateway::RequestProfile::Native,
-        RequestProfile::CodexResponses => velune_gateway::RequestProfile::CodexResponses,
-        RequestProfile::KimiCoding => velune_gateway::RequestProfile::KimiCoding,
-        RequestProfile::ArkCoding => velune_gateway::RequestProfile::ArkCoding,
-    }
-}
-pub(crate) fn kimi_region(endpoint: &str) -> Option<&'static str> {
-    match endpoint {
-        "https://api.kimi.com/coding/" | "https://api.kimi.com/coding" => Some("mainland-cn"),
-        "https://api.kimi.ai/coding/" | "https://api.kimi.ai/coding" => Some("global"),
-        _ => None,
-    }
-}
-
-pub(crate) fn kimi_quota_region(endpoint: &str) -> Option<&'static str> {
-    kimi_region(endpoint).or_else(|| {
-        endpoint
-            .trim_end_matches('/')
-            .strip_suffix("/v1")
-            .and_then(kimi_region)
-    })
-}
-
-pub(crate) fn ark_endpoint(endpoint: &str, protocol: &Protocol) -> bool {
-    endpoint.trim_end_matches('/')
-        == match protocol {
-            Protocol::Messages => "https://ark.cn-beijing.volces.com/api/coding",
-            _ => "https://ark.cn-beijing.volces.com/api/coding/v3",
-        }
 }

@@ -55,17 +55,15 @@ impl Application {
                 conversation_id,
                 project,
                 model_id,
+                mode,
             } => Response::ReadRuntimeModels(self.standard(|core| {
-                core.runtime_models_for(
+                core.read_runtime_model_observation(
                     &runtime_id,
                     conversation_id.as_deref(),
                     project.as_deref(),
                     model_id.as_deref(),
+                    mode,
                 )
-                .map(|models| velune_application_api::RuntimeModelCatalog {
-                    models: models.into_parts().0,
-                    ..Default::default()
-                })
             })?),
             Conversations::OpenConversation { .. } => {
                 return Err(Error::invalid("会话刷新由历史线程执行"));

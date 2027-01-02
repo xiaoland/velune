@@ -87,6 +87,7 @@ struct MessageEdit {
         case forked(SnapshotResult)
         case historyChanged(String)
         case failed(String)
+        case unconfirmed(String)
 
         static func failure(_ problem: AppProblem) -> Self {
             problem.isEditHistoryConflict ? .historyChanged(problem.detail) : .failed(problem.detail)

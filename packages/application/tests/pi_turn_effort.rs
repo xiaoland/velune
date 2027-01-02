@@ -41,6 +41,7 @@ fn choice(app: &ApplicationService, id: Option<&str>) -> NextTurn {
             conversation_id: id.map(str::to_owned),
             project: None,
             model_id: None,
+            mode: Default::default(),
         },
     ) else {
         panic!("expected model catalog");
@@ -58,7 +59,7 @@ fn choice(app: &ApplicationService, id: Option<&str>) -> NextTurn {
         panic!("expected composer basis");
     };
     let mut input = basis.input;
-    input.catalog = Some(models.models);
+    input.catalog = models.fresh_models().map(<[_]>::to_vec);
     resolve_next_turn(input)
 }
 

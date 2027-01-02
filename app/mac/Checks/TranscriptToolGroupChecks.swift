@@ -4,6 +4,32 @@ import VeluneBindings
 import VeluneTranscriptModel
 
 extension TranscriptTableController {
+    /// A still pointer sends no mouse event, so scrolling itself must end the hover.
+    private static func checkHoverEndsWhenContentScrollsAway() {
+        let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 200, height: 100))
+        let content = NSView(frame: NSRect(x: 0, y: 0, width: 200, height: 600))
+        let row = NSView(frame: NSRect(x: 0, y: 40, width: 200, height: 24))
+        content.addSubview(row)
+        scroll.documentView = content
+        let window = NSWindow(contentRect: scroll.frame, styleMask: .borderless, backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = scroll
+        defer { window.close() }
+        scroll.contentView.scroll(to: .zero)
+        var hovered = false
+        let hover = HoverTracking(row) { hovered = $0 }
+        for _ in 0..<3 { hover.update() }
+        precondition(row.trackingAreas.filter { $0.owner === hover }.count == 1, "滚动重算时不能重复创建 hover 监听区")
+        let pointer = row.convert(NSPoint(x: 20, y: 12), to: nil)
+        hover.pointerForCheck = pointer
+        hover.mouseEntered(with: NSEvent.enterExitEvent(with: .mouseEntered, location: pointer, modifierFlags: [], timestamp: 0,
+            windowNumber: window.windowNumber, context: nil, eventNumber: 0, trackingNumber: 0, userData: nil)!)
+        scroll.contentView.scroll(to: NSPoint(x: 0, y: 4))
+        precondition(hovered, "指针仍在行内时应保留 hover")
+        scroll.contentView.scroll(to: NSPoint(x: 0, y: 30))
+        precondition(!hovered, "内容滚离静止的指针后应立即结束 hover")
+    }
+
     static func checkToolGroupPresentation() {
         let model = TranscriptModel()
         let controller = TranscriptTableController()
@@ -147,6 +173,7 @@ extension TranscriptTableController {
         disclosure.setHoveredForCheck(true)
         capture("tool-groups-hover")
         disclosure.setHoveredForCheck(false)
+        checkHoverEndsWhenContentScrollsAway()
         precondition(window.makeFirstResponder(disclosure) && window.firstResponder === disclosure)
         capture("tool-groups-focus")
         controller.setFindQuery("synthetic error")

@@ -4,6 +4,7 @@ import app.velune.bindings.application.ComposerTargetChoices
 import app.velune.bindings.application.NextTurn
 import app.velune.bindings.application.ProviderSummary
 import app.velune.bindings.application.RuntimeModel
+import app.velune.bindings.application.RuntimeModelCatalog
 import app.velune.bindings.application.TurnChoice
 import app.velune.bindings.conversation.ModelSelection
 
@@ -18,6 +19,7 @@ data class TurnExecutionState(
     val switchingRuntime: Boolean = false,
     val explicitTurnChoice: TurnChoice? = null,
     val nextTurn: NextTurn? = null,
+    val modelObservation: RuntimeModelCatalog? = null,
     val catalogModels: List<RuntimeModel> = emptyList(),
     val providers: List<ProviderSummary> = emptyList(),
     val loadingModelCatalog: Boolean = false,
@@ -30,7 +32,7 @@ data class TurnExecutionState(
     val selection: ModelSelection? get() = explicitTurnChoice?.model
 }
 
-internal enum class ExecutionSettingsAccess { EDITABLE, READ_ONLY, BUSY, UPLOADING }
+internal enum class ExecutionSettingsAccess { EDITABLE, OWNER_SETTINGS, READ_ONLY, BUSY, UPLOADING }
 
 internal data class ExecutionSettingsState(
     val turn: TurnExecutionState,
@@ -48,14 +50,17 @@ internal data class ExecutionSettingsState(
             loading: Boolean,
             catalogFailure: String?,
             providers: List<ProviderSummary> = emptyList(),
+            observation: RuntimeModelCatalog? = null,
         ) = ExecutionSettingsState(
             turn = TurnExecutionState(
                 selectedRuntimeId = runtime,
                 canSwitch = true,
                 explicitTurnChoice = choice,
                 nextTurn = next,
-                loadingModelCatalog = loading,
-                modelCatalogFailure = catalogFailure,
+                modelObservation = observation,
+                loadingModelCatalog = observation?.attempt != null || loading,
+                modelCatalogFailure = catalogFailure ?: observation?.failure?.cause?.message,
+                modelCatalogNote = observation.catalogCaption(),
                 providers = providers,
             ),
             access = if (locked) ExecutionSettingsAccess.BUSY else ExecutionSettingsAccess.EDITABLE,
@@ -66,6 +71,7 @@ internal data class ExecutionSettingsState(
 internal fun ConversationState.executionSettings() = ExecutionSettingsState(
     turn = execution,
     access = when {
+        controls.externalController?.usesOwnerSettings == true -> ExecutionSettingsAccess.OWNER_SETTINGS
         !canEditDraft -> ExecutionSettingsAccess.READ_ONLY
         submittingTurn -> ExecutionSettingsAccess.BUSY
         composer.uploadingAttachment -> ExecutionSettingsAccess.UPLOADING
@@ -73,3 +79,20 @@ internal fun ConversationState.executionSettings() = ExecutionSettingsState(
     },
     failure = composer.failure,
 )
+
+internal fun ConversationState.withRuntime(runtime: String) = if (runtime == execution.selectedRuntimeId) this else
+    copy(
+        execution = execution.copy(
+            selectedRuntimeId = runtime,
+            nextTurn = null,
+            explicitTurnChoice = null,
+            firstTurnChoices = null,
+            catalogModels = emptyList(),
+            modelObservation = null,
+            modelCatalogNote = null,
+            providers = emptyList(),
+            loadingModelCatalog = false,
+            modelCatalogFailure = null,
+        ),
+        composer = composer.copy(ready = false),
+    )

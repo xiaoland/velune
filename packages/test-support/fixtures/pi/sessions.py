@@ -14,7 +14,17 @@ def native_source(flag):
  return path,header
 if '--inspect-session' in sys.argv:
  source,header=native_source('--inspect-session')
- history=json.loads(root.joinpath(source.stem+'-history.json').read_text())
+ path=root.joinpath(source.stem+'-history.json')
+ if not path.exists() and (root/'gate').read_text().startswith('fork-plan'):
+  # Rebuilt Pi history is an SDK journal, without a synthetic sidecar.
+  messages=[]
+  for entry in map(json.loads,source.read_text().splitlines()[1:]):
+   if entry['type']!='message': continue
+   message=entry['message']
+   message['id']='pi:'+header['id']+':'+entry['id']+':0'
+   messages.append(message)
+  path.write_text(json.dumps({'cwd':header['cwd'],'messages':messages}))
+ history=json.loads(path.read_text())
  # These synthetic journals have one entry per message, without tool calls.
  ranges=[]
  start=0
@@ -34,6 +44,11 @@ if '--inspect-session' in sys.argv:
   title=root/(source.stem+'-mcp-name')
   history['summary']={'path':str(source),'sessionId':header['id'],'cwd':header['cwd'],'name':title.read_text() if title.exists() else 'Synthetic'}
  print(json.dumps(history))
+elif '--export-context' in sys.argv and (root/'gate').read_text().startswith('fork-plan'):
+ source,_=native_source('--export-context')
+ history=json.loads((root/(source.stem+'-history.json')).read_text())
+ messages=[{'role':message['role'],'content':[{'type':'text','text':message['content']}]} for message in history['messages'][:2]]
+ print(json.dumps({'messages':messages}))
 elif '--rename-session' in sys.argv:
  source,_=native_source('--rename-session')
  (root/(source.stem+'-mcp-name')).write_text(json.load(sys.stdin)['title'])
@@ -42,7 +57,9 @@ elif '--rename-session' in sys.argv:
 elif '--fork-session' in sys.argv:
  request=json.load(sys.stdin)
  mode=(root/'gate').read_text()
- if mode=='mcp-management':
+ if mode=='mcp-management' or mode.startswith('fork-plan'):
+  if mode=='fork-plan-reject':
+   print(json.dumps({'error':'synthetic explicit refusal','code':'fork_rejected'})); sys.exit(0)
   if request['position']=='turn':
    assert request['entryId']=='prefix-user' and request['throughEntryId']=='prefix-reply'
   source,header=native_source('--fork-session')
@@ -90,7 +107,10 @@ else:
   (root/'entered-index').touch()
   while (root/'hold-index').exists(): __import__('time').sleep(.005)
  request=json.load(sys.stdin); wanted=set(request['want']); files=[]
- for name in ['edit','other','fork','fork-other']:
+ names=['edit','other','fork','fork-other']
+ if (root/'gate').read_text().startswith('fork-plan'):
+  names=sorted({path.stem for path in root.glob('*.jsonl')})
+ for name in names:
   path=root/(name+'.jsonl')
   if not path.is_file() or path.is_symlink(): continue
   header=json.loads(path.read_text().splitlines()[0])

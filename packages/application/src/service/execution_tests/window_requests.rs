@@ -146,6 +146,7 @@ fn watched_codex_page_receives_final_reply_after_idle() {
         list: None,
         composer: None,
         conversations: vec![ConversationWatch {
+            observation_cursor: 0,
             runtime_id: "codex".into(),
             conversation_id: WINDOW_CONVERSATION.into(),
             since,
@@ -213,7 +214,7 @@ fn watched_codex_page_receives_final_reply_after_idle() {
             history_completion: app.sender.clone(),
             dispatch: tracing::dispatcher::get_default(Clone::clone),
             span: tracing::Span::none(),
-            reply,
+            reply: reply.into(),
         }))
         .unwrap();
     let text = "final reply written after the turn stopped";
@@ -265,6 +266,7 @@ fn watched_codex_page_receives_final_reply_after_idle() {
         unreachable!();
     };
     conversations.push(ConversationWatch {
+        observation_cursor: 0,
         runtime_id: "codex".into(),
         conversation_id: WINDOW_CONVERSATION.into(),
         since: idle.cursor,

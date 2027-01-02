@@ -15,8 +15,6 @@ final class ExecutionPickerViewController: UIViewController, UICollectionViewDel
     private lazy var locationRow = UIStackView(arrangedSubviews: [location, locationDetail])
     private var locations: [ComposerExecutionLocation] = []
     private var pendingModel: ExecutionModelWait<ComposerModelCatalog.Target, ModelSelection?>?
-    private var reloadingModels = false
-    private var modelsReloaded = false
     private let search = UISearchTextField()
     private let list = WorkspacePanelList()
     private let note = UILabel()
@@ -171,28 +169,9 @@ final class ExecutionPickerViewController: UIViewController, UICollectionViewDel
     }
 
     private func reloadModels() {
-        guard !reloadingModels else { return }
-        reloadingModels = true
-        modelsReloaded = false
-        refresh()
-        let target = model.composer.catalogTarget
         Task { [weak self] in
             guard let self else { return }
-            let started = ContinuousClock.now
-            await model.composer.loadModels()
-            let remaining = Duration.milliseconds(600) - started.duration(to: .now)
-            if remaining > .zero { try? await Task.sleep(for: remaining) }
-            guard !Task.isCancelled else { return }
-            reloadingModels = false
-            if model.composer.catalogTarget == target, model.composer.catalog.catalogFailure == nil {
-                modelsReloaded = true
-                Task { [weak self] in
-                    try? await Task.sleep(for: .milliseconds(1200))
-                    guard let self, modelsReloaded else { return }
-                    modelsReloaded = false
-                    refresh()
-                }
-            }
+            await model.composer.loadModels(mode: .refresh)
             refresh()
         }
     }
@@ -307,24 +286,8 @@ final class ExecutionPickerViewController: UIViewController, UICollectionViewDel
         list.apply(sections)
         let composer = model.composer
         let lock = ExecutionMenu.readOnlyReason(model)
-        let catalog: String?
-        if reloadingModels {
-            catalog = L10n.text("正在重新读取模型…")
-        } else if modelsReloaded {
-            catalog = L10n.text("模型已重新读取")
-        } else if composer.catalog.loading {
-            catalog = L10n.text("正在读取代理的模型…")
-        } else if let failure = composer.catalog.catalogFailure {
-            catalog = L10n.text("无法读取代理的模型：{value}", failure)
-        } else if composer.modelUnavailable {
-            let detail = composer.nextTurn?.unavailableModelMessage ?? L10n.text("所选模型不可用，请重新选择。")
-            catalog = detail
-        } else if sections.isEmpty {
-            catalog = L10n.text("没有匹配的模型。")
-        } else {
-            catalog = nil
-        }
-        let text = [lock, catalog, composer.catalog.staleNote].compactMap { $0 }.joined(separator: "\n")
+        let detail = composer.modelUnavailable ? composer.nextTurn?.unavailableModelMessage : nil
+        let text = [lock, composer.catalog.staleNote, detail].compactMap { $0 }.joined(separator: "\n")
         if note.text != text { note.text = text }
         note.isHidden = text.isEmpty
     }

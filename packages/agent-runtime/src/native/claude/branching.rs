@@ -11,21 +11,20 @@ impl NativeSession {
             .as_deref()
             .ok_or_else(|| Error::new("没有原生会话身份"))?;
         let snapshot = self.snapshot.as_ref().expect("branched snapshot");
-        let at = snapshot.messages[index]
-            .branch_point
-            .clone()
-            .ok_or_else(|| Error::new("Claude Code 不能替换会话的第一条消息"))?;
-        if snapshot.messages[index + 1..]
-            .iter()
-            .flat_map(|message| &message.blocks)
-            .any(|block| matches!(block, MessageBlock::ContextCompaction { .. }))
-        {
-            return Err(Error::with_code(
-                "所选消息之后有 Claude 上下文压缩，需要从原始历史重建",
-                "claude_replay_boundary_unavailable",
-            ));
-        }
-        self.claude_require_replay_boundary(from, &at, None)?;
+        let at = ClaudeEditPoints::new(snapshot)
+            .before(index)
+            .ok_or_else(|| {
+                Error::with_code(
+                    "所选位置已移出 Claude 当前原生上下文，需要从历史重建",
+                    "claude_replay_boundary_unavailable",
+                )
+            })?
+            .to_owned();
+        // 这里只准备下一次启动参数，尚未写入原会话，读不到截点时可以从历史重建。
+        self.claude_require_replay_boundary(from, &at, None)
+            .map_err(|error| {
+                Error::with_code(error.detail(), "claude_replay_boundary_unavailable")
+            })?;
         match placement {
             EditPlacement::InPlace => {
                 self.claude.start = ClaudeStart::ResumeAt { at };
@@ -67,7 +66,10 @@ impl NativeSession {
                 "claude_replay_boundary_unavailable",
             )
         })?;
-        self.claude_require_replay_boundary(&from, &at, Some(selected))?;
+        self.claude_require_replay_boundary(&from, &at, Some(selected))
+            .map_err(|error| {
+                Error::with_code(error.detail(), "claude_replay_boundary_unavailable")
+            })?;
         let id = claude_uuid()?;
         let cwd = snapshot.conversation.cwd.as_deref().map(PathBuf::from);
         let runtime_id = snapshot.conversation.runtime_id.clone();
@@ -103,5 +105,34 @@ impl NativeSession {
             ));
         }
         Ok(())
+    }
+}
+
+/// The visible history supplies a candidate. The adapter still checks the
+/// actual native replay log before writing.
+pub struct ClaudeEditPoints<'a> {
+    snapshot: &'a ConversationSnapshot,
+    last_compaction: Option<usize>,
+}
+
+impl<'a> ClaudeEditPoints<'a> {
+    pub fn new(snapshot: &'a ConversationSnapshot) -> Self {
+        let last_compaction = snapshot.messages.iter().rposition(|message| {
+            message
+                .blocks
+                .iter()
+                .any(|block| matches!(block, MessageBlock::ContextCompaction { .. }))
+        });
+        Self {
+            snapshot,
+            last_compaction,
+        }
+    }
+
+    pub fn before(&self, index: usize) -> Option<&'a str> {
+        let at = self.snapshot.messages.get(index)?.branch_point.as_deref()?;
+        self.last_compaction
+            .is_none_or(|last| last <= index)
+            .then_some(at)
     }
 }

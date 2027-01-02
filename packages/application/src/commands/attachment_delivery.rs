@@ -188,6 +188,7 @@ impl Application {
             | Response::ForkConversation(result)
             | Response::Cancel(result)
             | Response::StopSubAgents(result)
+            | Response::TakeoverConversation(result)
             | Response::SetConversationHandoff(result)
             | Response::OpenSideChat(result)
             | Response::SendSideChat(result)

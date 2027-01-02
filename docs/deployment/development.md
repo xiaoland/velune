@@ -67,6 +67,8 @@ Mac 开发版和 Apple Silicon 上的 iOS 模拟器 Debug 包使用 Clang 缓存
 
 本机开发版和日常版使用钥匙串中有效的 Apple Development 身份签名，应用、动态库和内置助手使用同一个证书。自动选择先按签名主体排序，再按 SHA-1 排序，以便同一主体的证书续期时延续签名身份。需要指定证书时，用 `security find-identity -v -p codesigning` 查看候选，在本机环境中设定 `VELUNE_CODESIGN_IDENTITY` 为所选证书的 40 位 SHA-1。缺少有效身份时，在 Xcode 的 Settings > Accounts > Manage Certificates 检查证书与本机私钥。证书或对应用的系统授权发生变化时，以 macOS 的实际提示为准。GitHub Actions 的无证书验收与发布流程显式使用 ad-hoc。
 
+不在本机编译也能运行开发版。`PR native consumers` 会上传 `velune-macos-dev`，保留 7 天。用 `gh run download <run> -n velune-macos-dev` 下载，以 `ditto -x -k` 解压，再运行 `python3 scripts/adopt-macos-app.py <应用路径>`。脚本把应用绑定到当前工作树的签名槽位，用本机身份重签后放到开发构建的位置，并留下随包的启动器窗口工具，启动时不必再编译。之后照常用[启动器](../../scripts/macos-dev.py)启动。
+
 - **签名槽位**使用 `local.velune.development.dev1`、`local.velune.development.dev2`、`local.velune.development.dev3` 三个固定身份。`~/Library/Application Support/Velune/DevelopmentSigning/` 记录工作树和最近使用时间。优先复用原槽位，其次用未登记或原工作树已移除的空闲槽位，再回收最久未使用的空闲槽位。
 - 为避免**启动冲突**，分配与启动共用槽位锁，跳过正在使用的槽位。只剩正在构建或启动的槽位时等待。三个槽位都在运行时先退出一个实例。工作树移动或被回收槽位后先重建，移除工作树前用[启动器](../../scripts/macos-dev.py)退出实例。
 - **数据隔离**按工作树的 scope 生效。数据、配对、运行副本和回执各自独立，默认数据目录为 `~/.velune-dev/<scope>`。同一系统用户仍共享钥匙串。使用日常状态副本时，发送前核对实际代理和账户。桌面验收助手从系统数据卷启动，源码和产物可放外置盘。启动回执只确认进程身份，界面另行验收。
@@ -75,7 +77,7 @@ Mac 开发版和 Apple Silicon 上的 iOS 模拟器 Debug 包使用 Clang 缓存
 
 ## Linux 远端构建
 
-在主检出的 `.svc.env.local` 按优先顺序设置逗号分隔的 SSH 别名，例如 `VELUNE_REMOTE_BUILD_HOST=builder-a,builder-b`，也可只填一台。关联工作树继承该值，可用工作树自己的 `.svc.env.local` 或同名环境变量覆盖。每个别名都必须能通过 `ssh -o BatchMode=yes <别名> true` 免交互连接。
+在主检出的 `.svc.env.local` 按优先顺序设置逗号分隔的 SSH 别名，例如 `VELUNE_REMOTE_BUILD_HOST=builder-a,builder-b`，也可只填一台。关联工作树继承该值，可用工作树自己的 `.svc.env.local` 或同名环境变量覆盖。每个别名都必须能通过 `ssh -o BatchMode=yes <别名> true` 免交互连接。Apple 作业启动需要 20 GiB 可用空间，空间不足的主机会被跳过。
 
 构建选择第一台可达且构建锁空闲的主机。可达的主机都忙时，在其中优先级最高的主机上排队。相同配置下，连续构建优先复用第一台主机的缓存。探测每台最多等 8 秒，作业仍以该主机的构建锁串行化。全部不可达时报错停止，不会改在 Mac 上编译。Mac 的内存留给 Swift 编译和日常使用。远端作业开始后 SSH 中断会使作业失败。必须在 macOS 上运行的测试用 `VELUNE_REMOTE_BUILD_HOST=local` 单次补测，照常排队等待本机资源。
 
@@ -115,9 +117,9 @@ Cargo 和 Android 在每台主机共用 `~/velune-remote/build.lock`，按登记
 
 ### Apple 应用开发构建
 
-`svc run build-macos` 的开发配置使用同一远端主机池。原生缓存未命中时，Linux 用 Rust Apple target 和 Zig 交叉编译 Rust、RelayKit Go 与 C 依赖。Rustc 生成的最终链接参数、对象、依赖归档及导出符号清单回到当前工作树，Mac 用本机 Apple SDK 完成 dylib 与 `velune` helper 链接，再沿用 UniFFI、Swift、签名及应用打包流程。交叉编译目录只使用空 SDKROOT，不向 Linux 同步 Xcode 或 Apple SDK 文件。最低版本为 macOS 15.0。
+Mac 开发包的远端路线已通过链接、签名、核验和启动验收。Agent 的开发构建默认使用，避免 Rust 编译把 Mac 挤进换页；小改动的总耗时会比本机增量编译长。用户在终端构建时默认走本机。`VELUNE_APPLE_REMOTE_BUILD` 设为 `1` 或 `0` 可显式选择。远端排队、编译和回传都在申请 Mac 内存额度之前完成，`svc run build-macos` 使用同一远端主机池。原生缓存未命中时，Linux 用 Rust Apple target 和 Zig 交叉编译 Rust、RelayKit Go 与 C 依赖。Rustc 生成的最终链接参数、对象、依赖归档及导出符号清单回到当前工作树，Mac 用本机 Apple SDK 完成 dylib 与 `velune` helper 链接，再沿用 UniFFI、Swift、签名及应用打包流程。交叉编译目录只使用空 SDKROOT，不向 Linux 同步 Xcode 或 Apple SDK 文件。最低版本为 macOS 15.0。
 
-Linux 使用官方 Zig 0.15.2 x86_64 归档（校验 SHA-256），首次缺失时在持有构建锁的情况下安装到 `~/velune-remote/apple-tools`；Rust target 由 rustup 补齐。链接输入随工作树的 Cargo `target` 回收，Mac 复用 `build-output/apple-native` 中的上次输入，通过 rsync 差量回传。共享 Mac 原生缓存键包含实际选中的远端 Rust、Go、Zig 工具链身份。构建时远端磁盘接近空间下限会停止。发行构建及显式 `VELUNE_REMOTE_BUILD_HOST=local` 使用原本机编译入口，并受本机准入限制。
+Linux 使用官方 Zig 0.15.2 x86_64 归档（校验 SHA-256），首次缺失时在持有构建锁的情况下安装到 `~/velune-remote/apple-tools`；Rust target 由 rustup 补齐。链接输入随工作树的 Cargo `target` 回收，Mac 复用 `build-output/apple-native` 中的上次输入，通过 rsync 差量回传。共享 Mac 原生缓存键包含实际选中的远端 Rust、Go、Zig 工具链身份。Apple 作业取得构建锁后要求至少 20 GiB 可用空间，编译期间低于远端共享空间下限即停止。冷编译约需 11 GiB，产物及增量缓存随正常回收规则管理。未启用开关的开发构建与发行构建仍沿用原入口，受本机准入限制。iOS 入口暂未启用。
 
 ### Android
 
@@ -184,6 +186,7 @@ command -v agent-build
 Cage 发起的 Mac 本机构建、显式 `agent-build` 和 `admit` 由 `host_admission.py` 在同一主机状态目录登记并决策，然后取得各自的工作树锁。Mac 本机资源准入按下列规则执行。
 
 - 可用内存采用 `vm_stat` 的 free、inactive、speculative、purgeable 页。扣除 1.5 GiB 系统预留（`VELUNE_ADMISSION_RESERVE_GIB` 可配置），再扣除每项活动租约尚未兑现的 `max(0, 预估峰值 − 当前进程树 physical footprint)`。已经体现在可用内存中的占用不再扣一次。内存预估沿用命令分类和实际观测峰值。
+- 用户 5 分钟内操作过键盘或鼠标时，agent 的单个构建也要放得进可用内存才启动，否则等内存足够或用户离开。后到的小任务不必等它。用户优先任务和终端里的构建不受此限。
 - 并发准入要求内存余量足够、pressure < 4、memory level > 10%、实测 swapout < 32 MiB/s、swapin + swapout < 64 MiB/s，以及 Mach CPU tick 间隔采样显示至少 1 核空闲。pressure 为 2 且只有残留 swap 时仍可并行。压缩与解压速率只记录，不参与判断：这台 Mac 开机 20 天平均约 650 MiB/s，单个构建期间中位数约 2700 MiB/s。首项任务可超出内存预算启动；已运行任务的预估合计不超过 1 GiB 时，第一项大任务同样可以启动。首项任务保留原来的严重压力及接近 swap 上限时的抖动等待。`--memory-only` 和默认包离屏检查也参与资源调度。
 - 按登记顺序优先准入。队首资源不足时允许后来的可容纳任务通过，等待 400 秒后停止插队，让正在运行的任务释放资源。该上限取自 2026-12-30 至 2027-01-01 压力采样中 610 个重型租约连续区段的 P90（约 393 秒），区段由 label/cost 的持续出现推断。它限制插队时间，队首仍需等到资源满足。
 - `--user-priority` 登记后阻止新 agent 准入，等当前任务全部结束后优先启动，运行结束后再恢复普通准入。仅用户手动日常版重装可使用此参数。Agent 不得使用此参数或借用带该参数的任务。

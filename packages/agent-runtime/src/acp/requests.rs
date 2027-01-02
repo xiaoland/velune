@@ -195,12 +195,14 @@ impl Client {
                 self.withdraw_input(id);
             }
             self.cancel_permissions()?;
-            if let Some(detail) = &end.notice {
-                if end.rejected_message_id.is_none()
-                    && let Some(limit) = limit
-                {
-                    self.record_rate_limit(limit);
-                }
+            if end.rejected_message_id.is_none()
+                && let Some(limit) = limit
+            {
+                self.record_rate_limit(limit);
+            }
+            if let Some((failure, detail)) = &end.failure {
+                self.failure(*failure, detail.clone());
+            } else if let Some(detail) = &end.notice {
                 self.notice(detail);
             }
             // A mid-turn prompt has its own acknowledgement, sometimes

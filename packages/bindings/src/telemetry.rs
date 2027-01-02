@@ -1,8 +1,8 @@
 use crate::BindingError;
 use std::{path::Path, sync::Arc};
 use velune_application_api::{
-    ComposerCatalog, ComposerPlan, ComposerRuntimeChoice, ComposerTargetBasis,
-    ComposerTargetChoices, Failure, FailureClass, PreparedComposerTarget, RuntimeComposerChoices,
+    ComposerPlan, ComposerRuntimeChoice, ComposerTargetBasis, ComposerTargetChoices, Failure,
+    FailureClass, PreparedComposerTarget, RuntimeComposerChoices, RuntimeModelCatalog,
 };
 use velune_telemetry::{
     TelemetryExportHealth, TelemetryPreference, TelemetryPreparation, TelemetryProfile,
@@ -63,7 +63,7 @@ impl VeluneTelemetry {
         &self,
         prepared: PreparedComposerTarget,
         choices: Option<ComposerTargetChoices>,
-        catalog: ComposerCatalog,
+        catalog: Option<RuntimeModelCatalog>,
         reuse_preference: bool,
     ) -> Option<ComposerPlan> {
         tracing::dispatcher::with_default(&self.owner.dispatch(), || {
@@ -80,7 +80,7 @@ impl VeluneTelemetry {
         &self,
         prepared: PreparedComposerTarget,
         choices: Option<ComposerTargetChoices>,
-        catalog: ComposerCatalog,
+        catalog: Option<RuntimeModelCatalog>,
         window: Option<ComposerRuntimeChoice>,
         application: Option<RuntimeComposerChoices>,
         reuse_preference: bool,
@@ -101,7 +101,7 @@ impl VeluneTelemetry {
         &self,
         basis: ComposerTargetBasis,
         choices: ComposerTargetChoices,
-        catalog: ComposerCatalog,
+        catalog: Option<RuntimeModelCatalog>,
         reuse_preference: bool,
     ) -> Option<ComposerPlan> {
         tracing::dispatcher::with_default(&self.owner.dispatch(), || {

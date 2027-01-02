@@ -76,7 +76,7 @@ fn codex_startup_prewarms_the_active_list_without_blocking_the_owner() {
             history_completion: app.sender.clone(),
             dispatch: tracing::dispatcher::get_default(Clone::clone),
             span: tracing::Span::none(),
-            reply,
+            reply: reply.into(),
         }))
         .unwrap();
     fixture.wait("project-list-entered");

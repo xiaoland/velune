@@ -441,6 +441,7 @@ fn turn_and_credential_inputs(canary: &str, target: &str) -> Vec<(Command, bool)
     vec![
         (
             Command::EditMessage {
+                submission_id: None,
                 runtime_id: target.into(),
                 conversation_id: target.into(),
                 message_id: target.into(),
@@ -524,6 +525,7 @@ fn turn_and_credential_inputs(canary: &str, target: &str) -> Vec<(Command, bool)
         ),
         (
             Command::SteerTurn {
+                submission_id: None,
                 runtime_id: target.into(),
                 conversation_id: target.into(),
                 turn: turn(),

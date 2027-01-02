@@ -388,9 +388,14 @@ import VeluneBindings
     precondition(again.selectedEnvironmentID == guest.id, "从环境进入时应直接使用指定目标")
     let rediscovered = waitForGuestScan(again, label: "发现已保存的实例")
     precondition(rediscovered.allSatisfy(\.alreadyConfigured))
-    precondition(nativeCheckButton(reopened, "已添加") != nil && nativeCheckButton(reopened, "导入所选") == nil
-                 && nativeCheckButton(reopened, "完成")?.isEnabled == true,
-                 "全部已添加时无需无效的导入操作")
+    // The synthetic guest shares this Mac's PATH, so real installations may still be importable.
+    precondition(nativeCheckText(in: reopened).contains("已添加")
+                 && rediscovered.allSatisfy { nativeCheckControl(reopened, $0.harness.id, as: NSButton.self)?.isEnabled != true },
+                 "已保存的代理应归入已添加，且不能再次选择")
+    if again.candidates.allSatisfy(\.alreadyConfigured) {
+        precondition(nativeCheckButton(reopened, "导入所选") == nil && nativeCheckButton(reopened, "完成")?.isEnabled == true,
+                     "全部已添加时无需无效的导入操作")
+    }
     capture("13-review-already-configured", reopened)
     precondition(!window.isVisible && !manualWindow.isVisible && !NSApp.isActive)
     print("PASS Harness import wizard: Local, Sandbox and SSH installation discovery, bound import, ACP args, same-environment duplicates, Cohub device authorization")

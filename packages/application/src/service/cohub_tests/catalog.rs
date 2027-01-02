@@ -444,7 +444,7 @@ print(json.dumps({"configured":False, "endpoint":request["apiBaseUrl"],
             })).unwrap(),
         }).unwrap();
     };
-    let read = |view: &str, conversation_id: Option<&str>| {
+    let read_catalog = |view: &str, conversation_id: Option<&str>| {
         app.execute(
             ClientViewId(view.into()),
             Command::ReadRuntimeModels {
@@ -452,20 +452,43 @@ print(json.dumps({"configured":False, "endpoint":request["apiBaseUrl"],
                 conversation_id: conversation_id.map(str::to_owned),
                 project: None,
                 model_id: None,
+                mode: Default::default(),
             },
         )
         .map(|response| match response {
-            Response::ReadRuntimeModels(models) => models[0].name.clone(),
+            Response::ReadRuntimeModels(models) => models,
             _ => panic!("Cohub models response"),
         })
     };
+    let read = |view, conversation_id| {
+        read_catalog(view, conversation_id)
+            .map(|models| models.retained_models().unwrap_or_default()[0].name.clone())
+    };
+    let now = Instant::now();
+    let clock = |elapsed| {
+        app.sender
+            .send(Job::ExecutableContinuation(Box::new(move |owner| {
+                owner.application.runtime.set_catalog_clock((
+                    now + Duration::from_secs(elapsed),
+                    1000 + elapsed as i64 * 1000,
+                ));
+            })))
+            .unwrap();
+    };
+    clock(0);
     save(None);
     assert_eq!(read("first", Some("cloud:a/one")).unwrap(), "a original");
     assert_eq!(read("second", Some("cloud:a/two")).unwrap(), "a original");
     assert_eq!(read("second", Some("cloud:b/one")).unwrap(), "b original");
     assert_eq!(read("first", None).unwrap(), "home original");
     assert_eq!(read("second", None).unwrap(), "home original");
-    assert!(read("retry", Some("cloud:retry/one")).is_err());
+    let failed = read_catalog("retry", Some("cloud:retry/one")).unwrap();
+    assert!(failed.last_good.is_none() && failed.failure.is_some() && failed.attempt.is_none());
+    assert_eq!(
+        read_catalog("retry", Some("cloud:retry/one")).unwrap(),
+        failed
+    );
+    clock(1);
     assert_eq!(
         read("retry", Some("cloud:retry/one")).unwrap(),
         "retry original"
@@ -500,8 +523,17 @@ print(json.dumps({"configured":False, "endpoint":request["apiBaseUrl"],
             reply.send(read("fast", Some("cloud:fast/one"))).unwrap();
         });
         let fast = result.recv_timeout(Duration::from_secs(3));
-        fs::write(root.join("release-slow"), "").unwrap();
         assert_eq!(fast.unwrap().unwrap(), format!("fast {endpoint}"));
-        assert_eq!(slow.join().unwrap().unwrap(), format!("slow {endpoint}"));
+        save(Some("https://replacement.example"));
+        fs::write(root.join("release-slow"), "").unwrap();
+        let error = slow
+            .join()
+            .unwrap()
+            .expect_err("old endpoint result installed");
+        assert_eq!(error.class(), FailureClass::Stale);
+        assert_eq!(
+            read("slow", Some("cloud:slow/one")).unwrap(),
+            "slow https://replacement.example"
+        );
     });
 }

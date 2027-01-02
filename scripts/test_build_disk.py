@@ -88,7 +88,7 @@ class DiskTests(unittest.TestCase):
     def test_cold_merged_products_dependencies_and_files(self):
         relatives = ("build-output/macos-dev/Velune Dev.app", "build-output/ios/Build/Products",
                      "build-output/ios/SourcePackages", ".build/repositories", ".build/checkouts",
-                     "build-output/remote-source", "build-output/native-reuse")
+                     "build-output/remote-source", "build-output/native-reuse", "build-output/apple-native")
         for relative in relatives:
             path = self.worktree / relative
             path.mkdir(parents=True)

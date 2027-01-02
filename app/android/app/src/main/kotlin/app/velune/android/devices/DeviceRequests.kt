@@ -24,6 +24,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import android.os.SystemClock
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 
@@ -124,9 +125,11 @@ internal class DeviceRequests(
         request(peer, action.operation, null, Reporting.NORMAL, body, list)
     }
 
-    internal suspend fun markDisplayedRead(peer: String, reference: ConversationReference) =
+    internal suspend fun markDisplayedRead(peer: String, reference: ConversationReference, visitStarted: Long) =
         request(peer, NativeOperation.CONVERSATION_WRITE, reference.conversationId, Reporting.QUIET, {
-            it.organizeConversations(listOf(reference), ConversationOrganizationChange.NoteDisplayed)
+            it.organizeConversations(listOf(reference), ConversationOrganizationChange.NoteDisplayed(
+                (SystemClock.elapsedRealtime() - visitStarted).toULong(),
+            ))
         })
 
     internal suspend fun stopConversation(peer: String, runtimeId: String, conversationId: String, target: String) =

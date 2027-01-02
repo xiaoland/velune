@@ -6,6 +6,7 @@ use velune_remote::{
     PathPolicy, PlatformNetworkSnapshot, RelayConfig, RelayCredentialEdit, RemoteAccessService,
     RemoteServiceSnapshot,
 };
+mod outbox;
 mod port_forward;
 mod service_owner;
 
@@ -166,17 +167,7 @@ fn telemetry_failure(error: velune_remote::RemoteError, writing: bool) -> Bindin
 }
 
 fn remote_failure(error: velune_remote::RemoteError, may_have_executed: bool) -> BindingError {
-    use velune_remote::RemoteError::*;
-    let mut failure = match error {
-        InvalidForwardTarget => Failure::rejected_input("目标服务", error.to_string()),
-        InvalidServicePort => Failure::rejected_input("本机服务端口", error.to_string()),
-        InvalidListenPort => Failure::rejected_input("监听端口", error.to_string()),
-        PortForwardLoop => Failure::rejected_input("端口转发", error.to_string()),
-        _ => Failure::new(error.class(may_have_executed), error.to_string()),
-    }
-    .with_code(error.code());
-    failure.phase = "remote".into();
-    failure.into()
+    error.failure(may_have_executed).into()
 }
 
 impl From<velune_remote::RemoteError> for BindingError {

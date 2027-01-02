@@ -273,6 +273,29 @@ impl NativeSession {
             });
         }
     }
+
+    pub fn runtime_failure(&mut self, failure: RuntimeFailureKind, detail: &str) {
+        if let Some(snapshot) = &mut self.snapshot {
+            let id = format!("failure-{}", snapshot.revision);
+            self.message(Message {
+                turn_settings: None,
+                turn_usage: None,
+                branch_point: None,
+                agent_source: None,
+                phase: None,
+                delivery: Default::default(),
+                completed: true,
+                id,
+                role: MessageRole::System,
+                timestamp_unix_ms: None,
+                blocks: vec![MessageBlock::RuntimeFailure {
+                    failure,
+                    detail: detail.into(),
+                    retry: None,
+                }],
+            });
+        }
+    }
     pub(super) fn add_interaction(&mut self, pending: PendingRequest, kind: InteractionKind) {
         self.add_interaction_from(pending, kind, None);
     }

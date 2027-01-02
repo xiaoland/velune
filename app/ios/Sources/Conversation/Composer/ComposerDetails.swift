@@ -236,9 +236,13 @@ final class ComposerDetails: UIViewController, UICollectionViewDelegate {
                               enabled: composer.canSwitchRetainedInput))
         }
         for row in composer.retainedInputs {
-            let source = row.source == .codex ? L10n.text("来自 Codex 的草稿") : L10n.text("搁置草稿")
+            let source = switch row.source {
+            case .codex: L10n.text("来自 Codex 的草稿")
+            case .retained: L10n.text("搁置草稿")
+            case .submissionUnknown: L10n.text("发送结果未知")
+            }
             let date = row.updatedAtUnixMs > 0 ? Date(timeIntervalSince1970: Double(row.updatedAtUnixMs) / 1000).formatted(date: .abbreviated, time: .shortened) : nil
-            let detail = [source, row.conversationTitle, date].compactMap { $0 }.joined(separator: L10n.text("，"))
+            let detail = [source, date].compactMap { $0 }.joined(separator: L10n.text("，"))
             rows.append(.init(id: row.inputId, title: row.summary, detail: detail,
                               symbol: "doc.text", enabled: row.source == .codex || composer.canSwitchRetainedInput))
         }

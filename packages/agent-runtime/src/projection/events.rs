@@ -94,44 +94,44 @@ impl PiProjection {
             }
             "compaction_start" => {
                 self.compaction_aborted = false;
+                self.active_compaction_id = event["veluneCompactionId"].as_str().map(str::to_owned);
+                if !self.is_manually_compacting() && event["veluneCompactionInExecution"] == false {
+                    snapshot.executions.finish(self.terminal);
+                    snapshot
+                        .executions
+                        .begin(ExecutionKind::ContextMaintenance, false);
+                }
                 self.compaction_status(&mut snapshot, "正在压缩上下文".into(), false);
             }
-            "compaction_end" => {
-                self.compaction_aborted = event["aborted"] == true;
-                let succeeded = event["result"].is_object();
-                let text = if self.compaction_aborted {
-                    "上下文压缩已取消".into()
-                } else if let Some(error) = event["errorMessage"].as_str() {
-                    format!("上下文压缩失败：{error}")
-                } else if succeeded {
-                    "上下文已压缩".into()
-                } else {
-                    "上下文未压缩".into()
-                };
-                self.compaction_status(&mut snapshot, text, true);
-                if succeeded && event["willRetry"] == true {
-                    // The retry checkpoint belongs before the answer, never after it.
-                    self.compaction_notice = None;
-                    self.begin_retry(&mut snapshot);
+            "compaction_end" if event["veluneCompactionWithoutOperation"] == true => {
+                if let Some(error) = event["errorMessage"].as_str() {
+                    self.diagnostic(
+                        &mut snapshot,
+                        crate::conversation::sanitize_upstream_failure_text(error),
+                        false,
+                    );
                 }
-                self.history_synchronized = false;
             }
+            "compaction_end" => self.apply_compaction_end(event, &mut snapshot),
             "response"
                 if event["command"] == "compact"
                     && event["id"].as_str() == self.manual_compaction.as_deref() =>
             {
                 let failed = event["success"] != true && !self.compaction_aborted;
-                if failed {
+                if failed && !self.compaction_completed(&snapshot) {
                     self.compaction_status(
                         &mut snapshot,
                         format!(
                             "上下文压缩失败：{}",
-                            event["error"].as_str().unwrap_or("运行时未提供原因")
+                            crate::conversation::sanitize_upstream_failure_text(
+                                event["error"].as_str().unwrap_or("运行时未提供原因")
+                            )
                         ),
                         true,
                     );
                 }
                 self.manual_compaction = None;
+                self.active_compaction_id = None;
                 self.terminal = Some(if self.compaction_aborted {
                     TurnOutcome::Cancelled
                 } else if failed {
@@ -179,16 +179,16 @@ impl PiProjection {
             }
             "auto_retry_start" => {
                 self.begin_retry(&mut snapshot);
-                let text = event["errorMessage"]
-                    .as_str()
-                    .unwrap_or("Pi 请求失败")
-                    .to_owned();
+                let text = crate::conversation::sanitize_upstream_failure_text(
+                    event["errorMessage"].as_str().unwrap_or("Pi 请求失败"),
+                );
+                let failure = crate::conversation::classify_upstream_failure_text(&text);
                 let message = Message {
                     id: "pi-auto-retry".into(),
                     role: MessageRole::System,
                     timestamp_unix_ms: None,
                     blocks: vec![MessageBlock::RuntimeFailure {
-                        failure: crate::conversation::RuntimeFailureKind::Other,
+                        failure,
                         detail: text,
                         retry: Some(crate::conversation::RuntimeRetry::Native),
                     }],
@@ -224,11 +224,8 @@ impl PiProjection {
                 let error = event["error"]
                     .as_str()
                     .unwrap_or("Pi 控制连接已关闭，请重新连接。");
-                if compacting
-                    || self
-                        .compaction_notice
-                        .as_ref()
-                        .is_some_and(|message| !message.completed)
+                if (compacting || self.active_compaction_id.is_some())
+                    && !self.compaction_completed(&snapshot)
                 {
                     self.compaction_status(
                         &mut snapshot,
@@ -520,23 +517,94 @@ impl PiProjection {
         }
     }
 
+    fn apply_compaction_end(&mut self, event: &Value, snapshot: &mut ConversationSnapshot) {
+        self.compaction_aborted = event["aborted"] == true;
+        let succeeded = !self.compaction_aborted
+            && event["errorMessage"].is_null()
+            && event["result"].is_object();
+        let native = event.get("veluneCompactionMessage").cloned().unwrap_or_else(|| {
+            if succeeded {
+                serde_json::json!({"role":"compactionSummary","summary":event["result"]["summary"]})
+            } else {
+                let status = if self.compaction_aborted {"cancelled"} else if event["errorMessage"].is_string() {"failed"} else {"skipped"};
+                serde_json::json!({"role":"compactionStatus","status":status,"errorMessage":event["errorMessage"]})
+            }
+        });
+        if let Some(id) = event["veluneCompactionId"].as_str() {
+            self.active_compaction_id = Some(
+                snapshot
+                    .message_identity_confirmations
+                    .iter()
+                    .find(|confirmation| confirmation.previous_id == id)
+                    .map_or_else(
+                        || id.to_owned(),
+                        |confirmation| confirmation.current_id.clone(),
+                    ),
+            );
+        }
+        let id = self.compaction_id();
+        if let Some(mut message) = message_from_pi(&native, id.clone()) {
+            // A legacy/manual end without a result or cause still needs the command
+            // receipt to tell whether it failed. Keep its operation open until then.
+            if self.is_manually_compacting()
+                && native["status"] == "skipped"
+                && native["id"].is_null()
+            {
+                message.completed = false;
+            }
+            message.id = id.clone();
+            self.publish_compaction(snapshot, message);
+            if let Some(native_id) = native["id"].as_str()
+                && let Some(pending) = self.pending_compactions.get_mut(&id)
+            {
+                *pending = Some(native_id.to_owned());
+            }
+        }
+        if succeeded && event["willRetry"] == true {
+            self.begin_retry(snapshot);
+        }
+        if !self.is_manually_compacting() {
+            if snapshot
+                .executions
+                .active_record_mut()
+                .is_some_and(|record| record.kind == ExecutionKind::ContextMaintenance)
+            {
+                snapshot.executions.finish(Some(if succeeded {
+                    TurnOutcome::Completed
+                } else if self.compaction_aborted {
+                    TurnOutcome::Cancelled
+                } else {
+                    TurnOutcome::Failed
+                }));
+            }
+            self.active_compaction_id = None;
+        }
+        self.history_synchronized = false;
+    }
+
+    fn compaction_id(&mut self) -> String {
+        self.active_compaction_id
+            .get_or_insert_with(|| {
+                self.next_message_id += 1;
+                format!("pi-compaction-{}", self.next_message_id)
+            })
+            .clone()
+    }
+
+    fn compaction_completed(&self, snapshot: &ConversationSnapshot) -> bool {
+        snapshot.messages.iter().any(|message| {
+            Some(&message.id) == self.active_compaction_id.as_ref() && message.completed
+        })
+    }
+
     fn compaction_status(
         &mut self,
         snapshot: &mut ConversationSnapshot,
         text: String,
         completed: bool,
     ) {
-        let id = self
-            .compaction_notice
-            .as_ref()
-            .filter(|message| !message.completed || self.is_manually_compacting())
-            .map(|message| message.id.clone())
-            .unwrap_or_else(|| {
-                self.next_message_id += 1;
-                format!("pi-compaction-{}", self.next_message_id)
-            });
         let message = Message {
-            id,
+            id: self.compaction_id(),
             role: MessageRole::System,
             timestamp_unix_ms: None,
             blocks: vec![MessageBlock::ContextCompaction { text }],
@@ -548,16 +616,33 @@ impl PiProjection {
             phase: None,
             delivery: Default::default(),
         };
+        self.publish_compaction(snapshot, message);
+    }
+
+    fn publish_compaction(&mut self, snapshot: &mut ConversationSnapshot, mut message: Message) {
+        if let Some(confirmation) =
+            snapshot
+                .message_identity_confirmations
+                .iter()
+                .find(|confirmation| {
+                    confirmation.previous_id == message.id || confirmation.current_id == message.id
+                })
+        {
+            message.id = confirmation.current_id.clone();
+        } else {
+            self.pending_compactions
+                .entry(message.id.clone())
+                .or_default();
+        }
+        snapshot.executions.attach(&message.id);
         if let Some(old) = snapshot
             .messages
             .iter_mut()
             .find(|old| old.id == message.id)
         {
-            *old = message.clone();
+            *old = message;
         } else {
-            snapshot.messages.push(message.clone());
+            snapshot.messages.push(message);
         }
-        snapshot.executions.attach(&message.id);
-        self.compaction_notice = Some(message);
     }
 }

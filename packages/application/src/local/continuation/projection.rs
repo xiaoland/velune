@@ -153,6 +153,7 @@ impl CoreRuntime {
                 retention,
                 read_state_receipt: None,
                 details_pending: false,
+                legacy_codex: false,
                 cohub_resume: None,
                 source_revision: None,
             });
@@ -267,6 +268,7 @@ impl CoreRuntime {
             })?;
         let mut sealed = SealedHistory::default();
         let mut tail = None;
+        let mut tail_legacy_codex = false;
         let mut gaps = BTreeMap::new();
         for (index, segment) in link.segments.iter().enumerate() {
             let outcome = read(segment);
@@ -279,6 +281,7 @@ impl CoreRuntime {
                 Ok(HistorySnapshot {
                     snapshot,
                     retention: guard,
+                    legacy_codex,
                     ..
                 }) => {
                     if is_tail {
@@ -287,6 +290,7 @@ impl CoreRuntime {
                         }
                         retention = retention.merge(guard);
                         tail = Some(snapshot);
+                        tail_legacy_codex = legacy_codex;
                         continue;
                     }
                     match sealed.append(self, link, index, &snapshot) {
@@ -346,6 +350,7 @@ impl CoreRuntime {
                 retention: tail_retention,
                 read_state_receipt: None,
                 details_pending: false,
+                legacy_codex: tail_legacy_codex,
                 cohub_resume: None,
                 source_revision: None,
             },

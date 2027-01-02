@@ -190,7 +190,11 @@ pub enum ConversationOrganizationChange {
     /// The user asserts the conversation is read; also settles a pending failure.
     MarkRead,
     /// The result tail reached the screen; read without settling the failure.
-    NoteDisplayed,
+    /// `viewing_ms` is how long this visit to the conversation has lasted, so the
+    /// host can tell a visit that began before the user marked it unread.
+    NoteDisplayed {
+        viewing_ms: u64,
+    },
     MarkUnread,
     MoveToProject {
         path: Option<String>,

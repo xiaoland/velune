@@ -144,7 +144,7 @@ struct ComposerTargetSync {
 struct ComposerNextTurnInputs: Equatable {
     let prepared: PreparedComposerTarget
     let choices: ComposerTargetChoices
-    let catalog: ComposerCatalog
+    var catalog: RuntimeModelCatalog?
     let window: ComposerRuntimeChoice?
     let application: RuntimeComposerChoices?
     let reuse: Bool
@@ -163,11 +163,7 @@ extension ConversationComposerSession {
 
     var effectiveEffort: String? { nextTurn?.effectiveEffort }
     var effortReady: Bool { nextTurn?.effortReady == true }
-    var needsModelForEffort: Bool {
-        guard !catalog.loading, catalog.runtimeAvailable, let next = nextTurn,
-              catalog.models(for: next.runtimeId) != nil else { return false }
-        return next.chosenEffortUnavailable
-    }
+    var needsModelForEffort: Bool { nextTurn?.chosenEffortUnavailable == true }
     var permissionOptions: [PermissionMode] { nextTurn?.permissionModes ?? [] }
     var chosenEffort: String? { submissionChoice(for: runtimeID)?.effort }
     var chosenPermission: String? { submissionChoice(for: runtimeID)?.permissionMode }

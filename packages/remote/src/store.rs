@@ -194,6 +194,7 @@ pub struct DeviceStoreSnapshot {
     pub reset_notice: Option<ConfigurationResetNotice>,
 }
 pub struct DeviceStore {
+    pub(crate) outbox: Outbox,
     pub(crate) network_settings: crate::settings::SettingsStore,
     path: Option<PathBuf>,
     state: Mutex<StoredState>,
@@ -220,6 +221,7 @@ impl DeviceStore {
     #[cfg(test)]
     pub(crate) fn memory() -> Self {
         Self {
+            outbox: Outbox::open(None),
             network_settings: crate::settings::SettingsStore::memory(),
             path: None,
             state: Mutex::new(StoredState::default()),
@@ -232,6 +234,7 @@ impl DeviceStore {
     pub fn open(path: &Path) -> Result<Self> {
         let (state, write) = disk::load(path)?;
         let store = Self {
+            outbox: Outbox::open(Some(path)),
             network_settings: crate::settings::SettingsStore::open(path)?,
             path: Some(path.to_owned()),
             state: Mutex::new(state),

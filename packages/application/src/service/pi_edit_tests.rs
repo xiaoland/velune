@@ -345,6 +345,7 @@ fn start_edit(
         service,
         "edit",
         Command::EditMessage {
+            submission_id: None,
             runtime_id: "pi".into(),
             conversation_id: fixture.id("edit"),
             message_id: editable.message_id.clone(),
@@ -744,6 +745,7 @@ fn managed_history_no_choice_pi_send_and_edit_use_the_same_wire_settings() {
                 .find(|edit| edit.message_id.ends_with("edited-user:0"))
                 .unwrap();
             execute(Command::EditMessage {
+                submission_id: None,
                 runtime_id: "pi".into(),
                 conversation_id: id,
                 message_id: edit.message_id.clone(),

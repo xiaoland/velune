@@ -206,6 +206,9 @@ private final class HistoryEditingViewController: UIViewController, UITextViewDe
     private var executionInput: NextTurnInput?
     private var requestedRuntime: String?
     private var executionTask: Task<Void, Never>?
+    private var catalogTask: Task<Void, Never>?
+    private var catalogChanges: AnyCancellable?
+    private var catalogFailure: String?
     private var executionFailure: String?
     private let execution = UIButton(type: .system)
     private let editor = UITextView()
@@ -234,6 +237,7 @@ private final class HistoryEditingViewController: UIViewController, UITextViewDe
     override func viewDidLoad() {
         super.viewDidLoad()
         view.backgroundColor = .systemGroupedBackground
+        catalogChanges = model.composer.catalog.hostChanges.sink { [weak self] _ in self?.readExecutionCatalog(mode: .observe) }
         navigationItem.title = L10n.text("编辑消息")
         navigationItem.leftBarButtonItem = UIBarButtonItem.cancel(UIAction { [weak model] _ in model?.editing = nil })
         let recovery = UIBarButtonItem(image: UIImage(systemName: "ellipsis.circle"), menu: UIMenu(children: [
@@ -372,15 +376,17 @@ private final class HistoryEditingViewController: UIViewController, UITextViewDe
     private var nextTurn: NextTurn? {
         guard var input = executionInput else { return nil }
         input.kept = choice
-        return resolveHistoryTurn(input: input, original: model.snapshot.flatMap { snapshot in
+        return resolveObservedHistoryTurn(input: input, original: model.snapshot.flatMap { snapshot in
             let id = resolveMessageIdentity(messageId: original.id, confirmations: snapshot.messageIdentityConfirmations)
             return snapshot.transcriptTurns.first { $0.userMessageId == id }?.settings
-        })
+        }, observation: catalogFailure == nil ? executionObservation : retainRuntimeModelObservation(observation: executionObservation))
     }
 
     private var executionReady: Bool {
         nextTurn?.canStart == true
     }
+
+    private var executionObservation: RuntimeModelCatalog?
 
     private func loadExecution(runtime: String? = nil) {
         guard let snapshot = model.snapshot else { return }
@@ -389,6 +395,9 @@ private final class HistoryEditingViewController: UIViewController, UITextViewDe
         executionTask?.cancel()
         requestedRuntime = runtime
         executionInput = nil
+        catalogTask?.cancel()
+        executionObservation = nil
+        catalogFailure = nil
         executionFailure = nil
         executionTask = Task { [weak self] in
             do {
@@ -402,20 +411,33 @@ private final class HistoryEditingViewController: UIViewController, UITextViewDe
                 choice = TurnChoice()
                 executionInput = input
                 refresh()
-                let runtimeID = input.runtimeId
-                let catalog = try? await client.application(peer, operation: .configurationRead) { app in
-                    try app.runtimeModelsFor(runtimeId: runtimeID, conversationId: request.conversationId, project: nil).models
-                }
-                guard !Task.isCancelled, let catalog else { return }
-                input.catalog = catalog
-                executionInput = input
-                refresh()
+                readExecutionCatalog(mode: .automatic)
             } catch where !Task.isCancelled {
                 self?.executionFailure = conversationFailure(error)
                 self?.refresh()
             } catch {}
         }
         refresh()
+    }
+
+    private func readExecutionCatalog(mode: RuntimeModelReadMode) {
+        guard let runtime = executionInput?.runtimeId, let conversation = model.snapshot?.conversation.id else { return }
+        catalogTask?.cancel()
+        let peer = model.peer, client = model.client
+        catalogTask = Task { [weak self] in
+            do {
+                let result = try await client.application(peer, operation: .configurationRead) { app in
+                    try app.runtimeModelObservation(runtimeId: runtime, conversationId: conversation, project: nil, modelId: nil, mode: mode)
+                }
+                guard !Task.isCancelled, let self, executionInput?.runtimeId == runtime else { return }
+                executionObservation = result
+                catalogFailure = nil
+                refresh()
+            } catch where !Task.isCancelled {
+                self?.catalogFailure = conversationFailure(error)
+                self?.refresh()
+            } catch {}
+        }
     }
 
     private var executionSummary: String {
@@ -431,7 +453,7 @@ private final class HistoryEditingViewController: UIViewController, UITextViewDe
             L10n.text("模型：{value}", modelName),
             L10n.text("推理强度：{value}", effort),
             next.chosenPermissionUnavailable ? L10n.text("所选权限模式不可用，请重新选择") : L10n.text("权限模式：{value}", next.permissionMode.map { L10n.text($0.label) } ?? inherited),
-        ]).joined(separator: "\n")
+        ] + [catalogFailure ?? executionObservation?.caption].compactMap { $0 }).joined(separator: "\n")
     }
 
     private func executionOptions() -> [UIMenuElement] {
@@ -456,6 +478,9 @@ private final class HistoryEditingViewController: UIViewController, UITextViewDe
             })
         }
         var items: [UIMenuElement] = []
+        if catalogFailure != nil || executionObservation?.failure != nil {
+            items.append(UIAction(title: L10n.text("重试")) { [weak self] _ in self?.readExecutionCatalog(mode: .refresh) })
+        }
         if let agents = workspace?.browser(for: model)?.enabledHarnesses, agents.count > 1 {
             items.append(UIMenu(title: L10n.text("选择代理"), children: agents.map { agent in
                 UIAction(title: agent.name, subtitle: agent.environmentDetail, state: agent.id == next.runtimeId ? .on : .off) { [weak self] _ in
@@ -491,5 +516,5 @@ private final class HistoryEditingViewController: UIViewController, UITextViewDe
         return actions
     }
 
-    deinit { executionTask?.cancel() }
+    deinit { executionTask?.cancel(); catalogTask?.cancel() }
 }

@@ -2,7 +2,9 @@ use super::*;
 use crate::conversation::{ConversationSnapshot, InputAccess};
 use velune_agent_runtime::control::{Probe, Target};
 
+mod external_queue;
 mod observations;
+mod takeover;
 pub(super) use observations::ControlObservations;
 
 impl CoreRuntime {
@@ -69,7 +71,7 @@ impl CoreRuntime {
         )?
         .ok_or_else(|| RuntimeError::invalid("此运行时没有原生配置目录"))?;
         let probe = match runtime.type_id {
-            RuntimeKind::Codex166 => Probe::Codex,
+            RuntimeKind::Codex166 => Probe::CodexQueue,
             RuntimeKind::DeepSeek => {
                 let node_binary = match captured {
                     Some(captured) => captured.control_node.clone(),
@@ -106,9 +108,6 @@ impl CoreRuntime {
         }))
     }
     pub(super) fn observed_input_access(&mut self) -> InputAccess {
-        if self.current_handoff_is_released() {
-            return InputAccess::Editable;
-        }
         let Some(view) = self.session.projected() else {
             return InputAccess::Editable;
         };
@@ -160,7 +159,84 @@ impl CoreRuntime {
                 _ => {}
             }
         }
-        self.control_observations.access(target)
+        self.control_observations
+            .access(self.control_observation_target(runtime, id, target))
+    }
+
+    pub(super) fn control_observation_target(
+        &self,
+        runtime: &str,
+        id: &str,
+        mut target: Target,
+    ) -> Target {
+        if matches!(target.probe, Probe::CodexQueue)
+            && !self
+                .conversation_read_address(runtime, id)
+                .is_ok_and(|address| {
+                    self.observed_conversations
+                        .contains(&(address.context_runtime_id, address.logical_id))
+                })
+        {
+            target.probe = Probe::Codex;
+        }
+        target
+    }
+
+    pub(in crate::local) fn refresh_observed_control_targets(&mut self) {
+        let targets: Vec<_> = self
+            .observed_conversations
+            .iter()
+            .filter_map(|(runtime, id)| {
+                let address = self.conversation_read_address(runtime, id).ok()?;
+                let target = self
+                    .read_address_control_target(&address.context_runtime_id, &address.native_id)
+                    .ok()??;
+                matches!(target.probe, Probe::CodexQueue).then_some((
+                    runtime.clone(),
+                    id.clone(),
+                    target,
+                ))
+            })
+            .collect();
+        self.control_observations.retain_detail_targets(
+            &targets
+                .iter()
+                .map(|(_, _, target)| target.clone())
+                .collect(),
+        );
+        for (runtime, id, target) in targets {
+            self.observe_control_target(&runtime, &id, Ok(Some(target)));
+        }
+    }
+
+    pub(crate) fn take_observed_control_history_changes(&self) -> Vec<(String, String)> {
+        let changed = self.control_observations.take_history_changes();
+        if changed.is_empty() {
+            return Vec::new();
+        }
+        self.observed_conversations
+            .iter()
+            .filter(|(runtime, id)| {
+                self.conversation_read_address(runtime, id)
+                    .ok()
+                    .and_then(|address| {
+                        self.read_address_control_target(
+                            &address.context_runtime_id,
+                            &address.native_id,
+                        )
+                        .ok()
+                        .flatten()
+                    })
+                    .is_some_and(|target| changed.contains(&target))
+            })
+            .cloned()
+            .collect()
+    }
+
+    pub(crate) fn observed_control_source_changed(&self, runtime: &str, id: &str) {
+        if let Ok(Some(target)) = self.read_address_control_target(runtime, id) {
+            self.control_observations.source_changed(&target);
+        }
     }
 
     fn control_connection_transition(&self, runtime: &str, id: &str) -> Result<bool, RuntimeError> {
@@ -194,6 +270,22 @@ impl CoreRuntime {
             access,
             matches!(self.session.active_state, ActiveState::History(_)),
         );
+        if matches!(
+            snapshot.actions.input_access,
+            InputAccess::ExternalQueue | InputAccess::ExternalController
+        ) && let Ok(Some(target)) = self.control_target()
+        {
+            let target = self.control_observation_target(
+                &snapshot.context_runtime_id,
+                &snapshot.conversation.id,
+                target,
+            );
+            snapshot.follow_up.external_controller =
+                self.control_observations.external_controller(&target);
+            if let Some((_, queue)) = self.control_observations.external_queue(&target) {
+                snapshot.follow_up.queue = queue;
+            }
+        }
     }
     pub(super) fn decorate_input_access(
         snapshot: &mut ConversationSnapshot,
@@ -238,7 +330,14 @@ impl CoreRuntime {
         access
     }
     pub(super) fn control_held_elsewhere(&mut self) {
-        if let Ok(Some(target)) = self.control_target() {
+        if let Ok(Some(target)) = self.control_target()
+            && let Some(view) = self.session.projected()
+        {
+            let target = self.control_observation_target(
+                &view.context_runtime_id,
+                &view.conversation.id,
+                target,
+            );
             self.control_observations.held_elsewhere(target);
         }
     }
@@ -250,16 +349,20 @@ impl CoreRuntime {
         Self::check_input_access(snapshot.input_access)
     }
     pub(super) fn check_input_access(access: InputAccess) -> Result<(), RuntimeError> {
-        let message = match access {
-            InputAccess::Editable => return Ok(()),
+        Self::input_access_reason(access)
+            .map_or(Ok(()), |message| Err(RuntimeError::invalid(message)))
+    }
+    pub(super) fn input_access_reason(access: InputAccess) -> Option<&'static str> {
+        Some(match access {
+            InputAccess::Editable => return None,
             InputAccess::CheckingControl => "正在检查会话控制权，请稍候",
+            InputAccess::ExternalQueue => "此会话由其他客户端执行，当前操作需要 Velune 控制权",
             InputAccess::ExternalController => {
                 "另一个客户端正在控制此会话；草稿已保留，释放后可继续"
             }
             InputAccess::ControlUnavailable => "暂时无法确认会话控制权，请检查运行时连接",
             InputAccess::ExternalExecution => "此会话正在其他客户端执行，请等待执行结束",
             InputAccess::ReadOnly => "此会话当前只可阅读",
-        };
-        Err(RuntimeError::invalid(message))
+        })
     }
 }

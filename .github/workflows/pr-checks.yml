@@ -51,6 +51,8 @@ jobs:
           python3 scripts/ci-inputs.py "$BASE_SHA" "$GITHUB_OUTPUT"
       - name: Check documentation links
         run: python3 -B scripts/check-doc-links.py
+      - name: Check history operation plan boundary
+        run: python3 -B scripts/check-history-operation-plans.py
       - name: Check scheduled recovery and subprocess write budgets
         if: steps.changes.outputs.rust == 'true'
         working-directory: models

@@ -33,7 +33,7 @@ extension Wave4SettingsCheck {
             account("api", "OpenAI", .apiKey, "gpt-6.2-sol", "GPT-6.2 Sol")
         ]
         let week = "window:604800"
-        let route = ModelRoute(recordKey: "worker", name: "worker", members: providers.map { $0.models[0].recordKey },
+        let route = ModelRoute(recordKey: "model_record_0123456789abcdef_12", name: "worker", members: providers.map { $0.models[0].recordKey },
                                strategy: .smart, weights: [:], sticky: nil, preference: .freeFirst, standby: ["api-model"],
                                quotaLimits: ["sub": [QuotaLimit(windowId: week, maxUsedPercent: 100, dailyPercent: 14)]])
         store.editPreviewGateway { gateway in
@@ -82,6 +82,10 @@ extension Wave4SettingsCheck {
         }
         let overview = visible(page.view)
         let labels = overview.compactMap { $0 as? NSTextField }.filter { !$0.visibleRect.isEmpty }.map(\.stringValue)
+        require(overview.contains { view in
+            guard let field = view as? NSTextField else { return false }
+            return field.stringValue == route.recordKey && field.isSelectable && !field.visibleRect.isEmpty
+        }, "路由详情需要能选取和复制独立于名称的模型 ID")
         require(providers.allSatisfy { labels.contains($0.name) } && labels.contains("仅作后备")
                 && labels.contains("已达每日上限"), "同名模型的来源、后备角色与限额暂停应在首屏可辨：\(labels)")
         require(!overview.contains { $0 is QuotaGroupView }, "账户图表不应打断模型列表")
@@ -123,8 +127,9 @@ extension Wave4SettingsCheck {
         let decisions = providers.enumerated().map { index, provider in
             RouteDecision(model: provider.models[0].recordKey, path: [route.recordKey],
                           rank: index == 1 ? nil : (index == 0 ? 1 : 2),
-                          reason: ["freeFirst", "daily_limit", "standby"][index],
-                          active: 0, latencyMs: nil, margin: nil, dailyUsed: index == 1 ? 36 : nil,
+                          reason: ["expiring", "daily_limit", "expiring"][index],
+                          active: 0, latencyMs: nil, margin: nil, resetAtMs: index == 0 ? now + 60_000 : nil,
+                          depletedWindows: index == 0 ? [week] : [], dailyUsed: index == 1 ? 36 : nil,
                           blockedLimit: route.quotaLimits[provider.id]?.first,
                           retryAtMs: index == 1 ? now + 3_600_000 : nil, cents: nil, lastUsedMs: nil, lastReason: nil)
         }
@@ -136,6 +141,13 @@ extension Wave4SettingsCheck {
         settle(window)
         capture(window, to: output, as: "settings-route-mixed-preview", atOneX: true)
         let reasons = visible(panel.view).compactMap { ($0 as? NSTextField)?.stringValue }.joined()
+        require(reasons.contains("重置时间未知") && reasons.contains("额度已用尽") && reasons.contains(" 重置"),
+                "临近重置试算需说明重置时间、未知时间和耗尽的额度")
+        guard let scroll = panel.view as? NSScrollView, let document = scroll.documentView,
+              let form = document.subviews.first as? SettingsFormView else { fail("缺少试算内容") }
+        require(form.frame.minX >= 12 && form.frame.minY >= 12 &&
+                abs(scroll.contentSize.height - form.frame.maxY - form.frame.minY) < 2,
+                "短试算的四周应留白，底部不应空出整行或截断内容：\(form.frame) / \(scroll.contentSize)")
         require(reasons.contains("账户今日已用") && reasons.contains("每日上限 14%") && reasons.contains("后重试"),
                 "试算需要区分账户消耗、每日上限和下次重试时间")
 

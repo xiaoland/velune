@@ -14,8 +14,8 @@ extension ComposerContext {
     func submission(for context: SubmissionContext = .draft) -> ComposerSubmission {
         let check: AttachmentCheck = context == .menu ? .cached : .verify
         let input = ComposerSubmission.Input(
-            hasContent: context != .afterCommand && (!model.isEmpty || !model.attachments.isEmpty ||
-                        editingTarget?.retainedAttachments.isEmpty == false),
+            hasContent: (context != .afterCommand && !model.isEmpty) || !model.attachments.isEmpty ||
+                        editingTarget?.retainedAttachments.isEmpty == false,
             isComposing: model.isComposing)
         if let editingTarget {
             return input.idle(canSend: editingTarget.enabled && inputIssue(attachments: check) == nil &&
@@ -27,6 +27,7 @@ extension ComposerContext {
         let issue = inputIssue(attachments: check)
         let inputAllowed = issue == nil
         let configured = nextTurn?.canStart == true && inputAllowed
+        if store.inputAccess == .externalQueue { return input.duringTurn(canQueue: inputAllowed && store.canQueue) }
         if store.followUp.contextPreparation != nil || store.isGenerating || store.followUp.isCompacting {
             return input.duringTurn(canQueue: configured && store.canQueue)
         }
@@ -37,7 +38,7 @@ extension ComposerContext {
 
     var canSteer: Bool { canSteer(attachments: .verify) }
     func canSteer(attachments check: AttachmentCheck) -> Bool {
-        editingTarget == nil && store.canSteer && store.composerRequest == nil && tab.continuationPreparation == nil
+        editingTarget == nil && store.deferredPeer == nil && store.canSteer && store.composerRequest == nil && tab.continuationPreparation == nil
             && !model.isComposing && (!model.isEmpty || !model.attachments.isEmpty) && attachmentIssue(check) == nil
     }
 
@@ -51,7 +52,7 @@ extension ComposerContext {
     }
 
     var offersDailyException: Bool {
-        guard editingTarget == nil, !store.isSideChat, case .managed? = nextTurn?.deliveryModel else { return false }
+        guard !usesOwnerSettings, editingTarget == nil, !store.isSideChat, case .managed? = nextTurn?.deliveryModel else { return false }
         return composerAccountQuotas.contains { entry in
             entry.limits.contains { rule in
                 rule.dailyPercent != nil && entry.windows.contains { $0.id == rule.windowId }
@@ -68,47 +69,68 @@ extension ComposerContext {
         store.captureComposerTarget(composer.id)
         guard submission().canSubmitDraft, store.allowsAttachments || composer.attachments.isEmpty else { return }
         if presentAvailabilityPrompt() { return }
-        if !(store.followUp.contextPreparation != nil && store.canQueue),
+        if let peer = store.deferredPeer, let hub = DeviceHub.shared,
+           let snapshot = store.snapshot, let id = store.loadedConversationID {
+            guard composer.attachments.isEmpty else {
+                store.recordProblem(L10n.text("重新连接后才能发送本机附件"))
+                return
+            }
+            let submitted = composer.captureDraft()
+            let request = submitted.message(next: nextTurn)
+            let externalQueue = store.inputAccess == .externalQueue
+            guard let runtime = externalQueue ? snapshot.contextRuntimeID : nextTurn?.runtimeId else { return }
+            let selection = externalQueue ? nil : nextTurn?.deliveryModel
+            var turn = externalQueue ? ComposedTurn(text: request.text, effort: nil, permissionMode: nil, attachments: [])
+                : store.composedTurn(text: request.text, attachments: [], runtimeID: runtime)
+            turn.ignoreDailyLimit = ignoreDailyLimit
+            let command: VeluneBindings.Command
+            let source = snapshot.conversation.runtimeID
+            if store.canQueue {
+                let add = SendQueueOperation.add(sourceRuntimeId: source, targetRuntimeId: runtime,
+                                                 selection: selection, turn: turn)
+                command = .editSendQueue(submissionId: nil, runtimeId: snapshot.contextRuntimeID, conversationId: id, operation: add)
+            } else {
+                guard store.canSend else { return }
+                command = .sendTurn(submissionId: nil, sourceRuntimeId: source, conversationId: id,
+                                    targetRuntimeId: runtime, selection: selection, turn: turn)
+            }
+            let pending = PendingDelivery(.queue)
+            store.beginDelivery(pending)
+            hub.deferAction(peer: peer, title: snapshot.conversation.title, command: command) { [store] saved in
+                store.finishDelivery(pending)
+                if saved { submitted.clearIfUnchanged() }
+                else { store.recordProblem(hub.failure ?? L10n.text("未执行")) }
+            }
+            return
+        }
+        if !usesOwnerSettings, !(store.followUp.contextPreparation != nil && store.canQueue),
            let target = nextTurn, tab.prepareContinuationIfNeeded(using: composer, target: target, ignoreDailyLimit: ignoreDailyLimit) { return }
         let submitted = composer.captureDraft()
         var request = submitted.message(next: nextTurn)
         request.ignoreDailyLimit = ignoreDailyLimit
         if store.canQueue {
-            _ = store.submit(request, via: .queue) { outcome in
-                if case .accepted = outcome { submitted.clearIfUnchanged() }
-            }
+            _ = store.submit(request, via: .queue, input: composer)
             return
         }
         guard store.canSend else { return }
-        let createsConversation = store.isUnsentConversation
-        let requestedTarget = nextTurn
+        let usesLocalInput = store.isPreview || store.isSideChat
         let sourceID = store.loadedConversationID
-        let window = ConversationWindowModel.owning(tab: tab.id)
-        let drafts = window?.drafts(for: store.device)
-        let admission = store.submit(request, via: .send(input: composer)) { [weak tab, composer, store] outcome in
-            guard case .interrupted(let createdID, let reason) = outcome else { return }
-            let restoredForPreparation = submitted.restoreIfUnchanged()
-            if restoredForPreparation {
-                store.device.composerInputs.save(composer.id, draft: composer.savedDraft)
-            } else {
-                let recovered = ComposerModel()
-                recovered.restoreSavedDraft(submitted.draft)
-                if let drafts { drafts.retain(recovered, name: L10n.text("发送失败的草稿")) }
-                else { store.device.composerInputs.save(recovered.id, draft: recovered.savedDraft) }
-            }
-            if createsConversation { store.device.composerInputs.restoreConsumedNewConversationInput(composer, whileCreating: store, createdConversationID: createdID) }
-            guard case .rejected(let error) = reason, let tab, restoredForPreparation, !createsConversation,
-                  AppProblem.failure(error).code == "portable_summary_required",
-                  store.loadedConversationID == sourceID, let requestedTarget, let current = store.nextTurn,
-                  current.runtimeId == requestedTarget.runtimeId, current.model == requestedTarget.model,
-                  current.effectiveEffort == requestedTarget.effectiveEffort, current.permissionMode == requestedTarget.permissionMode
-            else { return }
-            _ = tab.prepareContinuationIfNeeded(using: composer, target: requestedTarget, afterProviderRejection: true, ignoreDailyLimit: ignoreDailyLimit)
+        let requestedTarget = request.next
+        request.onNotSent = { [weak tab, weak store, weak composer] error in
+            guard submissionNeedsContextPreparation(code: AppProblem.failure(error).code ?? ""),
+                  let tab, let store, let composer, let requested = requestedTarget, let current = store.nextTurn,
+                  store.loadedConversationID == sourceID, composer.savedDraft.text == submitted.draft.text,
+                  current.runtimeId == requested.runtimeId, current.model == requested.model,
+                  current.effectiveEffort == requested.effectiveEffort, current.permissionMode == requested.permissionMode
+            else { return false }
+            return tab.prepareContinuationIfNeeded(using: composer, target: requested, afterProviderRejection: true,
+                                                   ignoreDailyLimit: ignoreDailyLimit)
+        }
+        let admission = store.submit(request, via: .send(input: composer)) { outcome in
+            if usesLocalInput, case .accepted = outcome { submitted.clearIfUnchanged() }
         }
         guard admission == .started else { return }
-        submitted.clearIfUnchanged()
         tab.scrollRequest &+= 1
-        if createsConversation { store.device.composerInputs.consumeNewConversationInput(composer) }
     }
 
     func steer() {
@@ -117,9 +139,7 @@ extension ComposerContext {
         guard canSteer else { return }
         let submitted = model.captureDraft()
         let request = submitted.message(next: nextTurn)
-        let admission = store.submit(request, via: .steer) { outcome in
-            if case .accepted = outcome { submitted.clearIfUnchanged() }
-        }
+        let admission = store.submit(request, via: .steer, input: model)
         if admission == .started { tab.scrollRequest &+= 1 }
     }
 }

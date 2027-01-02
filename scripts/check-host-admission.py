@@ -23,8 +23,8 @@ gate = admission.build_gate
 GIB = admission.GIB
 
 
-def host(available_gib, pressure=1):
-    return {"available": int(available_gib * GIB), "pressure": pressure, "swap_used": 0, "swapins": 0, "swapouts": 0,
+def host(available_gib, pressure=1, **extra):
+    return {**extra, "available": int(available_gib * GIB), "pressure": pressure, "swap_used": 0, "swapins": 0, "swapouts": 0,
             "compression": 0, "cpu_count": 10, "cpu_ticks": [0, 0, int(time.monotonic() * 100000), 0]}
 
 
@@ -277,6 +277,21 @@ for args in ([], ['-d'], ['-t', 'admit-test']):
             self.assertEqual(admission.direct_command(command), command)
         self.assertIsNone(admission.direct_command(["xcrun", "swiftc", "-o", "render", "preview.swift"]))
 
+    def test_svc_mac_build_checks_reuse_before_waiting_for_memory(self):
+        # A label on this task once bypassed preflight, so verified app hits and remote queues waited inside admission.
+        task = json.loads((SCRIPT.parent.parent / "svc.json").read_text())["tasks"]["build-macos"]
+        command = task["argv"][task["argv"].index("--") + 1:]
+        with patch.dict(os.environ), patch.object(os, "execvp", side_effect=SystemExit) as direct, \
+                patch.object(gate, "agent_build_banned", return_value=True) as banned, \
+                patch.object(admission, "admit", side_effect=RuntimeError("queued too early")):
+            os.environ.pop("VELUNE_ADMISSION_LEASE", None)
+            self.assertEqual(admission.main(task["argv"][2:]), gate.BANNED)
+            direct.assert_not_called()
+            banned.return_value = False
+            with self.assertRaises(SystemExit):
+                admission.main(task["argv"][2:])
+        direct.assert_called_once_with("bash", [*command, "--admit"])
+
     def test_admit_leaves_mac_preflight_to_the_project_build_script(self):
         script = str(SCRIPT.with_name("build-macos.sh"))
         for command in ([script], ["bash", script, "--profile", "dev"]):
@@ -393,6 +408,22 @@ for args in ([], ['-d'], ['-t', 'admit-test']):
         selected, _ = policy.choose(jobs, [], host(20), {}, 18 * GIB, 3,
                                     darwin=True, lock_available=True)
         self.assertEqual(selected, "1")
+
+    def test_agent_build_does_not_swap_while_the_user_is_typing(self):
+        # Jan 1: a lone 3-4 GiB build was always admitted with 2.6 GiB available, and a third of build time was swapping.
+        policy = admission.policy
+        big = dict(id="big", pid=1, cost=3.4, arrived=0, gated=True)
+        small = dict(id="small", pid=2, cost=0.5, arrived=1, gated=True)
+
+        def choose(jobs, available, idle):
+            return policy.choose(jobs, [], host(available, user_idle_s=idle), {}, 0, 5000, darwin=True, lock_available=True)[0]
+
+        self.assertIsNone(choose([big], 2.7, 3))
+        self.assertEqual(choose([big, small], 2.7, 3), "small")
+        self.assertEqual(choose([big], 4, 3), "big")
+        self.assertEqual(choose([big], 2.7, 600), "big")
+        self.assertEqual(choose([dict(big, priority=True)], 2.7, 3), "big")
+        self.assertEqual(choose([dict(big, gated=False)], 2.7, 3), "big")
 
     def test_cost_follows_measured_footprints_and_ignores_rss_records(self):
         log = self.root / "logs/admission.jsonl"

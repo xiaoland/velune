@@ -8,13 +8,16 @@ import app.velune.android.AboutScreen
 import app.velune.android.ConversationTarget
 import app.velune.android.DeviceStatus
 import app.velune.android.LegalDocument
+import app.velune.android.OutgoingMessage
 import app.velune.android.LegalDocumentScreen
 import app.velune.android.Screen
 import app.velune.android.SettingsScreen
 import app.velune.android.Tone
 import app.velune.android.conversationConnection
+import app.velune.bindings.conversation.InputAccess
 import app.velune.bindings.conversation.QueuePause
 import app.velune.bindings.conversation.RunState
+import app.velune.bindings.conversation.TakeoverMethod
 import kotlinx.coroutines.CoroutineScope
 
 internal enum class PreviewGroup(val title: String) {
@@ -107,6 +110,22 @@ internal object PreviewCatalog {
             val preview = HistoryEditPreview.REMOVED
             PreviewConversation(PreviewFixtures.macPeer, PreviewFixtures.historyEditConversation(preview), historyEditPreview = preview)
         },
+        conversation("takeover-session", "会话级接管", "由 Codex 控制，接管后恢复本地执行") {
+            PreviewConversation(PreviewFixtures.macPeer, takeoverPreview(TakeoverMethod.SESSION))
+        },
+        conversation("takeover-process", "进程级接管", "确认、取消与草稿保留") {
+            PreviewConversation(PreviewFixtures.macPeer, takeoverPreview(TakeoverMethod.PROCESS_CONFIRMED))
+        },
+        conversation("takeover-busy", "持有方正在执行", "等待持有方执行队列，查看不可接管理由") {
+            PreviewConversation(PreviewFixtures.macPeer, takeoverPreview(null))
+        },
+        conversation("async-question-access", "异步问题接管与恢复", "同一问题和草稿在外部排队、不可回答与恢复后切换") {
+            PreviewConversation(
+                PreviewFixtures.macPeer,
+                PreviewFixtures.asyncQuestionConversation(),
+                questionAccessPreview = true,
+            )
+        },
         conversation("running", "运行中会话", "查看审批、工作过程和大纲，试用排队、插入本轮及停止") {
             PreviewConversation(PreviewFixtures.macPeer, PreviewFixtures.runningConversation())
         },
@@ -175,7 +194,23 @@ internal object PreviewCatalog {
         },
         conversation("send-failure-inline", "会话发送失败", "在最后一轮下方查看发送错误") {
             val state = PreviewFixtures.completedConversation()
-            PreviewConversation(PreviewFixtures.macPeer, state.copy(composer = state.composer.copy(failure = "消息没有发出，请重试。")))
+            PreviewConversation(PreviewFixtures.macPeer, state.copy(failure = "消息没有发出，请重试。"))
+        },
+        conversation("accepted-before-echo", "已接纳后执行失败", "原消息等待同步时，仍可编辑并发送下一条") {
+            val state = PreviewFixtures.failedConversation()
+            PreviewConversation(PreviewFixtures.macPeer, state.copy(
+                outgoing = OutgoingMessage("receipt", state.composer.content.copy(text = "请检查刚才的执行结果。"), null, acknowledged = true),
+            ))
+        },
+        conversation("external-turn-release", "其他客户端正在执行", "输入下一条，刷新模拟其他客户端结束本轮，再发送") {
+            val state = PreviewFixtures.completedConversation()
+            val locked = state.copy(
+                runState = RunState.ELSEWHERE,
+                controls = state.controls.copy(canSend = false, inputAccess = InputAccess.EXTERNAL_EXECUTION),
+            )
+            PreviewConversation(PreviewFixtures.macPeer, locked, afterRefresh = {
+                it.copy(runState = RunState.IDLE, controls = state.controls)
+            })
         },
         conversation("quota-fresh", "上下文与额度", "从会话信息查看上下文、会话限额和提供商额度") {
             previewQuotaConversation(QuotaPreview.FRESH)

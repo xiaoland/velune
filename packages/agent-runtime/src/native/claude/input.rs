@@ -17,17 +17,10 @@ impl NativeSession {
         if self.side {
             return self.claude_side_send(input);
         }
-        let text = input.text.as_str();
-        let content = input
-            .images
-            .iter()
-            .map(|image| json!({"type":"image","source":{"type":"base64","media_type":image.kind.media_type(),"data":image.base64()}}))
-            .chain((!text.is_empty()).then(|| json!({"type":"text","text":text})))
-            .collect::<Vec<_>>();
         let id = composed_id
             .map(str::to_owned)
             .map_or_else(claude_uuid, Ok)?;
-        let frame = json!({"type":"user","uuid":id,"session_id":self.native_id,"parent_tool_use_id":null,"priority":"later","message":{"role":"user","content":content}});
+        let (frame, message) = self.claude_user_input(input, &id);
         let pending_write = if composed_id.is_some() {
             let deadline = std::time::Instant::now() + rpc::CONTROL_TIMEOUT;
             let (write, _) = self.rpc.enqueue_claude_frame_receipt(
@@ -49,25 +42,7 @@ impl NativeSession {
             None
         };
         self.claude_begin_input(&id);
-        if !content.is_empty() || composed_id.is_some() {
-            let message = Message {
-                turn_settings: None,
-                turn_usage: None,
-                branch_point: None,
-                agent_source: None,
-                phase: None,
-                delivery: Default::default(),
-                completed: true,
-                id,
-                role: MessageRole::User,
-                timestamp_unix_ms: None,
-                blocks: input
-                    .images
-                    .iter()
-                    .map(crate::TurnImage::message_block)
-                    .chain((!text.is_empty()).then(|| MessageBlock::Text { text: text.into() }))
-                    .collect(),
-            };
+        if !message.blocks.is_empty() || composed_id.is_some() {
             if let Some((write, deadline)) = pending_write {
                 self.claude.composed_prompt = Some(
                     crate::native::claude_composed::PendingPrompt::new(message, write, deadline),
@@ -80,6 +55,41 @@ impl NativeSession {
         self.running();
         Ok(())
     }
+    pub(super) fn claude_user_input(&self, input: &crate::TurnInput, id: &str) -> (Value, Message) {
+        let text = input.text.as_str();
+        let content = input
+            .images
+            .iter()
+            .map(|image| json!({"type":"image","source":{"type":"base64","media_type":image.kind.media_type(),"data":image.base64()}}))
+            .chain((!text.is_empty()).then(|| json!({"type":"text","text":text})))
+            .collect::<Vec<_>>();
+        let frame = json!({"type":"user","uuid":id,"session_id":self.native_id,"parent_tool_use_id":null,"priority":"later","message":{"role":"user","content":content}});
+        let blocks = input
+            .images
+            .iter()
+            .map(crate::TurnImage::message_block)
+            .chain((!text.is_empty()).then(|| MessageBlock::Text { text: text.into() }))
+            .collect();
+        let message = Self::claude_user_message(id, blocks);
+        (frame, message)
+    }
+
+    pub(super) fn claude_user_message(id: &str, blocks: Vec<MessageBlock>) -> Message {
+        Message {
+            turn_settings: None,
+            turn_usage: None,
+            branch_point: None,
+            agent_source: None,
+            phase: None,
+            delivery: Default::default(),
+            completed: true,
+            id: id.into(),
+            role: MessageRole::User,
+            timestamp_unix_ms: None,
+            blocks,
+        }
+    }
+
     pub(super) fn claude_begin_input(&mut self, id: &str) {
         if let Some(snapshot) = &mut self.snapshot {
             snapshot.follow_up.can_resume = false;
@@ -344,7 +354,9 @@ impl NativeSession {
             return self.finish_turn(RunState::Idle);
         }
         self.claude_start_interrupt()?;
-        self.stopping(false);
+        if self.turn_running() {
+            self.stopping(false);
+        }
         Ok(())
     }
 }

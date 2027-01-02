@@ -22,6 +22,7 @@ impl CoreRuntime {
         let TurnSendPlan {
             mut plan,
             prepare_execution,
+            ..
         } = self.turn_send_plan(options)?;
         if matches!(plan, SendPlan::Relaunch { .. }) {
             self.ensure_work_ended()?;
@@ -62,6 +63,9 @@ impl CoreRuntime {
         }
         self.refresh_transcript();
         self.retire_native_settings_for_submission();
+        if !resuming && let Some(id) = self.session.conversation_id().map(str::to_owned) {
+            self.unread_holds.release(&id);
+        }
         self.begin_turn_observation();
         self.set_turn_analytics_settings(
             options.effort().map(str::to_owned),
@@ -85,6 +89,7 @@ impl CoreRuntime {
             message,
             cohub_source,
             codex_mode,
+            submission_id,
         } = prompt;
         let runtime = options.runtime();
         self.ensure_active(runtime.id.as_str())?;
@@ -160,7 +165,7 @@ impl CoreRuntime {
                     cohub_source,
                     &input,
                     &cohub_files,
-                    operation_id.as_deref(),
+                    submission_id.as_deref().or(operation_id.as_deref()),
                 )
                 .map_err(|error| RuntimeError::runtime_operation("Cohub 发送", error.into()))?;
             self.track_cohub_submission(prompt, ticket, Some(selection), archive);

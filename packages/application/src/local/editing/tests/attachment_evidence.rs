@@ -41,7 +41,7 @@ fn pi_resends_after_attachment_projection_changes() {
     ]);
     std::fs::write(&path, history.to_string()).unwrap();
 
-    core.edit_message_with_revision(
+    core.edit_message_for_test(
         "pi",
         &id,
         native_id,

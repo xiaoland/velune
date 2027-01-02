@@ -36,7 +36,6 @@ import app.velune.android.QueueActions
 import app.velune.android.L10n
 import app.velune.android.QueueResult
 import app.velune.android.TranscriptEntry
-import app.velune.android.canStartConversation
 import app.velune.android.installWithdrawnDraft
 import app.velune.android.lastPathComponent
 import app.velune.bindings.application.ComposerAttachment
@@ -81,6 +80,8 @@ internal class PreviewConversation(
     private val chatAttachments: app.velune.android.ChatAttachmentActions? = null,
     initialConnection: ConversationConnection = ConversationConnection(),
     private val quotaPreview: QuotaPreview? = null,
+    private val questionAccessPreview: Boolean = false,
+    private val afterRefresh: (ConversationState) -> ConversationState = { it },
 ) {
     private var connection by mutableStateOf(initialConnection)
     private var peer by mutableStateOf(initialPeer)
@@ -180,7 +181,11 @@ internal class PreviewConversation(
                 quotaPreview.read(refresh)
             }
         }
-        ConversationContent(
+        QuestionAccessPreview(
+            enabled = questionAccessPreview,
+            onAccessChange = { allowed, reason -> state = state.withQuestionAccess(allowed, reason) },
+        ) {
+            ConversationContent(
             header = header,
             sessionMenu = previewSessionPage(peer, device.name, listing, summary, gallery::back) {
                 state = state.copy(conversation = it)
@@ -218,7 +223,8 @@ internal class PreviewConversation(
                                 transcript = state.transcript.copy(entries = state.transcript.entries + message),
                             )
                         },
-                        setConversationHandoff = {},
+                        setConversationHandoff = { state = state.previewHandoff(it) },
+                        takeover = { state = state.previewTakeover(it) },
                     ),
                     delivery = QueueDeliveryActions(
                         resumeQueue = ::resumeQueue,
@@ -269,7 +275,7 @@ internal class PreviewConversation(
                         state = state.copy(refreshing = true)
                         gallery.scope.launch {
                             delay(FEEDBACK_DELAY_MS)
-                            state = state.copy(refreshing = false)
+                            state = afterRefresh(state).copy(refreshing = false)
                         }
                     },
                     loadOlderHistory = {
@@ -370,7 +376,8 @@ internal class PreviewConversation(
                 conversations = listing.conversations + PreviewFixtures.linkedListings(state),
                 active = listing.active + PreviewFixtures.activeSubAgents(state),
             ),
-        )
+            )
+        }
         if (showingProblem) connection.terminal?.let { FailureDetailsDialog(it.text) { showingProblem = false } }
     }
 
@@ -393,6 +400,8 @@ internal class PreviewConversation(
         target = null
         state = withRuntime(state.copy(
             conversation = summary,
+            outgoing = null,
+            failure = null,
             contextRuntimeId = runtime,
             runState = RunState.IDLE,
             controls = state.controls.copy(canResume = false),
@@ -490,7 +499,6 @@ internal class PreviewConversation(
         PreviewFixtures.reviewedQueueList(messages) { item ->
             item.editContext?.let { steerAvailability(it.runtimeId) } ?: steerAvailability(state.contextRuntimeId)
         }
-
     private fun steerAvailability(runtime: String) = when {
         state.queue.preparation != null -> QueueSteerAvailability.PREPARING_CONTEXT
         !state.controls.canSteer -> QueueSteerAvailability.NO_ACTIVE_TURN
@@ -510,7 +518,6 @@ internal class PreviewConversation(
 
     private fun submittedText(text: String, files: List<String> = state.composer.attachments.map { it.name }) =
         (listOf(text) + files.map { "附件：$it" }).filter { it.isNotBlank() }.joinToString("\n")
-
     private fun QueuedMessage.submittedEntry() =
         PreviewFixtures.textEntry(previewId(), MessageRole.USER, submittedText(text, attachments.map { lastPathComponent(it) }))
 
@@ -520,10 +527,8 @@ internal class PreviewConversation(
             finishWork(TurnOutcome.FAILED, "命令未获批准。")
         }
     }
-
     private fun stopTarget(): String? =
         if (state.controls.canCancel) "preview-stop:${state.runState}:${state.transcript.entries.lastOrNull()?.key}" else null
-
     private fun stop(target: String) {
         if (target != stopTarget()) return
         val preparation = state.queue.preparation
@@ -783,15 +788,6 @@ internal class PreviewConversation(
         private const val FEEDBACK_DELAY_MS = 450L
         private fun previewId() = UUID.randomUUID().toString()
 
-        fun newSession(preferredPeer: String?): PreviewConversation {
-            val available = PreviewFixtures.listings.filter { it.canStartConversation() }
-            val (device, listing) = available.firstOrNull { it.first.peerId == preferredPeer } ?: available.first()
-            val harness = listing.enabledHarnesses.first().id
-            return PreviewConversation(
-                device.peerId,
-                PreviewFixtures.newConversation(),
-                ConversationTarget.New(harness, listing.workingDirectoryProjects[harness]?.firstOrNull()?.directories?.firstOrNull()),
-            )
-        }
+        fun newSession(preferredPeer: String?) = newPreviewSession(preferredPeer)
     }
 }

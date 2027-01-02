@@ -194,6 +194,7 @@ final class ConversationViewController: UIViewController {
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
         historyEditing?.refresh()
+        model.beginVisit()
         startReading()
         if sidePresentation == nil, let origin = controller.linkedOrigin(model),
            let existing = (controller.presenter as? WorkspaceViewController)?.sideChats[origin.tab.id],

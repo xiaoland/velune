@@ -18,6 +18,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from build_lock import FileLock
+from remote_build import local_setting
 from version import ANDROID_MAX_VERSION_CODE
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -53,8 +54,8 @@ def develop_checkout(revision, scratch):
         git("worktree", "remove", "--force", str(checkout))
 
 
-def local_setting(name):
-    value = os.environ.get(name, "").strip()
+def required_setting(name):
+    value = local_setting(name, ROOT)
     if not value:
         raise ReinstallError(f"请在主检出的 .svc.env.local 配置 {name}，然后重试。")
     return value
@@ -86,8 +87,8 @@ def build_versions(source, number):
 
 class IPad:
     def __init__(self, scratch, ledger):
-        self.device = local_setting("VELUNE_DAILY_IPAD_DEVICE")
-        self.team = local_setting("VELUNE_DAILY_IPAD_TEAM")
+        self.device = required_setting("VELUNE_DAILY_IPAD_DEVICE")
+        self.team = required_setting("VELUNE_DAILY_IPAD_TEAM")
         self.scratch = scratch
         self.ledger = ledger
 
@@ -206,7 +207,7 @@ class IPad:
 
 class RT3:
     def __init__(self):
-        self.serial = local_setting("VELUNE_DAILY_RT3_ADB")
+        self.serial = required_setting("VELUNE_DAILY_RT3_ADB")
         sdk = Path(os.environ.get("ANDROID_HOME") or os.environ.get("ANDROID_SDK_ROOT")
                    or Path.home() / "Library/Android/sdk")
         self.adb_path = sdk / "platform-tools/adb"
@@ -250,7 +251,7 @@ class RT3:
         return version[1], build[1]
 
     def signing(self):
-        path = Path(local_setting("VELUNE_DAILY_ANDROID_SIGNING_DIR")).expanduser().resolve()
+        path = Path(required_setting("VELUNE_DAILY_ANDROID_SIGNING_DIR")).expanduser().resolve()
         keystore = path / "android-release.p12"
         try:
             values = json.loads((path / "android-release.json").read_text())

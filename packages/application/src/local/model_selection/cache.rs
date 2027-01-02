@@ -1,5 +1,9 @@
 use super::*;
+use crate::local::observation::Observations;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use velune_application_api::{
+    Failure, RuntimeModelCatalog, RuntimeModelKnown, RuntimeModelReadFailure,
+};
 
 /// How long an observation is current. Past it the list is still shown at once while a
 /// new one is read behind it.
@@ -12,7 +16,7 @@ const STORE_FILE: &str = "model-catalogs.json";
 
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct CatalogKey {
-    pub(super) source: runtime_source::RuntimeSourceKey,
+    pub(super) source: Option<runtime_source::RuntimeSourceKey>,
     pub(super) space: Option<String>,
     pub(super) agent: Option<CohubAgent>,
     pub(super) catalog_model: Option<String>,
@@ -21,7 +25,7 @@ pub(crate) struct CatalogKey {
 /// What survives a restart: the address of a catalog and a fingerprint of everything
 /// its answer depends on (runtime configuration and execution target). A changed
 /// fingerprint means the stored list belongs to a different source.
-#[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Identity {
     runtime_id: String,
     space: Option<String>,
@@ -55,66 +59,16 @@ impl Identity {
     }
 }
 
-impl Observed {
-    pub(super) fn observation(&self) -> super::Observation {
-        super::Observation {
-            at_ms: Some(self.at_ms),
-            refreshing: false,
-            failed: self.failed.clone(),
-        }
-    }
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub(super) struct Observed {
-    pub(super) models: Vec<RuntimeModel>,
-    /// Unix milliseconds of the read that produced the list.
-    pub(super) at_ms: u64,
-    /// The latest refresh that did not succeed; the list above is still the last good one.
-    pub(super) failed: Option<velune_application_api::RuntimeModelRefreshFailure>,
-}
-
-/// A refresh failed with nobody waiting for it.
-struct FailedRefresh {
-    identity: Identity,
-    failure: velune_application_api::Failure,
-    at_ms: u64,
-    at: Instant,
-}
-
-/// After a failed refresh the host does not try again for this long, so clients that
-/// re-read on the announcement are not sent round in circles.
 #[cfg(not(test))]
 const RETRY_AFTER_FAILURE: Duration = Duration::from_secs(30);
 #[cfg(test)]
-const RETRY_AFTER_FAILURE: Duration = Duration::from_millis(400);
-
-pub(super) fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |elapsed| elapsed.as_millis() as u64)
-}
-
-/// What the host already knows about one catalog.
-#[derive(Debug)]
-pub(super) enum CatalogLookup {
-    /// Observed within the freshness window; no probe needed.
-    Fresh(Observed),
-    /// Older than the window, or kept from before a restart: show it now, refresh behind it.
-    Stale(Observed),
-    /// Never read successfully, and the latest attempt failed moments ago.
-    Failed(velune_application_api::Failure),
-    Unknown,
-}
+const TEST_WINDOW: Duration = Duration::from_millis(400);
 
 struct CatalogEntry {
     key: CatalogKey,
     identity: Identity,
-    /// `None` for a list that came from disk: it has not been read in this run.
-    loaded_at: Option<Instant>,
-    observed: Observed,
-    // Only a fresh session probe observes the default. A live session's
-    // current mode reflects edits for that session and must not replace it.
+    // None when restored from disk.
+    settled_at: Option<Instant>,
     default_permission: Option<String>,
 }
 
@@ -127,39 +81,64 @@ struct StoredEntry {
 
 #[derive(Default)]
 pub(in crate::local) struct ModelCatalogs {
-    pub(super) generation: u64,
+    epoch: String,
     entries: std::collections::VecDeque<CatalogEntry>,
-    /// Reads in progress, so one probe serves every client asking for the same catalog.
-    flights: Vec<(CatalogKey, u64)>,
-    next_flight: u64,
+    observations: Observations<Identity, Vec<RuntimeModel>>,
     store: Option<std::path::PathBuf>,
     stored: Vec<StoredEntry>,
-    failures: Vec<FailedRefresh>,
+    #[cfg(test)]
+    clock: Option<(Instant, i64)>,
 }
 
 impl ModelCatalogs {
-    /// Opens the host's remembered catalogs. A missing or unreadable file is an empty cache.
-    pub(in crate::local) fn open(home: &std::path::Path) -> Self {
+    pub(in crate::local) fn open(home: &std::path::Path) -> Result<Self, RuntimeError> {
         let store = home.join(STORE_FILE);
         let stored = std::fs::read(&store)
             .ok()
             .and_then(|bytes| serde_json::from_slice(&bytes).ok())
             .unwrap_or_default();
-        Self {
+        let mut random = [0; 16];
+        getrandom::fill(&mut random).map_err(|_| RuntimeError::invalid("无法生成模型目录标识"))?;
+        Ok(Self {
+            epoch: random.iter().map(|byte| format!("{byte:02x}")).collect(),
             store: Some(store),
             stored,
             ..Self::default()
-        }
+        })
     }
 
-    /// A login, gateway or environment change makes every remembered list suspect.
+    #[cfg(test)]
     pub(in crate::local) fn invalidate(&mut self) {
-        self.generation = self.generation.wrapping_add(1);
-        self.entries.clear();
-        self.flights.clear();
-        self.stored.clear();
-        self.failures.clear();
+        self.invalidate_matching(|_| true);
+    }
+
+    pub(in crate::local) fn invalidate_runtime(&mut self, id: &str) {
+        self.invalidate_matching(|identity| identity.runtime_id == id);
+    }
+
+    pub(super) fn invalidate_matching(&mut self, matches: impl Fn(&Identity) -> bool) {
+        self.entries.retain(|entry| !matches(&entry.identity));
+        self.observations.invalidate(&matches);
+        self.stored.retain(|entry| !matches(&entry.identity));
         self.save();
+    }
+
+    fn now(&self) -> (Instant, i64) {
+        #[cfg(test)]
+        if let Some(clock) = self.clock {
+            return clock;
+        }
+        (
+            Instant::now(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |elapsed| elapsed.as_millis() as i64),
+        )
+    }
+
+    #[cfg(test)]
+    pub(in crate::local) fn set_clock(&mut self, clock: (Instant, i64)) {
+        self.clock = Some(clock);
     }
 
     fn save(&self) {
@@ -176,85 +155,109 @@ impl ModelCatalogs {
         }
     }
 
-    fn recent_failure(
-        &self,
-        identity: &Identity,
-        now: Instant,
-    ) -> Option<(velune_application_api::RuntimeModelRefreshFailure, bool)> {
-        self.failures
-            .iter()
-            .find(|failed| failed.identity == *identity)
-            .map(|failed| {
-                (
-                    velune_application_api::RuntimeModelRefreshFailure {
-                        message: failed.failure.to_string(),
-                        at_ms: failed.at_ms,
-                    },
-                    now.saturating_duration_since(failed.at) < RETRY_AFTER_FAILURE,
-                )
-            })
-    }
-
-    pub(super) fn lookup(
-        &mut self,
-        key: &CatalogKey,
-        identity: &Identity,
-        now: Instant,
-    ) -> CatalogLookup {
-        let failure = self.recent_failure(identity, now);
-        let cooling = failure.as_ref().is_some_and(|(_, cooling)| *cooling);
-        let failed = failure.map(|(failure, _)| failure);
+    fn ensure(&mut self, key: &CatalogKey, identity: &Identity) {
+        // A change of effective source retires its observations, including pending reads.
+        if self.entries.iter().any(|entry| {
+            entry.identity == *identity
+                && matches!((&entry.key.source, &key.source), (Some(old), Some(new)) if old != new)
+        }) {
+            self.invalidate_matching(|id| id == identity);
+        }
         if let Some(index) = self
             .entries
             .iter()
-            .position(|entry| entry.key == *key && entry.identity == *identity)
+            .position(|entry| entry.identity == *identity)
         {
-            let entry = self.entries.remove(index).expect("catalog cache index");
-            let mut observed = entry.observed.clone();
-            observed.failed = failed;
-            let fresh = cooling
-                || entry
-                    .loaded_at
-                    .is_some_and(|at| now.saturating_duration_since(at) < MODEL_CATALOG_TTL);
+            let mut entry = self.entries.remove(index).expect("catalog index");
+            if key.source.is_some() {
+                entry.key.source = key.source.clone();
+            }
             self.entries.push_back(entry);
-            return if fresh {
-                CatalogLookup::Fresh(observed)
-            } else {
-                CatalogLookup::Stale(observed)
-            };
+            return;
         }
-        let Some(stored) = self
+        if self.entries.len() >= MAX_MODEL_CATALOGS
+            && let Some(index) = self.entries.iter().position(|entry| {
+                self.observations
+                    .get(&entry.identity)
+                    .is_some_and(|obs| obs.in_flight.is_none())
+            })
+        {
+            let removed = self.entries.remove(index).expect("catalog index");
+            self.observations.invalidate(|id| *id == removed.identity);
+        }
+        self.observations.ensure(identity.clone());
+        if let Some(stored) = self
             .stored
             .iter()
             .find(|stored| stored.identity == *identity)
-        else {
-            return match self
-                .failures
-                .iter()
-                .find(|failed| failed.identity == *identity)
-                .filter(|_| cooling)
-            {
-                Some(failed) => CatalogLookup::Failed(failed.failure.clone()),
-                None => CatalogLookup::Unknown,
-            };
-        };
-        let observed = Observed {
-            models: stored.models.clone(),
-            at_ms: stored.observed_at_ms,
-            failed,
-        };
-        self.push(CatalogEntry {
+        {
+            let attempt = self.observations.begin(identity.clone());
+            self.observations.settle(
+                identity,
+                attempt,
+                stored.observed_at_ms as i64,
+                Ok(stored.models.clone()),
+            );
+        }
+        self.entries.push_back(CatalogEntry {
             key: key.clone(),
             identity: identity.clone(),
-            loaded_at: None,
+            settled_at: None,
             default_permission: None,
-            observed: observed.clone(),
         });
-        if cooling {
-            CatalogLookup::Fresh(observed)
-        } else {
-            CatalogLookup::Stale(observed)
-        }
+    }
+
+    pub(super) fn snapshot(
+        &mut self,
+        key: &CatalogKey,
+        identity: &Identity,
+    ) -> (RuntimeModelCatalog, bool) {
+        self.ensure(key, identity);
+        let entry = self.entries.back().expect("catalog entry");
+        let observation = self
+            .observations
+            .get(identity)
+            .expect("catalog observation");
+        let (now, _) = self.now();
+        let elapsed = entry.settled_at.map(|at| now.saturating_duration_since(at));
+        let fresh = key.source.is_some()
+            && observation.failure.is_none()
+            && elapsed.is_some_and(|elapsed| elapsed < MODEL_CATALOG_TTL);
+        #[cfg(not(test))]
+        let retry_after = RETRY_AFTER_FAILURE;
+        #[cfg(test)]
+        let retry_after = TEST_WINDOW;
+        let cooling = elapsed.is_some_and(|elapsed| {
+            if observation.failure.is_some() {
+                elapsed < retry_after
+            } else {
+                elapsed < MODEL_CATALOG_TTL
+            }
+        });
+        (
+            RuntimeModelCatalog {
+                observation_epoch: self.epoch.clone(),
+                generation: observation.generation,
+                version: observation.version,
+                attempt: observation.in_flight,
+                last_good: observation
+                    .last_good
+                    .as_ref()
+                    .map(|known| RuntimeModelKnown {
+                        models: known.value.clone(),
+                        observed_at_ms: known.at_ms,
+                        fresh,
+                    }),
+                failure: observation
+                    .failure
+                    .as_ref()
+                    .map(|failure| RuntimeModelReadFailure {
+                        cause: failure.value.clone(),
+                        at_ms: failure.at_ms,
+                    }),
+            },
+            cooling,
+        )
     }
 
     pub(in crate::local) fn default_permission(
@@ -262,91 +265,83 @@ impl ModelCatalogs {
         runtime: &RuntimeInstance,
         execution: &runtime_execution::ResolvedExecution,
     ) -> Option<String> {
+        let now = self.now().0;
         self.entries
             .iter()
             .find(|entry| {
                 entry.identity.runtime_id == runtime.id
                     && entry
-                        .loaded_at
-                        .is_some_and(|at| at.elapsed() < MODEL_CATALOG_TTL)
+                        .settled_at
+                        .is_some_and(|at| now.saturating_duration_since(at) < MODEL_CATALOG_TTL)
                     && entry.identity == Identity::new(runtime, execution, &entry.key)
+                    && self
+                        .observations
+                        .get(&entry.identity)
+                        .is_some_and(|obs| obs.failure.is_none() && obs.in_flight.is_none())
             })?
             .default_permission
             .clone()
     }
 
-    pub(super) fn flight(&self, key: &CatalogKey) -> Option<u64> {
-        self.flights
-            .iter()
-            .find_map(|(flight, id)| (flight == key).then_some(*id))
+    pub(super) fn begin(&mut self, key: &CatalogKey, identity: &Identity) -> u64 {
+        self.ensure(key, identity);
+        self.observations.begin(identity.clone())
     }
 
-    pub(super) fn begin_flight(&mut self, key: CatalogKey) -> u64 {
-        self.next_flight = self.next_flight.wrapping_add(1);
-        self.flights.push((key, self.next_flight));
-        self.next_flight
+    pub(super) fn is_current(&self, identity: &Identity, attempt: u64) -> bool {
+        self.observations
+            .get(identity)
+            .is_some_and(|observation| observation.in_flight == Some(attempt))
     }
 
-    pub(in crate::local) fn end_flight(&mut self, id: u64) {
-        self.flights.retain(|(_, flight)| *flight != id);
-    }
-
-    fn push(&mut self, entry: CatalogEntry) {
-        self.entries.retain(|known| known.key != entry.key);
-        if self.entries.len() >= MAX_MODEL_CATALOGS {
-            self.entries.pop_front();
+    pub(super) fn settle(
+        &mut self,
+        identity: &Identity,
+        attempt: u64,
+        result: Result<Vec<RuntimeModel>, Failure>,
+        permission: Option<String>,
+    ) -> bool {
+        let (now, at_ms) = self.now();
+        let succeeded = result.is_ok();
+        let Some(observation) = self.observations.settle(identity, attempt, at_ms, result) else {
+            return false;
+        };
+        let entry = self
+            .entries
+            .iter_mut()
+            .find(|entry| entry.identity == *identity)
+            .expect("observed catalog");
+        entry.settled_at = Some(now);
+        if succeeded {
+            entry.default_permission = permission;
+            self.stored.retain(|stored| stored.identity != *identity);
+            if self.stored.len() >= MAX_MODEL_CATALOGS {
+                self.stored.remove(0);
+            }
+            self.stored.push(StoredEntry {
+                identity: identity.clone(),
+                observed_at_ms: at_ms as u64,
+                models: observation
+                    .last_good
+                    .as_ref()
+                    .expect("successful observation")
+                    .value
+                    .clone(),
+            });
+            self.save();
         }
-        self.entries.push_back(entry);
+        true
     }
 
-    /// Remembers a read, and with it that the latest refresh did not fail. Returns the
-    /// time the read is remembered by.
+    #[cfg(test)]
     pub(super) fn insert(
         &mut self,
         key: CatalogKey,
         identity: Identity,
         models: Vec<RuntimeModel>,
-        default_permission: Option<String>,
-    ) -> u64 {
-        let at_ms = now_ms();
-        self.failures.retain(|failed| failed.identity != identity);
-        self.stored.retain(|stored| stored.identity != identity);
-        if self.stored.len() >= MAX_MODEL_CATALOGS {
-            self.stored.remove(0);
-        }
-        self.stored.push(StoredEntry {
-            identity: identity.clone(),
-            observed_at_ms: at_ms,
-            models: models.clone(),
-        });
-        self.save();
-        self.push(CatalogEntry {
-            key,
-            identity,
-            default_permission,
-            loaded_at: Some(Instant::now()),
-            observed: Observed {
-                models,
-                at_ms,
-                failed: None,
-            },
-        });
-        at_ms
-    }
-
-    /// A refresh failed with nobody waiting for it. The last good list stays; the failure
-    /// travels with it so clients can say the list may be out of date.
-    pub(super) fn record_failure(
-        &mut self,
-        identity: &Identity,
-        failure: velune_application_api::Failure,
+        permission: Option<String>,
     ) {
-        self.failures.retain(|failed| failed.identity != *identity);
-        self.failures.push(FailedRefresh {
-            identity: identity.clone(),
-            failure,
-            at_ms: now_ms(),
-            at: Instant::now(),
-        });
+        let attempt = self.begin(&key, &identity);
+        self.settle(&identity, attempt, Ok(models), permission);
     }
 }

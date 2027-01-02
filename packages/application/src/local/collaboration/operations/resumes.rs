@@ -240,6 +240,7 @@ impl CoreRuntime {
             return Ok(());
         }
         let request = TurnRequest {
+            question_id: None,
             submission_id: None,
             cohub_source: velune_agent_runtime::cohub::CohubPromptSource::PublicApi,
             conversation_id: id.clone(),

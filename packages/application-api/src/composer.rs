@@ -6,6 +6,8 @@ mod block_log;
 use block_log::{composer_address, composer_block_reason, note_composer_block};
 mod drafts;
 pub use drafts::*;
+mod submission;
+pub use submission::*;
 mod execution_intent;
 pub use execution_intent::*;
 mod input_operation;
@@ -129,6 +131,9 @@ pub struct ComposerTargetBasis {
 pub struct HistoryComposerInput {
     pub actions: crate::conversation::ConversationActions,
     pub control_handoff: Option<crate::conversation::ControlHandoff>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[uniffi(default = None)]
+    pub external_controller: Option<crate::conversation::ExternalController>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, uniffi::Record)]
@@ -167,54 +172,18 @@ pub fn normalize_composer_target_choices(choices: ComposerTargetChoices) -> Comp
     }
 }
 
-#[uniffi::export]
 pub fn resolve_composer_target(
     prepared: PreparedComposerTarget,
     choices: Option<ComposerTargetChoices>,
     catalog: Option<Vec<crate::RuntimeModel>>,
 ) -> Option<crate::NextTurn> {
-    prepare_composer_plan(prepared, choices, catalog.into(), false).map(|plan| plan.next)
-}
-
-#[derive(Debug, Clone, PartialEq, uniffi::Enum)]
-pub enum ComposerCatalog {
-    Unrequested,
-    Loading {
-        retained: Option<Vec<crate::RuntimeModel>>,
-    },
-    Failed {
-        retained: Option<Vec<crate::RuntimeModel>>,
-    },
-    Ready {
-        models: Vec<crate::RuntimeModel>,
-    },
-}
-
-impl From<Option<Vec<crate::RuntimeModel>>> for ComposerCatalog {
-    fn from(models: Option<Vec<crate::RuntimeModel>>) -> Self {
-        models.map_or(Self::Unrequested, |models| Self::Ready { models })
-    }
-}
-
-impl ComposerCatalog {
-    fn resolve(
-        self,
-        basis: Option<Vec<crate::RuntimeModel>>,
-    ) -> (Option<Vec<crate::RuntimeModel>>, &'static str) {
-        match self {
-            Self::Unrequested => match basis.as_deref() {
-                None => (None, "unrequested"),
-                Some([]) => (basis, "empty"),
-                Some(_) => (basis, "ready"),
-            },
-            Self::Loading { retained } => (retained.or(basis), "loading"),
-            Self::Failed { retained } => (retained.or(basis), "failed"),
-            Self::Ready { models } => {
-                let state = if models.is_empty() { "empty" } else { "ready" };
-                (Some(models), state)
-            }
-        }
-    }
+    prepare_composer_plan(
+        prepared,
+        choices,
+        catalog.map(crate::RuntimeModelCatalog::from_models),
+        false,
+    )
+    .map(|plan| plan.next)
 }
 
 /// Only the returned choices may be used to promote a submitted draft.
@@ -239,7 +208,7 @@ pub enum ComposerExecutionSource {
 pub fn prepare_composer_plan(
     prepared: PreparedComposerTarget,
     choices: Option<ComposerTargetChoices>,
-    catalog: ComposerCatalog,
+    catalog: Option<crate::RuntimeModelCatalog>,
     reuse_preference: bool,
 ) -> Option<ComposerPlan> {
     let choices = choices.unwrap_or_else(|| prepared.target.choices.clone());
@@ -249,7 +218,7 @@ pub fn prepare_composer_plan(
 fn prepare_composer_plan_for_source(
     prepared: PreparedComposerTarget,
     choices: ComposerTargetChoices,
-    catalog: ComposerCatalog,
+    catalog: Option<crate::RuntimeModelCatalog>,
     reuse_preference: bool,
     window_choice: bool,
 ) -> Option<ComposerPlan> {
@@ -277,7 +246,7 @@ fn prepare_composer_plan_for_source(
 pub fn prepare_window_composer_plan(
     mut prepared: PreparedComposerTarget,
     choices: Option<ComposerTargetChoices>,
-    catalog: ComposerCatalog,
+    catalog: Option<crate::RuntimeModelCatalog>,
     window: Option<ComposerRuntimeChoice>,
     application: Option<crate::RuntimeComposerChoices>,
     reuse_preference: bool,
@@ -330,20 +299,25 @@ pub fn prepare_window_composer_plan(
     prepare_composer_plan_for_source(prepared, choices, catalog, reuse_preference, reuse)
 }
 
-#[uniffi::export]
 pub fn resolve_composer_target_basis(
     basis: ComposerTargetBasis,
     choices: ComposerTargetChoices,
     catalog: Option<Vec<crate::RuntimeModel>>,
 ) -> Option<crate::NextTurn> {
-    resolve_composer_plan(basis, choices, catalog.into(), false).map(|plan| plan.next)
+    resolve_composer_plan(
+        basis,
+        choices,
+        catalog.map(crate::RuntimeModelCatalog::from_models),
+        false,
+    )
+    .map(|plan| plan.next)
 }
 
 #[uniffi::export]
 pub fn resolve_composer_plan(
     basis: ComposerTargetBasis,
     choices: ComposerTargetChoices,
-    catalog: ComposerCatalog,
+    catalog: Option<crate::RuntimeModelCatalog>,
     reuse_preference: bool,
 ) -> Option<ComposerPlan> {
     resolve_plan(basis, choices, catalog, reuse_preference, false)
@@ -352,7 +326,7 @@ pub fn resolve_composer_plan(
 fn resolve_plan(
     basis: ComposerTargetBasis,
     choices: ComposerTargetChoices,
-    catalog: ComposerCatalog,
+    catalog: Option<crate::RuntimeModelCatalog>,
     reuse_preference: bool,
     window_choice: bool,
 ) -> Option<ComposerPlan> {
@@ -382,13 +356,7 @@ fn resolve_plan(
         .position(|choice| choice.owner_id == basis.owner_id && choice.runtime_id == *runtime);
     input.kept = index.map(|i| choices.choices[i].choice.clone());
     let explicit_effort = input.kept.as_ref().and_then(|choice| choice.effort.clone());
-    let (models, catalog_state) = catalog.resolve(input.catalog);
-    let (current, retained) = if matches!(catalog_state, "loading" | "failed") {
-        (None, models)
-    } else {
-        (models, None)
-    };
-    input.catalog = current;
+    let (retained, catalog_state) = crate::next_turn::apply_model_observation(&mut input, catalog);
     if can_follow_runtime {
         input.follow_conversation_settings();
     }
@@ -414,15 +382,7 @@ fn resolve_plan(
         });
     }
     let (mut next, model_source) = crate::next_turn::resolve_next_turn_with_source(input);
-    for model in retained.into_iter().flatten() {
-        if !next
-            .models
-            .iter()
-            .any(|known| known.selection == model.selection)
-        {
-            next.models.push(model);
-        }
-    }
+    crate::next_turn::display_retained_models(&mut next, retained);
     next.continues_existing_conversation = can_follow_runtime;
     note_composer_block(
         &basis.owner_id,
@@ -725,6 +685,9 @@ pub struct ComposerInputUpdate {
     pub state: Option<ComposerInputState>,
     #[serde(default)]
     pub atomic_creation: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[uniffi(default = None)]
+    pub submission: Option<ComposerSubmissionReceipt>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, uniffi::Record)]

@@ -106,6 +106,9 @@ impl CoreRuntime {
         self.resource_bindings = bindings;
         self.repository.store_resource_templates(&templates)?;
         self.resource_templates = templates;
+        self.resource_observations
+            .borrow_mut()
+            .invalidate_template(&template_id);
         self.forget_template_in_rules(&template_id)
     }
 

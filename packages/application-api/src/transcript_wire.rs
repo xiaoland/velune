@@ -26,6 +26,8 @@ pub struct WireChange {
     pub conversation_id: String,
     pub since: TranscriptCursor,
     pub update: WireUpdate,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observation: Option<crate::ConversationObservation>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
