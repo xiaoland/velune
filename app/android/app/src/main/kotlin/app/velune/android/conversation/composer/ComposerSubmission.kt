@@ -2,6 +2,7 @@ package app.velune.android
 
 import app.velune.bindings.application.resolveComposerStop
 import app.velune.bindings.application.ComposerInputContent
+import app.velune.bindings.application.ComposerSubmissionStatus
 import app.velune.bindings.conversation.RunState
 import app.velune.bindings.conversation.InputAccess
 
@@ -40,7 +41,16 @@ internal fun ConversationState.finishAction(turnSubmission: Boolean) = copy(
     submittingFollowUp = null,
     submittingTurn = submittingTurn && !turnSubmission,
     pendingInput = pendingInput.takeUnless { turnSubmission },
-    outgoing = outgoing?.takeIf { !turnSubmission || it.acknowledged },
+    outgoing = outgoing?.takeIf { !turnSubmission || it.acknowledged || it.unconfirmed },
+)
+
+// Without a conversation the new-session setup must come back, so only the failure is shown there.
+internal fun ConversationState.markOutgoingUnconfirmed(id: String) = copy(
+    outgoing = outgoing?.let { if (it.id == id && conversation != null) it.copy(unconfirmed = true) else it },
+)
+
+internal fun ConversationState.settleOutgoing(id: String, status: ComposerSubmissionStatus) = copy(
+    outgoing = outgoing?.let { if (it.id == id && it.unconfirmed) it.settled(status) else it },
 )
 
 internal enum class SubmitAction { SEND, RESUME, QUEUE }
@@ -79,7 +89,7 @@ internal val ConversationState.canSubmitNextTurn: Boolean
 internal val ConversationState.submissionProgress: String?
     get() = when {
         pendingInput != null -> pendingInput.action.progress
-        outgoing?.acknowledged == false -> L10n.text("正在发送")
+        outgoing?.acknowledged == false && !outgoing.unconfirmed -> L10n.text("正在发送")
         submittingFollowUp == FollowUpSubmission.REPLY -> null
         else -> submittingFollowUp?.progress
     }

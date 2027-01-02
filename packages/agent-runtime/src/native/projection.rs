@@ -195,6 +195,17 @@ impl NativeSession {
         }
     }
     pub(super) fn context_usage(&mut self, tokens: Option<u64>, window: Option<u64>) {
+        self.update_context_usage(|usage| {
+            if let Some(tokens) = tokens {
+                usage.context_tokens = Some(tokens);
+            }
+            if let Some(window) = window {
+                usage.context_window = Some(window);
+            }
+        });
+    }
+
+    pub(super) fn update_context_usage(&mut self, update: impl FnOnce(&mut TurnUsage)) {
         if let Some(snapshot) = &mut self.snapshot {
             if snapshot
                 .executions
@@ -212,12 +223,7 @@ impl NativeSession {
                 .or_else(|| self.resumed_user.as_mut().map(|(_, usage)| usage));
             let Some(slot) = slot else { return };
             let usage = slot.get_or_insert_with(TurnUsage::default);
-            if let Some(tokens) = tokens {
-                usage.context_tokens = Some(tokens);
-            }
-            if let Some(window) = window {
-                usage.context_window = Some(window);
-            }
+            update(usage);
             snapshot.revision += 1;
         }
     }

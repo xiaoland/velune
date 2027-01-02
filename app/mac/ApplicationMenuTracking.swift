@@ -5,8 +5,14 @@ extension ApplicationMenus {
     @MainActor struct Context {
         let key: NSWindow?
         let window: ConversationWindowModel?
-        var tab: ConversationTab? { window?.commandTab }
+        let tab: ConversationTab?
         var store: ConversationStore? { tab?.store }
+
+        init(key: NSWindow?, window: ConversationWindowModel?) {
+            self.key = key
+            self.window = window
+            tab = window?.commandTab
+        }
 
         var conversation: Conversation? {
             guard window?.canTargetConversation == true, let store, !store.isSideChat,

@@ -51,7 +51,7 @@ def source_inputs(platform):
     if platform in ("macos", "windows"):
         paths += ["THIRD_PARTY_NOTICES.md", "scripts/install-runtime-support.sh", "scripts/install-xurl.py"]
     if platform in ("macos", "ios"):
-        paths += ["scripts/apple_builder.py", "scripts/remote_apple.py", "scripts/remote_apple_worker.py", "scripts/apple_cross_cc.py",
+        paths += ["scripts/apple_builder.py", "scripts/build-ipad.py", "scripts/ipad_builder", "scripts/remote_apple.py", "scripts/remote_apple_worker.py", "scripts/apple_cross_cc.py",
                   "scripts/apple_link_inputs.py", "scripts/remote_build.py", "scripts/remote_build_worker.py"]
     if platform == "macos":
         paths = ["app/mac" if p == "app/macos" else p for p in paths]

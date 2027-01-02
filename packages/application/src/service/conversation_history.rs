@@ -584,6 +584,7 @@ impl Owner {
                     HistoryPurpose::FollowSource(_) => Ok(ApplicationReply {
                         revision: self.revision,
                         response: Response::ReleaseView,
+                        host_clock_unix_ms: None,
                     }),
                 };
                 reply.send(result);
@@ -610,6 +611,7 @@ impl Owner {
                     HistoryPurpose::FollowSource(_) => Ok(ApplicationReply {
                         revision: self.revision,
                         response: Response::ReleaseView,
+                        host_clock_unix_ms: None,
                     }),
                     HistoryPurpose::ReadConversation => {
                         unreachable!("ReadConversation requests Ready, not Present")

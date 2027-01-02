@@ -38,7 +38,12 @@ extension ConversationStore {
         }
         return device.conversations.first { $0.id == id } ?? searchedConversation?(id) ?? offListConversations.first { $0.id == id }
     }
-    var selectedConversationTitle: String? { selectedConversationID.flatMap { conversation(id: $0) }?.title ?? (snapshot?.conversation.id == selectedConversationID ? snapshot?.conversation.title : nil) }
+    var selectedConversationTitle: String? {
+        // A side chat carries its main conversation's title; only the label is localized here.
+        if let sideChatContext { return L10n.text("侧聊：{value}", sideChatContext.title) }
+        return selectedConversationID.flatMap { conversation(id: $0) }?.title
+            ?? (snapshot?.conversation.id == selectedConversationID ? snapshot?.conversation.title : nil)
+    }
     var isGenerating: Bool { snapshot?.runState == .running || snapshot?.runState == .stopping }
     var workStatus: TranscriptWorkStatus? {
         guard let snapshot else { return nil }

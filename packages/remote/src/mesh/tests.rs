@@ -359,6 +359,7 @@ impl crate::Handler for MeshOrigins {
                         submitted_message_id: None,
                     },
                 ),
+                host_clock_unix_ms: None,
             })
         })
     }

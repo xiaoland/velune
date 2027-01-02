@@ -42,6 +42,13 @@ RULES = {
         r"|\b(?:modelCatalog|catalog)(?:TTL|ExpiresAt|ExpiresAfter|RetryInterval|FreshUntil)\b"
         r"|\b(?:ComposerCatalog|RuntimeModelRefreshFailure)\b"
     ),
+    # Window capacity is supplied by the core; clients may only format its value.
+    "model-context-window": re.compile(
+        r"\b(?:contextWindow|contextCapacity|modelWindow|modelContextWindow)\s*(?:\?\?|\?:)\s*[\d_]"
+        r"|\b(?:contextWindow|contextCapacity|modelWindow|modelContextWindow)\s*=\s*[\d_]"
+        r"|\b(?:contextWindow|contextCapacity|modelWindow|modelContextWindow)\s*[:=]\s*(?:if|when|switch)\b"
+        r"|\b(?:contextWindowForModel|modelContextWindowFor|inferContextWindow|guessContextWindow)\b"
+    ),
     "model-catalog-send-gate": re.compile(
         r"(?:canSend|canSubmit|canStart|canQueue|canSave|executionReady)\s*[:=].*"
         r"(?:catalogFailure|modelCatalogFailure|loadingModelCatalog|catalog\.loading|catalog\.isLoading|catalog\.runtimeAvailable)"
@@ -68,6 +75,7 @@ ADVICE = {
     "failure-code": "让核心在结果里给出分类或可用操作，客户端按类型显示。",
     "run-state": "改读核心给出的活动事实或 actions，缺结论时在核心补字段。",
     "model-catalog-policy": "使用宿主 runtimeModelObservation 及 RuntimeModels 通知；新鲜度与失败结算由 Rust 决定。",
+    "model-context-window": "模型窗口由 Rust 核心提供；客户端只格式化 contextWindow。",
     "model-catalog-send-gate": "目录未知或失败不限制提交；使用核心 NextTurn.canStart。",
     "problem-legacy-interface": "使用核心 ProblemRecord、beginProblemAttempt、applyProblemEvent 与 problemRecords。",
     "problem-local-reducer": "计数、合并、恢复和关闭由核心归约器给出；客户端只安装已提交快照。",
@@ -123,6 +131,13 @@ def compare(found, baseline):
 class JudgmentTests(unittest.TestCase):
     def rules(self, source):
         return Counter(rule for rule, _ in find(source))
+
+    def test_client_cannot_supply_a_context_window_when_core_has_none(self):
+        for source in ("usage.contextWindow ?? 200_000", "usage.contextWindow = 200000",
+                       "val contextWindow = if (model.startsWith(\"claude\")) 200000 else 1000000",
+                       "func inferContextWindow(model: String) -> UInt64"):
+            self.assertEqual(self.rules(source)["model-context-window"], 1, source)
+        self.assertEqual(self.rules("let window = usage.contextWindow")["model-context-window"], 0)
 
     def test_client_reading_failure_codes_is_found(self):
         for source in (

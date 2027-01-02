@@ -1,23 +1,13 @@
 import AppKit
-import Combine
 
 @MainActor final class ComposerCompletionPanel {
-    private final class Panel: NSPanel {
-        override var canBecomeKey: Bool { false }
-        override var canBecomeMain: Bool { false }
-    }
-
-    nonisolated(unsafe) private var panel: Panel?
+    nonisolated(unsafe) private var panel: ChildPanel?
     private var list: ComposerCompletionList?
     private weak var anchor: NSView?
-    private var placement: AnyCancellable?
 
     deinit {
         if let panel {
-            DispatchQueue.main.async {
-                panel.parent?.removeChildWindow(panel)
-                panel.orderOut(nil)
-            }
+            DispatchQueue.main.async { panel.detach() }
         }
     }
 
@@ -27,11 +17,7 @@ import Combine
 
         if panel == nil {
             let list = ComposerCompletionList()
-            let panel = Panel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: true)
-            panel.backgroundColor = .clear
-            panel.isOpaque = false
-            panel.hasShadow = true
-            panel.isReleasedWhenClosed = false
+            let panel = ChildPanel(acceptsKeyboard: false)
             panel.contentView = list
             self.list = list
             self.panel = panel
@@ -39,24 +25,11 @@ import Combine
         guard let panel, let list else { return }
         list.update(completion, choose: choose)
         self.anchor = anchor
-        if panel.parent !== window {
-            panel.parent?.removeChildWindow(panel)
-            place()
-            window.addChildWindow(panel, ordered: .above)
-            placement = Publishers.MergeMany([NSWindow.didResizeNotification, NSWindow.didMoveNotification,
-                                              NSWindow.didChangeScreenNotification].map {
-                NotificationCenter.default.publisher(for: $0, object: window)
-            }).sink { [weak self] _ in self?.place() }
-        }
-        place()
+        panel.attach(to: window) { [weak self] in self?.place() }
     }
 
     func hide() {
-        if let panel {
-            panel.parent?.removeChildWindow(panel)
-            panel.orderOut(nil)
-        }
-        placement = nil
+        panel?.detach()
         anchor = nil
     }
 

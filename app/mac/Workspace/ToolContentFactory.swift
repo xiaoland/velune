@@ -41,7 +41,7 @@ import VeluneBindings
             let popover = if case .popover = presentation { true } else { false }
             let sidebar = if case .dock(.left) = presentation { true } else { false }
             let size = popover ? NSSize(width: 360, height: kind == .backgroundTasks ? 400 : kind == .outline ? 380 : 360) : .zero
-            return FocusedToolController(window: window, preferredSize: size, showsSubject: popover, following: following) { [weak window] tab -> NSViewController in
+            return FocusedToolController(window: window, preferredSize: size, showsSubject: popover && kind != .outline, following: following) { [weak window] tab -> NSViewController in
                 guard let window else { return NSViewController() }
                 let places = { [weak window] in window?.placeMenuItem(for: kind) ?? NSMenuItem() }
                 let open: (String, LinkedConversationOpening?) -> Void = { [weak window, weak tab] id, opening in

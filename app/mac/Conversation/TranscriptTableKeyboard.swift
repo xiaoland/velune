@@ -86,6 +86,7 @@ extension TranscriptTableController {
 
     func revealSelection() {
         guard let index = selectedIndex, let scroll else { return updateSelectionOutline() }
+        previousMessagePending = false
         dockMotionAnchor = nil
         commitExactHeights(in: [index], keeping: captureAnchor())
         let visible = scroll.contentView.bounds
@@ -127,6 +128,7 @@ extension TranscriptTableController {
     }
 
     private func scrollReading(to y: CGFloat) {
+        previousMessagePending = false
         dockMotionAnchor = nil
         setOrigin(y)
         setFollowing(isAtBottom)

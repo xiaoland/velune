@@ -420,7 +420,7 @@ fn managed_edit_model_keeps_identity_after_history_is_named() {
             ..Default::default()
         }),
     }];
-    core.name_turn_models(&mut turns, &Default::default());
+    core.name_turn_models(&mut turns, &Default::default(), "", &Default::default());
     let settings = turns[0].settings.as_ref().unwrap();
     assert_eq!(settings.model.as_deref(), Some("GPT-6.1-Sol（ChatGPT1）"));
     assert_eq!(
@@ -550,7 +550,12 @@ fn name_turn_models_caches_pi_aliases_skips_non_aliases_and_invalidates_on_gatew
     };
 
     let mut non_alias_turns = vec![make_turn("t0", "claude-sonnet-4")];
-    core.name_turn_models(&mut non_alias_turns, &Default::default());
+    core.name_turn_models(
+        &mut non_alias_turns,
+        &Default::default(),
+        "",
+        &Default::default(),
+    );
     assert!(core.pi_binding_aliases.borrow().is_empty());
     assert_eq!(
         non_alias_turns[0]
@@ -566,7 +571,7 @@ fn name_turn_models_caches_pi_aliases_skips_non_aliases_and_invalidates_on_gatew
         make_turn("t1", &openai_alias),
         make_turn("t2", &gemini_alias),
     ];
-    core.name_turn_models(&mut turns, &Default::default());
+    core.name_turn_models(&mut turns, &Default::default(), "", &Default::default());
     assert_eq!(core.pi_binding_aliases.borrow().len(), 1);
     assert_eq!(
         turns[0].settings.as_ref().unwrap().model.as_deref(),
@@ -584,7 +589,12 @@ fn name_turn_models_caches_pi_aliases_skips_non_aliases_and_invalidates_on_gatew
         make_turn("t3", &openai_alias),
         make_turn("t4", &updated_alias),
     ];
-    core.name_turn_models(&mut stale_and_updated, &Default::default());
+    core.name_turn_models(
+        &mut stale_and_updated,
+        &Default::default(),
+        "",
+        &Default::default(),
+    );
     assert_eq!(
         stale_and_updated[0]
             .settings

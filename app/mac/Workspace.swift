@@ -88,6 +88,7 @@ enum ForkConversationOpening: String, CaseIterable, Identifiable {
     var acceptsWorkspacePersistence: Bool { started && workspaceRestored && !closed }
     func noteWindowClosed() {
         closed = true
+        closePalette(restoreFocus: false)
         pointerRouting.uninstall()
         for tab in conversationTabs { tab.finishMessageEditing() }
         refreshConversationObservations()
@@ -99,6 +100,7 @@ enum ForkConversationOpening: String, CaseIterable, Identifiable {
     private(set) lazy var pointerRouting = WorkspacePointerRouting(model: self)
     @Published private var activeConversationID: UUID?
     var commandTab: ConversationTab {
+        if let paletteTarget { return paletteTarget.tab }
         if let composerSheetTab, composerSheetTab.id == activeConversationID { return composerSheetTab }
         if let sheetTab, sheetTab.id == activeConversationID { return sheetTab }
         return focused
@@ -152,7 +154,24 @@ enum ForkConversationOpening: String, CaseIterable, Identifiable {
 #endif
     @Published var listSearch = ""
     var openWorkspaceWindow: ((ConversationWindowKind, WindowSeed, NSRect?) -> Void)?
-    @Published var palette: PaletteMode?
+    @Published private(set) var palette: PaletteMode?
+    private(set) var paletteTarget: (tab: ConversationTab, editor: UUID)?
+    weak var palettePresenter: WorkspacePalettePresenter?
+
+    func showPalette(_ mode: PaletteMode) {
+        if palette == mode { return closePalette() }
+        if palette == nil { paletteTarget = (commandTab, focusedEditor.id) }
+        palette = mode
+        palettePresenter?.show(mode, model: self)
+    }
+
+    func closePalette(restoreFocus: Bool = true) {
+        guard palette != nil else { return }
+        palette = nil
+        palettePresenter?.close(restoreFocus: restoreFocus)
+        paletteTarget = nil
+    }
+
     @Published var showsShortcutHelp = false
     @Published var pinned = false
     let kind: ConversationWindowKind
@@ -513,10 +532,14 @@ enum ForkConversationOpening: String, CaseIterable, Identifiable {
     }
 
     func find() {
-        if let list = WorkspaceWindows.shared.commandKeyWindow?.focusedControl?.enclosingController(SessionListViewController.self),
+        find(in: WorkspaceWindows.shared.commandKeyWindow, tab: commandTab)
+    }
+
+    func find(in host: NSWindow?, tab: ConversationTab) {
+        if let list = host?.focusedControl?.enclosingController(SessionListViewController.self),
            list.model === self, list.visible {
             list.header.focusSearch()
-        } else { commandTab.beginFind() }
+        } else { tab.beginFind() }
     }
 
     var listBrowser: ConversationBrowser {

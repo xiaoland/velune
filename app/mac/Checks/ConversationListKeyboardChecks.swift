@@ -193,24 +193,32 @@ import VeluneBindings
 @MainActor private func checkPaletteReadingPreview(_ fixture: ListKeyboardFixture) {
     let (model, host) = (fixture.model, fixture.host)
     model.showPalette(.conversations)
-    let root = host.contentView!
+    let panel = (host.childWindows ?? []).compactMap { $0 as? ChildPanel }.first!
+    let root = panel.contentView!
     let input = listCheckSubview(PaletteTextField.self, in: root)!
     let results = listCheckSubview(ToolTable.self, in: root)!
-    precondition(host.makeFirstResponder(input))
+    precondition(panel.makeFirstResponder(input))
     let editor = input.currentEditor() as! NSTextView
-    editor.keyDown(with: listCheckKey(host, code: 49, text: " "))
+    editor.keyDown(with: listCheckKey(panel, code: 49, text: " "))
     precondition(editor.string == " " && model.sheetTab == nil)
-    editor.keyDown(with: listCheckKey(host, code: 51, text: "\u{7f}"))
-    editor.keyDown(with: listCheckKey(host, code: 48, text: "\t"))
-    precondition(host.firstResponder === results, "Tab moves from search into the conversation results")
-    results.keyDown(with: listCheckKey(host, code: 48, text: "\t", flags: .shift))
+    editor.keyDown(with: listCheckKey(panel, code: 51, text: "\u{7f}"))
+    editor.keyDown(with: listCheckKey(panel, code: 48, text: "\t"))
+    precondition(panel.firstResponder === results, "Tab moves from search into the conversation results")
+    results.keyDown(with: listCheckKey(panel, code: 48, text: "\t", flags: .shift))
     let restoredEditor = input.currentEditor() as! NSTextView
-    precondition(host.firstResponder === restoredEditor, "Shift-Tab returns to editing the search query")
-    restoredEditor.keyDown(with: listCheckKey(host, code: 48, text: "\t"))
-    results.keyDown(with: listCheckKey(host, code: 49, text: " "))
-    precondition(model.isSheetPreview && model.palette == .conversations)
+    precondition(panel.firstResponder === restoredEditor, "Shift-Tab returns to editing the search query")
+    restoredEditor.keyDown(with: listCheckKey(panel, code: 48, text: "\t"))
+    results.keyDown(with: listCheckKey(panel, code: 49, text: " "))
+    precondition(model.isSheetPreview && model.palette == nil && panel.parent == nil)
+    precondition(model.sheetPreviewOrigin?.window === host, "预览应归属工作区父窗")
     model.closeSheet()
-    model.closePalette()
+    model.showPalette(.conversations)
+    let escapePanel = (host.childWindows ?? []).compactMap { $0 as? ChildPanel }.first!
+    let escapeResults = listCheckSubview(ToolTable.self, in: escapePanel.contentView!)!
+    precondition(escapePanel.makeFirstResponder(escapeResults))
+    let escape = listCheckKey(escapePanel, code: 53, text: "\u{1b}")
+    precondition(KeyRouter.route(escape) && model.palette == nil && escapePanel.parent == nil,
+                 "结果列表中的 Escape 也应关闭命令面板")
 }
 
 @MainActor func captureListKeyboardPreview() -> Never {

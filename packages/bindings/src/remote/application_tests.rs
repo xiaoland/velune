@@ -211,6 +211,7 @@ impl velune_remote::Handler for RecordingOwner {
             Ok(ApplicationReply {
                 revision: state.revision,
                 response,
+                host_clock_unix_ms: None,
             })
         })
     }

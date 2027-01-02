@@ -93,40 +93,75 @@ import AppKit
     host.setContentSize(NSSize(width: 1240, height: 760))
     let root = shell.split.view
     let column = shell.split.contentItem.viewController.view
+    func child() -> ChildPanel {
+        let panels = (host.childWindows ?? []).compactMap { $0 as? ChildPanel }
+        precondition(panels.count == 1, "工作区应有独立命令面板子窗口")
+        let panel = panels[0]
+        precondition(panel.parent === host && panel.canBecomeKey && !panel.canBecomeMain && panel.hasShadow)
+        precondition(ChildPanel.commandWindow(for: panel) === host)
+        return panel
+    }
     func settle() {
-        shell.split.view.layoutSubtreeIfNeeded()
+        root.layoutSubtreeIfNeeded()
         RunLoop.main.run(until: Date().addingTimeInterval(0.18))
-        shell.split.view.layoutSubtreeIfNeeded()
+        root.layoutSubtreeIfNeeded()
+        host.childWindows?.forEach { $0.contentView?.layoutSubtreeIfNeeded() }
         precondition(!NSApp.isActive && !host.isVisible)
+        precondition((host.childWindows ?? []).allSatisfy { !$0.isVisible && !$0.isKeyWindow })
     }
     func input(line: Int = #line) -> PaletteTextField {
-        let field = nativeCheckViews(root).compactMap { $0 as? PaletteTextField }.first!
-        precondition(field.currentEditor() != nil && host.firstResponder === field.currentEditor(),
-                     "面板应持有键盘焦点，检查行 \(line)，实际为 \(String(describing: host.focusedControl.map { type(of: $0) }))")
+        let panel = child()
+        let field = nativeCheckViews(panel.contentView!).compactMap { $0 as? PaletteTextField }.first!
+        precondition(field.currentEditor() != nil && panel.firstResponder === field.currentEditor(),
+                     "面板应持有键盘焦点，检查行 \(line)")
+        precondition(!nativeCheckViews(root).contains { $0 is PaletteTextField })
         return field
+    }
+    func click(_ point: NSPoint, in window: NSWindow) {
+        let event = NSEvent.mouseEvent(with: .leftMouseDown, location: point, modifierFlags: [], timestamp: 0,
+            windowNumber: window.windowNumber, context: nil, eventNumber: 1, clickCount: 1, pressure: 1)!
+        precondition(model.handleMouseDown(event) != nil, "外点应继续传递给实际控件")
+    }
+    func requirePlacement(_ panel: ChildPanel) {
+        let bounds = host.convertToScreen(root.convert(root.bounds, to: nil))
+        precondition(abs(panel.frame.width - min(580, bounds.width - 16)) < 1
+                     && abs(panel.frame.midX - bounds.midX) < 1 && abs(panel.frame.maxY - (bounds.maxY - 48)) < 1,
+                     "面板应按整个窗口居中并随窄窗收窄，距顶 48：\(panel.frame)，窗口 \(bounds)")
     }
     settle()
     model.focus(leftID)
     let composer = model.composer(for: left).textView!
     precondition(host.makeFirstResponder(composer))
+    let columns = shell.split.splitView.arrangedSubviews.map(\.frame.width)
     model.showPalette(.commands)
     let field = input()
+    let panel = child()
     settle()
     _ = input()
+    requirePlacement(panel)
+    precondition(shell.split.splitView.arrangedSubviews.map(\.frame.width) == columns)
+    let originalFrame = panel.frame
+    let origin = host.frame.origin
+    host.setFrameOrigin(NSPoint(x: origin.x + 70, y: origin.y + 36))
+    settle()
+    requirePlacement(panel)
+    precondition(abs(panel.frame.minX - originalFrame.minX - 70) < 1 && abs(panel.frame.minY - originalFrame.minY - 36) < 1)
     let pane = model.view(of: rightID)!
-    func click(_ point: NSPoint) {
-        let event = NSEvent.mouseEvent(with: .leftMouseDown, location: point, modifierFlags: [], timestamp: 0,
-            windowNumber: host.windowNumber, context: nil, eventNumber: 1, clickCount: 1, pressure: 1)!
-        _ = model.handleMouseDown(event)
-    }
     let covered = field.convert(NSPoint(x: field.bounds.maxX - 30, y: field.bounds.midY), to: nil)
-    precondition(pane.bounds.contains(pane.convert(covered, from: nil)))
-    click(covered)
-    precondition(model.commandTab === left, "点击面板右半部不能改变命令目标")
+    let coveredInParent = host.convertFromScreen(panel.convertToScreen(NSRect(origin: covered, size: .zero))).origin
+    precondition(pane.bounds.contains(pane.convert(coveredInParent, from: nil)))
+    click(covered, in: panel)
+    precondition(model.commandTab === left, "点击子窗口右半部不能改变命令目标")
     let outside = pane.convert(NSPoint(x: pane.bounds.maxX - 32, y: pane.bounds.midY), to: nil)
-    click(outside)
-    precondition(model.commandTab === left, "点击遮罩不能激活下层会话")
-    let table = nativeCheckViews(root).compactMap { $0 as? ToolTable }.first!
+
+    let editor = field.currentEditor() as! NSTextView
+    editor.setMarkedText("nihao", selectedRange: NSRange(location: 5, length: 0),
+                         replacementRange: NSRange(location: NSNotFound, length: 0))
+    precondition(editor.hasMarkedText() && !field.control(field, textView: editor, doCommandBy: #selector(NSResponder.cancelOperation(_:))))
+    precondition(model.palette == .commands && panel.firstResponder === editor)
+    editor.unmarkText()
+    field.changed("")
+    let table = nativeCheckViews(panel.contentView!).compactMap { $0 as? ToolTable }.first!
     precondition(table.numberOfRows > 12)
     let saved = AppearancePreferences.shared.values
     for (height, enlarged) in [(760, false), (420, false), (420, true)] {
@@ -140,6 +175,7 @@ import AppKit
         }
         host.setContentSize(NSSize(width: 1240, height: CGFloat(height)))
         settle()
+        requirePlacement(panel)
         precondition(field.visibleRect.height >= field.intrinsicContentSize.height - 1, "缩小时须保留搜索框")
         for row in [table.numberOfRows - 1, 0] {
             if row == 0 {
@@ -147,20 +183,25 @@ import AppKit
                 settle()
             }
             let rect = table.rect(ofRow: row)
-            let visible = table.convert(rect, to: root)
+            let content = panel.contentView!
+            let visible = table.convert(rect, to: content)
             precondition(table.selectedRow == row && table.visibleRect.intersection(rect).height >= rect.height - 1
-                         && root.bounds.intersection(visible).height >= rect.height - 1,
-                         "首末行须完整可见，行 \(visible)，窗口 \(root.bounds)，表格视口 \(table.visibleRect)")
+                         && content.bounds.intersection(visible).height >= rect.height - 1,
+                         "首末行须完整可见，行 \(visible)，面板 \(content.bounds)，表格视口 \(table.visibleRect)")
         }
     }
     AppearancePreferences.shared.values = saved
     host.setContentSize(NSSize(width: 1240, height: 760))
     settle()
+    // Even a model focus change while the panel is open must not retarget the selected command.
+    model.focus(rightID)
+    precondition(model.commandTab === left)
     field.changed(ShortcutCommand.focusTranscript.title)
     field.run(false)
     settle()
-    precondition(model.palette == nil && host.firstResponder === left.reading.table.scrollForCheck?.documentView,
-                 "执行转到消息后，旧输入框不能异步取回焦点")
+    precondition(model.palette == nil && panel.parent == nil && !panel.isVisible
+                 && host.firstResponder === left.reading.table.scrollForCheck?.documentView,
+                 "执行转到消息后，必须使用打开面板时的标签页")
     model.showPalette(.commands)
     settle()
     _ = input()
@@ -170,25 +211,32 @@ import AppKit
     settle()
     precondition(host.firstResponder === left.reading.table.scrollForCheck?.documentView, "取消二级面板应返回原来的正文")
     precondition(host.makeFirstResponder(composer))
-    click(outside)
-    precondition(model.commandTab === right, "移除遮罩后同一位置应激活右侧")
-    // 点击正文空白处能选中右栏，同时左栏编辑器仍是第一响应者。
-    precondition(host.firstResponder === composer)
+    model.showPalette(.commands)
+    settle()
+    let outsidePanel = child()
+    click(outside, in: host)
+    precondition(model.palette == nil && outsidePanel.parent == nil && model.commandTab === right,
+                 "点击父窗口应关闭子窗口，并让点击激活右侧")
+    let rightTranscript = right.reading.table.scrollForCheck!.documentView!
+    precondition(host.makeFirstResponder(rightTranscript))
+    settle()
+    precondition(host.firstResponder === rightTranscript, "关闭面板不能抢回原控件")
     model.showPalette(.commands)
     settle()
     let next = input()
     next.changed(ShortcutCommand.focusTranscript.title)
     next.run(false)
     settle()
-    precondition(model.commandTab === right && host.firstResponder === right.reading.table.scrollForCheck?.documentView,
-                 "关闭面板时恢复旧编辑器不能把命令转交给另一会话")
+    precondition(model.commandTab === right && host.firstResponder === right.reading.table.scrollForCheck?.documentView)
     model.showPalette(.commands)
     settle()
-    let dismiss = input()
+    let resigning = child()
     precondition(host.makeFirstResponder(composer))
-    dismiss.cancel()
+    NotificationCenter.default.post(name: NSWindow.didResignKeyNotification, object: resigning)
+    NotificationCenter.default.post(name: NSWindow.didResignKeyNotification, object: resigning)
     settle()
-    precondition(host.firstResponder === composer, "焦点已离开面板时，取消不能覆盖新目标")
+    precondition(model.palette == nil && resigning.parent == nil && host.firstResponder === composer,
+                 "失去 key 可重入关闭，且不能覆盖新焦点")
     for width in [760, 560] as [CGFloat] {
         host.setContentSize(NSSize(width: width, height: 420))
         settle()
@@ -197,19 +245,23 @@ import AppKit
         precondition(column.frame.width < 596, "夹具需要比面板更窄的编辑区，实际 \(column.frame.width)")
         model.showPalette(.commands)
         settle()
-        let panel = input().enclosingController(PaletteController.self)!.view
-        let frame = panel.convert(panel.bounds, to: root)
+        let narrow = child()
+        _ = input()
         let after = shell.split.splitView.arrangedSubviews.map(\.frame.width)
         precondition(after == columns && host.frame.width == window,
                      "面板不得改变分栏或窗口宽度：\(columns) → \(after)，窗口 \(window) → \(host.frame.width)")
-        precondition(abs(frame.width - min(580, root.bounds.width - 16)) < 1 && abs(frame.midX - root.bounds.midX) < 1,
-                     "面板应按窗口居中并随窄窗收窄：\(frame)，窗口 \(root.bounds)")
-        model.closePalette()
+        requirePlacement(narrow)
+        model.showPalette(.commands)
         settle()
+        precondition(narrow.parent == nil && model.palette == nil, "再次按快捷键关闭")
     }
+    model.showPalette(.commands)
+    let closing = child()
+    NotificationCenter.default.post(name: NSWindow.willCloseNotification, object: host)
+    precondition(model.palette == nil && closing.parent == nil && !closing.isVisible, "父窗关闭时应清理子窗")
     model.noteWindowClosed()
     host.contentViewController = nil
-    print("PASS palette: occlusion, command target, focus after execution and cancellation, first/last rows at minimum height and large zoom")
+    print("PASS palette: child window placement, column widths, original command target, focus and dismissal")
 }
 
 @MainActor private func checkPaletteConversationLinks() {

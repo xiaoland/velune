@@ -249,7 +249,7 @@ impl NativeSession {
                                 }
                             },
                         )?;
-                        session.claude.applied_model = Some(model.clone());
+                        session.claude_confirm_model(&model);
                         session.native_selection = Some(RuntimeModel {
                             provider_id: None,
                             name: model.clone(),

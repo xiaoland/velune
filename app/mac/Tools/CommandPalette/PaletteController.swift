@@ -22,6 +22,8 @@ import VeluneBindings
     private var linked: [PaletteItem]?
     private var resultsHeight: NSLayoutConstraint?
     private var viewportObservation: AnyCancellable?
+    private weak var stack: NSStackView?
+    var sizeChanged: (() -> Void)?
 
     init(window: ConversationWindowModel, mode: PaletteMode) {
         windowModel = window
@@ -58,6 +60,7 @@ import VeluneBindings
         search.edgeInsets = NSEdgeInsets(top: 0, left: 14, bottom: 0, right: 14)
         let stack = ToolUI.column([search, scroll, empty], spacing: 5)
         stack.edgeInsets = NSEdgeInsets(top: 10, left: 0, bottom: 10, right: 0)
+        self.stack = stack
         ToolUI.pin(stack, in: container.contentView!)
         for child in [search, scroll, empty] { ToolUI.width(child, in: stack) }
         resultsHeight = scroll.heightAnchor.constraint(equalToConstant: 34)
@@ -79,8 +82,14 @@ import VeluneBindings
                 return input.window?.makeFirstResponder(input) == true
             }
             table.preview = { [weak self] id in
-                guard let self else { return }
-                items.first { $0.id == id }?.preview?(table)
+                guard let self, let preview = items.first(where: { $0.id == id })?.preview,
+                      let host = ChildPanel.commandWindow(for: table.window) else { return }
+                if host !== table.window {
+                    windowModel.closePalette()
+                    if let origin = host.focusedControl ?? host.contentView { preview(origin) }
+                } else {
+                    preview(table)
+                }
             }
             table.returnActivates = true
             table.activate = { [weak self] _ in self?.run(newTab: false) }
@@ -160,6 +169,18 @@ import VeluneBindings
             empty.stringValue = emptyMessage
         }
         if initial || resetSelection || selected != id { revealSelection() }
+        sizeChanged?()
+    }
+
+    func preferredHeight(width: CGFloat) -> CGFloat {
+        guard let stack, let box = view as? NSBox else { return view.fittingSize.height }
+        empty.preferredMaxLayoutWidth = max(1, width - 2 * box.borderWidth)
+        let visible = stack.arrangedSubviews.filter { !$0.isHidden }
+        let heights = visible.map { child in
+            child === table.enclosingScrollView ? (resultsHeight?.constant ?? 0) : child.fittingSize.height
+        }
+        return heights.reduce(0, +) + CGFloat(max(0, visible.count - 1)) * stack.spacing
+            + stack.edgeInsets.top + stack.edgeInsets.bottom + 2 * box.borderWidth
     }
 
     private var emptyMessage: String {
@@ -226,6 +247,7 @@ import VeluneBindings
         guard items.indices.contains(index) else { return }
         let item = items[index]
         guard item.enabled else { NSSound.beep(); return }
+        guard windowModel.preparePaletteExecution() else { return }
         item.run(newTab)
         setQuery("")
     }

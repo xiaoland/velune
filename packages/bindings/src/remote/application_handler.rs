@@ -68,6 +68,7 @@ impl velune_remote::Handler for ApplicationHandler {
                         if let Some(receipt) = receipt {
                             receipt.record(&transcripts, &reply.response);
                         }
+                        reply.host_clock_unix_ms = Some(super::cache_clock::now_unix_ms());
                         Ok(reply)
                     })
                 })

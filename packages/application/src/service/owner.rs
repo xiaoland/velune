@@ -335,6 +335,7 @@ impl Owner {
             return Ok(ApplicationReply {
                 revision: self.revision,
                 response,
+                host_clock_unix_ms: None,
             });
         }
         let traits = command.traits();
@@ -346,6 +347,7 @@ impl Owner {
             return Ok(ApplicationReply {
                 revision: self.revision,
                 response: Response::ReleaseView,
+                host_clock_unix_ms: None,
             });
         }
         if let Command::SetObservedConversations { conversations } = command {
@@ -380,6 +382,7 @@ impl Owner {
         result.map(|response| ApplicationReply {
             revision: self.revision,
             response,
+            host_clock_unix_ms: None,
         })
     }
 
@@ -408,6 +411,7 @@ impl Owner {
         Ok(ApplicationReply {
             revision: self.revision,
             response,
+            host_clock_unix_ms: None,
         })
     }
 

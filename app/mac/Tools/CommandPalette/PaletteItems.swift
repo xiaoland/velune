@@ -47,16 +47,16 @@ extension ConversationWindowModel {
                             detail: L10n.text(command.menu.rawValue), shortcut: shortcuts.shortcut(command)?.title, enabled: canPerform(command),
                             help: command == .stop ? paletteStore.stopHelp : (command == .showOutline ? outlineDisabledReason ?? "" : "")) { [weak self] _ in
                     guard let self else { return }
-                    let opensList: Set<ShortcutCommand> = [.openConversation, .chooseRuntime, .chooseModel, .chooseEffort, .choosePermission, .chooseWorkingDirectory]
-                    if opensList.contains(command) { perform(command) } else { closePalette(); perform(command) }
+                    perform(command)
                 }
             }
             let pages = SettingsTab.allCases.filter { $0 != .devices || DeviceHub.shared != nil }.map { tab in
                 let name = tab == .telemetry ? L10n.text("通用 → 诊断") : tab.title
                 let aliases = ["Settings: " + tab.english, "preferences"] + (tab == .telemetry ? ["遥测", "Telemetry", "OTLP"] : [])
                 return PaletteItem(id: "settings:\(tab.rawValue)", title: L10n.text("设置：{value}", name), aliases: aliases, detail: L10n.text("设置")) { [weak self] _ in
+                    let peer = self?.paletteStore.device.peerID
                     self?.closePalette()
-                    AuxiliaryWindows.shared.showSettings(tab: tab, peer: self?.paletteStore.device.peerID)
+                    AuxiliaryWindows.shared.showSettings(tab: tab, peer: peer)
                 }
             }
             let windows: [(AuxiliaryWindows.Kind, [String])] = [

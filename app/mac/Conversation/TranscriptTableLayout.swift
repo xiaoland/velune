@@ -1,6 +1,7 @@
 import AppKit
 import QuartzCore
 import VeluneBindings
+import VeluneTranscriptModel
 import VeluneTranscriptRendering
 
 extension TranscriptTableController {
@@ -47,7 +48,7 @@ extension TranscriptTableController {
                 nested: workChildParents[row.id].flatMap { workChildParents[$0] } != nil))
         case .submission(let preview):
             let message = DeliveredMessage(id: preview.id, role: .user, blocks: preview.blocks)
-            return .message(message, .submission(sending: preview.sending))
+            return .message(message, .submission(preview.status))
         case .work(let turn, let label, let expandable, let settings):
             let summary = L10n.transcriptSummary(showsWork(turn) ? [] : turn.workStatus)
             let title = summary.isEmpty ? label : L10n.text("{0}，{1}", label, summary)

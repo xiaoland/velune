@@ -531,6 +531,7 @@ impl Owner {
                         conversations: changes,
                         topics,
                     }),
+                    host_clock_unix_ms: None,
                 }));
             } else {
                 self.change_waits.push(wait);

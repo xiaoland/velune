@@ -72,6 +72,7 @@ pub(super) struct State {
     pub(super) bound_session_id: Option<String>,
     pub(super) confirmed_session_id: Option<String>,
     pub(super) context: Option<(String, u64, u64)>,
+    cache_write: Option<(String, u32)>,
     result_usage: Option<TurnUsage>,
     pub(super) start: ClaudeStart,
     pub(super) steer_sequence: u64,
@@ -168,6 +169,30 @@ impl NativeSession {
         self.claude.start = ClaudeStart::Resume;
         Ok(())
     }
+    pub(super) fn claude_confirm_model(&mut self, model: &str) {
+        let previous = self.snapshot.as_ref().and_then(|snapshot| {
+            snapshot
+                .messages
+                .iter()
+                .rev()
+                .filter_map(|message| message.turn_usage.as_ref())
+                .find_map(|usage| usage.context_model.as_deref())
+        });
+        if previous.is_some_and(|previous| {
+            !velune_conversation::model_variant::claude_context_matches(previous, model)
+        }) {
+            self.claude.cache_write = None;
+            self.claude.context = None;
+            self.update_context_usage(|usage| {
+                usage.context_model = Some(model.to_owned());
+                usage.context_tokens = None;
+                usage.context_window = None;
+                usage.prompt_cache = None;
+            });
+        }
+        self.claude.applied_model = Some(model.to_owned());
+    }
+
     pub(super) fn claude_compact(&mut self) -> Result<()> {
         self.rpc.write(
             &json!({"type":"user","session_id":self.native_id,"parent_tool_use_id":null,"priority":"later",
@@ -373,9 +398,12 @@ impl NativeSession {
                 let tokens = record["compact_metadata"]["post_tokens"]
                     .as_u64()
                     .or_else(|| record["compactMetadata"]["postTokens"].as_u64());
-                if let Some(tokens) = tokens {
-                    self.context_usage(Some(tokens), None);
-                }
+                self.claude.context = None;
+                self.claude.cache_write = None;
+                self.update_context_usage(|usage| {
+                    usage.context_tokens = tokens.or(usage.context_tokens);
+                    usage.prompt_cache = None;
+                });
                 self.claude_compaction_status("上下文已压缩".into(), true, record["uuid"].as_str());
             }
             Some("session_state_changed") => {
@@ -454,7 +482,15 @@ impl NativeSession {
             .find(|m| m.role == MessageRole::User)
             .and_then(|m| m.turn_usage.as_ref())
         {
-            self.context_usage(usage.context_tokens, usage.context_window);
+            self.update_context_usage(|current| {
+                current.context_tokens = usage.context_tokens.or(current.context_tokens);
+                current.context_window = usage.context_window.or(current.context_window);
+                current.context_model = usage
+                    .context_model
+                    .clone()
+                    .or(current.context_model.clone());
+                current.prompt_cache = usage.prompt_cache;
+            });
         }
         Ok(())
     }

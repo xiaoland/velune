@@ -1,0 +1,75 @@
+{
+  "device": "YOUR_DEVICE_ID",
+  "app": "com.example.SwiftBuilder",
+  "lock": "ipad-swift.lock",
+  "targets": {
+    "macos": {
+      "frontend": [
+        "swift-frontend",
+        "-target",
+        "arm64-apple-macos15.0",
+        "-sdk",
+        "$ROOT/macosx.sdk",
+        "-resource-dir",
+        "$ROOT/lib/swift",
+        "-prebuilt-module-cache-path",
+        "$ROOT/lib/swift/macosx/prebuilt-modules/26.2",
+        "-module-cache-path",
+        "$ROOT/cache-mac",
+        "-swift-version",
+        "5",
+        "-enable-objc-interop"
+      ],
+      "linker": [
+        "ld64.lld",
+        "-arch",
+        "arm64",
+        "-platform_version",
+        "macos",
+        "15.0",
+        "26.2",
+        "-syslibroot",
+        "$ROOT/macosx.sdk",
+        "-L$ROOT/macosx.sdk/usr/lib/swift",
+        "-lSystem",
+        "-lswiftCore",
+        "-rpath",
+        "/usr/lib/swift"
+      ]
+    },
+    "ios": {
+      "frontend": [
+        "swift-frontend",
+        "-target",
+        "arm64-apple-ios18.0",
+        "-sdk",
+        "$ROOT/iphoneos.sdk",
+        "-resource-dir",
+        "$ROOT/lib/swift",
+        "-prebuilt-module-cache-path",
+        "$ROOT/lib/swift/iphoneos/prebuilt-modules/26.2",
+        "-module-cache-path",
+        "$ROOT/cache-ios",
+        "-swift-version",
+        "5",
+        "-enable-objc-interop"
+      ],
+      "linker": [
+        "ld64.lld",
+        "-arch",
+        "arm64",
+        "-platform_version",
+        "ios",
+        "18.0",
+        "26.2",
+        "-syslibroot",
+        "$ROOT/iphoneos.sdk",
+        "-L$ROOT/iphoneos.sdk/usr/lib/swift",
+        "-lSystem",
+        "-lswiftCore",
+        "-rpath",
+        "/usr/lib/swift"
+      ]
+    }
+  }
+}

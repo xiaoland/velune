@@ -103,7 +103,12 @@ def worktree_lock(root, key, **options):
     return file_lock(directory / f"{key}.lock", **options)
 
 
-LOW_FREE = 8 * 1024 ** 3
+GIB = 1024 ** 3
+LOW_FREE = 8 * GIB
+APPLE_START_FREE_BYTES = 20 * GIB
+# A cold Apple build uses about 11 GiB. Leave room for it before the next admission.
+BUILD_HEADROOM = 12 * GIB
+RECLAIM_BATCH = 16 * GIB
 
 
 def low_free(root):
@@ -174,7 +179,23 @@ def cargo_cache_lock(path, apply):
         yield True
 
 
-def prune(root, *, now=None, max_age=MAX_AGE, keep=None, live=None, apply=True):
+def pressure_target(root, required_free=0):
+    trigger = max(low_free(root), APPLE_START_FREE_BYTES, required_free) + BUILD_HEADROOM
+    return trigger + RECLAIM_BATCH if free_bytes(root) < trigger else 0
+
+
+def reclaim_for_build(root, *, keep=None, live=None, routine=False, required_free=0):
+    """Run expiry on prepare or explicit prune. Other events only act under pressure."""
+    if not routine and not pressure_target(root, required_free):
+        return
+    # Mirror locks inside prune are non-blocking, even when the caller owns a build slot.
+    with file_lock(root / "reclaim.lock"):
+        target = pressure_target(root, required_free)
+        if routine or target:
+            prune(root, keep=keep, live=live, target=target)
+
+
+def prune(root, *, now=None, max_age=MAX_AGE, keep=None, live=None, apply=True, target=0):
     """Remove confirmed orphan mirrors and idle compiler caches under producer locks."""
     now = time.time() if now is None else now
     if root.resolve() != root or not root.is_dir() or (root / "worktrees").is_symlink():
@@ -188,7 +209,7 @@ def prune(root, *, now=None, max_age=MAX_AGE, keep=None, live=None, apply=True):
             continue
         with contextlib.suppress(FileNotFoundError):
             mirrors.append((workspace.stat().st_mtime, workspace))
-    floor = low_free(root)
+    floor = max(low_free(root), target)
     needed = max(0, floor - free_bytes(root))
     total = 0
     # A nonempty authoritative snapshot is required to declare a mirror orphaned.
@@ -273,7 +294,7 @@ def prune(root, *, now=None, max_age=MAX_AGE, keep=None, live=None, apply=True):
                     except (OSError, ValueError, RuntimeError) as error:
                         print(f"保留 {path}：{error}", file=sys.stderr)
     print(f"远端{'已回收' if apply else '可回收'}总量：{total / GIB:.3f} GiB；"
-          f"可用 {free_bytes(root) / GIB:.1f} GiB；下限 {floor / GIB:.1f} GiB", file=sys.stderr)
+          f"可用 {free_bytes(root) / GIB:.1f} GiB；回收目标 {floor / GIB:.1f} GiB", file=sys.stderr)
     print("保留存活镜像的源码和 APK、项目配置、签名和共享依赖。", file=sys.stderr)
 
 
@@ -331,9 +352,6 @@ def trim_test_binaries(workspace, *, min_age, apply=True):
 def adopted_children():
     # A Linux subreaper adopts detached descendants when their parents exit.
     return map(int, Path(f"/proc/self/task/{os.getpid()}/children").read_text().split())
-
-
-GIB = 1024 ** 3
 
 
 def memory_bytes(field):
@@ -470,6 +488,8 @@ def build(root, workspace, operation, label, *args):
         holder.write_text(f"{operation} {label} (PID {os.getpid()})\n")
         print(f"远端开始 · {operation} · {label}", file=sys.stderr)
         try:
+            # The previous job may have used the space seen during source preparation.
+            reclaim_for_build(root, keep=workspace.name)
             home = Path.home()
             jobs = str(parallelism())
             settings = {"HOME": root / "home", "VELUNE_REMOTE_ACCOUNT_HOME": home,
@@ -534,9 +554,16 @@ def main():
     for signum in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
         signal.signal(signum, stop)
     root = Path.home() / "velune-remote"
+    if operation == "reserve":
+        required, = args
+        reclaim_for_build(root, required_free=int(required))
+        return 0
     if operation in ("prune", "prune-preview"):
-        prune(root, live=parse_live(args) if args else None,
-              apply=operation == "prune")
+        live = parse_live(args) if args else None
+        if operation == "prune-preview":
+            prune(root, live=live, target=pressure_target(root), apply=False)
+        else:
+            reclaim_for_build(root, live=live, routine=True)
         return 0
     workspace = root / "worktrees" / key
     with worktree_lock(root, key):
@@ -546,7 +573,7 @@ def main():
             os.utime(workspace)
             try:
                 live = parse_live(args) | {key} if args else None
-                prune(root, keep=key, live=live)
+                reclaim_for_build(root, keep=key, live=live, routine=True)
             except (OSError, ValueError, RuntimeError) as error:
                 print(f"远端自动回收跳过：{error}", file=sys.stderr)
         elif operation == "reclaim":
@@ -564,10 +591,10 @@ def main():
                 os.utime(workspace)
                 # Queued jobs hold their mirror locks. Preparation may have found no idle mirror.
                 try:
-                    trim_test_binaries(workspace, min_age=2 * 3600)
-                    if free_bytes(root) < low_free(root):
-                        trim_test_binaries(workspace, min_age=0)
-                    if free_bytes(root) < low_free(root):
+                    reclaim_for_build(root, keep=key)
+                    minimum = max(low_free(root), APPLE_START_FREE_BYTES)
+                    trim_test_binaries(workspace, min_age=0 if free_bytes(root) < minimum else 2 * 3600)
+                    if free_bytes(root) < minimum:
                         trim_incremental(workspace)
                 except (OSError, ValueError, RuntimeError) as error:
                     print(f"回收编译缓存失败，保留构建结果：{error}", file=sys.stderr)

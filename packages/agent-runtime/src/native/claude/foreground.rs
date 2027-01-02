@@ -83,9 +83,21 @@ impl NativeSession {
             let models = record["modelUsage"].as_object();
             if let Some((model, input, output)) = self.claude.context.take() {
                 usage.context_tokens = input.checked_add(output);
-                usage.context_window = models
-                    .and_then(|models| models.get(&model))
-                    .and_then(|entry| entry["contextWindow"].as_u64());
+                usage.context_window = models.and_then(|models| {
+                    velune_conversation::model_variant::claude_reported_window(&model, models)
+                });
+                usage.context_model = Some(model);
+                let cache = self.snapshot.as_ref().and_then(|snapshot| {
+                    snapshot
+                        .messages
+                        .iter()
+                        .rev()
+                        .filter_map(|message| message.turn_usage.as_ref())
+                        .find(|usage| usage.context_model.is_some())
+                        .and_then(|usage| usage.prompt_cache)
+                });
+                usage.prompt_cache = cache;
+                self.context_usage(usage.context_tokens, usage.context_window);
             }
             if models
                 .is_some_and(|models| models.values().all(|entry| entry["costBasis"] != "unknown"))
@@ -176,10 +188,22 @@ impl NativeSession {
             message_id,
             crate::native::turn_usage::UsageUpdate::Replace,
             move || {
-                crate::history::read_native_turn_usage(&config, &native_id, &prompt_id)
-                    .ok()
-                    .flatten()
-                    .or(live)
+                let history =
+                    crate::history::read_native_turn_usage(&config, &native_id, &prompt_id)
+                        .ok()
+                        .flatten();
+                match (history, live) {
+                    (Some(mut history), Some(live)) => {
+                        history.context_window = live.context_window.or(history.context_window);
+                        history.context_model = live.context_model.or(history.context_model);
+                        history.prompt_cache = live.prompt_cache.or(history.prompt_cache);
+                        history.session_cost_micro_usd = live
+                            .session_cost_micro_usd
+                            .or(history.session_cost_micro_usd);
+                        Some(history)
+                    }
+                    (history, live) => history.or(live),
+                }
             },
         );
     }

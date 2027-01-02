@@ -41,7 +41,7 @@ enum ConversationToolbar {
     init(window: NSWindow, model: ConversationWindowModel, previewEmpty: Bool) {
         split = WorkspaceSplitController(model: model, previewEmpty: previewEmpty)
         toolbar = WorkspaceToolbar(model: model, previewEmpty: previewEmpty)
-        palette = WorkspacePalettePresenter(root: split, model: model)
+        palette = WorkspacePalettePresenter(window: window, model: model)
         window.titleVisibility = .hidden
         window.toolbarStyle = .unifiedCompact
         window.contentViewController = split

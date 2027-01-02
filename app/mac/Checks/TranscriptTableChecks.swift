@@ -181,6 +181,7 @@ extension TranscriptTableController {
         controller.viewRemoved()
         window.contentView = nil
         checkToolGroupPresentation()
+        checkOutlineNavigation()
         checkNativeFindFieldEditor(in: window)
         checkReplyAlignmentAfterTabReturn()
         FileHandle.standardError.write(Data("PASS native transcript: row and AX order, stable cells, and background-tab zoom refresh at the same message revision\n".utf8))

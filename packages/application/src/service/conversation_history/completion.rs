@@ -284,6 +284,7 @@ impl Owner {
                     Ok(ApplicationReply {
                         revision: self.revision,
                         response: Response::ReleaseView,
+                        host_clock_unix_ms: None,
                     })
                 }
             }

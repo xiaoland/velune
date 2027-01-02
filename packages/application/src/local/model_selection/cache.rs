@@ -79,6 +79,15 @@ struct StoredEntry {
     models: Vec<RuntimeModel>,
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
+struct ReportedWindow {
+    identity: Identity,
+    model: String,
+    window: u64,
+    #[serde(default)]
+    observed_at_ms: i64,
+}
+
 #[derive(Default)]
 pub(in crate::local) struct ModelCatalogs {
     epoch: String,
@@ -86,6 +95,8 @@ pub(in crate::local) struct ModelCatalogs {
     observations: Observations<Identity, Vec<RuntimeModel>>,
     store: Option<std::path::PathBuf>,
     stored: Vec<StoredEntry>,
+    windows_store: Option<std::path::PathBuf>,
+    windows: Vec<ReportedWindow>,
     #[cfg(test)]
     clock: Option<(Instant, i64)>,
 }
@@ -97,14 +108,63 @@ impl ModelCatalogs {
             .ok()
             .and_then(|bytes| serde_json::from_slice(&bytes).ok())
             .unwrap_or_default();
+        let windows_store = home.join("model-context-windows.json");
+        let windows = std::fs::read(&windows_store)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default();
         let mut random = [0; 16];
         getrandom::fill(&mut random).map_err(|_| RuntimeError::invalid("无法生成模型目录标识"))?;
         Ok(Self {
             epoch: random.iter().map(|byte| format!("{byte:02x}")).collect(),
             store: Some(store),
             stored,
+            windows_store: Some(windows_store),
+            windows,
             ..Self::default()
         })
+    }
+
+    pub(super) fn reported_window(&self, identity: &Identity, model: &str) -> Option<u64> {
+        self.windows
+            .iter()
+            .find(|entry| &entry.identity == identity && entry.model == model)
+            .map(|entry| entry.window)
+    }
+
+    pub(super) fn remember_windows(&mut self, samples: BTreeMap<(Identity, String), (u64, i64)>) {
+        let mut changed = false;
+        for ((identity, model), (window, observed_at_ms)) in samples {
+            if self.windows.iter().any(|entry| {
+                entry.identity == identity
+                    && entry.model == model
+                    && (entry.observed_at_ms > observed_at_ms
+                        || (entry.observed_at_ms == observed_at_ms && entry.window == window))
+            }) {
+                continue;
+            }
+            self.windows
+                .retain(|entry| entry.identity != identity || entry.model != model);
+            self.windows.push(ReportedWindow {
+                identity,
+                model,
+                window,
+                observed_at_ms,
+            });
+            changed = true;
+        }
+        if changed && let Some(path) = &self.windows_store {
+            let result = serde_json::to_vec(&self.windows)
+                .map_err(std::io::Error::other)
+                .and_then(|bytes| {
+                    let temporary = path.with_extension("json.tmp");
+                    std::fs::write(&temporary, bytes)?;
+                    std::fs::rename(&temporary, path)
+                });
+            if let Err(error) = result {
+                tracing::warn!(%error, "model context window cache was not saved");
+            }
+        }
     }
 
     #[cfg(test)]
@@ -351,5 +411,39 @@ impl ModelCatalogs {
     ) {
         let attempt = self.begin(&key, &identity);
         self.settle(&identity, attempt, Ok(models), permission);
+    }
+}
+
+#[cfg(test)]
+mod context_window_tests {
+    use super::*;
+
+    #[test]
+    fn reported_windows_survive_restart_and_older_reads_do_not_replace_them() {
+        let root = velune_test_support::TempRoot::new("context-window-cache");
+        let identity = Identity {
+            runtime_id: "claude".into(),
+            space: None,
+            agent: None,
+            fingerprint: 1,
+        };
+        let model = "claude-sonnet-4-5".to_owned();
+        let key = (identity.clone(), model.clone());
+        let mut catalogs = ModelCatalogs::open(root.path()).unwrap();
+        catalogs.remember_windows(BTreeMap::from([(key.clone(), (200_000, 10))]));
+        catalogs.remember_windows(BTreeMap::from([(key.clone(), (400_000, 20))]));
+        drop(catalogs);
+        let mut catalogs = ModelCatalogs::open(root.path()).unwrap();
+        catalogs.remember_windows(BTreeMap::from([(key, (200_000, 10))]));
+        assert_eq!(catalogs.reported_window(&identity, &model), Some(400_000));
+        assert_eq!(
+            catalogs.reported_window(&identity, "claude-sonnet-4-5[1m]"),
+            None
+        );
+        let changed = Identity {
+            fingerprint: 2,
+            ..identity
+        };
+        assert_eq!(catalogs.reported_window(&changed, &model), None);
     }
 }

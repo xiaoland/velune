@@ -29,8 +29,10 @@ import VeluneBindings
         var metric: QuotaMetric?
         var entitlementID: String?
         var accountID: String?
+        var cache: PromptCache?
 
         func isSameRow(as other: Line) -> Bool {
+            if cache != nil && other.cache != nil { return true }
             guard let accountID else { return self == other }
             return accountID == other.accountID && providerID == other.providerID && (group != nil) == (other.group != nil)
                 && metric == other.metric && entitlementID == other.entitlementID
@@ -53,6 +55,38 @@ import VeluneBindings
     private let body = NSStackView()
     private var rows: [RenderedLine] = []
     private var accountReports: [String: ProviderAccountReport] = [:]
+    private var cacheClock: Task<Void, Never>?
+
+    override func viewDidAppear() {
+        super.viewDidAppear()
+        cacheClock?.cancel()
+        cacheClock = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                self?.refreshCacheCountdown()
+                try? await Task.sleep(for: .seconds(1))
+            }
+        }
+    }
+
+    override func viewDidDisappear() {
+        super.viewDidDisappear()
+        cacheClock?.cancel()
+        cacheClock = nil
+    }
+
+    private func refreshCacheCountdown() {
+        guard let index = rows.firstIndex(where: { $0.line.cache != nil }),
+              let cache = rows[index].line.cache else { return }
+        let line = cacheLine(cache)
+        if rows[index].line != line {
+            rows[index].update(line)
+            rows[index].line = line
+        }
+    }
+
+    private func cacheLine(_ cache: PromptCache) -> Line {
+        .init(title: L10n.text("提示缓存") + "  " + cache.countdown(), cache: cache)
+    }
 
     init(section: Section, actions: [ComposerButtonAction] = [], sendAction: ComposerButtonAction? = nil,
          device: DeviceStore? = nil,
@@ -228,6 +262,7 @@ import VeluneBindings
                 result.append(.init(title: L10n.text("上下文已用 {value} tokens，模型窗口未知", StatusFormat.short(tokens)), copyText: String(tokens)))
             }
         }
+        if let cache = usage.promptCache { result.append(cacheLine(cache)) }
         if let tokens = conversationTokenDisplay(usage: usage) {
             result.append(.init(title: L10n.text("累计 Token"), emphasis: true))
             result.append(.init(title: L10n.text(tokens.shown), copyText: tokens.exact))

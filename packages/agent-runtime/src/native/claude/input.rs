@@ -104,6 +104,7 @@ impl NativeSession {
         self.claude.failure_message_id = None;
         self.claude.stream_can_prove_progress = false;
         self.claude.context = None;
+        self.claude.cache_write = None;
         self.claude.result_usage = None;
         self.claude.foreground = Some(ForegroundCommand {
             id: id.into(),

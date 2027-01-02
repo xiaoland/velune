@@ -131,13 +131,8 @@ impl NativeSession {
             .as_str()
             .and_then(|agent| self.claude_agent_conversation(agent));
         let reply = &record["message"];
-        if record["type"] == "assistant"
-            && let (Some(model), Some((input, output))) =
-                (reply["model"].as_str(), claude_context(&reply["usage"]))
-            && !model.starts_with('<')
-        {
-            self.data.replace(DataOwner::Stream);
-            self.claude.context = Some((model.to_owned(), input, output));
+        if record["type"] == "assistant" && claude_model_response(record, reply) {
+            self.claude_context_sample(record, reply);
         }
         let role = if record["type"] == "assistant" {
             MessageRole::Assistant
@@ -312,6 +307,82 @@ impl NativeSession {
         Ok(())
     }
 
+    fn claude_context_sample(&mut self, record: &Value, reply: &Value) {
+        if record["isSidechain"] == true || record["is_sidechain"] == true {
+            return;
+        }
+        let Some(model) = reply["model"].as_str() else {
+            return;
+        };
+        let Some((input, output)) = claude_context(&reply["usage"]) else {
+            return;
+        };
+        let model = velune_conversation::model_variant::claude_context_identity(
+            model,
+            self.claude.applied_model.as_deref(),
+        );
+        let previous = self.snapshot.as_ref().and_then(|snapshot| {
+            snapshot
+                .messages
+                .iter()
+                .rev()
+                .filter_map(|message| message.turn_usage.as_ref())
+                .find(|usage| usage.context_model.is_some())
+        });
+        let cache = previous
+            .filter(|usage| {
+                usage.context_model.as_deref().is_some_and(|previous| {
+                    velune_conversation::model_variant::claude_context_key(previous)
+                        == velune_conversation::model_variant::claude_context_key(&model)
+                })
+            })
+            .and_then(|usage| usage.prompt_cache);
+        let window = previous
+            .filter(|usage| {
+                usage.context_model.as_deref().is_some_and(|previous| {
+                    velune_conversation::model_variant::claude_context_key(previous)
+                        == velune_conversation::model_variant::claude_context_key(&model)
+                })
+            })
+            .and_then(|usage| usage.context_window);
+        let at =
+            crate::activity::record_unix_ms(record).unwrap_or_else(crate::creation::unix_ms_now);
+        let mut cache = velune_conversation::PromptCache::observe(cache, &reply["usage"], at);
+        if reply["usage"]["cache_creation_input_tokens"]
+            .as_u64()
+            .unwrap_or_default()
+            > 0
+            && let Some(response) = reply["id"].as_str()
+        {
+            // A later fragment of this response can omit the cache tier. The
+            // earlier fragment is evidence for the same write, not another access.
+            let earlier = self
+                .claude
+                .cache_write
+                .as_ref()
+                .filter(|(id, _)| id == response)
+                .map(|(_, ttl)| *ttl);
+            let current = cache.map(|cache| cache.ttl_seconds);
+            if let Some(ttl_seconds) = earlier.into_iter().chain(current).min() {
+                cache = at
+                    .checked_add(i64::from(ttl_seconds) * 1000)
+                    .map(|expires_at_unix_ms| velune_conversation::PromptCache {
+                        expires_at_unix_ms,
+                        ttl_seconds,
+                    });
+                self.claude.cache_write = Some((response.to_owned(), ttl_seconds));
+            }
+        }
+        self.data.replace(DataOwner::Stream);
+        self.claude.context = Some((model.clone(), input, output));
+        self.update_context_usage(|usage| {
+            usage.context_tokens = input.checked_add(output);
+            usage.context_model = Some(model);
+            usage.context_window = window;
+            usage.prompt_cache = cache;
+        });
+    }
+
     pub(super) fn claude_stream_record(&mut self, record: &Value) -> Result<()> {
         if self.compacting {
             return Ok(());
@@ -326,6 +397,9 @@ impl NativeSession {
                 .or_else(|| crate::activity::record_unix_ms(record));
             self.claude.stream_can_prove_progress =
                 claude_model_response(record, &event["message"]);
+            if self.claude.stream_can_prove_progress {
+                self.claude_context_sample(record, &event["message"]);
+            }
         }
         if let Some(id) = self.claude.stream_id.clone() {
             let detached = self.detached_handle().is_some();
@@ -366,6 +440,9 @@ impl NativeSession {
             && let Some((_, _, tokens)) = &mut self.claude.context
         {
             *tokens = output;
+            if let Some((_, input, output)) = self.claude.context.as_ref() {
+                self.context_usage(input.checked_add(*output), None);
+            }
         }
         if event["type"] == "content_block_delta" {
             let thought = event["delta"]["type"] == "thinking_delta";

@@ -13,6 +13,7 @@ mod service_owner;
 mod application;
 #[cfg(feature = "local-runtime")]
 mod application_handler;
+mod cache_clock;
 #[cfg(feature = "local-runtime")]
 use application_handler::ApplicationHandler;
 mod transcript;

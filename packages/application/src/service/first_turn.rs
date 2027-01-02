@@ -82,7 +82,8 @@ impl Owner {
                     Ok(ApplicationReply {
                         revision: revision.ok_or_else(closed)?,
                         response: Response::CreateConversationWithTurn(created),
-                    })
+                    host_clock_unix_ms: None,
+})
                 }));
             });
         if let Err(error) = spawned {

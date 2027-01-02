@@ -262,9 +262,12 @@ impl CoreRuntime {
     ) -> crate::conversation::ConversationSnapshot {
         snapshot.conversation.initiator = self.conversation_initiator(&snapshot.conversation);
         snapshot.transcript_turns = self.session.transcript_projection.turns();
+        let timestamps = Self::context_window_timestamps(&snapshot.messages);
         self.name_turn_models(
             &mut snapshot.transcript_turns,
             self.session.transcript_projection.requested(),
+            &snapshot.context_runtime_id,
+            &timestamps,
         );
         self.stamp_forkable_turns(&mut snapshot);
         snapshot.transcript_items = self

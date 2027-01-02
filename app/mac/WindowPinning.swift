@@ -21,14 +21,14 @@ import Combine
     }
 
     func refresh() {
-        let window = Self.pinnable(NSApp.keyWindow)
+        let window = Self.pinnable(ChildPanel.commandWindow(for: NSApp.keyWindow))
         let pinned = window?.level == .floating
         if canPin != (window != nil) { canPin = window != nil }
         if keyWindowPinned != pinned { keyWindowPinned = pinned }
     }
 
-    func toggle() {
-        guard let window = Self.pinnable(NSApp.keyWindow) else { return }
+    func toggle(window: NSWindow?) {
+        guard let window = Self.pinnable(window) else { return }
         if let model = ConversationWindowModel.owning(window: window) { model.pinned.toggle() }
         else if let tool = window as? ToolWindow, let model = tool.model { model.tools[tool.kind].pinned.toggle() }
         else { Self.apply(window.level != .floating, to: window) }

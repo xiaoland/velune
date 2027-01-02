@@ -15,6 +15,7 @@ struct SessionInfoRowDisplay: Equatable {
         switch row.value {
         case .text(let text): value = text
         case .localized(let text): value = L10n.text(text)
+        case .promptCache(let cache): value = cache.countdown()
         }
         copy = row.copyText
     }
@@ -88,7 +89,13 @@ struct SessionInfoView: View {
             if let info = model.info {
                 ForEach(info.sections, id: \.id) { section in
                     Section(L10n.text(section.title)) {
-                        ForEach(section.rows, id: \.id) { row in line(SessionInfoRowDisplay(row)) }
+                        ForEach(section.rows, id: \.id) { row in
+                            if case .promptCache = row.value {
+                                TimelineView(.periodic(from: .now, by: 1)) { _ in line(SessionInfoRowDisplay(row)) }
+                            } else {
+                                line(SessionInfoRowDisplay(row))
+                            }
+                        }
                     }
                 }
             }

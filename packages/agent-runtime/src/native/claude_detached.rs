@@ -380,8 +380,10 @@ impl NativeSession {
                 Some("set_model") => {
                     self.claude.model_unconfirmed =
                         settings["model"].as_str().is_none_or(str::is_empty);
-                    if !self.claude.model_unconfirmed {
-                        self.claude.applied_model = request["model"].as_str().map(str::to_owned);
+                    if !self.claude.model_unconfirmed
+                        && let Some(model) = request["model"].as_str()
+                    {
+                        self.claude_confirm_model(model);
                     }
                 }
                 Some("set_permission_mode") => {

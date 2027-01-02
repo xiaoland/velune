@@ -48,7 +48,8 @@ extension ConversationWindowModel {
         guard tools[.outline].place == .builtIn, !showsOutline else { return nil }
         guard hasConversationFocus, artifactSheet == nil else { return L10n.text("请先选择会话") }
         if focused.store.pendingConversationID != nil { return L10n.text("会话载入后可查看大纲") }
-        return focused.store.transcript.userRows.isEmpty ? L10n.text("会话中还没有用户消息") : nil
+        return focused.store.transcript.userRows.isEmpty && focused.store.olderHistory == nil
+            ? L10n.text("会话中还没有用户消息") : nil
     }
 
     func canToggle(_ kind: ToolWindowKind) -> Bool {

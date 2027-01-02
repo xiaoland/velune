@@ -59,6 +59,9 @@ pub struct ExecutionContext {
 pub struct ApplicationReply {
     pub revision: Revision,
     pub response: Response,
+    /// Sampled when a remote host returns a reply, outside transcript revisioning.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_clock_unix_ms: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, uniffi::Record)]

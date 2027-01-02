@@ -293,6 +293,43 @@ class ClaudeHistory(unittest.TestCase):
             'u2': {'model': 'second-model'},
         })
 
+    def test_context_model_and_prompt_cache_follow_main_responses(self):
+        def reply(id, parent, model, minute, *, read=0, five=0, hour=0, response=None, **extra):
+            return dict(uuid=id, parentUuid=parent, type='assistant',
+                        timestamp=f'2026-01-01T00:{minute:02d}:00Z', **extra,
+                        message=dict(id=response or id, model=model, content='answer',
+                                     stop_reason='end_turn', usage=dict(input_tokens=10,
+                                         output_tokens=4, cache_read_input_tokens=read,
+                                         cache_creation_input_tokens=five+hour,
+                                         cache_creation=dict(ephemeral_5m_input_tokens=five,
+                                                             ephemeral_1h_input_tokens=hour))))
+        model = 'claude-sonnet-4-5-20250929'
+        records = [message('u', None, 'prompt'),
+                   reply('a', 'u', model, 1, five=10, hour=20, response='r'),
+                   reply('a2', 'a', model, 2, five=10, hour=20, response='r'),
+                   reply('child', 'a2', 'child-model', 3, hour=10, isSidechain=True),
+                   message('u2', 'a2', 'prompt'),
+                   reply('b', 'u2', model, 4, read=20)]
+        def usages(records):
+            return [m['turn_usage'] for m in self.read(records)['history']['messages']
+                    if 'turn_usage' in m]
+        del records[2]['message']['usage']['cache_creation']
+        first, second = usages(records)
+        self.assertEqual(first['cacheWriteTokens'], 30)
+        self.assertEqual(second['contextModel'], model)
+        self.assertEqual(first['promptCache']['ttlSeconds'], 300)
+        self.assertEqual(second['promptCache'], dict(ttlSeconds=300, expiresAtUnixMs=1767226140000))
+        reset = dict(uuid='compact', parentUuid='b', type='system', subtype='compact_boundary',
+                     compactMetadata=dict(postTokens=12, trigger='manual'))
+        compacted = usages(records + [reset, message('summary', 'compact', 'summary', isCompactSummary=True)])
+        self.assertEqual(compacted[-1]['contextTokens'], 12)
+        self.assertIsNone(compacted[-1].get('promptCache'))
+        switched = usages(records + [reply('c', 'b', 'other-model', 5, read=20)])
+        self.assertEqual(switched[-1]['contextModel'], 'other-model')
+        self.assertIsNone(switched[-1].get('promptCache'))
+        hour = usages(records[:1] + [reply('hour', 'u', model, 1, hour=10)])
+        self.assertEqual(hour[-1]['promptCache']['ttlSeconds'], 3600)
+
     def test_settled_usage_uses_a_complete_prompt_in_the_native_tail(self):
         records = [
             message('older', None, 'earlier prompt'),

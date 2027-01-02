@@ -403,6 +403,7 @@ impl Owner {
         let result = response.map(|response| ApplicationReply {
             revision: self.revision,
             response,
+            host_clock_unix_ms: None,
         });
         self.finish_prepared_send_reply(&work_id, pending.reply, result);
     }

@@ -146,6 +146,21 @@ fn host_assembles_total_and_native_record_from_a_claude_transcript() {
 }
 
 #[test]
+fn reopened_claude_history_uses_the_catalog_for_a_dated_model() {
+    let fixture = Fixture::new();
+    let history = std::fs::read_to_string(&fixture.record)
+        .unwrap()
+        .replace("claude-synthetic-1", "claude-sonnet-4-5-20250929");
+    std::fs::write(&fixture.record, history).unwrap();
+    fixture.open();
+    let info = fixture.info();
+    assert!(
+        matches!(&row(&info, "usage.context").value, SessionInfoValue::Text { text }
+        if text.contains("200k") && text.contains("5%"))
+    );
+}
+
+#[test]
 fn unknown_conversation_is_an_error_not_an_empty_panel() {
     let fixture = Fixture::new();
     let failure = fixture.send(Command::ReadSessionInfo {

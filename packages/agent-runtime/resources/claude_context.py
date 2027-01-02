@@ -391,3 +391,48 @@ def export_context(path, sidechain=False, before_message_id=None, without_messag
         message["content"] = ([block for block in message["content"] if block["type"] != "tool_call"]
                               + [block for block in message["content"] if block["type"] == "tool_call"])
     return {"messages": messages}
+
+
+class ClaudePromptCache:
+    # Native journal fragments carry cumulative usage for the same response.
+    # Keep the last known tier through reads; never assume a tier for a write.
+    def __init__(self):
+        self.model = None
+        self.cache = None
+        self.response = None
+        self.creation = None
+
+    def observe(self, model, response, usage, at):
+        if self.model != model:
+            self.model, self.cache = model, None
+            self.response = None
+        if self.response != response:
+            self.response, self.creation = response, None
+        if not isinstance(usage, dict):
+            return
+        written = usage.get("cache_creation_input_tokens")
+        if type(written) is int and written > 0:
+            creation = usage.get("cache_creation")
+            if isinstance(creation, dict):
+                self.creation = self.creation or {}
+                for key, count in creation.items():
+                    if type(count) is int:
+                        self.creation[key] = max(count, self.creation.get(key, 0))
+            creation = self.creation or {}
+            ttl = next((seconds for key, seconds in (
+                ("ephemeral_5m_input_tokens", 300), ("ephemeral_1h_input_tokens", 3600))
+                if type(creation.get(key)) is int and creation[key] > 0), None)
+        elif type(usage.get("cache_read_input_tokens")) is int and usage["cache_read_input_tokens"] > 0:
+            ttl = self.cache["ttlSeconds"] if self.cache else None
+        else:
+            return
+        self.cache = dict(ttlSeconds=ttl, expiresAtUnixMs=at + ttl * 1000) if ttl and at is not None else None
+
+    def compact(self):
+        self.cache, self.response, self.creation = None, None, None
+
+    def apply(self, prompt):
+        if prompt is not None and self.model is not None:
+            usage = prompt.setdefault("turn_usage", {})
+            usage["contextModel"] = self.model
+            usage["promptCache"] = self.cache

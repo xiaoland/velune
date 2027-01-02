@@ -424,11 +424,11 @@ impl Handler for RecordingHandler {
             Ok(ApplicationReply {
                 revision: Revision(self.revision),
                 response,
+                host_clock_unix_ms: None,
             })
         })
     }
 }
-
 struct Device {
     id: String,
     service: Arc<RemoteAccessService>,

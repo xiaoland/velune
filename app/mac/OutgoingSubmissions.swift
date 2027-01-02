@@ -13,6 +13,8 @@ import VeluneTranscriptModel
         let previousUserRowID: String?
         let previousUserCount: Int
         var receiptSettled = false
+        var unconfirmed = false
+        var status: SubmissionPreview.Status { receiptSettled ? .accepted : unconfirmed ? .unconfirmed : .sending }
         var submittedMessageID: String?
         var echoVisible = false
         var pendingQueueID: String?
@@ -27,7 +29,7 @@ import VeluneTranscriptModel
                   !submission.queueObserved, submission.pendingQueueID == nil else { return nil }
             let blocks = (submission.text.isEmpty ? [] : [DeliveredBlock.text(text: submission.text)])
                 + submission.attachments.map(Self.attachmentBlock)
-            return SubmissionPreview(id: submission.id, blocks: blocks, sending: !submission.receiptSettled)
+            return SubmissionPreview(id: submission.id, blocks: blocks, status: submission.status)
         }
     }
     private static func attachmentBlock(_ path: String) -> DeliveredBlock {
@@ -52,6 +54,8 @@ import VeluneTranscriptModel
 
     func begin(text: String, attachments: [String], sendingFrom snapshot: ConversationSnapshot? = nil,
                steering: Bool = false, queued: Bool = false, id: String = OutgoingSubmissions.makeID()) -> String {
+        // A new send means the reader moved past an earlier unconfirmed one; its draft and problem record remain.
+        submissions.removeAll(where: \.unconfirmed)
         submissions.append(Submission(id: id, text: text, attachments: attachments, steering: steering,
                                       showsInTranscript: !queued, previousUserRowID: snapshot?.transcriptOutline.last?.id,
                                       previousUserCount: snapshot?.transcriptOutline.count ?? 0))
@@ -80,6 +84,7 @@ import VeluneTranscriptModel
 
     private func accept(_ id: String, receipt: SubmissionReceipt?, hasSnapshot: Bool, submittedMessageID: String?) {
         guard let index = submissions.firstIndex(where: { $0.id == id }) else { return }
+        submissions[index].unconfirmed = false
         switch receipt {
         case .queued(let queueID):
             if !hasSnapshot, !submissions[index].queueObserved, submissions[index].visible {
@@ -98,6 +103,16 @@ import VeluneTranscriptModel
         changes.send()
     }
 
+    /// The call ended without an answer. Keep the message in place until its receipt settles.
+    func markUnconfirmed(_ id: String) {
+        guard let index = submissions.firstIndex(where: { $0.id == id }) else { return }
+        if submissions[index].showsInTranscript, submissions[index].visible { submissions[index].unconfirmed = true }
+        else { submissions.remove(at: index) }
+        changes.send()
+    }
+
+    func confirm(_ id: String) { accept(id, receipt: nil, hasSnapshot: false, submittedMessageID: nil) }
+
     func remove(_ id: String) {
         guard let index = submissions.firstIndex(where: { $0.id == id }) else { return }
         submissions.remove(at: index)
@@ -105,7 +120,7 @@ import VeluneTranscriptModel
     }
 
     func reset() {
-        submissions.removeAll { $0.pendingQueueID != nil || $0.receiptSettled }
+        submissions.removeAll { $0.pendingQueueID != nil || $0.receiptSettled || $0.unconfirmed }
         for index in submissions.indices { submissions[index].visible = false }
         changes.send()
     }
@@ -136,6 +151,7 @@ import VeluneTranscriptModel
         }
         let count = submissions.count
         submissions.removeAll { submission in
+            if submission.unconfirmed, submission.echoVisible || submission.queueObserved { return true }
             guard submission.receiptSettled else { return false }
             return submission.echoVisible || submission.queueObserved
                 || (!afterReceipt && snapshot.runState != .running && snapshot.runState != .stopping)

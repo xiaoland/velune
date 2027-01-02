@@ -231,7 +231,14 @@ impl CoreRuntime {
             }
         }
         snapshot.transcript_turns = projection.turns();
-        self.name_turn_models(&mut snapshot.transcript_turns, projection.requested());
+        let context_runtime_id = snapshot.context_runtime_id.clone();
+        let timestamps = Self::context_window_timestamps(&snapshot.messages);
+        self.name_turn_models(
+            &mut snapshot.transcript_turns,
+            projection.requested(),
+            &context_runtime_id,
+            &timestamps,
+        );
         snapshot.transcript_items = projection.items_with_turns(&snapshot.transcript_turns);
         snapshot.transcript_outline = projection.outline();
         snapshot.transcript_message_identities = projection.message_identities();

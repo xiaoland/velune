@@ -132,12 +132,14 @@ def reachable_host(root=ROOT, required_free=0):
     """
     hosts = configured_hosts(root)
     queued = full = None
+    short_on_space = []
     for host in hosts:
         try:
             if not check_connection(host, required_free):
                 return host
         except HostFull as error:
             print(error, file=sys.stderr)
+            short_on_space.append(host)
             full = error
             continue
         except HostUnreachable:
@@ -146,8 +148,21 @@ def reachable_host(root=ROOT, required_free=0):
         queued = queued or host
     if queued:
         return queued
+    # Source preparation cannot reclaim space until a host has been selected.
+    for host in short_on_space:
+        try:
+            print(f"远端主机 {host} 尝试回收闲置编译缓存", file=sys.stderr)
+            if code := worker(host, "reserve", "0" * 32, required_free):
+                raise RemoteError(f"回收失败（退出码 {code}）")
+            if not check_connection(host, required_free):
+                return host
+            queued = queued or host
+        except (RemoteError, OSError, subprocess.SubprocessError) as error:
+            print(f"{host} · {error}", file=sys.stderr)
+    if queued:
+        return queued
     if full:
-        raise full
+        raise HostFull(f'尝试回收后仍无满足 {required_free / 1024 ** 3:g} GiB 空间要求的可用主机。') from full
     if hosts:
         raise HostUnreachable("所有远端构建主机均不可达，构建未开始，也没有改在本机运行。请等主机恢复后重试。")
     return None
@@ -285,7 +300,7 @@ def supervised(command, *, output=None, keep_stdin=False):
 
 
 def worker(host, operation, key, *args, output=None):
-    prefix = ["nice", "-n", "10"] if operation in ("prepare", "prune-preview", "prune") else []
+    prefix = ["nice", "-n", "10"] if operation in ("prepare", "reserve", "prune-preview", "prune") else []
     # Send the same standalone tree verifier used on Mac; no remote install.
     tree = WORKER.with_name("build_tree.py").read_text()
     code = ("import sys, types\n"

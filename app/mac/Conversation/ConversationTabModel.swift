@@ -202,7 +202,7 @@ import VeluneBindings
     }
 
     override var title: String {
-        if let context = store.sideChatContext { return store.selectedConversationTitle ?? L10n.text("侧聊：{value}", context.title) }
+        if store.isSideChat, let title = store.selectedConversationTitle { return title }
         if let id = store.selectedConversationID {
             if titleUnavailable(for: id) { return L10n.text("会话已不可用") }
             if let title = knownTitle(for: id) { return title }

@@ -124,7 +124,7 @@ extension ConversationComposerSession {
             }
             let createdID = origin == nil ? self.snapshot?.conversation.id : nil
             guard case .success(let value) = result else {
-                self.outgoingMessages.removeAll { $0.id == submissionID }
+                self.outgoingMessages.markUnconfirmed(submissionID)
                 if let pending = self.pendingSubmission {
                     self.pendingSubmissionChecks.append(pending)
                     self.pendingSubmission = nil
@@ -152,6 +152,7 @@ extension ConversationComposerSession {
     private func beginOutgoing(_ input: SubmittedInput, id: String, mode: TurnSubmission.Mode) {
         let current = snapshot
         let shows = mode != .queue && current != nil
+        outgoingMessages.removeAll(where: \.unconfirmed)
         outgoingMessages.append(OutgoingMessage(id: id, content: input.content, snapshot: current,
                                                 showsInTranscript: shows, steering: mode == .steer))
     }
@@ -302,6 +303,7 @@ extension ConversationComposerSession {
             ProblemStore.shared.recover(key: "submission:" + pending.id, origin: .device(peer), work: ProblemWork(attempt: attempt))
         }
         pendingSubmissionChecks.removeAll { $0.id == pending.id }
+        outgoingMessages.settleUnconfirmed(pending.id, receipt.status)
         if state.revision >= (inputSync.directoryRevision ?? 0) {
             draftDirectoryEntries = state.drafts
             if !inputSync.pendingContent, let context = composerTargetContext,

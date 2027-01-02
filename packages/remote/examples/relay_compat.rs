@@ -41,6 +41,7 @@ impl Handler for Host {
             Ok(ApplicationReply {
                 revision: Revision(1),
                 response,
+                host_clock_unix_ms: None,
             })
         })
     }

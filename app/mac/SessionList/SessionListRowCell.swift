@@ -3,7 +3,10 @@ import VeluneBindings
 
 @MainActor final class SessionListRowView: NSTableRowView {
     override var isEmphasized: Bool {
-        get { window?.isKeyWindow == true }
+        get {
+            guard let window else { return false }
+            return window.isKeyWindow || (NSApp.keyWindow is ChildPanel && ChildPanel.commandWindow(for: NSApp.keyWindow) === window)
+        }
         set { super.isEmphasized = newValue }
     }
 }
