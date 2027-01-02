@@ -17,7 +17,7 @@ pub(super) struct Work {
 }
 
 impl Peer<'_> {
-    fn tasks(&self, manual: bool) -> BackgroundTaskList {
+    pub(super) fn tasks(&self, manual: bool) -> BackgroundTaskList {
         let Response::ReadBackgroundTasks(list) = self
             .execute(Command::ReadBackgroundTasks {
                 runtime_id: RUNTIME_ID.into(),

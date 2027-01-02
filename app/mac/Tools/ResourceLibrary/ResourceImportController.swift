@@ -15,7 +15,7 @@ import VeluneBindings
     private let dismiss: () -> Void
     private var runtimes: [ResourceRuntime] = []
     private var runtimeID: String?
-    private var loadGeneration = 0
+    private var sourceRead = LatestRead()
     private lazy var picker = ToolPicker([], selected: -1) { [weak self] index in
         guard let self, runtimes.indices.contains(index) else { return }
         runtimeID = runtimes[index].runtimeId
@@ -73,8 +73,7 @@ import VeluneBindings
     }
 
     private func load(preserveResult: Bool = false) {
-        loadGeneration += 1
-        let generation = loadGeneration
+        let ticket = sourceRead.begin()
         requestedEntries = nil
         candidates = nil
         skipped = []
@@ -100,7 +99,7 @@ import VeluneBindings
             }
             return (imported, failures)
         }) { [weak self] list, failures in
-            guard let self, runtimeID == self.runtimeID, generation == loadGeneration else { return }
+            guard let self, runtimeID == self.runtimeID, sourceRead.finish(ticket) else { return }
             candidates = list
             skipped = failures
             chosen = Set(list.filter { !$0.clashes && $0.notes.isEmpty }.map(\.id))

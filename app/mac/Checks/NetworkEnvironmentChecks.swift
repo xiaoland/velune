@@ -166,9 +166,12 @@ extension Wave4SettingsCheck {
         settings.reveal(destination)
         navigator.open(.runtimes, peer: peerID)
         settle(window)
+        var olderReadSettled = false
+        peer.refreshExecutionCatalog { _ in olderReadSettled = true }
         peer.applyConfirmedAgent(imported)
-        expect("远端导入后不能错选该设备上已有的代理") {
-            settings.selection == destination && settings.detail?.store === peer
+        expect("远端导入后不能错选该设备上已有的代理，较早目录读取也不能覆盖确认结果") {
+            olderReadSettled && peer.agentSummaries.contains(where: { $0.id == imported.id })
+                && settings.selection == destination && settings.detail?.store === peer
         }
         print("PASS 跨节点导入：目录回执晚于导航时仍定位到新代理")
         window.close()

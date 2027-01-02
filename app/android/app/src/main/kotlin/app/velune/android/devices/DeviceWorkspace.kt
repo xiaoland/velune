@@ -24,12 +24,8 @@ import app.velune.bindings.application.AgentHarnessInput
 import app.velune.bindings.application.AgentRuntimeSummary
 import app.velune.bindings.application.EnvironmentAuth
 import app.velune.bindings.application.ConfigurationSnapshot
-import app.velune.bindings.application.ConfirmedProjectLocation
-import app.velune.bindings.application.ProjectLibraryEdit
 import app.velune.bindings.application.ProjectLibraryOperation
 import app.velune.bindings.application.ProjectLibraryResult
-import app.velune.bindings.application.ProjectLocation
-import app.velune.bindings.application.ProjectLocationInput
 import app.velune.bindings.application.ConversationBrowserPreferences
 import app.velune.bindings.application.ConversationReference
 import app.velune.bindings.application.ConversationGroup
@@ -322,23 +318,26 @@ class DeviceWorkspace internal constructor(
         refresh()
     }
 
+    suspend fun browseFolders(environment: String, path: String?) =
+        hub.requests.read(peer, NativeOperation.CONFIGURATION_READ) {
+            it.manageProjectLibrary(ProjectLibraryOperation.BrowseFolders(environment, path)) as ProjectLibraryResult.Folders
+        }
+
+    suspend fun createProject(runtime: String, path: String, name: String): String {
+        val id = listRefresh.withLock {
+            hub.requests.call(peer, NativeOperation.CONFIGURATION_WRITE) { app ->
+                createDirectoryProject(runtime, path, name) { app.manageProjectLibrary(it) }
+            }.also { invalidateList() }
+        }
+        refresh()
+        return id
+    }
+
     /** Rewrites the directories of one runtime on a project-library entry; its other locations stay as they are. */
     suspend fun saveProjectDirectory(runtimeId: String, projectId: String, name: String, primary: String, folders: List<String>) {
         listRefresh.withLock {
             hub.requests.call(peer, NativeOperation.CONFIGURATION_WRITE) { app ->
-                val confirmed = (listOf(primary) + folders).distinct().map { path ->
-                    val result = app.manageProjectLibrary(ProjectLibraryOperation.ConfirmLocation(ProjectLocationInput.Directory(runtimeId, path)))
-                    (result as ProjectLibraryResult.ConfirmedLocation).location
-                }
-                val library = (app.manageProjectLibrary(ProjectLibraryOperation.Read) as ProjectLibraryResult.Library).library
-                val project = checkNotNull(library.projects.firstOrNull { it.id == projectId }) { L10n.text("无法保存项目目录，请重试。") }
-                val sites = confirmed.mapNotNull { (it.location as? ProjectLocation.Directory)?.site }.toSet()
-                val kept = project.locations.filter { (it as? ProjectLocation.Directory)?.site !in sites }
-                    .map { ConfirmedProjectLocation(it, emptyList()) }
-                app.manageProjectLibrary(ProjectLibraryOperation.Edit(
-                    library.revision,
-                    ProjectLibraryEdit.Edit(projectId, name, confirmed + kept, project.matchClues),
-                ))
+                app.updateProjectDirectories(runtimeId, projectId, name, primary, folders)
             }
             invalidateList()
         }
@@ -766,6 +765,7 @@ private fun AgentHarnessCatalog.labels(environments: List<AgentRuntimeSummary>):
             family = type?.familyId,
             enabled = harness.executionEnabled,
             agentEnabled = harness.enabled,
+            environmentId = binding?.runtimeId,
             environment = environment?.displayName() ?: "运行环境未知",
             permissionLabels = type?.permissionModes.orEmpty().associate { it.id to it.label },
             customEnvironmentName = environment?.takeUnless { it.kind == RuntimeEnvironmentKind.LOCAL && it.builtIn }?.name,

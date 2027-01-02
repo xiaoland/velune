@@ -33,12 +33,12 @@ extension DeviceStore {
     func deployCloudflareSandbox(request: CloudflareDeployRequest) async throws -> CloudflareDeployResult {
         let transport = try activeTransport()
         let deployed = try await transport.deployCloudflareSandbox(request: request)
-        await refreshAgentRuntimeCatalog(transport)
+        await refreshAgentRuntimeCatalog()
         return deployed
     }
 
     func saveCloudflareRuntime(_ runtime: AgentRuntime, authToken: String?) async throws -> AgentRuntime {
-        let transport = try activeTransport()
+        _ = try activeTransport()
         let saved: AgentRuntime = try await withCheckedThrowingContinuation { continuation in
             catalogOperation(.write, source: "upsertAgentRuntime", operation: { app in
                 _ = try app.upsertAgentRuntime(runtime: runtime)
@@ -59,20 +59,15 @@ extension DeviceStore {
                 continuation.resume(with: result)
             }
         }
-        await refreshAgentRuntimeCatalog(transport)
+        await refreshAgentRuntimeCatalog()
         return saved
     }
 
-    private func refreshAgentRuntimeCatalog(_ transport: Transport) async {
+    private func refreshAgentRuntimeCatalog() async {
         await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-            performOnQueue {
-                let result = Result { try transport.executionCatalog() }
-                ProblemWork.complete { [weak self] in
-                    defer { continuation.resume() }
-                    guard let self, !self.isShuttingDown else { return }
-                    self.applyCatalogRead(result)
-                    if case .failure = result { self.refreshConfiguration() }
-                }
+            refreshExecutionCatalog { [weak self] error in
+                defer { continuation.resume() }
+                if error != nil { self?.refreshConfiguration() }
             }
         }
     }

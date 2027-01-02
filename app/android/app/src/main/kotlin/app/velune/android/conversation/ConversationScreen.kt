@@ -414,7 +414,7 @@ internal fun ConversationContent(
                         }
                         when (page) {
                             NewConversationPage.COMPOSE -> Unit
-                            NewConversationPage.PROJECTS -> NewConversationProjects(setup, projectQuery, { projectQuery = it }, select = { project ->
+                            NewConversationPage.PROJECTS -> NewConversationProjects(setup, projectQuery, { projectQuery = it }, chooseDestination, select = { project ->
                                 if (project == null) {
                                     chooseDestination(NewConversationDestination(current.peer, current.runtimeId, null))
                                 } else if (setup.isCurrentProject(project) && !setup.requiresProjectRepair()) {

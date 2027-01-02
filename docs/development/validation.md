@@ -44,6 +44,8 @@ scripts/admit cargo test --locked --workspace --doc
 
 在[断线恢复 C12](../../packages/application/tests/runtime_contract/reconnect.rs) 中分别核对轮次结算、队列暂停和连接清理。Pi 回收任务还未返回时，轮次已经可以结束且结果保持未知，队列显示等待控制，直接发送仍不可用。使用通道卡住回收任务，核对这些中间状态，再释放并观察等待控制结束，核对原会话可继续发送和已接收输出仍在。竞态测试用回执或通道控制事件顺序，不依靠延时或重复运行制造窗口。
 
+[Pi 关闭与运行时删除测试](../../packages/application/tests/runtime_contract/reaping.rs) 要等后台元数据同步完成。退出影响中的 `stopping_work_count` 只统计需要停止的工作，Pi 启动与轮次结束后的元数据同步也会占用运行时。夹具拦住启动探测回执，验证此时删除会被拒绝；释放回执后验证关闭及历史落盘。轮次后的同步同时核对状态帧与原生回执。等待进程进入关闭时也检查命令结果，提前失败直接报告原错误。
+
 [Pi 副本消息读取](../../packages/application/src/service/pi_edit_tests/mcp.rs) 允许启动身份确认和命名完成，在活跃投影元数据回执前检查 MCP 已返回副本保留的消息及正确截断边界。[ACP 恢复消息读取](../../packages/application/tests/runtime_contract/reconnect.rs) 让 `session/load` 只重放落盘的用户消息，核对断线前收到的输出仍可按原消息 ID 读取。
 
 Claude 原生预交的适配器回归运行 `scripts/admit cargo test --locked -p velune-agent-runtime native_queue`，核对单槽、UUID 生命周期、同批执行交接、撤回回执、Stop 竞态、图片、确定未写出释放槽位、观察超时与真正写入不明、缺失 started 的历史补齐和 detached 回放。应用层运行 `scripts/admit cargo test --locked -p velune-application claude_native_queue`，核对运行中预交与队首配置屏障、延迟回执仍可撤回、撤回后编辑/移动/插入、过时编辑、停止竞态、未知交接、图片与宿主重启恢复、归属落盘失败回到本地派发。

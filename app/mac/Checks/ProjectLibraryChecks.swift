@@ -154,6 +154,8 @@ import VeluneBindings
     wait("external write") { external != nil }
     wait("visible conflict") { visibleText(L10n.text("项目已在别处更新。载入最新版本后再编辑。")) }
     precondition(editName.stringValue == "Unsaved Draft" && !editSave.isEnabled)
+    precondition(library.installLibraryForCheck(read!) >= external!.revision,
+                 "a late catalog or write receipt must not replace the newer project snapshot")
     let reload = descendants(library.view).compactMap { $0 as? NSButton }.first { $0.title == L10n.text("载入最新版本") }!
     reload.performClick(nil)
     precondition(editName.stringValue == "Saved Elsewhere")

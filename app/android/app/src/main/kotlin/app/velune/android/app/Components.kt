@@ -92,6 +92,7 @@ data class HarnessLabel(
     val permissionLabels: Map<String, String> = emptyMap(),
     val customEnvironmentName: String? = null,
     val agentEnabled: Boolean = enabled,
+    val environmentId: String? = null,
 ) {
     val environmentLabel: String?
         get() = if (customEnvironmentName == null) environment?.let { L10n.text(it) } else environment

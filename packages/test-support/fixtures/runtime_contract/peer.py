@@ -221,6 +221,8 @@ def pi_request(record):
         if data['operation'] != 'snapshot':
             record['operation'] = data
             return 'gate'
+        if config.get('gateBackgroundSnapshot'):
+            return 'gate'
         if not (root / 'background').exists():
             return 'pass'
         native.emit({'type':'extension_ui_request','method':'setStatus','statusKey':'velune.background-work-v1',

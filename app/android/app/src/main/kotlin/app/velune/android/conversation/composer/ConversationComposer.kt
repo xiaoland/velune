@@ -112,7 +112,7 @@ internal fun ConversationComposer(
         state.pendingInput?.let { PendingInputPreview(it) }
         if (state.queue.messages.isNotEmpty()) QueuePreview(state, actions.delivery, connectionInterrupted, showQueue)
         if (!queueSheetVisible) state.queue.notice?.let { QueueStatusText(it) }
-        destinationControls?.invoke()
+        if (destinationControls != null) Box(with(dock) { Modifier.controlPadding() }) { destinationControls() }
         ComposerEditor(
             text = text,
             placeholder = unavailable ?: L10n.text("给代理发消息"),
@@ -212,7 +212,7 @@ internal fun ComposerEditor(
             field, placeholder, readOnly,
             modifier = Modifier.focusRequester(editorFocus).onFocusChanged { focused = it.isFocused }
                 .animateContentSize(tween(durationMillis = 120)),
-            fieldPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp * spacing),
+            fieldPadding = PaddingValues(horizontal = 16.dp, vertical = (if (large) 16.dp else 8.dp) * spacing),
             minHeight = if (large) 64.dp else 48.dp,
             alignment = if (large) Alignment.TopStart else Alignment.CenterStart,
             maxLines = 6,

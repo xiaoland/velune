@@ -31,7 +31,6 @@ import app.velune.android.HistoryEditOptions
 import app.velune.android.HistoryEditResult
 import app.velune.android.HistoryEditReview
 import app.velune.android.NewConversationDestination
-import app.velune.android.NewSessionContext
 import app.velune.android.QueueActions
 import app.velune.android.L10n
 import app.velune.android.QueueResult
@@ -85,6 +84,7 @@ internal class PreviewConversation(
 ) {
     private var connection by mutableStateOf(initialConnection)
     private var peer by mutableStateOf(initialPeer)
+    private val projectChoices = PreviewProjectChoices()
     private var target by mutableStateOf(initialTarget)
     private val deviceAttachments = mutableMapOf<String, List<ComposerAttachment>>()
     private val choices = mutableMapOf<Pair<String, String>, TurnChoice>()
@@ -172,7 +172,7 @@ internal class PreviewConversation(
             nativeId = summary?.id,
             connection = connection,
         )
-        val newSession = currentTarget?.let { NewSessionContext(peer, it, PreviewFixtures.listings, ::selectDestination) }
+        val newSession = currentTarget?.let { projectChoices.context(peer, it, ::selectDestination) }
         val quota = remember(summary?.id, peer) {
             if (quotaPreview == null || summary == null) null else ConversationQuotaSource(
                 ConversationQuotaKey(peer, summary.runtimeId, null, summary.id), emptyFlow(),
