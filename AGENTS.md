@@ -1,4 +1,10 @@
-用中文沟通。保护真实数据、凭据和现有会话，验收只操作隔离实例。
+用中文沟通。并行改动从本地 develop 建独立工作树，验收后串行集成。
+
+遵守主检出 AGENTS.local.md 的授权范围。保护真实数据、凭据、日常应用和现有会话。除下述移动端真机外，只操作本任务的隔离实例。Mac 验收保留桌面焦点，只按所属窗口编号截图，日常重装由用户在应用外执行。
+
+用户的 iPad 和手机始终[原位重装日常版](docs/deployment/development.md#移动端日常版重装)，保留数据和配对。用移动端「设备」里的开关选择开发版或日常版 Mac。不要另装预览包、用 Debug 包覆盖日常版或为了腾签名名额卸载其他应用。iPad 验收全程横向。
+
+Mac 开发构建使用 dev1、dev2、dev3 固定签名槽位和 Apple Development 身份。槽位满时回收最久未使用的空闲槽位，被回收的工作树重建后可再次启动。数据与配对继续按工作树隔离。见 [Mac 实例与签名](docs/deployment/development.md#mac-实例与签名)。
 
 [Mac](docs/development/mac-interfaces.md)、[iPad](docs/development/ipad-interfaces.md)、[Android](docs/development/android-interfaces.md) 和 [Rust](docs/development/rust-interfaces.md) 的接口实例按设计问题列出参考代码和回归检查。
 
@@ -22,4 +28,4 @@
 
 `--user-priority` 只供用户手动发起日常版重装。Agent 不得使用该选项或借用带该选项的重装任务。
 
-构建、测试和验收的临时数据放 WorkSSD：构建闸门已把 TMPDIR 指向 `工作树隔离的临时目录`，闸门外自建临时目录也放那里，只有 GUI helper 留在内置盘。
+构建、测试和验收的临时数据放 WorkSSD：构建闸门已把 TMPDIR 指向 `/Volumes/WorkSSD/tmp/velune/<工作树>`，闸门外自建临时目录也放那里，只有 GUI helper 留在内置盘。

@@ -38,14 +38,36 @@ extension ConversationStore {
                 }
             }
             guard self.generation == scope.storeGeneration, !self.composerTargetClosed else { return }
+            guard let conversationID = scope.conversationID,
+                  self.snapshot?.conversation.id == conversationID, self.projectionRuntimeID == scope.context,
+                  self.navigationID == scope.navigationID else { return }
+            let observationKey = "poll:\(runtimeID):\(conversationID)"
+            let connectionKey = "poll-connection:\(runtimeID):\(conversationID)"
             switch result {
             case .success(let polled):
-                self.device.clearActivityProblem("poll:" + runtimeID)
-                self.consumePolledSnapshot(polled, scope: scope)
+                if self.projection.pollConnectionFailed {
+                    self.projection.pollConnectionFailed = false
+                    self.device.clearActivityProblem(connectionKey)
+                }
+                if let observation = polled.observation {
+                    self.consumeObservation(observation, activityKey: observationKey)
+                }
+                self.consumePolledSnapshot(polled.snapshot, scope: scope)
             case .failure(let failure):
-                self.recordProblem(failure, source: L10n.text("读取会话"), activityKey: "poll:" + runtimeID)
+                self.projection.pollConnectionFailed = true
+                self.recordProblem(failure, source: L10n.text("读取会话"), activityKey: connectionKey)
                 self.scheduleProjectionRetry()
             }
+        }
+    }
+    func consumeObservation(_ observation: VeluneBindings.ConversationObservation, activityKey: String) {
+        guard observation.cursor != projection.observationCursor else { return }
+        objectWillChange.send()
+        projection.acceptObservation(observation)
+        if let failure = observation.failure {
+            recordProblem(TransportError.observation(failure), source: L10n.text("观察会话"), activityKey: activityKey, presentWindow: false)
+        } else {
+            device.clearActivityProblem(activityKey)
         }
     }
     func scheduleProjectionRetry() {

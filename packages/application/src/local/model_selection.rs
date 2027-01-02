@@ -9,44 +9,21 @@ use velune_conversation::NativeModelProvider;
 
 mod cache;
 pub(super) use cache::ModelCatalogs;
-use cache::{CatalogKey, CatalogLookup, Identity, Observed};
+use cache::{CatalogKey, Identity};
+use velune_application_api::{RuntimeModelCatalog, RuntimeModelReadMode};
 
 pub(crate) enum RuntimeCatalog {
     Ready(Retained<Vec<RuntimeModel>>),
     Load(Box<RuntimeCatalogRead>),
 }
 
-/// When a list was read (unknown for one that is not remembered), and the latest
-/// refresh since then if it failed.
-#[derive(Default)]
-pub(crate) struct Observation {
-    pub(crate) at_ms: Option<u64>,
-    /// A read of a newer list is under way.
-    pub(crate) refreshing: bool,
-    pub(crate) failed: Option<velune_application_api::RuntimeModelRefreshFailure>,
-}
-
-/// The service's view of a catalog: observations are shared between clients.
+/// The service's view of the host observation. Background and waiting readers
+/// use the same attempt and settlement.
 pub(crate) enum SharedRuntimeCatalog {
-    /// The list, and when it was observed (unknown for a list that is not remembered).
-    Ready(Retained<Vec<RuntimeModel>>, Observation),
-    /// Read it, then answer. The read is shared by every client that asks meanwhile.
+    Ready(RuntimeModelCatalog),
     Load(Box<RuntimeCatalogRead>),
-    /// Answer with the last observation now and read a fresh one behind it.
-    Refresh(
-        Retained<Vec<RuntimeModel>>,
-        Observation,
-        Box<RuntimeCatalogRead>,
-    ),
-    /// Nothing is remembered and the latest read failed moments ago: say so again
-    /// instead of reading again for every client.
-    Failed(velune_application_api::Failure),
-    /// Another client's read of the same catalog is in progress.
-    Join(u64),
-    /// Nothing is known and the source is slow to ask (an agent that must be started):
-    /// answer with an empty, still-refreshing list and read it behind the answer.
-    /// `None` when that read is already under way.
-    Probing(Option<Box<RuntimeCatalogRead>>),
+    Refresh(RuntimeModelCatalog, Box<RuntimeCatalogRead>),
+    Join(RuntimeModelCatalog),
 }
 
 pub(crate) struct RuntimeCatalogRead {
@@ -54,13 +31,12 @@ pub(crate) struct RuntimeCatalogRead {
     execution: runtime_execution::ResolvedExecution,
     preparation: runtime_execution::ExecutionPreparation,
     reader: CatalogReader,
-    cohub_cache: Option<(CatalogKey, Identity, u64)>,
-    flight: Option<u64>,
+    catalog: (CatalogKey, Identity, u64),
 }
 
 impl RuntimeCatalogRead {
-    pub(crate) fn flight(&self) -> Option<u64> {
-        self.flight
+    pub(crate) fn flight(&self) -> u64 {
+        self.catalog.2
     }
 }
 
@@ -81,25 +57,28 @@ pub(crate) struct LoadedRuntimeCatalog {
     runtime: RuntimeInstance,
     execution: runtime_execution::ResolvedExecution,
     prepared_resources: Option<runtime_execution::RemoteResourcesKey>,
-    cohub_cache: Option<(CatalogKey, Identity, u64)>,
-    flight: Option<u64>,
+    catalog: (CatalogKey, Identity, u64),
     models: Result<Retained<Vec<velune_agent_runtime::native::ModelOption>>, RuntimeError>,
 }
 
 impl LoadedRuntimeCatalog {
-    pub(crate) fn flight(&self) -> Option<u64> {
-        self.flight
-    }
-
-    /// Where the read's result would be remembered.
-    pub(crate) fn remembered_as(&self) -> Option<(CatalogKey, Identity)> {
-        self.cohub_cache
-            .as_ref()
-            .map(|(key, identity, _)| (key.clone(), identity.clone()))
+    pub(crate) fn flight(&self) -> u64 {
+        self.catalog.2
     }
 }
 
 impl RuntimeCatalogRead {
+    pub(crate) fn fail(&self, failure: crate::Failure) -> LoadedRuntimeCatalog {
+        LoadedRuntimeCatalog {
+            runtime: self.runtime.clone(),
+            execution: self.execution.clone(),
+            catalog: self.catalog.clone(),
+            permission_mode: None,
+            prepared_resources: None,
+            models: Err(failure.into()),
+        }
+    }
+
     pub(crate) fn load(self) -> LoadedRuntimeCatalog {
         let mut permission_mode = None;
         let mut prepared_resources = None;
@@ -170,8 +149,7 @@ impl RuntimeCatalogRead {
             runtime: self.runtime,
             execution: self.execution,
             prepared_resources,
-            cohub_cache: self.cohub_cache,
-            flight: self.flight,
+            catalog: self.catalog,
             models,
         }
     }

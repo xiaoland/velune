@@ -448,11 +448,11 @@ private fun LoadScheduledTaskMetadata(
     val target = task.target
     val peer = workspace.peer
     val runtime = target.runtimeId()
-    val managed = task.model as? ModelSelection.Managed
+    val selected = task.model
     val existing = target as? ScheduledTarget.ExistingConversation
     val listed = listing.conversations.any { it.conversation.id == existing?.conversationId }
     var directory by remember(peer, target) { mutableStateOf<String?>(null) }
-    var modelName by remember(peer, runtime, managed) { mutableStateOf<String?>(null) }
+    var modelName by remember(peer, target, selected) { mutableStateOf<String?>(null) }
     LaunchedEffect(workspace, connected) {
         if (connected) workspace.ensureCatalog()
     }
@@ -465,12 +465,20 @@ private fun LoadScheduledTaskMetadata(
             }
         }
     }
-    LaunchedEffect(peer, runtime, managed, connected) {
-        if (managed != null && connected) {
-            modelName = readScheduledMetadata {
-                hub.requests.read(peer, NativeOperation.READ) { it.runtimeModels(runtime) }
-                    .firstOrNull { it.selection == managed }?.name
+    LaunchedEffect(peer, target, selected, connected) {
+        if (selected == null || !connected) return@LaunchedEffect
+        suspend fun read(mode: app.velune.bindings.application.RuntimeModelReadMode) {
+            val name = readScheduledMetadata {
+                val models = hub.requests.read(peer, NativeOperation.READ) {
+                    it.runtimeModelObservation(runtime, existing?.conversationId, null, null, mode)
+                }.lastGood?.models.orEmpty()
+                app.velune.bindings.application.runtimeModelEntry(selected, models)?.name
             }
+            if (name != null) modelName = name
+        }
+        read(app.velune.bindings.application.RuntimeModelReadMode.AUTOMATIC)
+        hub.requests.dataChanges(peer, DataTopic.RUNTIME_MODELS).collect {
+            read(app.velune.bindings.application.RuntimeModelReadMode.OBSERVE)
         }
     }
     return scheduledTaskMetadata(task, listing, directory, modelName)

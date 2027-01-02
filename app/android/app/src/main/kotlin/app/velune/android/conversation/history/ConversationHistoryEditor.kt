@@ -1,5 +1,7 @@
 package app.velune.android
 
+import app.velune.bindings.application.ComposerInputContent
+import app.velune.bindings.application.ComposerInputOperation
 import app.velune.bindings.application.ComposerContextKey
 import app.velune.bindings.application.ComposerRuntimeChoice
 import app.velune.bindings.application.ComposerTargetChoices
@@ -14,7 +16,13 @@ import app.velune.bindings.application.DeliveredMessage
 import app.velune.bindings.application.NextTurn
 import app.velune.bindings.application.NextTurnInput
 import app.velune.bindings.application.TurnChoice
-import app.velune.bindings.application.resolveHistoryTurn
+import app.velune.bindings.application.resolveObservedHistoryTurn
+import app.velune.bindings.application.retainRuntimeModelObservation
+import app.velune.bindings.application.RuntimeModelCatalog
+import app.velune.bindings.application.RuntimeModelReadMode
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.emptyFlow
 import app.velune.bindings.BindingMessageReference
 import app.velune.bindings.BindingException
 import app.velune.bindings.EditedMessage
@@ -23,8 +31,13 @@ import app.velune.bindings.VeluneApplication
 import app.velune.bindings.conversation.TurnSettings
 import app.velune.bindings.conversation.EditableMessage
 
-data class HistoryEditOptions(val owner: String, val input: NextTurnInput, val original: TurnSettings? = null) {
-    internal fun resolve(choice: TurnChoice): NextTurn = resolveHistoryTurn(input.copy(kept = choice), original)
+data class HistoryEditOptions(
+    val owner: String, val input: NextTurnInput, val original: TurnSettings? = null,
+    val observation: RuntimeModelCatalog? = null, val catalogReadFailure: String? = null,
+) {
+    internal val planningObservation: RuntimeModelCatalog?
+        get() = if (catalogReadFailure == null) observation else retainRuntimeModelObservation(observation)
+    internal fun resolve(choice: TurnChoice): NextTurn = resolveObservedHistoryTurn(input.copy(kept = choice), original, planningObservation)
 }
 
 data class HistoryEditExecution(val owner: String, val next: NextTurn)
@@ -62,7 +75,8 @@ sealed interface HistoryEditResult {
 class HistoryEditActions(
     val review: suspend (String, Boolean) -> HistoryEditReview = { _, _ -> error(L10n.text("编辑暂不可用")) },
     val executionOptions: suspend (String, TurnSettings?) -> HistoryEditOptions = { _, _ -> error(L10n.text("执行配置暂不可用")) },
-    val refreshCatalog: suspend (HistoryEditOptions) -> HistoryEditOptions = { it },
+    val refreshCatalog: suspend (HistoryEditOptions, RuntimeModelReadMode) -> HistoryEditOptions = { options, _ -> options },
+    val catalogChanges: Flow<Unit> = emptyFlow(),
     val readAttachment: suspend (HistoryEditReview, Int) -> HistoryEditAttachmentContent = { _, _ -> error(L10n.text("原文件不可用")) },
     val submit: (HistoryEditSubmission, (HistoryEditResult) -> Unit) -> Unit = { _, done ->
         done(HistoryEditResult.Failed(L10n.text("编辑暂不可用")))
@@ -84,14 +98,21 @@ internal class ConversationHistoryEditor(
         return HistoryEditOptions(observed.ownerId, observed.input, original)
     }
 
-    suspend fun refreshCatalog(current: DeliveredSnapshot, options: HistoryEditOptions): HistoryEditOptions {
-        val models = observe { it.runtimeModelsFor(options.input.runtimeId, current.conversation.id, null).models }
-        return options.copy(input = options.input.copy(catalog = models))
+    suspend fun refreshCatalog(current: DeliveredSnapshot, options: HistoryEditOptions, mode: RuntimeModelReadMode): HistoryEditOptions = try {
+        val observation = observe {
+            it.runtimeModelObservation(options.input.runtimeId, current.conversation.id, null, null, mode)
+        }
+        options.copy(observation = observation, catalogReadFailure = null)
+    } catch (error: CancellationException) {
+        throw error
+    } catch (error: Exception) {
+        options.copy(catalogReadFailure = error.describe())
     }
 
     suspend fun edit(
         current: DeliveredSnapshot,
         submission: HistoryEditSubmission,
+        submissionId: String,
     ): Pair<EditedMessage, EditedTarget> {
         val (owner, next) = submission.execution
         val placement = submission.placement
@@ -107,12 +128,14 @@ internal class ConversationHistoryEditor(
             base?.revision,
         )
         val attachments = submission.attachments.map { file ->
-            io(NativeOperation.CONVERSATION_WRITE) { it.uploadAttachment(file.name, file.bytes).reference }
+            io(NativeOperation.CONVERSATION_WRITE) { it.uploadComposerAttachment(file.name, file.bytes) }
         }
-        val turn = composeTurnRequest(submission.text, attachments, choice)
+        val turn = composeTurnRequest(submission.text, attachments.turnReferences(), choice)
         val reference = BindingMessageReference(current.conversation.runtimeId, current.conversation.id, submission.messageId)
         return io(NativeOperation.CONVERSATION_WRITE) {
-            it.editMessageWithRuntime(reference, placement, next.runtimeId, next.deliveryModel, turn, submission.revision, target)
+            it.manageComposerInputs(ComposerInputOperation.RegisterEditSubmission(submissionId, context,
+                ComposerInputContent(submission.text, attachments)))
+            it.editMessageWithRuntime(reference, placement, next.runtimeId, next.deliveryModel, turn, submission.revision, target, submissionId)
         } to target
     }
 

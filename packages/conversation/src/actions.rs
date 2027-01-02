@@ -38,6 +38,8 @@ pub enum InputAccess {
     Editable,
     CheckingControl,
     ExternalController,
+    /// Input is queued by the external controller using its own model, effort and permissions.
+    ExternalQueue,
     ControlUnavailable,
     ExternalExecution,
     ReadOnly,
@@ -46,6 +48,10 @@ pub enum InputAccess {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq, uniffi::Record)]
 #[serde(rename_all = "camelCase")]
 pub struct FollowUp {
+    /// Admission for each question or approval, including locally queued answers whose draft can return.
+    #[serde(default)]
+    #[uniffi(default = [])]
+    pub interaction_replies: Vec<InteractionReplyAccess>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[uniffi(default = None)]
     pub failure_notice: Option<FailureNotice>,
@@ -55,6 +61,9 @@ pub struct FollowUp {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[uniffi(default = None)]
     pub control_handoff: Option<ControlHandoff>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[uniffi(default = None)]
+    pub external_controller: Option<ExternalController>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     #[uniffi(default = false)]
     pub guest_connection_lost: bool,
@@ -83,6 +92,15 @@ pub struct FollowUp {
     pub edit_in_place_unavailable_reason: Option<String>,
     #[serde(default)]
     pub can_fork: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, uniffi::Record)]
+#[serde(rename_all = "camelCase")]
+pub struct InteractionReplyAccess {
+    pub interaction_id: String,
+    pub allowed: bool,
+    pub answer_in_parent: bool,
+    pub reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, uniffi::Enum)]
@@ -117,4 +135,37 @@ pub struct EditableMessage {
 pub enum EditPlacement {
     InPlace,
     Fork,
+}
+
+/// Facts about input admitted by another process, supplied by the host core.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, uniffi::Record)]
+#[serde(rename_all = "camelCase")]
+pub struct ExternalController {
+    pub name: String,
+    pub uses_owner_settings: bool,
+    pub takeover: TakeoverAvailability,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, uniffi::Enum)]
+#[serde(rename_all = "camelCase")]
+pub enum TakeoverMethod {
+    Session,
+    ProcessConfirmed,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, uniffi::Record)]
+#[serde(rename_all = "camelCase")]
+pub struct TakeoverAvailability {
+    pub owner_token: String,
+    pub method: Option<TakeoverMethod>,
+    pub unavailable_reason: Option<String>,
+    pub confirmation: Option<TakeoverConfirmation>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, uniffi::Record)]
+#[serde(rename_all = "camelCase")]
+pub struct TakeoverConfirmation {
+    pub title: crate::LocalizedText,
+    pub paragraphs: Vec<crate::LocalizedText>,
+    pub action: crate::LocalizedText,
 }

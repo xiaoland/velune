@@ -23,16 +23,15 @@ use velune_application_api::{
     WorkspaceCommandResult, WorkspaceProjectionOutcome, WorkspaceRemoveEffect,
     conversation::RuntimeInteractionReply,
 };
-
 mod business;
-use business::exercise_change_feed;
-use business::exercise_history_operations;
-use business::exercise_requests;
-use business::wait_for_reply;
+use business::{
+    business_kinds, exercise_change_feed, exercise_history_operations, exercise_requests,
+    wait_for_reply,
+};
 mod discovery;
 mod workspace_commands;
-use discovery::connect_member;
-use discovery::discover_member;
+use discovery::{connect_member, discover_member};
+mod outbox;
 mod recovery;
 use recovery::assert_completed_send;
 
@@ -250,6 +249,7 @@ impl Handler for RecordingHandler {
                             .into_iter()
                             .skip(1)
                             .map(|watch| velune_application_api::ConversationChange {
+                                observation: None,
                                 runtime_id: watch.runtime_id,
                                 conversation_id: watch.conversation_id,
                                 since: watch.since,
@@ -368,11 +368,20 @@ impl Handler for RecordingHandler {
                     assert_eq!(conversation_id, CONVERSATION);
                     Response::ReadConversation(snapshot)
                 }
+                Command::CancelObservedTurn { turn_id, .. } if turn_id == "observed" => {
+                    Response::Cancel(snapshot)
+                }
                 Command::EditSendQueue { .. } => Response::EditSendQueue(snapshot),
                 Command::SendCurrentTurn {
                     source_runtime_id,
                     conversation_id,
                     turn,
+                }
+                | Command::SendTurn {
+                    source_runtime_id,
+                    conversation_id,
+                    turn,
+                    ..
                 } => {
                     assert_eq!(source_runtime_id, RUNTIME);
                     assert_eq!(conversation_id, CONVERSATION);
@@ -788,12 +797,4 @@ async fn exercise_business(chain: &Chain, controller: &Controller) {
         1,
         "反复交换介绍不得复制目标身份"
     );
-}
-
-fn business_kinds() -> [CommandKind; 3] {
-    [
-        CommandKind::ReadConversation,
-        CommandKind::SendTurn,
-        CommandKind::ReplyRuntimeInteraction,
-    ]
 }

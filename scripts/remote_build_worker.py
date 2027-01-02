@@ -502,6 +502,9 @@ def build(root, workspace, operation, label, *args):
                     settings["VELUNE_TEST_RUNTIME_MODULES"] = test_modules(source, settings)
                 settings.update(CARGO_DEBUG_ENV)
                 command = cargo_command(cargo)
+            elif operation == "apple":
+                cwd = source
+                command = [sys.executable, "scripts/remote_apple_worker.py", str(root), *args]
             else:
                 cwd = source
                 command = ["bash", "scripts/remote-android-build.sh", str(root), *args]
@@ -553,7 +556,7 @@ def main():
             source = workspace / "source"
             paths = [path for path in args if (source / path).exists()]
             return run(["tar", "-cf", "-", "--", *paths], cwd=source)
-        elif operation in ("cargo", "android"):
+        elif operation in ("cargo", "android", "apple"):
             os.utime(workspace)
             try:
                 return build(root, workspace, operation, *args)

@@ -411,13 +411,15 @@ final class PaneTabBarView: UIView, UICollectionViewDelegate, UICollectionViewDr
         let menu: (WorkspaceController, UIViewController, ListedConversation) -> UIMenu = { controller, host, listed in
             let row = DeviceRow(browser: browser, listed: listed)
             let selection = SidebarSelection([row])
-            return ConversationMenu.make(selection, actions: controller.sidebarActions, surface: .tab,
+            let base = ConversationMenu.make(selection, actions: controller.sidebarActions, surface: .tab,
                                          additional: placement, companion: { available in
                 controller.sessionCompanionItems(for: row, available: available, from: host)
             }, host: host, deviceName: windowStore.directory.deviceName) {
                 ManagementDialogs.confirmDelete(selection, from: host, deviceName: windowStore.directory.deviceName,
                                                 deleted: controller.sidebarActions.deleted)
             }
+            guard let action = windowStore.existingModel(target)?.conversationControlAction(from: host) else { return base }
+            return UIMenu(children: [UIMenu(options: .displayInline, children: [action])] + base.children)
         }
         if let id = target.conversation, let listed = browser.listed(id), ConversationTarget(listed, peer: browser.peer) == target {
             return menu(controller, host, listed).children

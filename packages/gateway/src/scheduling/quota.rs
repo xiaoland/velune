@@ -56,8 +56,9 @@ impl QuotaSource for UnknownQuotaSource {
         QuotaSnapshot::Unknown
     }
 }
-#[derive(Default, Clone, Copy)]
+#[derive(Default, Clone)]
 pub(super) struct Facts {
+    pub depleted_windows: Vec<String>,
     pub margin: Option<f64>,
     pub tight: bool,
     pub reset: Option<i64>,
@@ -219,6 +220,9 @@ fn margin(
     for window in applicable.into_iter().filter(|window| fresh(window)) {
         if let Some(reset) = window.reset_at_ms {
             facts.reset = Some(facts.reset.map_or(reset, |old| old.min(reset)))
+        }
+        if window.used_percent == 100.0 {
+            facts.depleted_windows.push(window.id.clone());
         }
         let remaining = (100.0 - window.used_percent) / 100.0;
         let remaining = paced(remaining, window, now);

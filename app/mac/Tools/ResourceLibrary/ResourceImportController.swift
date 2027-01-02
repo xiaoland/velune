@@ -11,14 +11,23 @@ import VeluneBindings
         var id: String { "\(kind)/\(path)" }
     }
 
-    private let store: DeviceStore
     private let library: ResourceLibraryModel
     private let dismiss: () -> Void
+    private var runtimes: [ResourceRuntime] = []
     private var runtimeID: String?
+    private var loadGeneration = 0
+    private lazy var picker = ToolPicker([], selected: -1) { [weak self] index in
+        guard let self, runtimes.indices.contains(index) else { return }
+        runtimeID = runtimes[index].runtimeId
+        load()
+    }
     private var candidates: [Candidate]?
     private var chosen = Set<String>()
     private var result: String?
     private var skipped: [String] = []
+    private var requestedEntries: [UnmanagedRuntimeResource]?
+    private var retrying = false
+    private var renderedCaptions: [String] = []
     private var adopt = false
     private lazy var mode = ToolPicker([L10n.text("仅收录副本"), L10n.text("接管并同步原生配置")], selected: 0) { [weak self] index in
         self?.adopt = index == 1
@@ -33,8 +42,7 @@ import VeluneBindings
     private lazy var close = ToolButton(L10n.text("取消"), key: "\u{1b}", perform: dismiss)
     private var available: Set<String> { Set((candidates ?? []).filter { !$0.clashes }.map(\.id)) }
 
-    init(store: DeviceStore, library: ResourceLibraryModel, dismiss: @escaping () -> Void) {
-        self.store = store
+    init(library: ResourceLibraryModel, dismiss: @escaping () -> Void) {
         self.library = library
         self.dismiss = dismiss
         super.init(nibName: nil, bundle: nil)
@@ -45,31 +53,38 @@ import VeluneBindings
 
     override func loadView() {
         view = NSView()
-        let runtimes = store.runtimeInstances
-        runtimeID = runtimes.first?.id
-        let picker = ToolPicker(runtimes.map(\.name), selected: runtimes.isEmpty ? -1 : 0) { [weak self] index in
-            self?.runtimeID = runtimes[index].id
-            self?.load()
-        }
+        syncRuntimes()
         let selector = ToolUI.form([(L10n.text("代理"), picker), (L10n.text("导入方式"), mode)])
         selectAll.allowsMixedState = true
         let footer = ToolUI.row(NSView(), close, commit)
         let stack = ToolUI.column([ToolUI.heading(L10n.text("从代理导入")), selector, selectAll, pane, status, footer])
         ToolUI.pin(stack, in: view, inset: 16)
         for row in [selector, pane, status, footer] { ToolUI.width(row, in: stack) }
-        let changes = ToolObservation { [weak self] in self?.validate() }
+        let changes = ToolObservation { [weak self] in self?.catalogChanged() }
         changes.watch(library)
         observation = changes
         load()
     }
 
-    private func load() {
+    private func syncRuntimes() {
+        runtimes = library.catalog.runtimes
+        if !runtimes.contains(where: { $0.runtimeId == runtimeID }) { runtimeID = runtimes.first?.runtimeId }
+        picker.replace(runtimes.map(\.name), selected: runtimes.firstIndex { $0.runtimeId == runtimeID } ?? -1)
+    }
+
+    private func load(preserveResult: Bool = false) {
+        loadGeneration += 1
+        let generation = loadGeneration
+        requestedEntries = nil
         candidates = nil
         skipped = []
         chosen = []
-        result = nil
-        guard let runtimeID else { candidates = []; render(); return }
-        let entries = RuntimeResourceKind.templateKinds.flatMap { library.catalog.unmanaged[$0] ?? [] }.filter { $0.runtimeId == runtimeID }
+        if !preserveResult { result = nil }
+        guard let runtimeID else { requestedEntries = []; candidates = []; render(); return }
+        guard library.isLoaded else { render(); return }
+        let entries = sources.flatMap(\.items)
+        requestedEntries = entries
+        guard !entries.isEmpty else { candidates = []; render(); return }
         let catalog = library.catalog
         library.run({ transport in
             var failures: [String] = []
@@ -85,7 +100,7 @@ import VeluneBindings
             }
             return (imported, failures)
         }) { [weak self] list, failures in
-            guard let self, runtimeID == self.runtimeID else { return }
+            guard let self, runtimeID == self.runtimeID, generation == loadGeneration else { return }
             candidates = list
             skipped = failures
             chosen = Set(list.filter { !$0.clashes && $0.notes.isEmpty }.map(\.id))
@@ -94,11 +109,32 @@ import VeluneBindings
         render()
     }
 
+    private var sources: [ResourceSourceObservation] {
+        library.catalog.sources.filter { $0.runtimeId == runtimeID }
+    }
+
+    private func retry() {
+        retrying = true
+        library.reload(manual: true)
+    }
+
+    private func catalogChanged() {
+        let previousRuntime = runtimeID
+        syncRuntimes()
+        if library.isLoaded && !library.isRefreshing && !library.isWorking && (retrying || previousRuntime != runtimeID || requestedEntries != sources.flatMap(\.items)) {
+            retrying = false
+            load(preserveResult: previousRuntime == runtimeID)
+        } else if renderedCaptions != sources.compactMap(\.caption) { render() }
+        else { validate() }
+    }
+
     private func render() {
+        renderedCaptions = sources.compactMap(\.caption)
         var rows: [NSView] = []
         for kind in RuntimeResourceKind.templateKinds {
             let group = (candidates ?? []).filter { $0.kind == kind }
-            if !group.isEmpty {
+            let source = sources.first { $0.kind == kind }
+            if !group.isEmpty || source?.caption != nil {
                 rows.append(ToolUI.heading(kind.templateTitle))
                 for candidate in group {
                     let toggle = ToolToggle(candidate.path, checked: chosen.contains(candidate.id)) { [weak self] value in
@@ -113,11 +149,24 @@ import VeluneBindings
                         rows.append(ToolUI.label(L10n.text("无法带入：{value}", candidate.notes.map(L10n.diagnostic).joined(separator: L10n.text("；"))), secondary: true, lines: 0))
                     }
                 }
+                if let caption = source?.caption {
+                    if source?.failure != nil {
+                        rows.append(ReadFailureView(title: caption, detail: nil, retryDisabled: library.isRefreshing) { [weak self] in self?.retry() })
+                    } else { rows.append(ToolUI.label(caption, secondary: true, lines: 0)) }
+                }
             }
         }
-        rows += skipped.map { ToolUI.label($0, secondary: true, lines: 0) }
-        if rows.isEmpty {
-            rows.append(ToolUI.label(candidates == nil ? L10n.text("正在读取代理内容…") : L10n.text("没有可导入的内容"), secondary: true))
+        rows += skipped.map { message in
+            ReadFailureView(title: message, detail: nil, retryDisabled: library.isRefreshing) { [weak self] in self?.retry() }
+        }
+        if let error = library.readFailure {
+            rows.append(ReadFailureView(title: L10n.text("无法读取资源库"), detail: error, retryDisabled: library.isRefreshing) { [weak self] in self?.retry() })
+        } else if candidates == nil || !library.isLoaded {
+            rows.append(ToolUI.label(L10n.text("正在读取代理内容…"), secondary: true))
+        } else if runtimes.isEmpty {
+            rows.append(ToolUI.label(L10n.text("还没有代理。"), secondary: true))
+        } else if rows.isEmpty {
+            rows.append(ToolUI.label(L10n.text("没有可导入的内容"), secondary: true))
         }
         let stack = ToolUI.column(rows)
         for row in rows { ToolUI.width(row, in: stack) }

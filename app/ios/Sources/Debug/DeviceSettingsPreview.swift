@@ -85,7 +85,7 @@ struct DeviceSettingsPreview: UIViewControllerRepresentable {
                 + [DeviceMember(peerId: "preview-tablet", name: "iPad", canExecute: false)],
             incomingPairings: [],
             outgoingPairings: [],
-            pending: [],
+            pending: [], outbox: [],
             controllers: controllers,
             network: networkState,
             mcpGateway: McpGatewayState(config: nil, revision: 0, identityRevision: 0, authorization: McpGatewayAuthorization(

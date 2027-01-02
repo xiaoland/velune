@@ -184,14 +184,18 @@ final class WorkspaceChangeFeed {
                         guard reads[key] == nil, let watch = model.watch else { continue }
                         if let change = notice.conversations.first(where: {
                             watch.runtimeId == $0.runtimeId && watch.conversationId == $0.conversationId && watch.since == $0.since
-                        }), let repair = model.applyChange(change.update, for: watch) {
+                        }), let repair = model.applyChange(change.update, for: watch, observation: change.observation) {
                             refresh(key, repair)
                         }
                     }
                     let nextModels = notice.topics.first { $0.topic == .runtimeModels }?.cursor ?? runtimeModels
                     if notice.composer != composer || nextModels != runtimeModels || reconnected {
                         for model in active {
-                            refresh(.composer(ObjectIdentifier(model))) { await model.composer.pollComposer() }
+                            refresh(.composer(ObjectIdentifier(model))) {
+                                model.composer.catalog.hostChanges.send(())
+                                await model.composer.loadModels(mode: .observe)
+                                await model.composer.pollComposer(recoverSubmission: true)
+                            }
                         }
                     }
                     if notice.list != list {

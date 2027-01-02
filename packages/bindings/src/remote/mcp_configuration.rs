@@ -2,6 +2,7 @@ use super::*;
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, io::Read, sync::Weak};
 use velune_application::RemoteConfigBridge;
+use velune_application_api::{Failure, FailureClass, Revision};
 use velune_mcp::{self as api, Code, Error, RemoteSettingsSection as Section};
 use velune_remote::{
     CredentialEdit, FacilityReachability, McpGatewayConfig, McpGatewayState, RemoteError,
@@ -19,25 +20,25 @@ pub(super) struct RemoteConfiguration {
 }
 
 fn unavailable() -> Error {
-    Error::new(Code::Unavailable, "远控服务尚未启动")
+    api::diagnostic(Failure::new(FailureClass::Unavailable, "远控服务尚未启动"))
 }
 
 fn invalid() -> Error {
-    Error::new(Code::InvalidArgument, "中继或 MCP 网关配置无效")
+    api::diagnostic(Failure::rejected_input(
+        "远控配置",
+        "中继或 MCP 网关配置无效",
+    ))
 }
 
 fn conflict(revision: u64) -> Error {
-    Error::new(Code::RevisionConflict, "配置已更改，请重新读取后提交")
-        .with_details(json!({"revision":revision.to_string()}))
+    let mut failure = Failure::new(FailureClass::Stale, "配置已更改，请重新读取后提交")
+        .with_code("configuration_conflict");
+    failure.current_revision = Some(Revision(revision));
+    api::diagnostic(failure)
 }
 
 fn remote_error(error: RemoteError) -> Error {
-    match error {
-        RemoteError::Configuration | RemoteError::Capacity => invalid(),
-        RemoteError::McpGatewayConflict { current_revision } => conflict(current_revision),
-        RemoteError::Closed => unavailable(),
-        _ => Error::new(Code::Unavailable, "无法读取或保存远控配置"),
-    }
+    api::diagnostic(error.failure(false))
 }
 
 fn token_error() -> Error {
@@ -405,6 +406,8 @@ mod tests {
     };
     use velune_application::{ApplicationService, McpCaller, Options};
     use velune_test_support::TempRoot;
+
+    mod producer_classification;
 
     #[test]
     fn token_file_is_bounded_and_accepts_one_utf8_line() {

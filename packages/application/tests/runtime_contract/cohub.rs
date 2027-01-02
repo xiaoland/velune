@@ -550,6 +550,7 @@ fn reconnect_pending_steers() {
         conversation_id: id.clone(),
     });
     execute(Command::SteerTurn {
+        submission_id: None,
         runtime_id: RUNTIME_ID.into(),
         conversation_id: id.clone(),
         target_runtime_id: None,

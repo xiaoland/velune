@@ -161,7 +161,7 @@ import VeluneBindings
 
         let device = DeviceStore(transport: transport)
         device.applyList(latest)
-        device.markRead(stale)
+        device.markRead(stale, visit: ConversationVisit())
         let drained = DispatchGroup()
         drained.enter()
         device.performOnQueue { drained.leave() }

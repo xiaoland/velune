@@ -1,3 +1,4 @@
+use super::blocks::claude_failure_kind;
 use super::*;
 
 impl NativeSession {
@@ -60,7 +61,9 @@ impl NativeSession {
             self.claude_refresh_context();
         }
         if failed {
-            self.claude_error(claude_error_blocks(record));
+            let blocks = claude_error_blocks(record);
+            let failure = claude_failure_kind(record, &blocks);
+            self.claude_error_with_failure(blocks, failure);
         }
 
         self.claude.result_is_terminal = true;
@@ -118,6 +121,11 @@ impl NativeSession {
         outcome: TurnOutcome,
     ) {
         self.claude.result_is_terminal = false;
+        self.claude_settle_retry(Some(if outcome == TurnOutcome::Completed {
+            RuntimeRetry::Recovered
+        } else {
+            RuntimeRetry::Cancelled
+        }));
         if !self.failed
             && let Some(snapshot) = &mut self.snapshot
         {
@@ -182,17 +190,5 @@ impl NativeSession {
             && self.claude.session_state != SessionState::RequiresAction
             && self.interactions.is_empty())
         .then_some(at + std::time::Duration::from_secs(600))
-    }
-
-    pub(in crate::native) fn claude_api_retry(&mut self, record: &Value) {
-        let attempt = record["attempt"].as_u64().unwrap_or_default();
-        let max = record["max_retries"].as_u64().unwrap_or_default();
-        let status = record["error_status"].as_u64().map_or_else(
-            || record["error"].as_str().unwrap_or("未知错误").to_owned(),
-            |s| format!("HTTP {s}"),
-        );
-        self.notice(&format!(
-            "Claude Code 正在重试请求（{attempt}/{max}）：{status}"
-        ));
     }
 }

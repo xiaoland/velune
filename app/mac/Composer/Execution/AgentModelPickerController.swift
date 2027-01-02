@@ -113,7 +113,8 @@ import VeluneBindings
         let mode = context.effectivePermissionMode
         permission.title = mode?.localizedLabel ?? L10n.text("权限模式")
         permission.setAccessibilityValue(mode?.localizedLabel)
-        permission.toolTip = mode?.localizedDetail ?? L10n.text("选择权限模式")
+        permission.toolTip = context.usesOwnerSettings ? readOnly(context) : mode?.localizedDetail ?? L10n.text("选择权限模式")
+        permission.isEnabled = !context.usesOwnerSettings
         permission.setAccessibilityHelp(permission.toolTip)
         permission.contentTintColor = mode?.allowsFullAccess == true ? .systemOrange : nil
         permission.isHidden = mode == nil && context.permissionModeOptions.isEmpty && context.nextTurn?.chosenPermissionUnavailable != true
@@ -150,13 +151,14 @@ import VeluneBindings
     }
 
     private func readOnly(_ context: ComposerContext) -> String {
-        context.store.loadedParentConversationID != nil ? L10n.text("子代理的执行配置由父会话继续") : L10n.text("此消息的执行配置只可查看")
+        if context.usesOwnerSettings { return L10n.text("沿用持有方的模型、推理强度和权限。") }
+        return context.store.loadedParentConversationID != nil ? L10n.text("子代理的执行配置由父会话继续") : L10n.text("此消息的执行配置只可查看")
     }
 
     private func renderList(resetScroll: Bool = false) {
         guard let context = input?() else { return }
         let catalog = context.modelCatalog
-        let visibleModels = context.modelChoices
+        let visibleModels = catalog?.models == nil ? [] : context.modelChoices
         let selected = context.chosenModel
         let next = context.nextTurn
         let inherited = next?.hasCurrent == true
@@ -168,8 +170,13 @@ import VeluneBindings
             enabled: context.canSwitchModel && context.store.loadedParentConversationID == nil,
             checked: context.chosenModel == nil
         )]
-        if let retained = context.retainedQueueModelName, context.chosenModelUnavailable {
+        if let retained = context.retainedQueueModelName {
             defaults.append(.init(id: Choice.recorded, title: retained + L10n.text("（原配置）"), detail: L10n.text("保存时保留原配置"), enabled: false, checked: true))
+        }
+        if let selected, !context.chosenModelUnavailable, context.retainedQueueModelName == nil,
+           runtimeModelEntry(selection: selected, models: visibleModels) == nil {
+            defaults.append(.init(id: Choice.recorded, title: next?.modelName ?? L10n.text("所选模型"),
+                                  detail: L10n.text("已选模型，尚未确认"), enabled: false, checked: true))
         }
         let gateway = context.store.device.gateway
         let providers = Dictionary(gateway.providers.flatMap { provider in
@@ -248,26 +255,15 @@ import VeluneBindings
                 rows.append(row)
             }
         }
-        if context.store.manualModelReloadPhase == .reading {
-            notice(.catalog, L10n.text("正在读取代理的模型…"))
-        } else if context.store.manualModelReloadPhase == .done && !visibleModels.isEmpty {
-            notice(.catalog, L10n.text("已刷新"))
-        } else if let error = catalog?.failure {
-            notice(.catalog, L10n.text("无法读取代理的模型：{value}", error),
-                   retry: context.canSwitchModel ? L10n.text("重新读取模型") : nil)
-        } else if catalog?.isLoading == true {
-            notice(.catalog, L10n.text("正在读取代理的模型…"))
-        } else if let note = catalog?.staleNote {
-            notice(.catalog, note, retry: context.canSwitchModel ? L10n.text("重新读取模型") : nil)
-        } else if visibleModels.isEmpty && context.canSwitchModel && query.isEmpty {
-            notice(.catalog, L10n.text("代理未提供可选模型。"), retry: L10n.text("重新读取模型"))
+        if let caption = (catalog ?? .unread).caption {
+            notice(.catalog, caption, retry: context.canSwitchModel && catalog?.isLoading != true ? L10n.text("重新读取模型") : nil)
         }
         appendGroup(L10n.text("代理原生"), native)
         appendGroup(L10n.text("Velune 管理"), managed)
         if acceptsNativeID(query, context: context) && !rows.contains(where: { $0.kind == .choice }) {
             rows.append(.init(id: Choice.nativeID(query), title: query, detail: L10n.text("按模型 ID 选择"), enabled: true, checked: false))
         }
-        if !rows.contains(where: { $0.kind == .choice }) && catalog?.isLoading != true && catalog?.failure == nil {
+        if !rows.contains(where: { $0.kind == .choice }) && catalog?.models != nil && catalog?.isLoading != true && catalog?.failure == nil && !query.isEmpty {
             notice(.noMatches, L10n.text("没有匹配的模型。"))
         }
         list.replace(rows, resetScroll: resetScroll)

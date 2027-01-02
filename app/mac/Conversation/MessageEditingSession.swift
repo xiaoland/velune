@@ -27,6 +27,7 @@ enum MessageEditPresentation: String, CaseIterable, Identifiable {
     @Published private var history: MessageEditHistory
     @Published private(set) var choices: ConversationChoices
     @Published private(set) var failure: String?
+    private var deliveryUnconfirmed = false
     @Published private(set) var submitting = false
     var onClose: () -> Void = {}
     private var nativeEditor: MessageEditorViewController?
@@ -243,15 +244,39 @@ enum MessageEditPresentation: String, CaseIterable, Identifiable {
         choices.choices[runtime] = choice
     }
     func send(in window: ConversationWindowModel) {
+        if deliveryUnconfirmed, let nativeWindow = window.window {
+            ToolUI.confirm(in: nativeWindow, title: L10n.text("发送结果未知"),
+                           detail: L10n.text("请核对会话。原消息可能已发送，再次发送可能产生重复消息。"),
+                           action: L10n.text("再次发送")) { [weak self, weak window] in
+                if let self, let window { self.sendConfirmed(in: window) }
+            }
+        } else if !deliveryUnconfirmed {
+            sendConfirmed(in: window)
+        }
+    }
+
+    private func sendConfirmed(in window: ConversationWindowModel) {
         guard canSubmit, let revision = currentRevision else { return }
         failure = nil
         guard case .submit(let confirmed) = history.attempt(revision, placement: placement) else { return }
         let edit = MessageEdit(source: source, expectedRevision: confirmed, placement: placement,
                                draft: editor.savedDraft, choices: choices)
         submitting = true
-        let sourceID = window.conversationTabs.first { $0.editing === self }?.id
+        let sourceTab = window.conversationTabs.first { $0.editing === self }
+        let sourceID = sourceTab?.id
+        let sourceStore = sourceTab?.store
+        let sourceScope = sourceStore?.projectionScope()
         let opening = ForkConversationOpening.preferred
-        store.editMessage(edit) { [weak self, weak window] outcome in
+        store.editMessage(edit, sourceProjection: { [weak sourceStore] result in
+            guard let sourceStore, let sourceScope,
+                  sourceStore.loadedAddress == edit.source.address,
+                  sourceStore.generation == sourceScope.storeGeneration else { return }
+            if result.snapshot == nil {
+                sourceStore.requestProjectionResync()
+            } else {
+                sourceStore.applySnapshotResult(result, scope: sourceScope)
+            }
+        }) { [weak self, weak window] outcome in
             guard let self, !closed else { return }
             switch outcome {
             case .replaced:
@@ -265,6 +290,11 @@ enum MessageEditPresentation: String, CaseIterable, Identifiable {
                 recheckHistory(after: detail)
             case .failed(let detail):
                 submitting = false
+                deliveryUnconfirmed = false
+                failure = L10n.diagnostic(detail)
+            case .unconfirmed(let detail):
+                submitting = false
+                deliveryUnconfirmed = true
                 failure = L10n.diagnostic(detail)
             }
         }

@@ -176,7 +176,7 @@ fn deepseek_normal_prompt_streams_and_replies_before_its_result() {
         );
         if mode == "turn-error" {
             assert!(f.session.snapshot().unwrap().messages.iter().flat_map(|m| &m.blocks)
-                .any(|b| matches!(b, MessageBlock::Notice { text } if text.contains("Late tool failure"))));
+                .any(|b| matches!(b, MessageBlock::RuntimeFailure { detail: text, .. } if text.contains("Late tool failure"))));
             assert!(
                 !f.session.failed,
                 "native turn rejection is not a transport disconnect"

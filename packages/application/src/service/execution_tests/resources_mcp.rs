@@ -72,11 +72,13 @@ async fn mcp_library_tools_read_and_write_the_same_library_the_ui_commands_see()
     else {
         panic!("expected catalog");
     };
+    let mut expected = serde_json::to_value(&catalog).unwrap();
+    expected["observationVersion"] = json!(catalog.observation_version + 1);
     assert_eq!(
         library(&app, device.clone(), json!({"action":"catalog"}))
             .await
             .unwrap(),
-        serde_json::to_value(catalog).unwrap()
+        expected
     );
 
     let preview = library(

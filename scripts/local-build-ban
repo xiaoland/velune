@@ -51,7 +51,7 @@ def main():
         result = banned(start)
     if result:
         print("已禁止：用户不允许任何代理在这台 Mac 上编译或构建（" + label + "）。"
-              "Rust 与 Android 请用配置好的远端主机，主机忙就排队；Mac、iOS 构建列为待验。"
+              "Rust 与 Android 请用远端主机，主机忙就排队；Mac、iOS 构建列为待验。"
               "不要绕过此限制，也不要删除开关文件。", file=sys.stderr)
         return 75
     return 0

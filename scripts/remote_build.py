@@ -42,6 +42,10 @@ class HostUnreachable(RemoteError):
     pass
 
 
+class HostFull(RemoteError):
+    pass
+
+
 def common_dir(root):
     if not root.is_dir():
         return None
@@ -101,38 +105,48 @@ def transport_environment():
             if name not in SIGNING_NAMES and name != "VELUNE_DAILY_ANDROID_SIGNING_DIR"}
 
 
-def check_connection(host):
+def check_connection(host, required_free=0):
     """Return whether the reachable host's build lock is already held."""
-    probe = 'umask 077; root="$HOME/velune-remote"; mkdir -p "$root" && flock -n -E 75 "$root/build.lock" true'
+    probe = ('umask 077; root="$HOME/velune-remote"; mkdir -p "$root" || exit; '
+             f'''[ "$(df -Pk "$root" | awk 'NR == 2 {{ print $4 }}')" -ge {required_free // 1024} ] || exit 76; '''
+             'flock -n -E 75 "$root/build.lock" true')
     try:
         result = subprocess.run([*SSH, host, probe], timeout=8, env=transport_environment())
     except subprocess.TimeoutExpired:
         raise HostUnreachable(f"连接远端构建主机 {host} 超时。") from None
     if result.returncode == 255:
         raise HostUnreachable(f"无法连接远端构建主机 {host}。")
+    if result.returncode == 76:
+        raise HostFull(f"远端构建主机 {host} 可用空间不足 {required_free / 1024 ** 3:g} GiB。")
     if result.returncode not in (0, 75):
         raise RemoteError(f"无法检查 {host} 的远端构建锁（退出码 {result.returncode}）。")
     return result.returncode == 75
 
 
-def reachable_host(root=ROOT):
+def reachable_host(root=ROOT, required_free=0):
     """The remote host for a build that has not started yet; None when no pool is configured.
 
     Prefer the first idle host, or queue on the first reachable host when all are busy.
     An outage stops the build: the Mac has no memory to spare for Rust or Gradle.
     """
     hosts = configured_hosts(root)
-    queued = None
+    queued = full = None
     for host in hosts:
         try:
-            if not check_connection(host):
+            if not check_connection(host, required_free):
                 return host
+        except HostFull as error:
+            print(error, file=sys.stderr)
+            full = error
+            continue
         except HostUnreachable:
             print(f"远端构建主机 {host} 不可达。", file=sys.stderr)
             continue
         queued = queued or host
     if queued:
         return queued
+    if full:
+        raise full
     if hosts:
         raise HostUnreachable("所有远端构建主机均不可达，构建未开始，也没有改在本机运行。请等主机恢复后重试。")
     return None
@@ -150,7 +164,7 @@ def source_files(root, environment):
         relative = Path(os.fsdecode(name))
         source = root / relative
         if (ignored_source_path(relative.as_posix()) or
-                any(p in {".git", ".env", ".svc.env.local", "AGENTS.local.md", "node_modules", ".ssh", ".aws", ".netrc", ".npmrc"} for p in relative.parts)
+                any(p in {".git", ".work", ".env", ".svc.env.local", "AGENTS.local.md", "node_modules", ".ssh", ".aws", ".netrc", ".npmrc"} for p in relative.parts)
                 or any(p.startswith(".env.") for p in relative.parts)
                 or relative.name.lower() in {"android-release.json", "local.properties", "source-archive.json"}
                 or relative.suffix.lower() in {".p12", ".pfx", ".jks", ".keystore", ".der", ".pem", ".crt", ".cer"}

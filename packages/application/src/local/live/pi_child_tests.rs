@@ -18,6 +18,54 @@ fn drain_owners_until(core: &mut CoreRuntime, ready: impl Fn(&CoreRuntime) -> bo
 }
 
 #[test]
+fn failed_source_refresh_backoff_survives_change_notifications() {
+    let mut now = Instant::now();
+    let mut watch = SourceWatch::new("synthetic".into(), now);
+    for seconds in [2, 4, 8, 16, 32, 60, 60] {
+        watch.defer_refresh(now);
+        let due = now + Duration::from_secs(seconds);
+        assert_eq!(watch.refresh_due, due);
+        watch.request_refresh(now);
+        assert_eq!(watch.refresh_due, due);
+        now = due;
+    }
+    watch.reset_retry(now);
+    watch.defer_refresh(now);
+    assert_eq!(watch.refresh_due, now + Duration::from_secs(2));
+}
+
+#[test]
+fn postponed_source_refresh_stays_short_even_with_new_notifications() {
+    let mut now = Instant::now();
+    let mut watch = SourceWatch::new("synthetic".into(), now);
+    let interval = SOURCE_REFRESH_RETRY_INTERVAL;
+    for _ in 0..6 {
+        watch.postpone_refresh(now);
+        watch.request_refresh(now);
+        assert_eq!(watch.refresh_due, now + interval);
+        now += interval;
+    }
+    // The first actual failure still uses the first backoff interval.
+    watch.defer_refresh(now);
+    assert_eq!(watch.refresh_due, now + interval);
+    now += interval;
+    watch.defer_refresh(now);
+    assert_eq!(watch.refresh_due, now + interval * 2);
+
+    // Successful explicit validation clears failure-only retry work. A new
+    // source notification remains scheduled, free of the old deadline.
+    let mut watch = SourceWatch::new("synthetic".into(), now);
+    watch.defer_refresh(now);
+    watch.reset_retry(now);
+    assert!(!watch.refresh_requested);
+    watch.defer_refresh(now);
+    watch.request_refresh(now);
+    watch.reset_retry(now);
+    assert!(watch.refresh_requested);
+    assert_eq!(watch.refresh_due, now);
+}
+
+#[test]
 fn failed_source_refresh_retries_same_generation_after_backoff() {
     let mut nonce = [0; 8];
     getrandom::fill(&mut nonce).unwrap();
@@ -51,14 +99,14 @@ fn failed_source_refresh_retries_same_generation_after_backoff() {
     core.session.active_state = ActiveState::History(Box::new(snapshot.into()));
     core.session.source = Some(SourceWatch {
         refresh_generation: 7,
-        refresh_pending: true,
+        refresh_pending: Some(7),
         ..SourceWatch::new("pi:synthetic".into(), Instant::now())
     });
 
     core.fail_source_refresh(7);
     let watch = core.session.source.as_ref().unwrap();
     assert!(watch.refresh_requested);
-    assert!(!watch.refresh_pending);
+    assert!(watch.refresh_pending.is_none());
     assert!(watch.refresh_due > Instant::now());
     assert!(core.take_source_refresh().is_none());
 
@@ -68,7 +116,10 @@ fn failed_source_refresh_retries_same_generation_after_backoff() {
         (id.as_str(), runtime.as_str(), generation),
         ("pi:synthetic", "pi", 7)
     );
-    assert!(core.session.source.as_ref().unwrap().refresh_pending);
+    assert_eq!(
+        core.session.source.as_ref().unwrap().refresh_pending,
+        Some(7)
+    );
     application.close().unwrap();
     std::fs::remove_dir_all(root).unwrap();
 }
@@ -521,6 +572,7 @@ fn cohub_history_missing_details_is_read_again_until_complete() {
         retention: Default::default(),
         read_state_receipt: None,
         details_pending,
+        legacy_codex: false,
         cohub_resume: None,
         source_revision: None,
     };

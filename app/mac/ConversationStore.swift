@@ -73,6 +73,8 @@ final class ConversationStore: ObservableObject {
             self = olderCursor.map(Self.ready) ?? .complete
         }
     }
+    /// The failed context preparation already reported for this projection.
+    var reportedPreparationFailure: String?
     @Published var historyWindow: HistoryWindow?
     @Published private(set) var latestHistoryRefresh: UInt64 = 0
     @Published private(set) var isForking = false
@@ -100,6 +102,8 @@ final class ConversationStore: ObservableObject {
     typealias ProjectionScope = ConversationProjection.ProjectionScope
     typealias PolledSnapshot = ConversationProjection.PolledSnapshot
     @Published private var pendingDelivery: PendingDelivery?
+    @Published var activeTakeover: ConversationControlCommand?
+    @Published var takeoverFailure: (command: ConversationControlCommand, message: String)?
     @Published var startingControl = false
     var executionStarting: Bool { startingControl || pendingDelivery?.startsExecution == true }
     var pendingSendCancellation: VeluneSendCancellation? { pendingDelivery?.cancellation }
@@ -115,6 +119,8 @@ final class ConversationStore: ObservableObject {
     private(set) var started = false
     var isDraft = false
     var displayedRead: ConversationReference?
+    var visit = ConversationVisit()
+    private static weak var lastVisited: ConversationStore?
     #if VELUNE_DEV_CHECKS
     var readForegroundForCheck = false
     #endif
@@ -123,6 +129,7 @@ final class ConversationStore: ObservableObject {
     private var seenListRevision = -1
     private var seenConfigurationRevision: UInt64 = 0
     private var seenComposerChoicesRevision = 0
+    private var seenConnectedEpoch: UInt64?
     private(set) var generation = 0
     private(set) var navigationID = UUID()
     private var followsProjection = false
@@ -156,6 +163,7 @@ final class ConversationStore: ObservableObject {
         }
         seenConfigurationRevision = device.configurationRevision
         seenComposerChoicesRevision = device.composerChoicesRevision
+        seenConnectedEpoch = device.lastConnectedEpoch
         requests.objectWillChange.sink { [weak self] in
             self?.objectWillChange.send()
         }.store(in: &subscriptions)
@@ -330,12 +338,13 @@ final class ConversationStore: ObservableObject {
         }
         let configurationChanged = device.configurationRevision != seenConfigurationRevision
         let defaultsChanged = device.composerChoicesRevision != seenComposerChoicesRevision
+        let connectionChanged = device.lastConnectedEpoch != seenConnectedEpoch
+        seenConnectedEpoch = device.lastConnectedEpoch
         seenConfigurationRevision = device.configurationRevision
         seenComposerChoicesRevision = device.composerChoicesRevision
         if configurationChanged { modelCatalogs.invalidateAll() }
         noteSeen()
-        if configurationChanged || defaultsChanged { requestComposerTarget(.refresh) }
-        else { refreshNextTurn() }
+        if configurationChanged || defaultsChanged || connectionChanged { requestComposerTarget(.refresh) }
     }
 
     enum Start {
@@ -463,6 +472,8 @@ final class ConversationStore: ObservableObject {
     }
     func noteFocused() {
         guard !isSideChat else { return }
+        // Returning to the app keeps the visit; coming back from another tab starts a new one.
+        if Self.lastVisited !== self { Self.lastVisited = self; visit = ConversationVisit() }
         device.focusedConversation = self; noteSeen(refocused: true)
     }
     @discardableResult
@@ -571,22 +582,25 @@ final class ConversationStore: ObservableObject {
             clearInitialOpening()
         }
         let conversationChanged = value.conversation.id != snapshot?.conversation.id
-        if conversationChanged { displayedRead = nil }
+        if conversationChanged { displayedRead = nil; visit = ConversationVisit() }
         let targetFactsChanged = conversationChanged
+            || value.conversation.runtimeID != snapshot?.conversation.runtimeID
             || value.contextRuntimeID != snapshot?.contextRuntimeID
             || value.modelRecordKey != snapshot?.modelRecordKey
+            || value.conversation.parentConversationID != snapshot?.conversation.parentConversationID
             || value.transcriptTurns.compactMap(\.settings) != snapshot?.transcriptTurns.compactMap(\.settings)
         if conversationChanged { creationFailure = nil }
         if coreDelivery { outgoing.reconcile(value) }
         guard snapshot != value else { return }
-        interactions.reconcile(conversationID: value.conversation.id, pending: value.pendingInteractions)
+        interactions.reconcile(conversationID: value.conversation.id, pending: value.pendingInteractions, retainedIDs: Set(value.followUp.interactionReplies.map(\.interactionId)))
         snapshot = value; projectionRuntimeID = value.contextRuntimeID; activeSelectionID = value.conversation.id
         if !isSideChat && !isDraft { device.rememberConversationTitle(value.conversation) }
-        if isSideChat {
-            refreshSideChatNextTurn()
-            if let runtime = nextTurnAgentID, modelCatalog(for: runtime) == nil { loadModelCatalog(runtimeID: runtime) }
-        } else if targetFactsChanged { requestComposerTarget(.refresh) }
-        else { refreshNextTurn() }
+        if targetFactsChanged {
+            if isSideChat {
+                refreshSideChatNextTurn()
+                if let runtime = nextTurnAgentID, modelCatalog(for: runtime) == nil { loadModelCatalog(runtimeID: runtime) }
+            } else { requestComposerTarget(.refresh) }
+        }
         if !preserveSelection && deferredSelection == nil && conversationChanged && selectedConversationIDs.count <= 1 { selectedConversationIDs = [value.conversation.id] }
         transcript.apply(value, editing: isPreview || isDraft ? .disabled : .asReported)
         if isPreview { device.keepPreviewSnapshot(value) }

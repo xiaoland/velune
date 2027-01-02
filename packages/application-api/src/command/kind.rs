@@ -146,6 +146,7 @@ command_kinds! {
     ReadBackgroundTaskOutput,
     StopBackgroundTask,
     SetConversationHandoff,
+    TakeoverConversation,
     RecoverContinuationAssociation,
     OpenSideChat,
     SendSideChat,

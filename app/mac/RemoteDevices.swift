@@ -214,6 +214,17 @@ final class RemoteEndpointBox: @unchecked Sendable {
         guard let value = endpoint.value else { throw TransportError.unavailable }; return value
     }
 
+    func deferAction(peer: String, title: String, command: VeluneBindings.Command,
+                     completed: @escaping @MainActor @Sendable (Bool) -> Void) {
+        perform(L10n.text("加入待执行操作"), completed: completed) {
+            _ = try $0.enqueueOperation(peerId: peer, title: title, command: command)
+        }
+    }
+
+    func removeAction(_ id: String) {
+        perform(L10n.text("移除记录")) { try $0.removeOutboxItem(id: id) }
+    }
+
     private func perform(_ action: String, completed: (@MainActor @Sendable (Bool) -> Void)? = nil,
                          _ body: @escaping @Sendable (VeluneRemoteEndpoint) throws -> Void) {
         let endpoint = endpoint

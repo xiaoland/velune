@@ -61,7 +61,11 @@ async fn mcp_submission_waits_for_pi_rejection_and_settles_the_original_key() {
         .await
         .unwrap()
         .unwrap_err();
-    assert_eq!(rejection.code, Code::InvalidArgument);
+    assert_eq!(rejection.code, Code::InvalidArgument, "{rejection:?}");
+    assert!(
+        rejection.message.contains("synthetic prompt rejection"),
+        "{rejection:?}"
+    );
     assert_eq!(request().await.unwrap_err().code, Code::InvalidArgument);
     assert_eq!(
         fixture
@@ -418,4 +422,79 @@ async fn mcp_background_tasks_stop_only_the_selected_execution_and_poll_output()
     assert_eq!(cold.code, Code::Unavailable);
     assert_eq!(cold.details.unwrap()["live"], false);
     close_after_cleanup(&reopened);
+}
+
+#[tokio::test]
+async fn pi_fork_plan_display_mcp_and_native_or_rebuilt_copy_agree() {
+    use serde_json::json;
+    use velune_mcp::{Object, Reference, Scope};
+
+    for mode in ["fork-plan-entry", "fork-plan-fallback", "fork-plan-reject"] {
+        let fixture = Fixture::new(mode, false);
+        let path = fixture.0.join("edit-history.json");
+        let mut history: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        let selected = if mode == "fork-plan-fallback" {
+            history["messages"][0]["id"] = json!("message-0");
+            "message-0"
+        } else {
+            "pi:synthetic:prefix-user:0"
+        };
+        fs::write(&path, history.to_string()).unwrap();
+        let original = fs::read(&path).unwrap();
+        let service = fixture.open();
+        service.bind_mcp_device("fork-plan".into()).unwrap();
+        let native = format!(
+            "pi:pi-session:{}",
+            velune_test_support::pi_fixture_session_id("edit")
+        );
+        let reference = Reference::new("fork-plan", Object::Conversation(native)).to_string();
+        let displayed = snapshot(&service, fixture.id("edit"));
+        assert!(
+            displayed
+                .transcript_turns
+                .iter()
+                .find(|turn| turn.user_message_id == selected)
+                .unwrap()
+                .can_fork,
+            "{mode}"
+        );
+        let result = management_call(
+            &service,
+            "manager",
+            Scope::SessionControl,
+            "conversation",
+            json!({"action":"fork","conversation_ref":reference,
+                   "message_id":selected,"idempotency_key":"fork-plan"}),
+        )
+        .await
+        .unwrap_or_else(|error| panic!("{mode}: {error:?}"));
+        let copy_ref = result["conversation_ref"].as_str().unwrap();
+        assert_ne!(copy_ref, reference);
+        assert_eq!(fs::read(&path).unwrap(), original);
+        assert_eq!(
+            fixture.0.join("fork.jsonl").exists(),
+            mode == "fork-plan-entry"
+        );
+        // Reopen to check the persisted copy through the MCP cold-read path.
+        close_after_cleanup(&service);
+        let service = ApplicationService::open(fixture.options()).unwrap();
+        service.bind_mcp_device("fork-plan".into()).unwrap();
+        let read = management_call(
+            &service,
+            "manager",
+            Scope::SessionControl,
+            "read",
+            json!({"ref":copy_ref,"view":"messages"}),
+        )
+        .await
+        .unwrap_or_else(|error| panic!("{mode}: {error:?}"))
+        .to_string();
+        assert!(
+            read.contains("retained prompt") && read.contains("retained reply"),
+            "{mode}: {read}"
+        );
+        assert!(!read.contains("discarded future"), "{mode}: {read}");
+        close_after_cleanup(&service);
+    }
 }

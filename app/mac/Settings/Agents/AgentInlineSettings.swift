@@ -20,7 +20,7 @@ extension AgentDetailController {
 
         form.section(L10n.text("新会话"))
         var choices: [(ModelSelection, String)] = next.models.map { ($0.selection, $0.name) }
-        if let model = current.model, !choices.contains(where: { $0.0 == model }) {
+        if let model = identifyRuntimeModel(selection: current.model, models: next.models), !choices.contains(where: { $0.0 == model }) {
             let title: String
             switch model {
             case .managed(let key):
@@ -28,7 +28,7 @@ extension AgentDetailController {
                 title = switch next.modelUnavailableReason {
                 case .providerDisabled, .routeDisabled: L10n.text("{value}（已停用）", base)
                 case .noAvailableMembers: L10n.text("{value}（无可用成员）", base)
-                case .missing, nil: L10n.text("{value}（当前不可用）", base)
+                case .missing, nil: next.chosenModelUnavailable ? L10n.text("{value}（当前不可用）", base) : L10n.text("已选模型，尚未确认")
                 }
             case .native(_, let id): title = id
             }
@@ -54,7 +54,7 @@ extension AgentDetailController {
                 form.warning(message, id: "settings-agent-default-model-disabled", action: action)
             }
         }
-        let modelIndex = current.model.flatMap { model in choices.firstIndex { $0.0 == model } }.map { $0 + 2 } ?? (last ? 0 : 1)
+        let modelIndex = identifyRuntimeModel(selection: current.model, models: next.models).flatMap { model in choices.firstIndex { $0.0 == model } }.map { $0 + 2 } ?? (last ? 0 : 1)
         let reload = models?.models == nil ? L10n.text("读取模型…") : L10n.text("重新读取模型")
         let modelLabels = [inherited, defaultValue] + choices.map(\.1) + [reload]
         let model = inlinePicker(.model, L10n.text("模型"), options: modelLabels, selected: modelIndex, agent: agent) { [weak self] index in
@@ -71,22 +71,8 @@ extension AgentDetailController {
                 saveChoice(.chosen(choice: edited), field: .model, agent: agent)
             }
         }
-        model.itemArray.last?.isEnabled = agent.enabled && !row.needsBinding && models?.isLoading != true && inlineModelFeedback.phase != .reading
-        if models?.isLoading == true { form.note(L10n.text("正在读取模型…")) }
-        let modelReadStatus = ToolUI.label()
-        modelReadStatus.textColor = form.style.secondaryText
-        let modelReadObservation = ToolObservation { [weak model, weak modelReadStatus, weak self] in
-            guard let self else { return }
-            modelReadStatus?.isHidden = inlineModelFeedback.phase != .done
-            model?.itemArray.last?.isEnabled = agent.enabled && !row.needsBinding && models?.isLoading != true
-                && inlineModelFeedback.phase != .reading
-        }
-        modelReadStatus.stringValue = L10n.text("已刷新")
-        modelReadStatus.isHidden = inlineModelFeedback.phase != .done
-        form.add(modelReadStatus)
-        modelReadObservation.watch(inlineModelFeedback)
-        inlineModelObservation = modelReadObservation
-        if let failure = models?.failure { form.warning(L10n.text("无法读取代理的模型：{value}", failure)) }
+        model.itemArray.last?.isEnabled = agent.enabled && !row.needsBinding && models?.isLoading != true
+        if let caption = (models ?? .unread).caption { form.note(caption) }
 
         var levels = next.efforts
         if let effort = current.effort, !levels.contains(effort) { levels.append(effort) }
@@ -117,22 +103,19 @@ extension AgentDetailController {
     }
 
     private func nextTurn(_ row: Row, choice: TurnChoice) -> NextTurn {
-        resolveNextTurn(input: NextTurnInput(runtimeId: row.instance.id, runtimeType: row.descriptor,
-            providers: store.gateway.providers, catalog: models?.models, conversationRuntimeId: nil,
-            modelRecordKey: nil, kept: nil, runtimeChoices: nil, newConversation: .chosen(choice: choice), routes: store.gateway.routes))
+        resolveObservedNextTurn(input: NextTurnInput(runtimeId: row.instance.id, runtimeType: row.descriptor,
+            providers: store.gateway.providers, catalog: nil, conversationRuntimeId: nil,
+            modelRecordKey: nil, kept: nil, runtimeChoices: nil, newConversation: .chosen(choice: choice), routes: store.gateway.routes), observation: models?.planningObservation)
     }
 
-    private func loadModels(_ agent: RuntimeInstance) {
-        guard inlineModelFeedback.phase != .reading else { return }
-        inlineModelFeedback.begin()
+    func loadModels(_ agent: RuntimeInstance, mode: RuntimeModelReadMode = .refresh) {
         let ticket = UUID()
         modelRequest = ticket
-        models = models?.models.map(RuntimeModelCatalog.refreshing) ?? .loading
+        if models == nil { models = .unread }
         redrawInline()
-        store.readModelCatalog(runtimeID: agent.id) { [weak self] catalog in
+        store.readModelCatalog(runtimeID: agent.id, mode: mode, previous: models) { [weak self] catalog in
             guard let self, modelRequest == ticket, selected?.id == agent.id else { return }
             models = catalog
-            inlineModelFeedback.finish(succeeded: catalog.failure == nil)
             redrawInline()
         }
     }

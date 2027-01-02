@@ -204,6 +204,13 @@ impl Owner {
             .application
             .runtime
             .prepare_runtime_catalog(&id, None, None, None);
+        let interrupted = match &catalog {
+            Ok(RuntimeCatalog::Load(read)) => Some(read.fail(Failure::new(
+                FailureClass::Unavailable,
+                "配置探测服务已停止，请重新连接后再探测",
+            ))),
+            _ => None,
+        };
         let work: Background = match catalog {
             Ok(RuntimeCatalog::Load(read)) => {
                 let completion = self.owner_sender.clone();
@@ -216,16 +223,16 @@ impl Owner {
                         fact["default_permission_mode"] = json!(mode);
                     }
                     let _ = completion.send(Job::McpContinuation(Box::new(move |owner| {
+                        let models = owner
+                            .application
+                            .runtime
+                            .finish_runtime_catalog(loaded)
+                            .map_err(mcp_failure)
+                            .map(|models| mcp_models(models.into_parts().0));
                         let result =
                             if owner.revision != revision {
                                 Err(conflict(&reference, owner.revision, "探测期间配置已更改"))
                             } else {
-                                let models = owner
-                                    .application
-                                    .runtime
-                                    .finish_runtime_catalog(loaded)
-                                    .map_err(mcp_failure)
-                                    .map(|models| mcp_models(models.into_parts().0));
                                 Ok(owner
                                     .finish_validation(reference, revision, fact, models, validate))
                             };
@@ -244,7 +251,13 @@ impl Owner {
                 return Ok(());
             }
         };
-        self.dispatch(Ok(work), reply)
+        let result = self.dispatch_probe(Ok(work), reply, true);
+        if result.is_err()
+            && let Some(loaded) = interrupted
+        {
+            let _ = self.application.runtime.finish_observed_catalog(loaded);
+        }
+        result
     }
 
     fn finish_validation(

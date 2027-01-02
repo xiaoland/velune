@@ -26,7 +26,6 @@ extension ConversationTab {
 
     private func prepareContinuation(from origin: ContinuationOrigin, to target: NextTurn,
                                      input: ContinuationPreparationSession.Input, transport: Transport) {
-        let drafts = ConversationWindowModel.owning(tab: id)?.drafts(for: store.device)
         let session = ContinuationPreparationSession(source: store, origin: origin, target: target, input: input,
             operations: .live(transport: transport),
             send: { [weak self] session in
@@ -35,8 +34,6 @@ extension ConversationTab {
             }, finish: { [weak self] id in
                 guard self?.continuationPreparation?.id == id else { return }
                 self?.continuationPreparation = nil
-            }, retainInput: { model in
-                drafts?.retain(model, name: L10n.text("未发送的消息"))
             }, receivedQueue: { [weak store] result in
                 store?.acceptContextPreparationQueue(result, conversationID: origin.conversationID, sourceContext: origin.contextRuntimeID)
             })
@@ -45,7 +42,7 @@ extension ConversationTab {
     }
 
     private func sendCapturedContinuation(_ session: ContinuationPreparationSession) {
-        guard continuationPreparation === session, ContinuationOrigin(store) == session.plan.origin else {
+        guard continuationPreparation === session, ContinuationOrigin(store) == session.plan.origin, session.matchesCapturedInput else {
             session.close()
             return
         }
@@ -58,11 +55,12 @@ extension ConversationTab {
         let queueing = store.canQueue
         if queueing { session.beganQueueing() }
         let route: MessageSubmission.Route = queueing ? .queue : .send(input: session.input)
-        guard store.submit(request, via: route, completion: session.finishSubmission) == .started else {
+        guard store.submit(request, via: route, input: session.input, completion: session.finishSubmission) == .started else {
             let detail = queueing ? L10n.text("当前无法排队，原输入仍保留。") : L10n.text("当前无法发送，原输入仍保留。")
             session.sendFailed(TransportError.rejected(detail))
             return
         }
+        session.handedOffSubmission()
         if !queueing { scrollRequest &+= 1 }
     }
 }

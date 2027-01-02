@@ -341,6 +341,7 @@ impl Exchange {
                         conversation_id: change.conversation_id,
                         since: watch.requested,
                         update,
+                        observation: change.observation,
                     });
                 }
                 Response::AwaitRemoteChanges(WireNotice {
@@ -373,6 +374,7 @@ impl Exchange {
                         conversation_id: change.conversation_id,
                         since: watch.requested,
                         update,
+                        observation: change.observation,
                     });
                 }
                 Response::AwaitChanges(ChangeNotice {

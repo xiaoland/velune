@@ -75,7 +75,7 @@ final class DeviceStore: ObservableObject {
             }
         }
     }
-    let cohubModelCatalogs = ConversationModelCatalogs(sharedCohub: true)
+    let cohubModelCatalogs = ConversationModelCatalogs()
     @Published private(set) var configurationRevision: UInt64 = 0 {
         didSet { cohubModelCatalogs.invalidateAll() }
     }

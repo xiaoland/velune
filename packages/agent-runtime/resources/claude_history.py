@@ -302,8 +302,12 @@ def history(path, native_id, runtime_id, sidechain=False, records=None, summary_
             details = [block["text"] for block in content if block["kind"] == "text"]
             if isinstance(entry.get("error"), str):
                 details.append("Claude Code 错误类型：" + entry["error"])
-            content = [{"kind": "runtimeFailure", "failure": "other", "retry": None,
-                        "detail": "\n".join(details) or "Claude Code 执行失败（上游未提供错误详情）。"}]
+            failure = {"kind": "runtimeFailure", "retry": None,
+                       "detail": "\n".join(details) or "Claude Code 执行失败（上游未提供错误详情）。"}
+            status = entry.get("api_error_status", entry.get("error_status"))
+            if isinstance(status, int):
+                failure["apiErrorStatus"] = status
+            content = [failure]
             api_failures.extend(content)
         if role == "assistant" and turn is not None and "model" not in turn and isinstance(model, str) and not model.startswith("<"):
             turn["model"] = model

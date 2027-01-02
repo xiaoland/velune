@@ -145,7 +145,7 @@ try {
   recovery.appendCompaction("manual",question,123);
   const recovered = run("--inspect-session", recovery.getSessionFile());
   assert.deepEqual(recovered.executionRanges.map(x => [x.kind,x.reason,x.through]),
-    [["UserTurn","stop",success],["ContextMaintenance",undefined,undefined]]);
+    [["UserTurn","stop",success],["ContextMaintenance","stop",undefined]]);
 
   const titles = SessionManager.create(temp,join(temp,"sessions"));
   const root = titles.appendModelChange("synthetic","first");

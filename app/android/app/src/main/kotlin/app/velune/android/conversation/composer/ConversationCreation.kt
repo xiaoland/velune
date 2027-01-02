@@ -7,12 +7,15 @@ import app.velune.bindings.application.ComposerInputOperation
 import app.velune.bindings.application.ComposerInputState
 import app.velune.bindings.application.ComposerInputUpdate
 import app.velune.bindings.application.ComposerPromotion
+import app.velune.bindings.application.ComposerTargetChoices
 import app.velune.bindings.application.CreatedConversationTurn
 import app.velune.bindings.application.DeliveredSnapshot
 import app.velune.bindings.application.FirstTurnComposer
+import app.velune.bindings.application.ComposerInput
 import app.velune.bindings.application.FirstTurnOutcome
 import app.velune.bindings.application.NextTurn
 import app.velune.bindings.application.SnapshotResult
+import app.velune.bindings.application.composerDraftsForContext
 import app.velune.bindings.application.draftConversationId
 import app.velune.bindings.firstTurnResult
 import kotlinx.coroutines.CancellationException
@@ -39,11 +42,14 @@ internal class ConversationCreation(
 
     suspend fun create(
         destination: TurnDestination.Create,
-        input: FirstTurnComposer,
+        draft: ComposerInput,
+        owner: String,
+        choices: ComposerTargetChoices,
         next: NextTurn,
         turn: ComposedTurn,
         dispatch: TurnDispatch,
     ): SnapshotResult {
+        val input = FirstTurnComposer(draft.id, owner, choices, destination.target.draftId?.let(::draftConversationId))
         val requestedFrom = conversation.snapshot
         logLoad("new_send_create_dispatched")
         val created = withContext(NonCancellable) {
@@ -83,7 +89,7 @@ internal class ConversationCreation(
             choices = input.choices,
             draftId = draftId,
         )
-        state.updateComposer { it.copy(ready = false) }
+        state.updateComposer { it.copy(ready = false, drafts = emptyList()) }
         // Persist before and after apply changes the cache key from draft to conversation.
         composer.cacheComposer()
         conversation.apply(result.created, requestedFrom)
@@ -99,8 +105,11 @@ internal class ConversationCreation(
         val updated = promoted ?: conversation.io(NativeOperation.CONVERSATION_WRITE) {
             it.promoteComposerInput(promotion, composer.composerRevision)
         }
+        val context = ComposerContextKey.Conversation(creation.ownerId, creation.conversationId)
+        updated.state?.let { catalog ->
+            state.updateComposer { it.copy(drafts = composerDraftsForContext(catalog.drafts, context, creation.inputId)) }
+        }
         creation.choices?.let { choices ->
-            val context = ComposerContextKey.Conversation(creation.ownerId, creation.conversationId)
             val actual = updated.state?.targetFor(context) ?: error(L10n.text("设备没有返回新会话的目标配置"))
             if (selection.observePromotion(actual, choices)) composer.observeTarget(actual)
         }
@@ -120,7 +129,7 @@ internal class ConversationCreation(
     }
 
     suspend fun follow(creation: ComposerCreation) {
-        state.updateComposer { it.copy(ready = false) }
+        state.updateComposer { it.copy(ready = false, drafts = emptyList()) }
         val previousKey = composer.composerKey
         if (!attach(creation.runtimeId, creation.conversationId)) return
         selection.clearBasis()

@@ -1,5 +1,8 @@
 #![cfg(unix)]
 
+#[path = "runtime_contract/claude_native_queue.rs"]
+mod claude_native_queue;
+
 #[path = "runtime_contract/queue.rs"]
 mod queue;
 use queue::FAILED;
@@ -530,6 +533,7 @@ fn wait_for_snapshot(
             list: None,
             composer: None,
             conversations: vec![ConversationWatch {
+                observation_cursor: 0,
                 runtime_id: RUNTIME_ID.into(),
                 conversation_id: id.into(),
                 since: snapshot.cursor,

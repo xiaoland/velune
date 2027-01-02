@@ -156,7 +156,7 @@ fn edit_tickets_do_not_settle_at_written_and_model_rejection_is_not_success() {
     std::fs::write(root.join("release-model"), []).unwrap();
     assert!(matches!(
         settle(&mut session, model),
-        Err(Error::CommandFailed(_))
+        Err(Error::CommandRejected(_))
     ));
     let wire = std::fs::read_to_string(root.join("wire")).unwrap();
     assert!(!wire.contains("replacement"));
@@ -220,7 +220,7 @@ fn unbound_native_user_echoes_never_confirm_the_current_input() {
             result.unwrap();
         } else {
             assert!(
-                matches!(result, Err(Error::CommandFailed(_))),
+                matches!(result, Err(Error::CommandRejected(_))),
                 "unbound echo poisoned the real rejection"
             );
         }

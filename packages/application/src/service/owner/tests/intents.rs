@@ -29,7 +29,7 @@ fn configuration_intent_waits_for_environment_stop_and_respects_view_release() {
             history_completion: sender.clone(),
             dispatch: tracing::dispatcher::get_default(Clone::clone),
             span: tracing::Span::none(),
-            reply,
+            reply: reply.into(),
         });
         result
     };

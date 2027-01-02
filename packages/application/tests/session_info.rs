@@ -178,6 +178,7 @@ fn a_usage_change_is_announced_to_session_info_subscribers() {
                 composer: None,
                 conversations: watching
                     .then(|| ConversationWatch {
+                        observation_cursor: 0,
                         runtime_id: RUNTIME.into(),
                         conversation_id: Fixture::id(),
                         since,

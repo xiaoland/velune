@@ -7,7 +7,14 @@ final class ConversationRequest: ObservableObject, Identifiable {
     let conversation: String
     let runtime: String
     let interaction: RuntimeInteraction
-    let parentOnly: Bool
+    @Published private(set) var replyAccess: InteractionReplyAccess?
+    var parentOnly: Bool { replyAccess?.answerInParent == true }
+    var canReply: Bool { replyAccess?.allowed == true }
+    var replyReason: String? { replyAccess?.reason }
+    var sendsMessage: Bool {
+        if case .asyncUserInput(_, .conversationInput) = interaction.kind { return true }
+        return false
+    }
     let questions: [InteractionQuestion]
     let title: String
     let detail: String
@@ -21,7 +28,7 @@ final class ConversationRequest: ObservableObject, Identifiable {
         self.interaction = interaction
         conversation = snapshot.conversation.id
         runtime = snapshot.contextRuntimeId
-        let parent = snapshot.conversation.parentConversationId
+        replyAccess = snapshot.followUp.interactionReplies.first { $0.interactionId == interaction.id }
         let sender = interaction.source.flatMap { $0.subAgent ? "\n" + $0.conversationId : nil } ?? ""
         switch interaction.kind {
         case .approval(let heading, let message, _, _):
@@ -30,25 +37,26 @@ final class ConversationRequest: ObservableObject, Identifiable {
             detail = fallback ? L10n.text(message) : message
             questions = []
             asynchronous = false
-            parentOnly = false
         case .userInput(let items):
             title = L10n.text("需要你的回答") + sender
             detail = items.first?.text ?? ""
             questions = items
             asynchronous = false
-            parentOnly = false
-        case .asyncUserInput(let items, let delivery):
+        case .asyncUserInput(let items, _):
             title = L10n.text("代理提问") + sender
             detail = items.first?.text ?? ""
             questions = items
             asynchronous = true
-            parentOnly = parent != nil && delivery == .conversationInput
         }
         for question in questions {
             guard let value = question.defaultText else { continue }
             if question.options.contains(where: { $0.id == value }) { choices[question.id] = [value] }
             else if question.options.isEmpty || question.allowOther { text[question.id] = value }
         }
+    }
+
+    func updateAccess(in snapshot: DeliveredSnapshot) {
+        replyAccess = snapshot.followUp.interactionReplies.first { $0.interactionId == interaction.id }
     }
 
     var submitted: Bool { flight != nil }
@@ -124,6 +132,7 @@ struct InteractionView: View {
                 if !request.detail.isEmpty {
                     Text(request.detail).font(.callout).textSelection(.enabled)
                 }
+                reasonLine
                 ViewThatFits(in: .horizontal) {
                     HStack { decisions(options) }.fixedSize(horizontal: true, vertical: false)
                     VStack(alignment: .leading) { decisions(options) }
@@ -161,6 +170,7 @@ struct InteractionView: View {
                 if let missing {
                     Text(L10n.text("请先回答第 {value} 题", missing + 1)).font(.caption).foregroundStyle(.secondary)
                 }
+                reasonLine
                 HStack {
                     cancel
                     Spacer()
@@ -175,8 +185,14 @@ struct InteractionView: View {
                 FailureView(text: failure)
             }
         }
-        .disabled(busy || request.submitted)
+        .disabled(busy || request.submitted || !request.canReply)
         .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    @ViewBuilder private var reasonLine: some View {
+        if let reason = request.replyReason {
+            Text(L10n.diagnostic(reason)).font(.caption).foregroundStyle(.secondary)
+        }
     }
 
     private var cancel: some View {
@@ -258,6 +274,9 @@ struct ConversationRequestCard: View {
                         Image(systemName: "chevron.right").font(.caption)
                     }.font(.callout).contentShape(Rectangle())
                 }.buttonStyle(.plain)
+                if let reason = request.replyReason {
+                    Text(L10n.diagnostic(reason)).font(.caption).foregroundStyle(.secondary)
+                }
                 if let failure = request.failure { FailureView(text: failure) }
                 else if let title = request.progressTitle { ProgressView(title).controlSize(.small) }
             }

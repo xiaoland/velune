@@ -94,7 +94,7 @@ fn claude_api_failure_preserves_reason_and_settles_on_native_idle() {
         assert_eq!(
             snapshot.messages.last().unwrap().blocks,
             vec![MessageBlock::RuntimeFailure {
-                failure: RuntimeFailureKind::Other,
+                failure: RuntimeFailureKind::Unauthorized,
                 detail:
                     "Login expired · Please run /login\nClaude Code 错误类型：authentication_failed"
                         .into(),
@@ -377,7 +377,7 @@ fn claude_api_failure_cold_history_deserializes_and_stays_in_failed_work() {
     assert_eq!(
         error.blocks,
         vec![MessageBlock::RuntimeFailure {
-            failure: RuntimeFailureKind::Other,
+            failure: RuntimeFailureKind::Unauthorized,
             detail:
                 "Login expired · Please run /login\nClaude Code 错误类型：authentication_failed"
                     .into(),

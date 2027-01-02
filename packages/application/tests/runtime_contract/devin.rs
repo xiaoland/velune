@@ -23,6 +23,7 @@ fn agent(runtime: &'static Runtime, name: &str, extensions: Value) -> Peer<'stat
 
 fn steer(peer: &Peer) -> Reply {
     peer.begin(Command::SteerTurn {
+        submission_id: None,
         runtime_id: RUNTIME_ID.into(),
         conversation_id: peer.id.clone(),
         target_runtime_id: None,

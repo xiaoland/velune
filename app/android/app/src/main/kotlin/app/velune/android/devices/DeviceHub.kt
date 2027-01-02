@@ -289,7 +289,10 @@ class DeviceHub(private val context: Context) {
 
     private suspend fun reportActivity(opened: VeluneRemoteEndpoint) {
         var submitted = emptySet<String>()
-        activity.collect { target ->
+        combine(activity, state) { visible, remote ->
+            val queued = remote?.outbox.orEmpty().filterNot { it.needsAttention }.map { it.peerId }
+            visible.copy(peers = visible.peers + queued)
+        }.distinctUntilChanged().collect { target ->
             (submitted - target.peers).forEach { runCatching { opened.setControllerActivity(it, false, false) } }
             target.peers.forEach { runCatching { opened.setControllerActivity(it, true, target.foreground) } }
             submitted = target.peers

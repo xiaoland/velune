@@ -55,10 +55,10 @@ fn main() {
         // Keep the archive symbol table's timestamp from invalidating unchanged Rust dependents.
         command.env("ZERO_AR_DATE", "1");
     }
-    if os == "windows" {
-        let compiler = env::var_os("VELUNE_RELAYKIT_CC")
-            .unwrap_or_else(|| format!("{arch}-w64-mingw32-clang").into());
+    if let Some(compiler) = env::var_os("VELUNE_RELAYKIT_CC") {
         command.env("CC", compiler);
+    } else if os == "windows" {
+        command.env("CC", format!("{arch}-w64-mingw32-clang"));
     }
     let module_arg = format!("-mod={module_mode}");
     let status = command

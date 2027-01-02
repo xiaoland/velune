@@ -16,33 +16,35 @@ impl CoreRuntime {
         {
             return Err((QuotaFreshness::Unsupported, "此运行时不提供登录额度".into()));
         }
+        // A quota read needs the login location, not launch resources.
+        let execution = self
+            .resolve_runtime_execution(runtime)
+            .map_err(|error| (QuotaFreshness::Unknown, error.to_string()))?;
+        let (target, home) = self
+            .runtime_location_from(runtime, &execution)
+            .map_err(|error| (QuotaFreshness::Unknown, error.to_string()))?;
         if runtime.type_id == RuntimeKind::Devin {
-            let resolved = self
-                .resolve_runtime_execution(runtime)
-                .map_err(|error| (QuotaFreshness::Unknown, error.to_string()))?;
-            let (target, home) = self
-                .runtime_location_from(runtime, &resolved)
-                .map_err(|error| (QuotaFreshness::Unknown, error.to_string()))?;
             return Ok(Capture::Devin {
                 target,
                 home,
-                settings: resolved.environment_settings,
+                settings: execution.environment_settings,
             });
         }
-        let execution = self
-            .execution_context(runtime)
-            .map_err(|error| (QuotaFreshness::Unknown, error.to_string()))?;
+        let directory =
+            Self::native_agent_directory_from(runtime, &target, &execution.home, home.as_deref())
+                .map_err(|error| (QuotaFreshness::Unknown, error.to_string()))?
+                .ok_or_else(|| (QuotaFreshness::Unknown, "此运行时没有原生配置目录".into()))?;
         let resolved = self
             .checked_runtime(runtime)
             .map_err(|error| (QuotaFreshness::Unknown, error.to_string()))?;
         let binary = setting_path_optional(&resolved, "binary")
-            .filter(|path| execution.target.validate_path(path).is_ok())
+            .filter(|path| target.validate_path(path).is_ok())
             .ok_or_else(|| (QuotaFreshness::Unknown, "请先配置运行时入口".into()))?;
         Ok(Capture::Claude(ClaudeLogin {
             binary,
-            target: execution.target,
-            home: execution.os_home,
-            directory: execution.agent_dir,
+            target,
+            home,
+            directory,
             settings: execution.environment_settings,
         }))
     }
@@ -74,7 +76,7 @@ impl CoreRuntime {
                 for (key, path) in gateway.member_paths(model_record_key) {
                     let resolved = gateway
                         .resolve_dispatch(&key)
-                        .map_err(|_| RuntimeError::invalid("所选模型已不存在"))?;
+                        .map_err(|reason| reason.failure())?;
                     let provider = resolved.provider();
                     let authentication = provider.authentication.description();
                     let reports_credits = matches!(

@@ -73,6 +73,31 @@ impl Catalog {
             .find(|model| &model.selection == selection)
     }
 
+    /// Choices saved before native catalogs named their provider lack one. They
+    /// denote the only native model with that id; several candidates stay unresolved.
+    pub(super) fn identify_saved(&self, choice: &mut TurnChoice) {
+        let Some(
+            selection @ ModelSelection::Native {
+                provider_id: None, ..
+            },
+        ) = &choice.model
+        else {
+            return;
+        };
+        if self.offered(selection).is_some() {
+            return;
+        }
+        let ModelSelection::Native { model_id: id, .. } = selection else {
+            return;
+        };
+        let mut named = self.models().iter().filter(
+            |model| matches!(&model.selection, ModelSelection::Native { model_id, .. } if model_id == id),
+        );
+        if let (Some(model), None) = (named.next(), named.next()) {
+            choice.model = Some(model.selection.clone());
+        }
+    }
+
     fn accepts(&self, selection: &ModelSelection) -> bool {
         match self.offered(selection) {
             Some(model) => model.managed_unavailable.is_none(),

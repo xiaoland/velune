@@ -95,8 +95,8 @@ for line in sys.stdin:
     response = {'jsonrpc':'2.0','id':request['id'],'result':{}}
     if method == 'thread/fork':
         mode = (root / 'mode').read_text()
-        if mode == 'rejected':
-            response = {'jsonrpc':'2.0','id':request['id'],'error':{'code':-32601,'message':'fork unsupported'}}
+        if mode.startswith('rejected'):
+            response = {'jsonrpc':'2.0','id':request['id'],'error':{'code':int(mode.split(':')[1]),'message':'fork unsupported'}}
         elif mode == 'created':
             response['result'] = {'thread':{'id':'copy'}}
     elif method == 'thread/resume':
@@ -105,7 +105,10 @@ for line in sys.stdin:
 "#).unwrap();
     std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
     for (mode, code) in [
-        ("rejected", "fork_rejected"),
+        ("rejected:-32600", "fork_rejected"),
+        ("rejected:-32601", "fork_rejected"),
+        ("rejected:-32602", "fork_rejected"),
+        ("rejected:-32000", "fork_outcome_unknown"),
         ("unknown", "fork_outcome_unknown"),
         ("created", "fork_created"),
     ] {
@@ -139,7 +142,7 @@ for line in sys.stdin:
             .lines()
             .filter(|method| method.starts_with("thread/fork\t"))
             .count(),
-        3
+        6
     );
     assert!(!calls.contains("turn/start") && !calls.contains("thread/revert"));
     assert!(
@@ -184,6 +187,29 @@ fn error_projection_preserves_details_and_distinguishes_retry() {
     };
     assert!(text.ends_with("Codex 正在自动重试。"));
     assert!(project_error("turn", &json!({"message":42}), false, None).is_err());
+}
+
+#[test]
+fn error_projection_redacts_credentials_without_erasing_the_upstream_reason() {
+    let error = json!({
+        "message":"daily quota exhausted",
+        "codexErrorInfo":"usageLimitExceeded",
+        "additionalDetails":"Authorization: Bearer codex-secret"
+    });
+    let message = project_error("turn", &error, false, None).unwrap();
+    let MessageBlock::RuntimeFailure {
+        failure, detail, ..
+    } = &message.blocks[0]
+    else {
+        panic!()
+    };
+    assert_eq!(*failure, RuntimeFailureKind::QuotaExceeded);
+    assert!(detail.contains("daily quota exhausted"), "{detail}");
+    assert!(
+        detail.contains("Authorization: Bearer [redacted]"),
+        "{detail}"
+    );
+    assert!(!detail.contains("codex-secret"), "{detail}");
 }
 
 #[test]

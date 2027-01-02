@@ -65,92 +65,6 @@ impl CoreRuntime {
     ) -> Result<Option<EditRead>, RuntimeError> {
         let source = self.conversation_source_address(runtime_id, conversation_id)?;
         let runtime_id = source.source_runtime_id.as_str();
-        match self.prepare_native_edit_read(
-            runtime_id,
-            conversation_id,
-            message_id,
-            placement,
-            target_runtime,
-            expected_revision,
-        )? {
-            Some(read) => Ok(Some(EditRead::Native(read))),
-            None => self
-                .prepare_linked_edit_read(
-                    runtime_id,
-                    conversation_id,
-                    message_id,
-                    placement,
-                    expected_revision,
-                )
-                .map(|read| read.map(EditRead::Sources)),
-        }
-    }
-
-    pub(crate) fn set_edit_read(&mut self, loaded: Option<LoadedEditRead>) {
-        self.edit_read = loaded;
-    }
-
-    fn prepare_native_edit_read(
-        &mut self,
-        runtime_id: &str,
-        conversation_id: &str,
-        message_id: &str,
-        placement: EditPlacement,
-        target_runtime: Option<&str>,
-        expected_revision: Option<&str>,
-    ) -> Result<Option<NativeEditRead>, RuntimeError> {
-        if self.link_of(conversation_id).is_some()
-            || target_runtime.is_some_and(|target| target != runtime_id)
-            || match self
-                .resolve_runtime_address(runtime_id)
-                .configured_instance()?
-                .type_id
-            {
-                RuntimeKind::Codex166 | RuntimeKind::ClaudeCode => false,
-                RuntimeKind::Pi => placement == EditPlacement::InPlace,
-                _ => true,
-            }
-        {
-            return Ok(None);
-        }
-        let current = self
-            .current_snapshot()
-            .filter(|snapshot| {
-                snapshot.conversation.id == conversation_id
-                    && snapshot.conversation.runtime_id == runtime_id
-            })
-            .ok_or_else(|| RuntimeError::invalid("会话未打开"))?;
-        let message_id = confirmed_message_id(message_id, &current.message_identity_confirmations);
-        self.check_handoff_input(&current)?;
-        self.check_scoped_edit_revision(
-            &current,
-            expected_revision,
-            Some(message_id),
-            placement == EditPlacement::Fork,
-        )?;
-        let Some(message) = current
-            .messages
-            .iter()
-            .find(|message| message.id == message_id && message.role == MessageRole::User)
-        else {
-            return Err(RuntimeError::invalid("会话中没有这条用户消息"));
-        };
-        if message.branch_point.is_none() && pi_entry(&message.id).is_none() {
-            return Ok(None);
-        }
-        Ok(Some(NativeEditRead(
-            self.prepare_history_read(runtime_id, conversation_id)?,
-        )))
-    }
-
-    fn prepare_linked_edit_read(
-        &mut self,
-        runtime_id: &str,
-        conversation_id: &str,
-        message_id: &str,
-        placement: EditPlacement,
-        expected_revision: Option<&str>,
-    ) -> Result<Option<super::sources::EditSourceRead>, RuntimeError> {
         let current = self
             .current_snapshot()
             .filter(|view| {
@@ -158,24 +72,66 @@ impl CoreRuntime {
                     && view.conversation.runtime_id == runtime_id
             })
             .ok_or_else(|| RuntimeError::invalid("会话未打开"))?;
-        if self.has_cohub_history(&current)
-            || (placement == EditPlacement::InPlace
-                && self
-                    .resolve_runtime_address(&current.context_runtime_id)
-                    .configured_instance()?
-                    .type_id
-                    == RuntimeKind::Pi)
-        {
-            return Ok(None);
-        }
-        self.check_handoff_input(&current)?;
+        let message_id = confirmed_message_id(message_id, &current.message_identity_confirmations);
+        let plan = self.history_edit_plan(&current, message_id, placement, target_runtime);
+        let target = plan.target()?;
         self.check_scoped_edit_revision(
             &current,
             expected_revision,
             Some(message_id),
             placement == EditPlacement::Fork,
         )?;
-        self.prepare_edit_sources(&current).map(Some)
+        if placement == EditPlacement::InPlace
+            && self
+                .resolve_runtime_address(&current.context_runtime_id)
+                .configured_instance()?
+                .type_id
+                == RuntimeKind::Pi
+        {
+            return Ok(None);
+        }
+        if self.link_of(conversation_id).is_none()
+            && target.runtime_id() == runtime_id
+            && matches!(
+                self.resolve_runtime_address(runtime_id)
+                    .configured_instance()?
+                    .type_id,
+                RuntimeKind::Codex166 | RuntimeKind::ClaudeCode | RuntimeKind::Pi
+            )
+        {
+            return self
+                .prepare_history_read(runtime_id, conversation_id)
+                .map(|read| Some(EditRead::Native(NativeEditRead(read))));
+        }
+        self.prepare_edit_sources(&current)
+            .map(|read| Some(EditRead::Sources(read)))
+    }
+
+    pub(crate) fn set_edit_read(&mut self, loaded: Option<LoadedEditRead>) {
+        self.edit_read = loaded;
+    }
+
+    pub(super) fn confirm_loaded_edit_identities(&mut self, conversation_id: &str) {
+        if !self.session.presents(conversation_id) {
+            return;
+        }
+        let source = match self.edit_read.as_ref() {
+            Some(LoadedEditRead::Native(loaded))
+                if loaded.0.source().is_current(self)
+                    && self.link_of(&loaded.0.snapshot.conversation.id).is_none() =>
+            {
+                &loaded.0.snapshot
+            }
+            Some(LoadedEditRead::Sources(loaded))
+                if loaded.validate_source_configuration(self).is_ok() =>
+            {
+                loaded.tail()
+            }
+            _ => return,
+        };
+        if let Some(identities) = self.legacy_input_confirmation(source) {
+            self.confirm_legacy_input_source(identities);
+        }
     }
 
     pub(super) fn verify_native_edit_read(
@@ -209,7 +165,7 @@ impl CoreRuntime {
     pub(super) fn start_checked_native_rewind(
         &mut self,
         baseline: browsing::HistorySnapshot,
-        expected: Message,
+        point: NativeHistoryPoint,
         edit: InPlaceEdit,
         fallback: Result<super::in_place::RebuildRead, RuntimeError>,
     ) -> Result<(), RuntimeError> {
@@ -230,10 +186,13 @@ impl CoreRuntime {
                     return Err(edit_history_changed("prepared_source"));
                 }
                 Self::verify_submission_cancellation(edit.cancellation.as_ref())?;
+                if !point.revalidate(&loaded.snapshot) {
+                    return fallback?(edit).map(EditCompletion::Rebuild);
+                }
                 native
                     .install_mutation_history(loaded.snapshot.into_retained())
                     .map_err(|error| RuntimeError::context("原生编辑版本", error))?;
-                match native.branch(&expected.id, EditPlacement::InPlace) {
+                match point.rewind_native(native) {
                     Ok(()) => Ok(EditCompletion::Rewind(NativeEditSend {
                         source,
                         conversation_id: edit.current.conversation.id,
@@ -243,8 +202,10 @@ impl CoreRuntime {
                     })),
                     Err(error) => {
                         let _ = native.shutdown();
-                        if matches!(error.code(), "timeout" | "transport") {
-                            return Err(RuntimeError::context("消息编辑", error));
+                        if !error.rewind_safe_to_rebuild() {
+                            return Err(RuntimeError::operation_indeterminate(format!(
+                                "消息编辑：{error}"
+                            )));
                         }
                         fallback?(edit).map(EditCompletion::Rebuild)
                     }
@@ -348,10 +309,8 @@ impl CoreRuntime {
                 "编辑已执行原生回退，来源已改变，未发送替换内容",
             ));
         }
-        self.session.history_window = None;
+        self.advance_history_source(&edit.conversation_id);
         self.adopt_native_mutation_transcript();
-        self.delivery
-            .discard_history_pages(&edit.prompt.runtime_id, &edit.conversation_id);
         self.sync_projection()?;
         Self::verify_submission_cancellation(edit.cancellation.as_ref()).map_err(|_| {
             RuntimeError::operation_indeterminate("编辑已执行原生回退，取消后未发送替换内容")

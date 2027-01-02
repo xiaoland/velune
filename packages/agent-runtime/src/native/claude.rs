@@ -1,6 +1,8 @@
 use super::*;
 
+mod blocks;
 mod branching;
+pub use branching::ClaudeEditPoints;
 mod foreground;
 mod input;
 mod interactions;
@@ -8,12 +10,15 @@ mod launch;
 mod membership;
 mod messages;
 mod recovery;
+mod retry;
 mod side;
 mod sub_agents;
 
+pub(crate) use blocks::claude_failure_evidence;
+use blocks::{claude_blocks, claude_error_blocks};
 pub(super) use input::claude_uuid;
-use messages::{claude_blocks, claude_error_blocks, claude_refusal_blocks, claude_usage};
-pub use recovery::ClaudeReturnedInput;
+use messages::{claude_refusal_blocks, claude_usage};
+pub use recovery::{ClaudeLaterFact, ClaudeLaterState, ClaudeReturnedInput};
 
 pub const CLAUDE_EFFORT_LEVELS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
 
@@ -41,6 +46,8 @@ pub(super) struct State {
     steers: std::collections::BTreeSet<String>,
     api_failed: bool,
     failure_message_id: Option<String>,
+    /// The one failure card that tracks Claude Code's own request retries.
+    retry_message_id: Option<String>,
     stream_can_prove_progress: bool,
     pub(super) task_infos: BTreeMap<String, BackgroundTaskInfo>,
     pub(super) task_order: std::collections::VecDeque<String>,
@@ -296,6 +303,13 @@ impl NativeSession {
             if record["type"] == "assistant" {
                 self.claude_observe_child_message(tool, &record);
             }
+            return Ok(());
+        }
+        if record["type"] == "user"
+            && record["uuid"]
+                .as_str()
+                .is_some_and(|id| self.claude_later_holds(Some(id)))
+        {
             return Ok(());
         }
         self.claude_observe_record(&record);

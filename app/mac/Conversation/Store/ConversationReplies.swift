@@ -16,9 +16,12 @@ extension ConversationStore {
         interactions.replyFailure(id, conversationID: loadedConversationID)
     }
     var pendingInteractions: [RuntimeInteraction] { snapshot?.pendingInteractions ?? [] }
+    func interactionAccess(_ id: String) -> InteractionReplyAccess? {
+        followUp.interactionReplies.first { $0.interactionId == id }
+    }
     func canReply(to interaction: RuntimeInteraction) -> Bool {
         !isShuttingDown && !composerTargetClosed && pendingConversationID == nil && interactions.replyAttempt == nil
-            && pendingInteractions.contains(interaction)
+            && pendingInteractions.contains(interaction) && interactionAccess(interaction.id)?.allowed == true
     }
     func replyInteraction(_ interaction: RuntimeInteraction, reply: RuntimeInteractionReply) {
         guard canReply(to: interaction),

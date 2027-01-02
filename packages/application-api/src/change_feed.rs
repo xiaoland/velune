@@ -43,6 +43,10 @@ pub struct ConversationWatch {
     pub runtime_id: String,
     pub conversation_id: String,
     pub since: TranscriptCursor,
+    /// Last observation state accepted by this reader, independent of transcript delivery.
+    #[serde(default)]
+    #[uniffi(default = 0)]
+    pub observation_cursor: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, uniffi::Record)]
@@ -52,6 +56,17 @@ pub struct ConversationChange {
     pub conversation_id: String,
     pub since: TranscriptCursor,
     pub update: SnapshotUpdate,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[uniffi(default = None)]
+    pub observation: Option<ConversationObservation>,
+}
+
+/// A changed observation status. A failure leaves the last successful transcript readable.
+#[derive(Debug, Clone, Serialize, Deserialize, uniffi::Record)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ConversationObservation {
+    pub cursor: u64,
+    pub failure: Option<crate::failure::ApplicationFailure>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, uniffi::Record)]

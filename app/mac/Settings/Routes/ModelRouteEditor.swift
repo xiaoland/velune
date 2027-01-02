@@ -285,7 +285,7 @@ import VeluneBindings
     }
 
     private func renderPolicyHelp() {
-        let help = L10n.text("{0}{1}", strategy.explanation, draft.affinityHelp)
+        let help = L10n.text("{0}{1}", draft.policyExplanation, draft.affinityHelp)
         policyPicker?.toolTip = help
         policyPicker?.setAccessibilityHelp(help)
         table.toolTip = strategy == .smart && preference != .load ? L10n.text("条件相同时，排在前面的模型优先。") : nil

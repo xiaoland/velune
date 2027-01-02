@@ -42,6 +42,8 @@ pub enum Error {
     StopTargetChanged,
     #[error("Pi RPC response failed: {0}")]
     CommandFailed(String),
+    #[error("Pi RPC command rejected: {0}")]
+    CommandRejected(String),
     #[error("Pi RPC transport ended without a confirmed result: {0}")]
     Transport(String),
     #[error("Pi SDK 接入失败: {0}")]
@@ -54,6 +56,16 @@ pub enum Error {
     Io(#[from] std::io::Error),
     #[error(transparent)]
     Json(#[from] serde_json::Error),
+}
+
+impl Error {
+    /// 明确未执行或被 Pi 拒绝的回退，可以从已核对的历史重建。
+    pub fn rewind_safe_to_rebuild(&self) -> bool {
+        matches!(
+            self,
+            Self::CommandFailed(_) | Self::CommandRejected(_) | Self::NotStarted
+        )
+    }
 }
 
 pub type Result<T> = std::result::Result<T, Error>;

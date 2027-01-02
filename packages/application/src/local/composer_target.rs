@@ -171,6 +171,15 @@ impl CoreRuntime {
         })?;
         let target = self
             .read_address_control_target(&head.context_runtime_id, &head.native_conversation_id);
+        let external_target = target.as_ref().ok().and_then(|target| {
+            target.clone().map(|target| {
+                self.control_observation_target(
+                    &head.context_runtime_id,
+                    &head.conversation.id,
+                    target,
+                )
+            })
+        });
         let access =
             self.observe_control_target(&head.context_runtime_id, &head.conversation.id, target);
         head.native_can_send = runtime_enabled;
@@ -183,9 +192,13 @@ impl CoreRuntime {
                 input_access: head.input_access,
                 can_send: admission.send.is_ok() && self.check_head_handoff(&head).is_ok(),
                 can_cancel: false,
-                can_switch: head.native_can_switch,
+                can_switch: head.native_can_switch
+                    && head.input_access != crate::conversation::InputAccess::ExternalQueue,
             },
             control_handoff: head.control_handoff,
+            external_controller: external_target
+                .as_ref()
+                .and_then(|target| self.control_observations.external_controller(target)),
         });
         Ok(Some(basis))
     }

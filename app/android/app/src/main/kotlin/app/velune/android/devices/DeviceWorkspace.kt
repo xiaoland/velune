@@ -438,7 +438,7 @@ class DeviceWorkspace internal constructor(
                             check(value in current.menuProjectChoices())
                             ConversationOrganizationChange.MoveToProject(checkNotNull(value))
                         } else checkNotNull(action.change)
-                        val observed = action == SessionManagementAction.MarkRead || action == SessionManagementAction.MarkUnread
+                        val observed = action == SessionManagementAction.MarkRead
                         application.organizeConversations(listOf(identity.browserReference(observed)), change)
                             .managementFeedback()
                     }
@@ -489,10 +489,10 @@ class DeviceWorkspace internal constructor(
         }
     }
 
-    internal suspend fun acknowledgeDisplayedRead(reference: ConversationReference) = scope.async {
+    internal suspend fun acknowledgeDisplayedRead(reference: ConversationReference, visitStarted: Long) = scope.async {
         listRefresh.withLock {
             prepareBrowser(requestedBrowser)
-            val receipt = hub.requests.markDisplayedRead(peer, reference)
+            val receipt = hub.requests.markDisplayedRead(peer, reference, visitStarted)
             val status = receipt.items.firstOrNull()?.status
             check(status != OrganizationItemStatus.NotAttempted) { L10n.text("此会话尚未处理") }
             status?.managementFailure()?.let { return@withLock it }

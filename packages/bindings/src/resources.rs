@@ -186,7 +186,17 @@ impl VeluneApplication {
         )
     }
     pub fn resource_catalog(&self) -> Result<ResourceCatalogSnapshot, BindingError> {
-        request!(self, "resource_catalog", ReadResourceCatalog)
+        let attempt = self
+            .resource_catalog_install
+            .lock()
+            .map_err(|_| BindingError::closed())?
+            .begin();
+        let snapshot = request!(self, "resource_catalog", ReadResourceCatalog)?;
+        self.resource_catalog_install
+            .lock()
+            .map_err(|_| BindingError::closed())?
+            .install(attempt, &snapshot)?;
+        Ok(snapshot)
     }
     pub fn assembly_rules(&self) -> Result<Vec<AssemblyRule>, BindingError> {
         request!(self, "assembly_rules", ReadAssemblyRules)
@@ -335,4 +345,95 @@ pub fn git_resource_state(
     commit: String,
 ) -> GitResourceState {
     index.state(current.as_ref(), &directory, &commit)
+}
+
+/// Shared by all views of one backend. A host restart starts a new epoch;
+/// late responses from the previous epoch cannot displace a newer result.
+#[derive(Default)]
+pub(super) struct CatalogInstall {
+    requested: u64,
+    installed_attempt: u64,
+    epoch: String,
+    version: u64,
+    retired_epochs: std::collections::BTreeSet<String>,
+}
+
+impl CatalogInstall {
+    pub(super) fn begin(&mut self) -> u64 {
+        self.requested += 1;
+        self.requested
+    }
+
+    fn install(
+        &mut self,
+        attempt: u64,
+        snapshot: &ResourceCatalogSnapshot,
+    ) -> Result<(), BindingError> {
+        self.install_version(
+            attempt,
+            &snapshot.observation_epoch,
+            snapshot.observation_version,
+        )
+    }
+
+    pub(super) fn install_version(
+        &mut self,
+        attempt: u64,
+        epoch: &str,
+        version: u64,
+    ) -> Result<(), BindingError> {
+        if self.retired_epochs.contains(epoch)
+            || (epoch == self.epoch && version < self.version)
+            || (epoch != self.epoch && attempt < self.installed_attempt)
+        {
+            return Err(Failure::new(FailureClass::Stale, "目录已更新，请重新读取").into());
+        }
+        self.installed_attempt = self.installed_attempt.max(attempt);
+        if self.epoch != epoch && !self.epoch.is_empty() {
+            self.retired_epochs.insert(self.epoch.clone());
+        }
+        self.epoch = epoch.to_owned();
+        self.version = version;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod catalog_install_tests {
+    use super::*;
+
+    fn snapshot(epoch: &str, version: u64) -> ResourceCatalogSnapshot {
+        ResourceCatalogSnapshot {
+            templates: vec![],
+            statuses: vec![],
+            unmanaged: vec![],
+            runtimes: vec![],
+            rules: vec![],
+            observation_epoch: epoch.into(),
+            observation_version: version,
+            sources: vec![],
+            sync_observations: vec![],
+        }
+    }
+
+    #[test]
+    fn resource_observation_rejects_late_host_versions_and_epochs() {
+        let mut install = CatalogInstall::default();
+        let old = install.begin();
+        let new = install.begin();
+        install.install(new, &snapshot("host", 2)).unwrap();
+        assert!(install.install(old, &snapshot("host", 1)).is_err());
+        let before_restart = install.begin();
+        let after_restart = install.begin();
+        let late_old = install.begin();
+        install
+            .install(after_restart, &snapshot("restarted", 1))
+            .unwrap();
+        assert!(
+            install
+                .install(before_restart, &snapshot("host", 3))
+                .is_err()
+        );
+        assert!(install.install(late_old, &snapshot("host", 4)).is_err());
+    }
 }

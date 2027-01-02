@@ -16,6 +16,7 @@ fn pi_message_mutation_preconditions(test_deletion: bool) {
         ("missing-frame", false, None),
         ("wrong-identity", false, None),
         ("unchanged", false, None),
+        ("compaction", false, None),
         ("user", false, None),
         ("stable", false, None),
         ("unchanged", true, None),
@@ -42,6 +43,7 @@ fn pi_message_mutation_preconditions(test_deletion: bool) {
             "pi:synthetic:user:0".into()
         };
         let view = core.current_snapshot().unwrap();
+        assert_pi_mutation_plan(core, &view, &user_id, deletion);
         let recorded = view
             .transcript_turns
             .iter()
@@ -128,7 +130,7 @@ fn pi_message_mutation_preconditions(test_deletion: bool) {
                 admitted
             }
         } else {
-            core.edit_message_with_revision(
+            core.edit_message_for_test(
                 "pi",
                 &addressed,
                 &user_id,
@@ -160,7 +162,9 @@ fn pi_message_mutation_preconditions(test_deletion: bool) {
                 !root.join("control.log").exists(),
                 "invalid snapshot authorized branch or send"
             );
-        } else if mode == "unchanged" || (mode == "stable" && deletion.is_none()) {
+        } else if matches!(mode, "unchanged" | "compaction")
+            || (mode == "stable" && deletion.is_none())
+        {
             assert!(
                 result.is_ok(),
                 "unchanged history edit failed (linked={linked}, deletion={deletion:?}): {:?}",
@@ -293,6 +297,67 @@ fn pi_message_mutation_preconditions(test_deletion: bool) {
     }
 }
 
+fn assert_pi_mutation_plan(
+    core: &CoreRuntime,
+    view: &ConversationSnapshot,
+    user_id: &str,
+    deletion: Option<bool>,
+) {
+    let editable = view
+        .follow_up
+        .editable
+        .iter()
+        .find(|choice| choice.message_id == user_id)
+        .unwrap();
+    assert!(editable.in_place);
+    assert_eq!(
+        core.mcp_editing_runtime(view, user_id, EditPlacement::InPlace)
+            .unwrap(),
+        "pi"
+    );
+    if let Some(truncate) = deletion {
+        assert!(if truncate {
+            editable.delete_following
+        } else {
+            editable.delete_only
+        });
+    }
+}
+
+fn synthetic_pi_history(mode: &str, root: &Path) -> serde_json::Value {
+    let mut history = json!({"cwd":root,"messages":[
+        {"id":"pi:synthetic:prefix-user:0","role":"user","content":"retained prompt"},
+        {"id":"pi:synthetic:prefix-reply:0","role":"assistant","content":"retained reply","stopReason":"stop"},
+        {"id":"pi:synthetic:user:0","role":"user","content":"original"},
+        {"id":"pi:synthetic:reply:0","role":"assistant","provider":"synthetic","model":"alpha","content":"stable reply","stopReason":"stop"},
+        {"id":"pi:synthetic:future-user:0","role":"user","content":"discarded future prompt"},
+        {"id":"pi:synthetic:future-reply:0","role":"assistant","content":"discarded future reply","stopReason":"stop"}
+    ]});
+    if mode == "compaction" {
+        history["messages"].as_array_mut().unwrap().insert(
+            2,
+            json!({"id":"pi:synthetic:compact:0","role":"compactionSummary","summary":"retained context"}),
+        );
+    }
+    if mode == "fallback" {
+        history["messages"].as_array_mut().unwrap().drain(..2);
+        history["messages"][0].as_object_mut().unwrap().remove("id");
+    }
+    if mode.starts_with("resend") {
+        history["messages"] = json!([
+            history["messages"][0].clone(),
+            history["messages"][1].clone(),
+            history["messages"][2].clone(),
+            {"id":"pi:synthetic:retry:0","role":"assistant","content":[],"stopReason":"error","errorMessage":"first failed attempt"},
+            {"id":"pi:synthetic:failure:0","role":"assistant","content":[],"stopReason":"error","errorMessage":"final failure"}
+        ]);
+        if mode == "resend-first" {
+            history["messages"].as_array_mut().unwrap().drain(..2);
+        }
+    }
+    history
+}
+
 pub(super) fn prepare_mutation(
     mode: &str,
     linked: bool,
@@ -328,26 +393,7 @@ else: os.execv('/usr/bin/python3',['/usr/bin/python3']+sys.argv[1:])
                 {"id":"pi:sealed:user:0","role":"user","content":"sealed prompt"},
                 {"id":"pi:sealed:reply:0","role":"assistant","content":"sealed reply","stopReason":"stop"}
             ]}).to_string()).unwrap();
-    let mut history = json!({"cwd":root,"messages":[
-        {"id":"pi:synthetic:prefix-user:0","role":"user","content":"retained prompt"},
-        {"id":"pi:synthetic:prefix-reply:0","role":"assistant","content":"retained reply","stopReason":"stop"},
-        {"id":"pi:synthetic:user:0","role":"user","content":"original"},
-        {"id":"pi:synthetic:reply:0","role":"assistant","provider":"synthetic","model":"alpha","content":"stable reply","stopReason":"stop"},
-        {"id":"pi:synthetic:future-user:0","role":"user","content":"discarded future prompt"},
-        {"id":"pi:synthetic:future-reply:0","role":"assistant","content":"discarded future reply","stopReason":"stop"}
-    ]});
-    if mode.starts_with("resend") {
-        history["messages"] = json!([
-            history["messages"][0].clone(),
-            history["messages"][1].clone(),
-            history["messages"][2].clone(),
-            {"id":"pi:synthetic:retry:0","role":"assistant","content":[],"stopReason":"error","errorMessage":"first failed attempt"},
-            {"id":"pi:synthetic:failure:0","role":"assistant","content":[],"stopReason":"error","errorMessage":"final failure"}
-        ]);
-        if mode == "resend-first" {
-            history["messages"].as_array_mut().unwrap().drain(..2);
-        }
-    }
+    let history = synthetic_pi_history(mode, &root);
     std::fs::write(root.join("history.json"), history.to_string()).unwrap();
     std::fs::write(root.join("mode"), mode).unwrap();
     std::fs::write(root.join("pi_sessions.mjs"), r#"
@@ -355,10 +401,14 @@ import json,pathlib,sys
 root=pathlib.Path(__file__).parent
 if '--inspect-session' in sys.argv:
     source=sys.argv[sys.argv.index('--inspect-session')+1]
-    history=json.loads(root.joinpath('sealed-history.json' if source==str(root/'sealed.jsonl') else 'history.json').read_text())
+    source_history='sealed-history.json' if source==str(root/'sealed.jsonl') else 'history.json'
+    if source==str(root/'replacement.jsonl'): source_history='replacement-history.json'
+    history=json.loads(root.joinpath(source_history).read_text())
     if '--with-summary' in sys.argv:
         history['summary']={'path':source,'cwd':str(root),'name':'Synthetic'}
     print(json.dumps(history))
+elif '--export-context' in sys.argv:
+    print(json.dumps({'messages':[]}))
 elif '--delete-message' in sys.argv:
     request=json.load(sys.stdin)
     history=json.loads(root.joinpath('history.json').read_text())
@@ -371,17 +421,26 @@ elif '--delete-message' in sys.argv:
 else:
     json.load(sys.stdin)
     files=[{'path':str(root/name),'sessionId':identity,'size':'1','mtimeNs':'1','cwd':str(root)} for name,identity in [('session.jsonl','synthetic'),('sealed.jsonl','sealed')]]
+    if (root/'replacement.jsonl').exists():
+        files.append({'path':str(root/'replacement.jsonl'),'sessionId':'replacement','size':'1','mtimeNs':'1','cwd':str(root)})
     print(json.dumps({'contractVersion':3,'files':files,'sessions':[{'path':f['path'],'cwd':str(root),'name':'Synthetic'} for f in files]}))
 "#).unwrap();
     std::fs::write(root.join("pi_rpc.mjs"), r#"
 import json,pathlib,sys
 root=pathlib.Path(__file__).parent
 if '--validate' in sys.argv: sys.exit(0)
-history=json.loads((root/'history.json').read_text())
 mode=(root/'mode').read_text()
+session_file=root/'session.jsonl'
+history_file=root/'history.json'
+if mode=='fallback' and '--session' not in sys.argv:
+    session_file=root/'replacement.jsonl'
+    session_file.write_text('replacement membership marker')
+    history_file=root/'replacement-history.json'
+    history_file.write_text(json.dumps({'cwd':str(root),'messages':[]}))
+history=json.loads(history_file.read_text())
 if mode in ('user','stable'):
     history['messages'][2 if mode=='user' else 3]['content']='external change'
-    (root/'history.json').write_text(json.dumps(history))
+    history_file.write_text(json.dumps(history))
 def emit(value): print(json.dumps(value),flush=True)
 def status(key,value): emit({'type':'extension_ui_request','method':'setStatus','statusKey':key,'statusText':json.dumps(value)})
 emit({'type':'extension_error','extensionPath':'synthetic.ts','event':'session_start','error':'synthetic startup diagnostic'})
@@ -399,7 +458,7 @@ for line in sys.stdin:
             messages=history['messages']
             frame={'requestId':token,'snapshotVersion':1,'messages':messages,
                    'messageIds':[m['id'] for m in messages],'identityConfirmations':[],
-                   'sessionFile':str(root/'session.jsonl'),'name':'Synthetic','cwd':history['cwd']}
+                   'sessionFile':str(session_file),'name':'Synthetic','cwd':history['cwd']}
             if mode=='wrong-token': frame['requestId']='stale-'+token
             if mode=='wrong-identity': frame['messageIds'][0]='foreign-user'
             if mode!='missing-frame': status('velune.session-metadata',frame)
@@ -411,14 +470,14 @@ for line in sys.stdin:
             with (root/'control.log').open('a') as f: f.write('branch\n')
             boundary=next(i for i,m in enumerate(history['messages']) if m['id'].split(':')[-2]==text.split(' ',1)[1])
             history['messages']=history['messages'][:boundary]
-            (root/'history.json').write_text(json.dumps(history))
+            history_file.write_text(json.dumps(history))
             status('velune.rewind',{'entryId':text.split(' ',1)[1]})
             data={'disposition':'handled'}
         else:
             with (root/'control.log').open('a') as f: f.write('send\n')
             message={'id':'pi:synthetic:replacement:0','role':'user','content':text}
             history['messages'].append(message)
-            (root/'history.json').write_text(json.dumps(history))
+            history_file.write_text(json.dumps(history))
             emit({'type':'agent_start'})
             emit({'type':'message_start','message':message})
             emit({'type':'message_end','message':message})
@@ -428,7 +487,7 @@ for line in sys.stdin:
                 if (root/'success').exists():
                     answer={'id':'pi:synthetic:answer:0','role':'assistant','content':'answer','stopReason':'stop'}
                     history['messages'].append(answer)
-                    (root/'history.json').write_text(json.dumps(history))
+                    history_file.write_text(json.dumps(history))
                     emit({'type':'message_start','message':answer})
                     emit({'type':'message_end','message':answer})
                     emit({'type':'agent_settled'})
@@ -441,12 +500,12 @@ for line in sys.stdin:
                     if entry=='retry':
                         emit({'type':'auto_retry_start','attempt':1,'maxAttempts':2,'errorMessage':'retry','delayMs':10})
                         emit({'type':'agent_start'})
-                (root/'history.json').write_text(json.dumps(history))
+                history_file.write_text(json.dumps(history))
                 emit({'type':'auto_retry_end','success':False,'finalError':'failure'})
                 emit({'type':'agent_settled'})
                 continue
 
-    elif kind=='get_state': data={'sessionFile':str(root/'session.jsonl'),'sessionName':'Synthetic'}
+    elif kind=='get_state': data={'sessionFile':str(session_file),'sessionName':'Synthetic'}
     elif kind=='get_messages': data={'messages':history['messages']}
     emit({'type':'response','id':request['id'],'command':kind,'success':True,'data':data})
 "#).unwrap();
@@ -676,7 +735,7 @@ fn edit_admission_resends_a_user_message_after_its_identity_is_confirmed() {
         },
     );
     core.session.set_history(confirmed);
-    core.edit_message_with_revision(
+    core.edit_message_for_test(
         "pi",
         &id,
         temporary,

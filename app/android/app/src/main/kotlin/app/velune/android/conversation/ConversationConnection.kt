@@ -23,10 +23,10 @@ internal data class ConversationConnection(
         ConversationDeviceIndicator.COMPUTER -> null
         ConversationDeviceIndicator.RECONNECTING -> L10n.text("正在重新连接")
         ConversationDeviceIndicator.RETRY -> L10n.text("暂时无法连接设备")
-        ConversationDeviceIndicator.OFFLINE -> L10n.text("手机未联网，联网后可发送")
+        ConversationDeviceIndicator.OFFLINE -> L10n.text("手机未联网")
     }
 
-    val inputUnavailable: Boolean get() = indicator == ConversationDeviceIndicator.OFFLINE
+    val canDefer: Boolean get() = interrupted && terminal == null
 }
 
 internal fun conversationConnection(

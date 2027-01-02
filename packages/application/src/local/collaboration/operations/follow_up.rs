@@ -125,6 +125,7 @@ impl CoreRuntime {
         let position = self.session.send_queue.push_mcp(
             id.clone(),
             TurnRequest {
+                question_id: None,
                 submission_id: None,
                 cohub_source: velune_agent_runtime::cohub::CohubPromptSource::PublicApi,
                 source_runtime_id,

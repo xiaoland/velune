@@ -164,6 +164,7 @@ impl Peer<'_> {
 
     pub(super) fn insert(&self, text: &str) -> Command {
         Command::SteerTurn {
+            submission_id: None,
             runtime_id: RUNTIME_ID.into(),
             conversation_id: self.id.clone(),
             target_runtime_id: None,
@@ -386,6 +387,7 @@ fn start_with_steer(runtime: &Runtime) -> (Peer<'_>, Value, Value) {
     let first = peer.start_turn("insert");
     peer.fence();
     let receipt = peer.begin(Command::SteerTurn {
+        submission_id: None,
         runtime_id: RUNTIME_ID.into(),
         conversation_id: peer.id.clone(),
         target_runtime_id: None,
@@ -428,9 +430,8 @@ fn check_input_results(mut peer: Peer, expected: SteerResult) {
     let second = &snapshot.transcript_turns[1];
     assert_ne!(first.user_message_id, second.user_message_id);
     assert!(!first.is_running && !second.is_running);
-    // The Pi peer supplies no journal endpoint. Native forks stay unavailable
-    // until an authoritative sync, exercised by check-pi-executions.mjs.
-    let forkable = peer.runtime.kind != velune_conversation::RuntimeKind::Pi;
+    // A missing native endpoint does not hide forking. The plan asks for a
+    // fresh read, which verifies the execution before copying or rebuilding.
     match expected {
         SteerResult::SharedAnswer => {
             assert_eq!(first.outcome, None);
@@ -440,13 +441,13 @@ fn check_input_results(mut peer: Peer, expected: SteerResult) {
         }
         SteerResult::LaterFailure => {
             assert_eq!(first.outcome, Some(TurnOutcome::Completed));
-            assert_eq!(first.can_fork, forkable);
+            assert!(first.can_fork);
             assert!(first.last_reply().is_some());
             assert_eq!(second.outcome, Some(TurnOutcome::Failed));
             assert!(second.last_reply().is_none());
         }
     }
-    assert_eq!(second.can_fork, forkable);
+    assert!(second.can_fork);
     peer.done();
 }
 

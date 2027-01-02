@@ -139,7 +139,7 @@ import VeluneBindings
         let button = DeviceLink(title, note: note, symbol: intent == .createInvitation ? "qrcode" : "link.badge.plus") { [weak self] in
             self?.select(intent)
         }
-        body.add(ToolUI.row(button))
+        body.add(button)
     }
 
     private func showInvitation(_ invitation: BindingRemoteInvitation) {

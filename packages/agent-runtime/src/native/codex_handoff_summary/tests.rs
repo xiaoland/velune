@@ -115,3 +115,46 @@ fn post_fork_dispatch_error_keeps_failed_job_and_maybe_exists_receipt() {
         Some("synthetic-fork")
     );
 }
+
+#[test]
+#[ignore = "requires VELUNE_TEST_CODEX pointing to the installed Codex"]
+fn compaction_overrides_start_the_installed_codex() {
+    use std::io::{BufRead as _, BufReader, Write as _};
+    let binary = std::env::var_os("VELUNE_TEST_CODEX").expect("VELUNE_TEST_CODEX");
+    let home = std::env::temp_dir().join(format!("velune-codex-overrides-{}", std::process::id()));
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::write(
+        home.join("config.toml"),
+        "[model_providers.custom]\nname = \"Custom\"\nbase_url = \"http://127.0.0.1:9/v1\"\nwire_api = \"responses\"\n",
+    )
+    .unwrap();
+    let config = json!({"openai_base_url":"http://127.0.0.1:9/v1"});
+    for source in ["openai", "custom"] {
+        let (_, overrides) = compaction_provider(source, 1, &config);
+        let mut child = std::process::Command::new(&binary)
+            .arg("app-server")
+            .args(overrides)
+            .env("CODEX_HOME", &home)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut input = child.stdin.take().unwrap();
+        let _ = writeln!(
+            input,
+            "{}",
+            json!({"id":1,"method":"initialize","params":{"clientInfo":{"name":"velune","version":"0"}}})
+        );
+        let mut line = String::new();
+        BufReader::new(child.stdout.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(
+            line.contains("\"result\""),
+            "{source}: Codex rejected the compaction overrides: {line}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(home);
+}

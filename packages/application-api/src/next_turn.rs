@@ -271,10 +271,163 @@ pub fn resolve_next_turn(input: NextTurnInput) -> NextTurn {
     resolve_next_turn_with_source(input).0
 }
 
+fn identify_saved_choices(input: &mut NextTurnInput, catalog: &models::Catalog) {
+    let policy = match &mut input.new_conversation {
+        NewConversationChoice::Chosen { choice } => Some(choice),
+        NewConversationChoice::LastChosen => None,
+    };
+    for saved in input
+        .kept
+        .as_mut()
+        .into_iter()
+        .chain(
+            input
+                .runtime_choices
+                .as_mut()
+                .map(|saved| &mut saved.last_chosen),
+        )
+        .chain(policy)
+    {
+        catalog.identify_saved(saved);
+    }
+    for settings in &mut input.turn_settings {
+        identify_saved_settings(settings, catalog);
+    }
+}
+
+fn identify_saved_settings(settings: &mut TurnSettings, catalog: &models::Catalog) {
+    let mut choice = TurnChoice {
+        model: settings.model_selection.clone(),
+        ..Default::default()
+    };
+    catalog.identify_saved(&mut choice);
+    settings.model_selection = choice.model;
+}
+
+/// Match saved selections with the same rule used by the execution planner.
+#[uniffi::export]
+pub fn identify_runtime_model(
+    selection: Option<ModelSelection>,
+    models: Vec<RuntimeModel>,
+) -> Option<ModelSelection> {
+    let mut choice = TurnChoice {
+        model: selection,
+        ..Default::default()
+    };
+    models::Catalog::Observed(models).identify_saved(&mut choice);
+    choice.model
+}
+
+/// Find the entry corresponding to a saved choice, including legacy native choices.
+#[uniffi::export]
+pub fn runtime_model_entry(
+    selection: Option<ModelSelection>,
+    models: Vec<RuntimeModel>,
+) -> Option<RuntimeModel> {
+    let selection = identify_runtime_model(selection, models.clone())?;
+    models
+        .into_iter()
+        .find(|model| model.selection == selection)
+}
+
+/// A client that could not reach the host can retain display evidence but cannot
+/// rely on its former freshness to reject a saved choice.
+#[uniffi::export]
+pub fn retain_runtime_model_observation(
+    observation: Option<crate::RuntimeModelCatalog>,
+) -> crate::RuntimeModelCatalog {
+    let mut observation = observation.unwrap_or_default();
+    observation.attempt = None;
+    if let Some(known) = &mut observation.last_good {
+        known.fresh = false;
+    }
+    observation
+}
+
+pub(crate) fn apply_model_observation(
+    input: &mut NextTurnInput,
+    observation: Option<crate::RuntimeModelCatalog>,
+) -> (Option<Vec<RuntimeModel>>, &'static str) {
+    let Some(observation) = observation else {
+        let state = match input.catalog.as_deref() {
+            None => "unrequested",
+            Some([]) => "empty",
+            Some(_) => "ready",
+        };
+        return (None, state);
+    };
+    let status = crate::runtime_model_status(Some(observation.clone()));
+    input.catalog = observation.fresh_models().map(<[_]>::to_vec);
+    let retained = Some(
+        observation
+            .last_good
+            .map(|known| known.models)
+            .unwrap_or_default(),
+    );
+    if input.catalog.is_none()
+        && let Some(models) = &retained
+    {
+        input.known_efforts = None;
+        identify_saved_choices(input, &models::Catalog::Observed(models.clone()));
+    }
+    (
+        retained,
+        match status {
+            crate::RuntimeModelStatus::Unread => "unrequested",
+            crate::RuntimeModelStatus::Reading => "loading",
+            crate::RuntimeModelStatus::Failed => "failed",
+            crate::RuntimeModelStatus::Retained => "retained",
+            crate::RuntimeModelStatus::Empty => "empty",
+            crate::RuntimeModelStatus::Ready => "ready",
+        },
+    )
+}
+
+pub(crate) fn display_retained_models(next: &mut NextTurn, retained: Option<Vec<RuntimeModel>>) {
+    if let Some(models) = retained {
+        if let Some(offered) = models
+            .iter()
+            .find(|offered| Some(&offered.selection) == next.model.as_ref())
+        {
+            next.model_name = Some(offered.name.clone());
+        }
+        next.models = models;
+    }
+}
+
+#[uniffi::export]
+pub fn resolve_observed_next_turn(
+    mut input: NextTurnInput,
+    observation: Option<crate::RuntimeModelCatalog>,
+) -> NextTurn {
+    let (retained, _) = apply_model_observation(&mut input, observation);
+    let mut next = resolve_next_turn(input);
+    display_retained_models(&mut next, retained);
+    next
+}
+
+#[uniffi::export]
+pub fn resolve_observed_history_turn(
+    mut input: NextTurnInput,
+    mut original: Option<TurnSettings>,
+    observation: Option<crate::RuntimeModelCatalog>,
+) -> NextTurn {
+    let (retained, _) = apply_model_observation(&mut input, observation);
+    if let Some(original) = &mut original
+        && let Some(models) = &retained
+    {
+        identify_saved_settings(original, &models::Catalog::Observed(models.clone()));
+    }
+    let mut next = resolve_history_turn(input, original);
+    display_retained_models(&mut next, retained);
+    next
+}
+
 pub(crate) fn resolve_next_turn_with_source(mut input: NextTurnInput) -> (NextTurn, ModelSource) {
     let catalog_observed = input.catalog.is_some();
     let catalog =
         models::Catalog::for_target(input.catalog.take(), &input.providers, &input.routes);
+    identify_saved_choices(&mut input, &catalog);
     let permission_options = input.permission_options.take().or_else(|| {
         input
             .runtime_type
@@ -585,5 +738,7 @@ pub fn resolve_reasoning_effort(
         .or_else(|| levels.get(levels.len().saturating_sub(1) / 2).cloned())
 }
 
+#[cfg(test)]
+mod observation_tests;
 #[cfg(test)]
 pub(crate) mod tests;

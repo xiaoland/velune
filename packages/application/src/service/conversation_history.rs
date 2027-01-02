@@ -9,6 +9,7 @@ use crate::{
     local::{
         CoreRuntime, Focus, Login,
         conversation_history::{ConversationRead, LoadedConversationHistory},
+        live::SourceRefreshOutcome,
     },
 };
 use std::{
@@ -34,6 +35,15 @@ struct PendingHistory {
     context: Option<ExecutionContext>,
     purpose: HistoryPurpose,
     reply: HistoryReplies,
+    refresh_read: bool,
+    read_generation: Option<u64>,
+    source_generation: Option<u64>,
+    joined_refreshes: Vec<JoinedRefresh>,
+}
+
+struct JoinedRefresh {
+    view_created: u64,
+    request: StartHistoryRequest,
 }
 
 pub(super) struct StartHistoryRequest {
@@ -240,6 +250,7 @@ impl Owner {
                     }
                 }
                 Err(error) => {
+                    self.postpone_source_request(&request);
                     request.reply.send(Err(Failure::from(error)));
                     return;
                 }
@@ -260,6 +271,7 @@ impl Owner {
                 return;
             }
             Err(error) => {
+                self.postpone_source_request(&request);
                 request.reply.send(Err(Failure::from(error)));
                 return;
             }
@@ -296,11 +308,23 @@ impl Owner {
         self.start_history_read(request);
     }
 
+    fn postpone_source_request(&mut self, request: &StartHistoryRequest) {
+        if let HistoryPurpose::FollowSource(generation) = request.purpose {
+            self.application.runtime.settle_source_refresh_for(
+                &request.runtime_id,
+                &request.id,
+                generation,
+                SourceRefreshOutcome::Postponed,
+            );
+        }
+    }
+
     pub(super) fn finish_reaping_reads(&mut self) {
         for (created, request) in std::mem::take(&mut self.history_reads.reaping) {
             if self.views.is_current(&request.view, created) {
                 self.start_history(request);
             } else {
+                self.postpone_source_request(&request);
                 request
                     .reply
                     .send(Err(Failure::new(FailureClass::Stale, "会话视图已经关闭")));
@@ -397,10 +421,12 @@ impl Owner {
                 return;
             }
         }
+        let mut read_generation = None;
         let prepared = self.with_view(&view, remote, |application| {
             application
                 .runtime
                 .serve(Focus::Conversation(id.clone()), Login::Allows, |core| {
+                    read_generation = core.source_refresh_generation(&id);
                     if matches!(purpose, HistoryPurpose::Submit(_)) {
                         core.prepare_submission_history(&runtime_id, &id)
                     } else if let HistoryPurpose::BrowsePage { before, retain } = &purpose {
@@ -410,6 +436,8 @@ impl Owner {
                             before.as_deref(),
                             *retain,
                         )
+                    } else if source_generation.is_some() {
+                        core.prepare_source_refresh(&runtime_id, &id)
                     } else if is_refresh {
                         core.prepare_conversation_refresh(&runtime_id, &id)
                     } else if is_retry {
@@ -435,6 +463,25 @@ impl Owner {
                     .values_mut()
                     .find(|pending| pending.conversation_id == id)
                 {
+                    if in_flight.refresh_read
+                        && in_flight.runtime_id == runtime_id
+                        && !in_flight.invalidated
+                        && let Some(generation) = source_generation
+                    {
+                        // A refresh already validating this generation can also
+                        // satisfy the watch. A newer event needs its own read.
+                        if in_flight.read_generation == Some(generation) {
+                            in_flight.source_generation = Some(generation);
+                        } else {
+                            self.application.runtime.settle_source_refresh_for(
+                                &runtime_id,
+                                &id,
+                                generation,
+                                SourceRefreshOutcome::Postponed,
+                            );
+                        }
+                        return;
+                    }
                     self.history_reads.deferred.wait(
                         in_flight,
                         view_created,
@@ -451,6 +498,8 @@ impl Owner {
                     return;
                 }
                 let affected_ids = request.affected_ids();
+                let refresh_read =
+                    is_refresh || matches!(purpose, HistoryPurpose::ReadConversation);
                 let job = HistoryJob {
                     completion,
                     id: sequence,
@@ -466,9 +515,12 @@ impl Owner {
                 };
                 if !accepted {
                     if let Some(generation) = source_generation {
-                        self.with_view(&view, remote, |application| {
-                            application.runtime.fail_source_refresh(generation)
-                        });
+                        self.application.runtime.settle_source_refresh_for(
+                            &runtime_id,
+                            &id,
+                            generation,
+                            SourceRefreshOutcome::Postponed,
+                        );
                     }
                     reply.send(Err(Failure::new(
                         FailureClass::Unavailable,
@@ -491,14 +543,21 @@ impl Owner {
                         context,
                         purpose,
                         reply,
+                        refresh_read,
+                        read_generation,
+                        source_generation,
+                        joined_refreshes: Vec::new(),
                     },
                 );
             }
             Ok(ConversationRead::Ready(snapshot)) => {
                 if let Some(generation) = source_generation {
-                    self.with_view(&view, remote, |application| {
-                        application.runtime.fail_source_refresh(generation)
-                    });
+                    self.application.runtime.settle_source_refresh_for(
+                        &runtime_id,
+                        &id,
+                        generation,
+                        SourceRefreshOutcome::Postponed,
+                    );
                 }
                 let result = match purpose {
                     HistoryPurpose::ReadConversation => {
@@ -538,9 +597,12 @@ impl Owner {
                     purpose => purpose,
                 };
                 if let Some(generation) = source_generation {
-                    self.with_view(&view, remote, |application| {
-                        application.runtime.fail_source_refresh(generation)
-                    });
+                    self.application.runtime.settle_source_refresh_for(
+                        &runtime_id,
+                        &id,
+                        generation,
+                        SourceRefreshOutcome::Postponed,
+                    );
                 }
                 let result = match purpose {
                     HistoryPurpose::Retry(command) => self.execute(view, context, *command),
@@ -561,9 +623,12 @@ impl Owner {
             }
             Err(error) => {
                 if let Some(generation) = source_generation {
-                    self.with_view(&view, remote, |application| {
-                        application.runtime.fail_source_refresh(generation)
-                    });
+                    self.application.runtime.settle_source_refresh_for(
+                        &runtime_id,
+                        &id,
+                        generation,
+                        SourceRefreshOutcome::Postponed,
+                    );
                 }
                 reply.send(Err(Failure::from(error)));
             }
@@ -632,7 +697,7 @@ impl Owner {
             runtime_id,
             id,
             purpose: HistoryPurpose::FollowSource(generation),
-            reply: reply.into(),
+            reply: CommandReply::from(reply).into(),
             completion,
         });
     }

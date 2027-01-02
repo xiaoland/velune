@@ -100,6 +100,15 @@ extension DeviceDirectory {
         return trimmed.isEmpty ? contact.peerId : trimmed
     }
 
+    func defersActions(for model: ConversationModel) -> Bool {
+        guard !model.isNew, let id = model.snapshot?.conversation.id, let state,
+              let contact = state.contacts.first(where: { $0.peerId == model.peer }),
+              contact.hostsSessions, !contact.paused, case .confirmed = contact.confirmation,
+              state.controllers.first(where: { $0.peerId == model.peer })?.phase != .blocked else { return false }
+        return !isConnected(model.peer) || state.outbox.contains {
+            $0.peerId == model.peer && $0.conversationId == id && !$0.needsAttention
+        }
+    }
     func isConnected(_ peer: String) -> Bool {
         state?.contacts.first(where: { $0.peerId == peer })?.paused != true
             && state?.controllers.first(where: { $0.peerId == peer })?.phase == .connected

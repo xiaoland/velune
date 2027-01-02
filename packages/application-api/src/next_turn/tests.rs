@@ -1,7 +1,7 @@
 use super::*;
 use crate::{ModelRoute, ProviderModel, RoutingStrategy, RuntimeKind};
 
-fn native(id: &str) -> ModelSelection {
+pub(super) fn native(id: &str) -> ModelSelection {
     ModelSelection::Native {
         provider_id: None,
         model_id: id.into(),
@@ -14,7 +14,7 @@ fn managed(key: &str) -> ModelSelection {
     }
 }
 
-fn model(selection: ModelSelection, name: &str, efforts: &[&str]) -> RuntimeModel {
+pub(super) fn model(selection: ModelSelection, name: &str, efforts: &[&str]) -> RuntimeModel {
     RuntimeModel {
         selection,
         name: name.into(),
@@ -98,7 +98,10 @@ fn provider() -> ProviderSummary {
     }
 }
 
-fn input(catalog: Option<Vec<RuntimeModel>>, turns: Vec<TranscriptTurn>) -> NextTurnInput {
+pub(super) fn input(
+    catalog: Option<Vec<RuntimeModel>>,
+    turns: Vec<TranscriptTurn>,
+) -> NextTurnInput {
     let conversation_runtime_id = turns
         .last()
         .and_then(|turn| turn.settings.as_ref())
@@ -682,21 +685,10 @@ fn a_retired_last_choice_can_only_be_replaced_for_a_reusable_first_turn() {
         validated_managed_effort: None,
         history_input: None,
     };
-    let strict = crate::resolve_composer_plan(
-        source.clone(),
-        Default::default(),
-        crate::ComposerCatalog::Unrequested,
-        false,
-    )
-    .unwrap();
+    let strict =
+        crate::resolve_composer_plan(source.clone(), Default::default(), None, false).unwrap();
     assert!(strict.next.chosen_model_unavailable);
-    let plan = crate::resolve_composer_plan(
-        source,
-        Default::default(),
-        crate::ComposerCatalog::Unrequested,
-        true,
-    )
-    .unwrap();
+    let plan = crate::resolve_composer_plan(source, Default::default(), None, true).unwrap();
     assert_eq!(plan.next.model, Some(native("new")));
     assert_eq!(plan.choices.choices[0].choice.model, plan.next.model);
     assert_eq!(plan.next.choice.effort, None);

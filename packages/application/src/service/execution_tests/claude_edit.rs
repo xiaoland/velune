@@ -123,6 +123,7 @@ fn claude_cancelled_editor_does_not_lose_the_source_transcript_after_replacement
         execute(
             app,
             Command::EditMessage {
+                submission_id: None,
                 runtime_id: "synthetic".into(),
                 conversation_id: id.clone(),
                 message_id: message.id.clone(),
@@ -157,6 +158,7 @@ fn claude_cancelled_editor_does_not_lose_the_source_transcript_after_replacement
         topics: vec![],
         wait_ms: 500,
         conversations: vec![ConversationWatch {
+            observation_cursor: 0,
             runtime_id: "synthetic".into(),
             conversation_id: id.clone(),
             since: cursor,

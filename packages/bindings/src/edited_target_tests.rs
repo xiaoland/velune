@@ -67,6 +67,7 @@ fn edited_choices_are_published_only_after_the_edit_is_sent() {
             choices: choices("high"),
             expected_revision: None,
         }),
+        None,
     );
     assert!(failed.is_err());
     assert!(

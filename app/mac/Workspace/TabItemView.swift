@@ -187,19 +187,15 @@ import Combine
 
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
-    var hoverArea: NSTrackingArea?
+    private lazy var hover = HoverTracking(self, moved: { [weak self] in self?.trackClose($0) }, changed: { [weak self] inside in
+        self?.hovering = inside
+        if !inside { self?.closePointer = .outside }
+    })
 
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
-        if let hoverArea { removeTrackingArea(hoverArea) }
-        let area = NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .mouseMoved, .activeInActiveApp, .inVisibleRect], owner: self)
-        hoverArea = area
-        addTrackingArea(area)
+        hover.update()
     }
-
-    override func mouseEntered(with event: NSEvent) { hovering = true; trackClose(event) }
-    override func mouseMoved(with event: NSEvent) { trackClose(event) }
-    override func mouseExited(with event: NSEvent) { hovering = false; closePointer = .outside }
 
     func overClose(_ event: NSEvent) -> Bool {
         hovering && editor == nil && closeRect.insetBy(dx: -3, dy: -3).contains(convert(event.locationInWindow, from: nil))

@@ -53,10 +53,11 @@ extension ConversationStore {
             changeQueue(.discardUnknown(id: message.id, operationId: operation))
         }
     }
-    func resumeQueue() { guard inputSubmissionAllowed else { return }; changeQueue(.resume) }
+    func resumeQueue() { guard inputAccess == .editable else { return }; changeQueue(.resume) }
     @discardableResult
-    func changeQueue(_ operation: SendQueueOperation, submissionId: String? = nil, prepare: () -> Void = {},
-                             completion: ((Result<SnapshotResult, Error>) -> Void)? = nil) -> Bool {
+    func changeQueue(_ operation: SendQueueOperation, submissionId: String? = nil,
+                             beforeDispatch: (@Sendable () throws -> Void)? = nil, prepare: () -> Void = {},
+                             reportsFailure: Bool = true, completion: ((Result<SnapshotResult, Error>) -> Void)? = nil) -> Bool {
         guard !isPreview else { return false }
         guard let runtimeID = projectionRuntimeID, let conversationID = loadedConversationID else {
             recordProblem(L10n.text("请选择会话"), source: L10n.text(Operation.changeQueue.rawValue)); return false
@@ -65,12 +66,15 @@ extension ConversationStore {
             recordProblem(L10n.text("本地核心未配置"), source: L10n.text(Operation.changeQueue.rawValue)); return false
         }
         let scope = projectionScope()
-        return enqueueSnapshot(.changeQueue, { try transport.sendQueue(runtimeID: runtimeID, conversationID: conversationID, operation: operation, submissionId: submissionId) }, scope: scope, prepare: prepare, consumeReceipt: { [weak self] result in
+        return enqueueSnapshot(.changeQueue, {
+            try beforeDispatch?()
+            return try transport.sendQueue(runtimeID: runtimeID, conversationID: conversationID, operation: operation, submissionId: submissionId)
+        }, scope: scope, prepare: prepare, consumeReceipt: { [weak self] result in
             if case .failure(let error) = result, let self, generation == scope.storeGeneration,
                case .add(_, let target, _, _) = operation, target == nextTurnAgentID {
                 applyComposerTargetFailure(AppProblem.failure(error), permissionOnly: true)
             }
             completion?(result)
-        })
+        }, reportsFailure: reportsFailure)
     }
 }

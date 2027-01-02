@@ -206,8 +206,9 @@ impl CoreRuntime {
                 .remove(&runtime_id)
                 .expect("checked pending");
             if ok {
-                self.model_catalogs.borrow_mut().invalidate();
+                self.invalidate_model_catalog(&runtime_id);
                 self.invalidate_runtime_caches(&runtime_id);
+                self.invalidate_resource_sources(&runtime_id);
                 let status = cohub::inspect_auth(&config).ok();
                 return Ok(snapshot.progress(
                     &runtime_id,
@@ -269,8 +270,9 @@ impl CoreRuntime {
         let config = self.ensure_cohub_prepared(&runtime)?;
         let status = cohub::logout_auth(&config)
             .map_err(|error| RuntimeError::context("Cohub 退出登录", error))?;
-        self.model_catalogs.borrow_mut().invalidate();
+        self.invalidate_model_catalog(&runtime_id);
         self.invalidate_runtime_caches(&runtime_id);
+        self.invalidate_resource_sources(&runtime_id);
         Ok(status_from_cohub(&runtime_id, status))
     }
 }

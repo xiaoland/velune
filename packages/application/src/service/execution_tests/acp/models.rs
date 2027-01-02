@@ -193,6 +193,7 @@ fn acp_catalog_without_a_session_is_probed_behind_a_fetching_answer() {
                     conversation_id: None,
                     project: None,
                     model_id: None,
+                    mode: Default::default(),
                 },
             )
             .unwrap()
@@ -225,7 +226,11 @@ fn acp_catalog_without_a_session_is_probed_behind_a_fetching_answer() {
     };
     let cursor = watch(0).expect("initial cursor");
     let first = read();
-    assert!(first.models.is_empty() && first.refreshing, "{first:?}");
+    assert!(
+        first.retained_models().unwrap_or_default().is_empty() && first.attempt.is_some(),
+        "{first:?}"
+    );
+    assert!(first.last_good.is_none() && first.attempt.is_some());
     let deadline = Instant::now() + Duration::from_secs(15);
     while watch(cursor).is_none() {
         assert!(
@@ -235,11 +240,21 @@ fn acp_catalog_without_a_session_is_probed_behind_a_fetching_answer() {
     }
     let known = read();
     assert!(
-        !known.refreshing && known.observed_at_ms.is_some(),
+        !known.attempt.is_some()
+            && known
+                .last_good
+                .as_ref()
+                .map(|known| known.observed_at_ms)
+                .is_some()
+            && known.last_good.is_some(),
         "{known:?}"
     );
     assert!(
-        known.models.iter().any(|model| model.name == "Next"),
+        known
+            .retained_models()
+            .unwrap_or_default()
+            .iter()
+            .any(|model| model.name == "Next"),
         "{known:?}"
     );
 }
@@ -398,6 +413,7 @@ fn acp_catalog_survives_a_session_without_model_options() {
                     conversation_id: None,
                     project: None,
                     model_id: None,
+                    mode: Default::default(),
                 })
                 .unwrap()
             else {
@@ -416,13 +432,27 @@ fn acp_catalog_survives_a_session_without_model_options() {
         wait();
         let first = read();
         assert!(
-            first.models.iter().any(|model| model.name == "Next"),
+            first
+                .retained_models()
+                .unwrap_or_default()
+                .iter()
+                .any(|model| model.name == "Next"),
             "{first:?}"
         );
         peer.send("omit session selector").unwrap();
         wait();
         let next = read();
-        assert_eq!(next.models, first.models, "{kind:?}");
-        assert!(next.observed_at_ms.is_some(), "must reuse observed catalog");
+        assert_eq!(
+            next.retained_models().unwrap_or_default(),
+            first.retained_models().unwrap_or_default(),
+            "{kind:?}"
+        );
+        assert!(
+            next.last_good
+                .as_ref()
+                .map(|known| known.observed_at_ms)
+                .is_some(),
+            "must reuse observed catalog"
+        );
     }
 }

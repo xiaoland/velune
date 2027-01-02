@@ -124,61 +124,56 @@ extension ConversationSnapshot: TranscriptSource {
     var editableMessageIDs: Set<String> { Set(followUp.editable.map(\.messageId)) }
 }
 
-enum RuntimeModelCatalog: Equatable, Sendable {
-    case loading
-    case failed(String)
-    case ready([RuntimeModel])
-    case refreshing([RuntimeModel])
-    case refreshFailed(String, [RuntimeModel])
-    /// The last list the host read; its latest refresh failed. The line says so.
-    case stale([RuntimeModel], String)
+struct RuntimeModelCatalog: Equatable, Sendable {
+    var observation: VeluneBindings.RuntimeModelCatalog?
+    var transportFailure: String?
 
-    var composerCatalog: ComposerCatalog {
-        switch self {
-        case .loading: .loading(retained: nil)
-        case .failed: .failed(retained: nil)
-        case .ready(let models): .ready(models: models)
-        case .stale(let models, _): .failed(retained: models)
-        case .refreshing(let models): .loading(retained: models)
-        case .refreshFailed(_, let models): .failed(retained: models)
-        }
+    init(_ observation: VeluneBindings.RuntimeModelCatalog?, transportFailure: String? = nil) {
+        self.observation = observation
+        self.transportFailure = transportFailure
     }
 
-    var models: [RuntimeModel]? {
-        switch self {
-        case .ready(let models), .refreshing(let models), .refreshFailed(_, let models), .stale(let models, _): models
-        case .loading, .failed: nil
-        }
+    var planningObservation: VeluneBindings.RuntimeModelCatalog? {
+        transportFailure == nil ? observation : retainRuntimeModelObservation(observation: observation)
     }
-
-    var isLoading: Bool {
-        switch self { case .loading, .refreshing: true; default: false }
-    }
-
+    var models: [RuntimeModel]? { observation?.lastGood?.models }
+    var isLoading: Bool { transportFailure == nil && observation?.attempt != nil }
     var failure: String? {
-        switch self { case .failed(let detail), .refreshFailed(let detail, _): detail; default: nil }
+        transportFailure ?? observation?.failure.map { L10n.diagnostic($0.cause.message) }
     }
-
-    /// Secondary information next to a usable list.
     var staleNote: String? {
-        if case .stale(_, let note) = self { note } else { nil }
+        guard let known = observation?.lastGood else { return nil }
+        if let failure {
+            let time = Date(timeIntervalSince1970: Double(known.observedAtMs) / 1000).formatted(date: .abbreviated, time: .shortened)
+            return L10n.text("{0}：{1}", L10n.text("上次更新于 {0}，刷新失败", time), failure)
+        }
+        return !known.fresh && !isLoading ? L10n.text("显示上次读取的模型") : nil
+    }
+    var caption: String? {
+        if isLoading { return L10n.text("正在读取代理的模型…") }
+        if let staleNote { return staleNote }
+        if let failure { return L10n.text("无法读取代理的模型：{value}", failure) }
+        guard let models else { return L10n.text("尚未读取模型目录") }
+        return models.isEmpty ? L10n.text("代理未提供可选模型。") : nil
     }
 
-    /// What the host's snapshot says: shared by every client, so every client shows the same.
-    init(_ snapshot: VeluneBindings.RuntimeModelCatalog) {
-        if snapshot.refreshing {
-            self = .refreshing(snapshot.models)
-        } else if let failure = snapshot.refreshFailure {
-            if let at = snapshot.observedAtMs {
-                let time = Date(timeIntervalSince1970: Double(at) / 1000).formatted(date: .abbreviated, time: .shortened)
-                self = .stale(snapshot.models, L10n.text("上次更新于 {0}，刷新失败", time))
-            } else {
-                self = .refreshFailed(L10n.diagnostic(failure.message), snapshot.models)
-            }
-        } else {
-            self = .ready(snapshot.models)
-        }
+    static let unread = Self(nil)
+    static func preview(_ models: [RuntimeModel]) -> Self {
+        Self(.init(lastGood: .init(models: models, observedAtMs: 0, fresh: true)))
     }
+#if VELUNE_DEV_CHECKS
+    static let loading = Self(.init(attempt: 1))
+    static func ready(_ models: [RuntimeModel]) -> Self { preview(models) }
+    static func refreshing(_ models: [RuntimeModel]) -> Self {
+        Self(.init(attempt: 1, lastGood: .init(models: models, observedAtMs: 0, fresh: false)))
+    }
+    static func failed(_ message: String) -> Self {
+        Self(.init(failure: .init(cause: .init(message: message, code: "unavailable", phase: "application", currentRevision: nil, failureClass: .unavailable), atMs: 1)))
+    }
+    static func refreshFailed(_ message: String, _ models: [RuntimeModel]) -> Self {
+        Self(.init(lastGood: .init(models: models, observedAtMs: 0, fresh: false), failure: .init(cause: .init(message: message, code: "unavailable", phase: "application", currentRevision: nil, failureClass: .unavailable), atMs: 1)))
+    }
+#endif
 }
 
 struct ProviderComposition: Sendable, Equatable {

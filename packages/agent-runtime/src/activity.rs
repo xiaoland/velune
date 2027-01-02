@@ -12,6 +12,7 @@ mod claude_children;
 use claude_children::read_session_facts;
 mod tail;
 use tail::unfinished;
+pub(crate) use tail::{CodexTurnBoundary, codex_turn_boundary};
 pub use tail::{LastTurnFailure, last_turn_failed, scan_last_turn_failure};
 
 pub use claude_children::{ChildFacts, Notice, SessionFacts, claude_running_ids};

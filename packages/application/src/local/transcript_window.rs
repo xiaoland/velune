@@ -92,6 +92,11 @@ pub(super) fn merge_history<'a>(
     pages: impl Iterator<Item = &'a HistorySnapshot> + Clone,
 ) {
     use crate::conversation::ConversationTitle;
+    for page in pages.clone().filter(|page| page.legacy_codex) {
+        let confirmations =
+            super::legacy_history_identity::confirm_legacy_users(&recent.messages, &page.messages);
+        super::legacy_history_identity::apply_confirmations(recent, &confirmations);
+    }
     if !matches!(
         recent.conversation.title,
         ConversationTitle::Native(_) | ConversationTitle::Generated(_)

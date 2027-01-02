@@ -121,6 +121,9 @@ impl NativeSession {
             let record = session.rpc.receive("replay_detached", deadline)?;
             session.claude_receive_record(record)?;
         }
+        if session.claude_later_stopping() {
+            session.claude_cancel()?;
+        }
         for (_, request) in std::mem::take(&mut session.detached.live_settings) {
             match request["subtype"].as_str() {
                 Some("set_model") => session.claude.model_unconfirmed = true,
@@ -288,12 +291,18 @@ impl NativeSession {
                     Some("initialize") if frame["request"].get("hooks").is_some() => {
                         self.detached.initialization_id = id;
                     }
-                    Some("interrupt") => self.detached.interrupt_id = id,
+                    Some("interrupt") => {
+                        if frame["request"]["cancel_queued"] == true {
+                            self.claude_mark_later_stop();
+                        }
+                        self.detached.interrupt_id = id;
+                    }
                     Some(
                         "set_model"
                         | "set_permission_mode"
                         | "apply_flag_settings"
-                        | "get_settings",
+                        | "get_settings"
+                        | "cancel_async_message",
                     ) => {
                         if let Some(id) = id {
                             self.detached
@@ -309,6 +318,11 @@ impl NativeSession {
                     return Ok(());
                 };
                 if self.detached.replaying {
+                    if frame["priority"] == "later"
+                        && self.claude_replay_later(id, &frame["message"]["content"])
+                    {
+                        return Ok(());
+                    }
                     if frame["priority"] == "later" && self.claude.result_is_terminal {
                         self.claude_finish_received_result()?;
                     }
@@ -350,6 +364,11 @@ impl NativeSession {
         {
             let settings = &response["response"];
             match request["subtype"].as_str() {
+                Some("cancel_async_message") => {
+                    if let Some(id) = request["message_uuid"].as_str() {
+                        self.claude_later_cancel_receipt(id, settings);
+                    }
+                }
                 Some("set_model") => {
                     self.claude.model_unconfirmed =
                         settings["model"].as_str().is_none_or(str::is_empty);
@@ -384,8 +403,13 @@ impl NativeSession {
                 _ => {}
             }
         }
-        if interrupting && success && self.turn_running() {
-            self.stopping(false);
+        if interrupting && success {
+            if self.claude_later_stopping() {
+                self.claude_interrupt_receipt(&response["response"]);
+            }
+            if self.turn_running() {
+                self.stopping(false);
+            }
         }
     }
 

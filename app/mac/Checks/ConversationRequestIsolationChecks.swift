@@ -140,12 +140,19 @@ extension ConversationStore {
         device.composerInputs.poll(force: true)
         wait("composer authority for operation-owned promotion") { device.composerInputs.ownerID != nil && device.composerInputs.state != nil }
 
+        // A submission seals the saved input, so its binding must have reached the core.
+        func inputIsSaved(_ input: ComposerModel, in context: String) -> Bool {
+            let inputs = device.composerInputs
+            return inputs.inputID(for: context) == input.id && inputs.pendingBinding(context) == nil && !inputs.isDirty(input.id)
+        }
         let creating = ConversationStore(device: device)
         require(creating.createConversation(runtimeID: "synthetic-codex", cwd: home.path))
         let creationDraftID = creating.unsentContextID
         let creationInput = ComposerModel()
+        // Registration seals the saved original, so a submission must match its input.
+        creationInput.restoreSavedDraft(.init(text: "one created submission", attachments: []))
         device.composerInputs.bind(creationDraftID, input: creationInput)
-        wait("creation input binding") { device.composerInputs.inputID(for: creationDraftID) == creationInput.id }
+        wait("creation input binding") { inputIsSaved(creationInput, in: creationDraftID) }
         creating.checkAccess.started = true
         var creationEvents = 0, creationReceipts: [String?] = []
         let creationWatch = creating.composerEvents.sink { if case .created = $0 { creationEvents += 1 } }
@@ -177,18 +184,18 @@ extension ConversationStore {
         let submittedChoices = ComposerTargetChoices(runtimeId: "synthetic-codex", runtimeOwnerId: client.ownerID, choices: [], choiceEdited: true)
         let closedInput = ComposerModel()
         closedInput.restoreSavedDraft(.init(text: "closed-create", attachments: []))
-        client.bind(newEntry, input: closedInput)
-        wait("closed creation source binding") { client.inputID(for: newEntry) == closedInput.id }
-        client.captureTarget(closedInput.id, choices: submittedChoices)
         let closedCreation = ConversationStore(device: device)
         require(closedCreation.createConversation(runtimeID: "synthetic-codex", cwd: home.path))
+        let closedContext = closedCreation.unsentContextID
+        client.bind(closedContext, input: closedInput)
+        wait("closed creation source binding") { inputIsSaved(closedInput, in: closedContext) }
+        client.captureTarget(closedInput.id, choices: submittedChoices)
         var closedEvents = 0, closedReceipts: [String?] = []
         let closedWatch = closedCreation.composerEvents.sink { if case .created = $0 { closedEvents += 1 } }
         require(closedCreation.submit(.init(text: "closed-create", next: target), via: .send(input: closedInput)) {
             if case .accepted(let id, _) = $0 { closedReceipts.append(id) }
         } == .started)
-        closedInput.captureDraft().clearIfUnchanged()
-        client.consumeNewConversationInput(closedInput)
+        require(closedInput.isEmpty, "a started submission must clear its input at once")
         closedCreation.close()
         wait("closed created Send receipt") { !closedCreation.isLoading && !closedReceipts.isEmpty }
         guard let closedID = closedReceipts[0] else { throw TransportError.rejected("closed create lost identity") }
@@ -205,22 +212,17 @@ extension ConversationStore {
         let failureInput = ComposerModel()
         let failureText = "created-failure"
         failureInput.restoreSavedDraft(.init(text: failureText, attachments: []))
-        client.bind(newEntry, input: failureInput)
-        wait("failed creation source binding") { client.inputID(for: newEntry) == failureInput.id }
-        client.captureTarget(failureInput.id, choices: submittedChoices)
         let failedCreation = ConversationStore(device: device)
         require(failedCreation.createConversation(runtimeID: "synthetic-codex", cwd: home.path))
+        let failedContext = failedCreation.unsentContextID
+        client.bind(failedContext, input: failureInput)
+        wait("failed creation source binding") { inputIsSaved(failureInput, in: failedContext) }
+        client.captureTarget(failureInput.id, choices: submittedChoices)
         var failedID: String?, failedReceipts = 0
-        let submittedFailure = failureInput.captureDraft()
         require(failedCreation.submit(.init(text: failureText, next: target), via: .send(input: failureInput)) {
             guard case .interrupted(let createdID, _) = $0 else { return }
             failedID = createdID; failedReceipts += 1
-            precondition(submittedFailure.restoreIfUnchanged())
-            client.save(failureInput.id, draft: failureInput.savedDraft)
-            client.restoreConsumedNewConversationInput(failureInput, whileCreating: failedCreation, createdConversationID: createdID)
         } == .started, "created-failure Send must be admitted")
-        submittedFailure.clearIfUnchanged()
-        client.consumeNewConversationInput(failureInput)
         let untouchedNewInput = client.inputID(for: newEntry)
         failedCreation.close()
         wait("created then native Send rejection") { !failedCreation.checkAccess.isLoading && failedReceipts == 1 }
@@ -228,6 +230,7 @@ extension ConversationStore {
         wait("failed created input remains associated and saved") {
             client.state?.creations.contains { $0.conversationId == failedID && $0.inputId == failureInput.id.uuidString.lowercased() } == true
                 && client.pendingPromotions[failedID] == nil && !client.isDirty(failureInput.id)
+                && client.draft(failureInput.id)?.text == failureText
         }
         require(failedCreation.isUnsentConversation && failedCreation.loadedConversationID == failedCreation.unsentContextID, "closed failure must not reopen presentation")
         require(client.inputID(for: newEntry) == untouchedNewInput && untouchedNewInput != failureInput.id,

@@ -21,6 +21,12 @@ for line in sys.stdin:
                 while not (root / 'composed-release').exists():
                     if time.monotonic() >= deadline: sys.exit(2)
                     time.sleep(0.005)
+            if text == 'hold submission receipt':
+                (root / 'submission-hold-entered').touch()
+                deadline = time.monotonic() + 8
+                while not (root / 'submission-hold-release').exists():
+                    if time.monotonic() >= deadline: sys.exit(2)
+                    time.sleep(0.005)
             print(json.dumps(dict(lifecycle, state='started')), flush=True)
         if text in ('synthetic insert', 'synthetic queue insert'):
             (root / text.replace(' ', '-')).touch()

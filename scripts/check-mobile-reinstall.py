@@ -193,9 +193,11 @@ class ReinstallTest(unittest.TestCase):
                             # Exercise the fixture's build script even on hosts configured for remote builds.
                             "VELUNE_REMOTE_BUILD_HOST": "local",
                             "ANDROID_HOME": str(sdk), "VELUNE_DAILY_RT3_ADB": "fixture-rt3:5555",
-                            "VELUNE_DAILY_ANDROID_SIGNING_DIR": str(signing),
                             "VELUNE_DAILY_IPAD_DEVICE": "fixture-ipad", "VELUNE_DAILY_IPAD_TEAM": "fixture-team",
                             "FIXTURE_STATE": str(self.state)}
+        # Agents and plain shells run the installer without svc, so settings must also load from the checkout file.
+        self.environment.pop("VELUNE_DAILY_ANDROID_SIGNING_DIR", None)
+        (self.repo / ".svc.env.local").write_text(f"VELUNE_DAILY_ANDROID_SIGNING_DIR={signing}\n")
 
     @property
     def ledger(self):

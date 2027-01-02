@@ -204,7 +204,6 @@ impl PiProjection {
                 legacy_model = false;
             }
         }
-        self.history_synchronized = true;
         let mut confirmed: std::collections::BTreeSet<_> = snapshot
             .message_identity_confirmations
             .iter()
@@ -228,24 +227,24 @@ impl PiProjection {
         snapshot
             .message_identity_confirmations
             .retain(|confirmation| native_ids.contains(confirmation.current_id.as_str()));
-        retain_diagnostics(
-            &snapshot.messages,
-            &mut projected,
-            &snapshot.message_identity_confirmations,
-        );
-        if let Some(notice) = &self.compaction_notice {
-            if let Some(record) = snapshot.executions.record(&notice.id)
-                && record.kind == ExecutionKind::ContextMaintenance
+        // An end event can supply the exact entry before a cold read that has
+        // no live confirmations. Confirm only when that entry is present.
+        for (previous_id, native_id) in &self.pending_compactions {
+            if let Some(current_id) = native_id
+                .as_ref()
+                .filter(|id| native_ids.contains(id.as_str()))
+                && confirmed.insert(previous_id.clone())
             {
-                executions.records.push(record.clone());
-                if let Some(current) = &snapshot.executions.current
-                    && current.execution_id == record.id
-                {
-                    executions.current = Some(current.clone());
-                }
+                snapshot.message_identity_confirmations.push(
+                    crate::conversation::MessageIdentityConfirmation {
+                        previous_id: previous_id.clone(),
+                        current_id: current_id.clone(),
+                    },
+                );
             }
-            projected.push(notice.clone());
         }
+        self.retain_pending_compactions(&snapshot, &mut projected, &mut executions);
+        self.history_synchronized = !self.pending_compactions.values().any(Option::is_some);
         if ranges.is_some() {
             snapshot.executions = executions;
         } else {
@@ -296,6 +295,96 @@ impl PiProjection {
         refresh_title(&mut snapshot);
         snapshot.revision = snapshot.revision.saturating_add(1);
         self.snapshot = Some(snapshot);
+    }
+
+    fn retain_pending_compactions(
+        &mut self,
+        snapshot: &ConversationSnapshot,
+        projected: &mut Vec<Message>,
+        executions: &mut Executions,
+    ) {
+        // Only an explicit native confirmation can retire a live operation.
+        for confirmation in &snapshot.message_identity_confirmations {
+            if self
+                .pending_compactions
+                .remove(&confirmation.previous_id)
+                .is_some()
+                && self.active_compaction_id.as_ref() == Some(&confirmation.previous_id)
+            {
+                self.active_compaction_id = Some(confirmation.current_id.clone());
+            }
+        }
+        retain_local_messages(
+            &snapshot.messages,
+            projected,
+            &snapshot.message_identity_confirmations,
+            &self.pending_compactions,
+        );
+        if self.pending_compactions.is_empty() && self.active_compaction_id.is_none() {
+            return;
+        }
+        let positions: std::collections::HashMap<_, _> = projected
+            .iter()
+            .enumerate()
+            .map(|(position, message)| (message.id.as_str(), position))
+            .collect();
+        let mut previous = snapshot.executions.clone();
+        previous.confirm(&snapshot.message_identity_confirmations);
+        for mut record in previous.records {
+            let pending: Vec<_> = record
+                .message_ids
+                .iter()
+                .filter(|id| self.pending_compactions.contains_key(*id))
+                .cloned()
+                .collect();
+            if pending.is_empty()
+                && !self
+                    .active_compaction_id
+                    .as_ref()
+                    .is_some_and(|id| record.message_ids.contains(id))
+            {
+                continue;
+            }
+            let native = executions.records.iter_mut().find(|native| {
+                native
+                    .message_ids
+                    .iter()
+                    .any(|id| record.message_ids.contains(id))
+            });
+            let previous_execution_id = record.id.clone();
+            let execution_id = if let Some(native) = native {
+                if !pending.is_empty() {
+                    native.message_ids.extend(pending);
+                    native
+                        .message_ids
+                        .sort_by_key(|id| positions.get(id.as_str()).copied());
+                }
+                native.id.clone()
+            } else if !pending.is_empty() {
+                record.message_ids = pending;
+                let id = record.id.clone();
+                executions.records.push(record);
+                id
+            } else {
+                continue;
+            };
+            if let Some(current) = previous
+                .current
+                .as_ref()
+                .filter(|current| !current.ended && current.execution_id == previous_execution_id)
+            {
+                let mut current = current.clone();
+                current.execution_id = execution_id;
+                executions.current = Some(current);
+            }
+        }
+        executions.records.sort_by_key(|record| {
+            record
+                .message_ids
+                .first()
+                .and_then(|id| positions.get(id.as_str()))
+                .copied()
+        });
     }
 
     pub fn set_conversation(&mut self, conversation: ConversationSummary) {
@@ -406,6 +495,21 @@ pub(super) fn message_from_pi(message: &Value, fallback_id: String) -> Option<Me
                     .map_or_else(|| title.into(), |summary| format!("{title}\n\n{summary}")),
             });
         }
+        Some("compactionStatus") => {
+            let text = match message["status"].as_str() {
+                Some("cancelled") => "上下文压缩已取消".into(),
+                Some("failed") => format!(
+                    "上下文压缩失败：{}",
+                    crate::conversation::sanitize_upstream_failure_text(
+                        message["errorMessage"]
+                            .as_str()
+                            .unwrap_or("运行时未提供原因")
+                    )
+                ),
+                _ => "上下文未压缩".into(),
+            };
+            blocks.push(MessageBlock::ContextCompaction { text });
+        }
         Some("bashExecution") => {
             let command = message["command"].as_str().unwrap_or_default();
             blocks.push(MessageBlock::Tool {
@@ -509,11 +613,18 @@ pub(super) fn message_from_pi(message: &Value, fallback_id: String) -> Option<Me
         .as_str()
         .filter(|error| !error.trim().is_empty());
     if pi_outcome(message) == Some(TurnOutcome::Failed) {
-        let detail = error.unwrap_or(if message["stopReason"] == "length" {
-            "Pi 回复达到输出上限，回答尚未完成。"
+        let detail = crate::conversation::sanitize_upstream_failure_text(error.unwrap_or(
+            if message["stopReason"] == "length" {
+                "Pi 回复达到输出上限，回答尚未完成。"
+            } else {
+                "Pi 请求失败（上游未提供错误详情）。"
+            },
+        ));
+        let failure = if message["stopReason"] == "length" {
+            crate::conversation::RuntimeFailureKind::InputTooLarge
         } else {
-            "Pi 请求失败（上游未提供错误详情）。"
-        });
+            crate::conversation::classify_upstream_failure_text(&detail)
+        };
         // A provider can return useful text before the stream fails or reaches
         // its limit. Keep that suffix readable as a partial answer.
         let suffix = blocks
@@ -523,8 +634,8 @@ pub(super) fn message_from_pi(message: &Value, fallback_id: String) -> Option<Me
         blocks.insert(
             suffix,
             MessageBlock::RuntimeFailure {
-                failure: crate::conversation::RuntimeFailureKind::Other,
-                detail: detail.into(),
+                failure,
+                detail,
                 retry: None,
             },
         );

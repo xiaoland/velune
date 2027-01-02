@@ -2,6 +2,9 @@ import Foundation
 
 extension ConversationComposerSession {
     func turnSubmission(_ mode: TurnSubmission.Mode, input: SubmittedInput, next: NextTurn?) -> TurnSubmission {
+        if mode == .queue, let snapshot, snapshot.actions.inputAccess == .externalQueue {
+            return TurnSubmission(mode, runtime: snapshot.contextRuntimeId, selection: nil, turn: input.turn(choice: nil))
+        }
         let runtime = next?.runtimeId ?? runtimeID
         return TurnSubmission(mode, runtime: runtime, selection: peer == "preview" ? selection : next?.deliveryModel,
                               turn: input.turn(choice: submissionChoice(for: runtime)))
@@ -13,7 +16,6 @@ final class SubmittedInput: Equatable {
     let id: String
     let generation: UInt64
     let content: ComposerInputContent
-    private(set) var clearedGeneration: UInt64?
 
     init(id: String, generation: UInt64, content: ComposerInputContent) {
         self.id = id
@@ -23,10 +25,6 @@ final class SubmittedInput: Equatable {
 
     static func == (lhs: SubmittedInput, rhs: SubmittedInput) -> Bool {
         lhs.id == rhs.id && lhs.generation == rhs.generation && lhs.content == rhs.content
-    }
-
-    func noteCleared(at generation: UInt64) {
-        clearedGeneration = generation
     }
 
     func turn(choice: TurnChoice?) -> ComposedTurn {
@@ -66,6 +64,20 @@ struct TurnSubmission {
         self.turn = prepared
     }
 
+    func deferredCommand(in snapshot: DeliveredSnapshot) -> Command? {
+        let context = snapshot.contextRuntimeId, id = snapshot.conversation.id
+        switch mode {
+        case .send:
+            return .sendTurn(submissionId: nil, sourceRuntimeId: context, conversationId: id,
+                             targetRuntimeId: runtime, selection: selection, turn: turn)
+        case .queue:
+            let add = SendQueueOperation.add(sourceRuntimeId: snapshot.conversation.runtimeId,
+                                             targetRuntimeId: runtime, selection: selection, turn: turn)
+            return .editSendQueue(submissionId: nil, runtimeId: context, conversationId: id, operation: add)
+        case .steer: return nil
+        }
+    }
+
     func submit(in snapshot: DeliveredSnapshot, submissionId: String, via app: VeluneApplication) throws -> SnapshotResult {
         let runtimeID = snapshot.contextRuntimeId
         let conversationID = snapshot.conversation.id
@@ -78,7 +90,7 @@ struct TurnSubmission {
                                              targetRuntimeId: runtime, selection: selection, turn: turn)
             return try app.sendQueue(runtimeId: runtimeID, conversationId: conversationID, operation: add, submissionId: submissionId)
         case .steer:
-            return try app.steerTurn(runtimeId: runtimeID, conversationId: conversationID, turn: turn, targetRuntimeId: runtime)
+            return try app.steerTurn(runtimeId: runtimeID, conversationId: conversationID, turn: turn, targetRuntimeId: runtime, submissionId: submissionId)
         }
     }
 
@@ -104,7 +116,12 @@ struct ContinuationIssue: LocalizedError {
 
 extension BindingError {
     var deliveryAccepted: Bool {
-        if case .Diagnostic(_, "message_delivery_accepted", _, _, _, _, _) = self { return true }
+        if case .Diagnostic(let message, let code, _, _, _, let failureClass, _) = self {
+            switch submissionFailureOutcome(code: code, failureClass: failureClass, message: message) {
+            case .sent, .accepted: return true
+            case .notSent, .unknown: return false
+            }
+        }
         return false
     }
 }

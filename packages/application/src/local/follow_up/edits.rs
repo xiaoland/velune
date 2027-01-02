@@ -4,6 +4,9 @@ use crate::local::attachments::{AttachmentWork, StagedAttachments};
 pub(super) const COHUB_QUEUE_EDIT_UNAVAILABLE: &str =
     "Cohub 排队消息由服务端排序，可删除或插入当前轮次";
 
+pub(super) const EXTERNAL_QUEUE_EDIT_UNAVAILABLE: &str =
+    "此排队消息由持有方管理，Velune 无法修改或中断";
+
 impl CoreRuntime {
     pub(crate) fn send_queue(
         &mut self,
@@ -22,6 +25,9 @@ impl CoreRuntime {
     ) -> Result<SnapshotResult, RuntimeError> {
         if self.session.conversation_id() != Some(conversation_id) {
             return Err(RuntimeError::invalid("排队会话已不可用"));
+        }
+        if id.starts_with("codex-queued:") {
+            return Err(RuntimeError::invalid(EXTERNAL_QUEUE_EDIT_UNAVAILABLE));
         }
         if id.starts_with("cohub-queued:") {
             return Err(RuntimeError::invalid(COHUB_QUEUE_EDIT_UNAVAILABLE));
@@ -155,6 +161,49 @@ impl CoreRuntime {
         Ok(())
     }
 
+    fn handle_external_queue_operation(
+        &mut self,
+        conversation_id: &str,
+        operation: &SendQueueOperation,
+        submission_id: Option<String>,
+    ) -> Result<Option<SnapshotResult>, RuntimeError> {
+        match operation {
+            SendQueueOperation::Move { id, .. }
+            | SendQueueOperation::Replace { id, .. }
+            | SendQueueOperation::Edit { id, .. }
+            | SendQueueOperation::Withdraw { id, .. }
+            | SendQueueOperation::Remove { id, .. }
+            | SendQueueOperation::Steer { id, .. }
+            | SendQueueOperation::RetryUnknown { id, .. }
+            | SendQueueOperation::DiscardUnknown { id, .. }
+                if id.starts_with("codex-queued:") =>
+            {
+                return Err(RuntimeError::invalid(EXTERNAL_QUEUE_EDIT_UNAVAILABLE));
+            }
+
+            _ => {}
+        }
+        if let SendQueueOperation::Add {
+            source_runtime_id,
+            target_runtime_id,
+            selection,
+            turn,
+        } = operation
+        {
+            return self.submit_to_external_queue(&TurnRequest {
+                question_id: None,
+                submission_id: submission_id.clone(),
+                cohub_source: Default::default(),
+                source_runtime_id: source_runtime_id.clone(),
+                conversation_id: conversation_id.to_owned(),
+                runtime_id: target_runtime_id.clone(),
+                selection: selection.clone(),
+                turn: turn.clone(),
+            });
+        }
+        Ok(None)
+    }
+
     pub(crate) fn send_queue_submission(
         &mut self,
         conversation_id: &str,
@@ -162,6 +211,13 @@ impl CoreRuntime {
         submission_id: Option<String>,
         files: Option<&StagedAttachments>,
     ) -> Result<SnapshotResult, RuntimeError> {
+        if let Some(result) = self.handle_external_queue_operation(
+            conversation_id,
+            &operation,
+            submission_id.clone(),
+        )? {
+            return Ok(result);
+        }
         match &operation {
             SendQueueOperation::Move { id, .. }
             | SendQueueOperation::Replace { id, .. }
@@ -284,6 +340,7 @@ impl CoreRuntime {
                 queue.turns.push_back(QueuedTurn::new(
                     added_id.clone().expect("Add request identity"),
                     TurnRequest {
+                        question_id: None,
                         submission_id,
                         cohub_source: velune_agent_runtime::cohub::CohubPromptSource::Human,
                         source_runtime_id,
@@ -335,7 +392,8 @@ impl CoreRuntime {
                     self.cancel_mcp_queued(&id)?;
                 }
                 let queue = &mut self.session.send_queue;
-                if matches!(queue.turns[index].delivery, QueueDelivery::Unknown { .. })
+                if queue.turns[index].delivery.blocking_class()
+                    == Some(FailureClass::OutcomeUnknown)
                     && queue.paused == Some(QueuePause::DeliveryUnknown)
                 {
                     queue.paused = None;
@@ -390,34 +448,7 @@ impl CoreRuntime {
                 return Err(RuntimeError::invalid("撤回排队消息需要共享输入存储"));
             }
             SendQueueOperation::Steer { id, .. } => {
-                let index = queue.position(&id)?;
-                let request = queue.turns[index].request.clone();
-                let mut dispatched = false;
-                let (result, ticket, operation_id) = self.dispatch_send(|core| {
-                    core.record_recovered_dispatch(&id)?;
-                    dispatched = true;
-                    let operation_id = core.send_operation_id().map(str::to_owned);
-                    core.steer_with_operation_id(
-                        &request.turn,
-                        Some(&request.runtime_id),
-                        operation_id.as_deref(),
-                        files,
-                    )
-                });
-                if let Some(ticket) = ticket {
-                    self.wait_for_queued_submission(&id, ticket, operation_id);
-                } else {
-                    if dispatched
-                        && (self.session.send_queue.turns[index].recovered
-                            || result.is_ok()
-                            || result.as_ref().is_err_and(|error| {
-                                error.delivery_unknown() || error.delivery_accepted()
-                            }))
-                    {
-                        self.settle_queued_delivery(&id, operation_id, result.as_ref().map(|_| ()));
-                    }
-                    result?;
-                }
+                self.steer_queued_turn(&id, files)?;
                 if self.session.send_queue.turns.is_empty() {
                     self.session.send_queue.paused = None;
                 }

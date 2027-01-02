@@ -29,7 +29,7 @@ impl CoreRuntime {
                 .session
                 .source
                 .as_ref()
-                .is_none_or(|watch| !watch.refresh_pending && !watch.refresh_requested)
+                .is_none_or(|watch| watch.refresh_pending.is_none() && !watch.refresh_requested)
         {
             self.listed(&organization::ListedSource {
                 summary: snapshot.conversation.clone().into(),

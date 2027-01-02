@@ -34,7 +34,9 @@ mod history_dispatch;
 mod history_workers;
 mod saved_composer_send;
 mod search_failure;
+mod tracked_submission;
 use search_failure::unsettled_search_failure;
+use tracked_submission::SubmissionSettlement;
 #[cfg(test)]
 mod intent_tests;
 
@@ -226,11 +228,12 @@ struct CommandRequest {
     history_completion: mpsc::Sender<Job>,
     dispatch: tracing::Dispatch,
     span: tracing::Span,
-    reply: mpsc::Sender<Result<ApplicationReply, Failure>>,
+    reply: CommandReply,
 }
 
 enum Job {
     Execute(CommandRequest),
+    SettleSubmission(SubmissionSettlement),
     Progress(crate::local::OwnerEvent),
     CollaborationWake,
     Mcp {
@@ -275,7 +278,41 @@ enum Job {
     CloseForRestart(mpsc::Sender<Result<(), Failure>>),
 }
 
-type CommandReply = mpsc::Sender<Result<ApplicationReply, Failure>>;
+type CommandResult = Result<ApplicationReply, Failure>;
+type CommandTap = Arc<dyn Fn(&CommandResult) + Send + Sync>;
+
+#[derive(Debug, Clone, Copy)]
+struct CommandReplyClosed;
+
+#[derive(Clone)]
+struct CommandReply {
+    sender: mpsc::Sender<CommandResult>,
+    taps: Vec<CommandTap>,
+}
+
+impl CommandReply {
+    fn send(&self, result: CommandResult) -> Result<(), CommandReplyClosed> {
+        for tap in &self.taps {
+            tap(&result);
+        }
+        self.sender.send(result).map_err(|_| CommandReplyClosed)
+    }
+
+    fn with_tap(&self, tap: impl Fn(&CommandResult) + Send + Sync + 'static) -> Self {
+        let mut tapped = self.clone();
+        tapped.taps.push(Arc::new(tap));
+        tapped
+    }
+}
+
+impl From<mpsc::Sender<CommandResult>> for CommandReply {
+    fn from(sender: mpsc::Sender<CommandResult>) -> Self {
+        Self {
+            sender,
+            taps: Vec::new(),
+        }
+    }
+}
 
 impl ApplicationService {
     pub fn open(options: Options) -> Result<Self, Error> {
@@ -513,7 +550,7 @@ impl ApplicationService {
                 queued_at: Instant::now(),
                 dispatch: tracing::dispatcher::get_default(Clone::clone),
                 span: tracing::Span::current(),
-                reply,
+                reply: reply.into(),
             }))
             .map_err(|_| closed())?;
         result.recv().map_err(|_| closed())?

@@ -269,24 +269,45 @@ pub fn resume_provider_matches(
     selection: Option<&ModelSelection>,
     cwd: Option<&str>,
 ) -> Result<bool> {
+    resume_provider_comparison(config, id, selection, cwd, Some("openai"))?
+        .ok_or_else(|| Error::new("Codex 会话缺少提供商身份"))
+}
+
+/// Editing may retain the native resume defaults when a provider is unobserved.
+pub fn observed_resume_provider_matches(
+    config: &crate::history::HistoryConfig,
+    id: &str,
+    selection: Option<&ModelSelection>,
+    cwd: Option<&str>,
+) -> Result<Option<bool>> {
+    resume_provider_comparison(config, id, selection, cwd, None)
+}
+
+fn resume_provider_comparison(
+    config: &crate::history::HistoryConfig,
+    id: &str,
+    selection: Option<&ModelSelection>,
+    cwd: Option<&str>,
+    default_provider: Option<&str>,
+) -> Result<Option<bool>> {
     let mut rpc = history_client_at(config)?;
     let metadata = rpc.request("thread/read", &json!({"threadId":id,"includeTurns":false}))?;
-    let saved = metadata["thread"]["modelProvider"]
-        .as_str()
-        .ok_or_else(|| Error::new("Codex 会话缺少提供商身份"))?;
+    let Some(saved) = metadata["thread"]["modelProvider"].as_str() else {
+        return Ok(None);
+    };
     let selected = match selection {
-        Some(ModelSelection::Managed { .. }) => "velune".to_owned(),
+        Some(ModelSelection::Managed { .. }) => Some("velune".to_owned()),
         Some(ModelSelection::Native {
             provider_id: Some(provider),
             ..
-        }) => provider.clone(),
+        }) => Some(provider.clone()),
         _ => {
             let config = rpc.request("config/read", &json!({"includeLayers":false,"cwd":cwd}))?;
             config["config"]["model_provider"]
                 .as_str()
-                .unwrap_or("openai")
-                .to_owned()
+                .or(default_provider)
+                .map(str::to_owned)
         }
     };
-    Ok(saved == selected)
+    Ok(selected.map(|selected| saved == selected))
 }

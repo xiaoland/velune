@@ -40,7 +40,7 @@ CARGO_DOMAINS = ("target", "build-output/cross-rust", "build-output/build-tools"
 COLD_DIRS = ("build-output/macos-dev", "build-output/macos-dev-release",
              "build-output/ios/Build/Products", "build-output/ios/SourcePackages",
              ".build/repositories", ".build/checkouts", "build-output/remote-source",
-             "build-output/native-reuse")
+             "build-output/native-reuse", "build-output/apple-native")
 OWNED = {
     "swift": (".build/apple/Intermediates.noindex", ".build/apple/Products",
               ".build/apple/ModuleCache.noindex", ".build/apple/SDKStatCaches.noindex"),

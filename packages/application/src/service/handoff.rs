@@ -77,6 +77,7 @@ impl HandoffSummaryWork {
                     native_id = %self.source.native_id,
                     phase,
                     error_code = %code,
+                    detail = %detail,
                     elapsed_ms = self.started_at.elapsed().as_millis() as u64
                 );
             });

@@ -35,7 +35,7 @@ fn scheduled_save_and_send_reject_the_same_observed_effort() {
     };
     let execution = core.resolve_runtime_execution(&runtime).unwrap();
     let key = CatalogKey {
-        source: core.runtime_source_key(&runtime).unwrap(),
+        source: Some(core.runtime_source_key(&runtime).unwrap()),
         space: None,
         agent: None,
         catalog_model: None,
@@ -109,6 +109,24 @@ fn scheduled_save_and_send_reject_the_same_observed_effort() {
             .into_details();
     assert_eq!(save_failure.failure_class, send_failure.failure_class);
     assert_eq!(save_failure.code, send_failure.code);
+    // A real failed native refresh cannot turn the old medium-only list into a reason to
+    // block high on send, edit, or the queue preview.
+    let failed = core
+        .read_runtime_model_observation("codex", None, None, None, RuntimeModelReadMode::Refresh)
+        .unwrap();
+    assert!(failed.last_good.is_some() && failed.failure.is_some());
+    assert!(failed.fresh_models().is_none());
+    for purpose in [
+        TurnPurpose::Start,
+        TurnPurpose::QueuePreview,
+        TurnPurpose::Edit,
+    ] {
+        let resolved = core
+            .resolve_turn_request_for("codex", "codex:draft", Some(&model), &turn, purpose)
+            .unwrap();
+        assert_eq!(resolved.effort(), Some("high"));
+    }
+    core.save_scheduled_task(task.clone()).unwrap();
     core.model_catalogs.borrow_mut().invalidate();
     let unobserved = core
         .resolve_turn_request("codex", "codex:draft", Some(&model), &turn)

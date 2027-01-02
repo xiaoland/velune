@@ -601,6 +601,7 @@ mod control_tests {
                 turn: turn.clone(),
             },
             crate::Command::EditMessage {
+                submission_id: None,
                 runtime_id: runtime.into(),
                 conversation_id: id.into(),
                 message_id: "message".into(),

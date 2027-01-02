@@ -314,6 +314,15 @@ impl RpcClient {
     ) -> Result<Retained<Value>> {
         self.request_until(method, params, WriteClass::Ordinary, timeout, |_| None)
     }
+    pub(crate) fn read_classified_within(
+        &mut self,
+        method: &str,
+        params: &Value,
+        timeout: Duration,
+        classify: impl Fn(&Value) -> Option<&'static str>,
+    ) -> Result<Retained<Value>> {
+        self.request_until(method, params, WriteClass::Ordinary, timeout, classify)
+    }
     fn request_with_classified(
         &mut self,
         method: &str,
@@ -515,13 +524,17 @@ impl RpcClient {
     }
 
     pub(crate) fn poll(&mut self) -> Result<Vec<Retained<Value>>> {
+        self.poll_limit(64)
+    }
+
+    pub(super) fn poll_limit(&mut self, limit: usize) -> Result<Vec<Retained<Value>>> {
         if let Some(error) = self.failed.take() {
             return Err(error);
         }
         let write_error = self.reap_writes().err();
         let mut values = self
             .queued
-            .drain_batch(64)
+            .drain_batch(limit)
             .into_iter()
             .map(|record| {
                 let permit = self
@@ -531,7 +544,7 @@ impl RpcClient {
                 Retained::from_record(record, permit)
             })
             .collect::<Vec<_>>();
-        for _ in values.len()..64 {
+        for _ in values.len()..limit {
             let error = match self.records.try_recv() {
                 Ok(Ok(record)) => {
                     values.push(self.deliver(record));
@@ -558,7 +571,7 @@ impl RpcClient {
             }
             self.failed = Some(error);
         }
-        if values.len() == 64 || self.failed.is_some() {
+        if values.len() == limit || self.failed.is_some() {
             self.readiness.notify();
         }
         Ok(values)

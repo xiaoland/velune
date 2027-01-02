@@ -329,10 +329,17 @@ fn check_queued_native_effort(chosen_effort: Option<&str>, dispatched_effort: &s
         conversation_id: Some(CONVERSATION.into()),
         project: None,
         model_id: None,
+        mode: Default::default(),
     }) else {
         panic!("expected model catalog");
     };
-    assert!(catalog.iter().any(|model| model.is_default));
+    assert!(
+        catalog
+            .retained_models()
+            .unwrap_or_default()
+            .iter()
+            .any(|model| model.is_default)
+    );
     fixture.execute(Command::SendTurn {
         submission_id: None,
         source_runtime_id: "synthetic".into(),

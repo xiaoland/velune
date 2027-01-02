@@ -2,10 +2,11 @@ import UIKit
 
 struct ComposerStatus: Equatable {
     enum Recovery: Equatable {
-        case reload, sync, chooseAgent, chooseModel, chooseProject, resume, cancelHandoff, retryAttachment(String), clearDraft
+        case outbox, reload, sync, chooseAgent, chooseModel, chooseProject, resume, cancelHandoff, takeover, retryAttachment(String), clearDraft
 
         var title: String {
             switch self {
+            case .outbox: L10n.text("查看")
             case .reload: L10n.text("重新检查")
             case .sync: L10n.text("重试同步")
             case .chooseAgent: L10n.text("选择代理")
@@ -13,6 +14,7 @@ struct ComposerStatus: Equatable {
             case .chooseProject: L10n.text("重选项目")
             case .resume: L10n.text("恢复 Velune 执行")
             case .cancelHandoff: L10n.text("取消交接")
+            case .takeover: L10n.text("接管")
             case .retryAttachment: L10n.text("重试")
             case .clearDraft: L10n.text("清除草稿")
             }
@@ -22,6 +24,7 @@ struct ComposerStatus: Equatable {
     let message: String
     var recovery: Recovery?
     var failed = false
+    var details: String?
 }
 
 extension ConversationModel {
@@ -33,21 +36,21 @@ extension ConversationModel {
 
     var canStopTurn: Bool { stoppableTurn != nil }
 
-    func requestStop(from presenter: UIViewController?) {
-        resolveStop(from: presenter)?()
+    func requestStop(from presenter: UIViewController?, deferred: Bool = false) {
+        resolveStop(from: presenter, deferred: deferred)?()
     }
 
-    func resolveStop(from presenter: UIViewController?) -> (() -> Void)? {
+    func resolveStop(from presenter: UIViewController?, deferred: Bool = false) -> (() -> Void)? {
         guard let (current, target, action) = stoppableTurn else { return nil }
         if action.requiresConfirmation {
             guard let presenter else { return nil }
-            return { self.confirmStop(action, observed: current, target: target, from: presenter) }
+            return { self.confirmStop(action, observed: current, target: target, from: presenter, deferred: deferred) }
         }
-        return { self.stop(current) }
+        return { self.stop(current, deferred: deferred) }
     }
 
     private func confirmStop(_ action: ComposerStopAction, observed: DeliveredSnapshot, target: String,
-                             from presenter: UIViewController) {
+                             from presenter: UIViewController, deferred: Bool) {
         let alert = UIAlertController(title: L10n.text("强制结束？"),
                                       message: L10n.text("强制结束运行连接，本轮结果未知，发送队列暂停"),
                                       preferredStyle: .alert)
@@ -56,7 +59,7 @@ extension ConversationModel {
             guard let self, self.stopAction == action, let live = self.snapshot,
                   live.stopTarget == target, live.contextRuntimeId == observed.contextRuntimeId,
                   live.conversation.id == observed.conversation.id else { return }
-            self.stop(live)
+            self.stop(live, deferred: deferred)
         })
         var top = presenter
         while let next = top.presentedViewController { top = next }
@@ -71,6 +74,18 @@ extension ConversationModel {
             return .init(message: L10n.text("{0}：{1}", file.name, L10n.diagnostic(issue)), failed: true)
         }
         if let connection { return .init(message: L10n.text("执行设备{value}，远端可能仍在运行。", connection), recovery: .reload) }
+        if let owner = activeTakeover ?? snapshot?.followUp.externalController {
+            let name = L10n.text(owner.name)
+            var lines = [snapshot?.actions.inputAccess == .externalQueue
+                ? L10n.text("发送后由 {value} 执行。", name)
+                : L10n.text("当前由 {value} 控制，暂不能发送。", name)]
+            if owner.usesOwnerSettings { lines.append(L10n.text("沿用持有方的模型、推理强度和权限。")) }
+            if let reason = owner.takeover.unavailableReason { lines.append(L10n.diagnostic(reason)) }
+            if let currentTakeoverFailure { lines.append(currentTakeoverFailure) }
+            return .init(message: L10n.text("由 {value} 控制", name),
+                recovery: owner.takeover.method != nil ? .takeover : nil, failed: currentTakeoverFailure != nil,
+                details: lines.joined(separator: "\n\n"))
+        }
         switch snapshot?.followUp.controlHandoff {
         case .released: return .init(message: L10n.text("控制权已交还，草稿可继续编辑"), recovery: .resume)
         case .releasing: return .init(message: L10n.text("正在交还控制权…"), recovery: .cancelHandoff)
@@ -108,7 +123,7 @@ extension ConversationModel {
                !browser.agentChoices(for: self).isEmpty {
                 return .init(message: L10n.text("所选代理已不存在，请重新选择"), recovery: .chooseAgent)
             }
-            return .init(message: composer.catalog.catalogFailure ?? L10n.text("模型目录读取失败"), recovery: .reload, failed: true)
+            return .init(message: L10n.text("正在读取执行配置…"), recovery: .reload)
         }
         if composer.permissionUnavailable {
             return .init(message: L10n.text("所选权限模式不可用，请重新选择"), recovery: .chooseModel)

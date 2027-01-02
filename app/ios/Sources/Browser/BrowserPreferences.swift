@@ -56,10 +56,9 @@ extension ConversationBrowserModel {
     }
     func moveGroup(_ key: ConversationGroupKey, before other: ConversationGroupKey?, shown: [ConversationGroupKey]) {
         update { preferences in
-            var order = shown
-            order.removeAll { $0 == key }
-            let index = other.flatMap { order.firstIndex(of: $0) } ?? order.count
-            order.insert(key, at: index)
+            guard let order = conversationGroupOrderAfterMove(
+                stored: preferences.groupOrder, shown: shown, sortedManually: preferences.groupSort == .manual,
+                moving: key, before: other) else { return }
             preferences.groupOrder = order; preferences.groupSort = .manual
         }
     }
@@ -92,7 +91,7 @@ extension ConversationBrowserModel {
 
 extension ConversationGroupKey {
     var isOrderable: Bool {
-        switch self { case .project, .runtime: true; case .all, .pinned, .status: false }
+        conversationGroupAllowsMove(group: self)
     }
     var projectPath: String? { if case .project(let path) = self { return path }; return nil }
 }

@@ -78,11 +78,18 @@ else:
             conversation_id,
             project,
             model_id: None,
+            mode: Default::default(),
         }) else {
             panic!("expected scoped runtime models");
         };
-        assert_eq!(models.len(), 1);
-        models.models.into_iter().next().unwrap().selection
+        assert_eq!(models.retained_models().unwrap().len(), 1);
+        models
+            .retained_models()
+            .unwrap_or_default()
+            .first()
+            .unwrap()
+            .selection
+            .clone()
     };
     let native_model = |space: &str| ModelSelection::Native {
         provider_id: None,
@@ -170,13 +177,17 @@ else:
                 conversation_id: None,
                 project: Some(project.project.clone()),
                 model_id: None,
+                mode: Default::default(),
             },
         )
     };
     let Response::ReadRuntimeModels(models) = read(current).unwrap() else {
         panic!("expected the imported harness catalog");
     };
-    assert_eq!(models[0].selection, native_model("project-space/claude"));
+    assert_eq!(
+        models.retained_models().unwrap()[0].selection,
+        native_model("project-space/claude")
+    );
     let Err(unknown) = read("unknown-agent".into()) else {
         panic!("an unknown agent had a catalog");
     };

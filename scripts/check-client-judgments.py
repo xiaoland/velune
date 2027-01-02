@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Stop clients from adding rules that belong to the Rust core.
+"""Stop clients from adding rules that belong to the Rust core or to a shared component.
 
 Clients may display core conclusions. Interpreting a failure code or combining
 the raw run state creates a second copy of a rule. Existing copies are listed in
@@ -35,10 +35,25 @@ RULES = {
     "run-state": re.compile(
         r"\brunState\)?\s*(?:==|!=|!?in\b)|\bswitch\s+(?:[\w?]+\.)*runState\b|\bwhen\s*\(\s*(?:[\w?]+\.)*runState\b"
     ),
+    # Catalog observation DTOs may be displayed, never replaced with local freshness policy.
+    "model-catalog-policy": re.compile(
+        r"\b(?:runtimeModelsFor|refreshRuntimeModels|runtimeModels)\s*\("
+        r"|\b(?:modelCatalogTtl|modelCatalogExpiry|catalogFreshness|catalogRetryDelay|refreshWatch)\b"
+        r"|\b(?:modelCatalog|catalog)(?:TTL|ExpiresAt|ExpiresAfter|RetryInterval|FreshUntil)\b"
+        r"|\b(?:ComposerCatalog|RuntimeModelRefreshFailure)\b"
+    ),
+    "model-catalog-send-gate": re.compile(
+        r"(?:canSend|canSubmit|canStart|canQueue|canSave|executionReady)\s*[:=].*"
+        r"(?:catalogFailure|modelCatalogFailure|loadingModelCatalog|catalog\.loading|catalog\.isLoading|catalog\.runtimeAvailable)"
+    ),
+    "hover-tracking": re.compile(r"\bNSTrackingArea\("),
 }
 ADVICE = {
     "failure-code": "让核心在结果里给出分类或可用操作，客户端按类型显示。",
     "run-state": "改读核心给出的活动事实或 actions，缺结论时在核心补字段。",
+    "model-catalog-policy": "使用宿主 runtimeModelObservation 及 RuntimeModels 通知；新鲜度与失败结算由 Rust 决定。",
+    "model-catalog-send-gate": "目录未知或失败不限制提交；使用核心 NextTurn.canStart。",
+    "hover-tracking": "改用 HoverTracking。自行重建监听区会在滚动时丢失离开事件，留下 hover 状态。",
 }
 
 
@@ -99,6 +114,17 @@ class JudgmentTests(unittest.TestCase):
     def test_client_combining_run_state_is_found(self):
         self.assertEqual(self.rules("snapshot?.runState == .running || snapshot?.runState == .stopping"), {"run-state": 2})
         self.assertEqual(self.rules("when (state.runState) {"), {"run-state": 1})
+
+    def test_model_catalog_is_owned_by_host(self):
+        self.assertEqual(self.rules("app.runtimeModelsFor(runtimeId: id)"), {"model-catalog-policy": 1})
+        self.assertEqual(self.rules("val modelCatalogTtl = 120_000"), {"model-catalog-policy": 1})
+        self.assertEqual(self.rules("val canSend = next.canStart && !loadingModelCatalog"), {"model-catalog-send-gate": 1})
+        self.assertFalse(self.rules("let caption = observation.lastGood?.models"))
+        self.assertFalse(self.rules("let canSend = next.canStart"))
+
+    def test_private_hover_tracking_is_found(self):
+        self.assertEqual(self.rules("let area = NSTrackingArea(rect: .zero, options: options, owner: self)"), {"hover-tracking": 1})
+        self.assertFalse(self.rules("private lazy var hover = HoverTracking(self) { _ in }"))
 
     def test_displaying_core_facts_is_allowed(self):
         for source in ("if activity.running {", "Text(problem.code)", '// code == "old"', "if snapshot.actions.canCancel {",

@@ -151,7 +151,7 @@ fn next_turn(
             choices.choice_edited = true;
         }
     }
-    let Response::ReadComposerTargetBasis(mut basis) = execute(Command::ReadComposerTargetBasis {
+    let Response::ReadComposerTargetBasis(basis) = execute(Command::ReadComposerTargetBasis {
         request: request.clone(),
         choices: Some(choices),
     })?
@@ -159,7 +159,7 @@ fn next_turn(
     else {
         return Err(unexpected());
     };
-    if let Ok(ApplicationReply {
+    let observation = if let Ok(ApplicationReply {
         response: Response::ReadRuntimeModels(models),
         ..
     }) = execute(Command::ReadRuntimeModels {
@@ -167,11 +167,16 @@ fn next_turn(
         conversation_id: request.conversation_id,
         project: None,
         model_id: None,
+        mode: Default::default(),
     }) {
-        basis.input.catalog =
-            (!models.refreshing && models.refresh_failure.is_none()).then_some(models.models);
-    }
-    Ok((basis.default_runtime_id, resolve_next_turn(basis.input)))
+        Some(models)
+    } else {
+        None
+    };
+    Ok((
+        basis.default_runtime_id,
+        velune_application_api::resolve_observed_next_turn(basis.input, observation),
+    ))
 }
 
 fn control_failure(failure: Failure) -> SharedError {

@@ -83,8 +83,9 @@ import VeluneBindings
     recovery.finish(.success([]))
     precondition(recovery.unresolvedCount == 0 && recovery.failure == nil)
     let catalog = ResourceCatalog(summaries: [.init(id: "a", name: "A", kind: .skills)],
-                                  statuses: [.init(templateId: "a", runtimeId: "r", state: .missing(paths: ["skill.md"]))])
-    precondition(catalog.attentionCount(.skills) == 1 && !catalog.state("a", "other").isEnabled)
+                                  syncObservations: [.init(templateId: "a", runtimeId: "r", generation: 1, version: 1,
+                                                           lastGood: .init(state: .missing(paths: ["skill.md"]), observedAtMs: 100), failure: nil)])
+    precondition(catalog.attentionCount(.skills) == 1 && catalog.state("a", "other") == nil)
     let library = ResourceLibraryModel(transport: nil)
     library.reload(manual: true)
     precondition(library.readFailure != nil && library.failure == nil, "资源清单的读取错误必须独立于编辑错误")

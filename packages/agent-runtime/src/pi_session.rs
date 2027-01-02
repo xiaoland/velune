@@ -106,6 +106,7 @@ struct ControlWait {
 impl Running {
     fn native_scope_changed(&mut self) -> Result<()> {
         self.client.advance_pi_session_generation()?;
+        self.projection.discard_unconfirmed_compactions();
         self.pending.clear();
         self.confirmed_model = None;
         self.edit_fallback = None;

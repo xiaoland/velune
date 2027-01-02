@@ -146,6 +146,7 @@ impl Application {
             .serve_live_control(Focus::Conversation(conversation_id.clone()), |core| {
                 core.send_prepared_handoff(
                     TurnRequest {
+                        question_id: None,
                         submission_id: None,
                         cohub_source: velune_agent_runtime::cohub::CohubPromptSource::Human,
                         source_runtime_id,

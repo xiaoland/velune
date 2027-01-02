@@ -286,6 +286,7 @@ pub(super) async fn exercise_change_feed(client: &crate::client::RemoteClient, h
     use velune_application_api::{ConversationWatch, SnapshotUpdate, TranscriptCursor};
 
     let watch = |sequence| ConversationWatch {
+        observation_cursor: 0,
         runtime_id: "runtime".into(),
         conversation_id: "conversation".into(),
         since: TranscriptCursor {
@@ -524,4 +525,12 @@ pub(super) async fn exercise_requests(
             );
         }
     }
+}
+
+pub(super) fn business_kinds() -> [CommandKind; 3] {
+    [
+        CommandKind::ReadConversation,
+        CommandKind::SendTurn,
+        CommandKind::ReplyRuntimeInteraction,
+    ]
 }

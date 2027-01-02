@@ -104,6 +104,17 @@ impl Application {
             } => Response::RecoverContinuationAssociation(self.standard(|core| {
                 core.recover_continuation_association(&runtime_id, &conversation_id, &recovery_id)
             })?),
+            Activity::TakeoverConversation {
+                runtime_id,
+                conversation_id,
+                owner_token,
+                method,
+            } => Response::TakeoverConversation(self.runtime.takeover_conversation(
+                &runtime_id,
+                &conversation_id,
+                &owner_token,
+                method,
+            )?),
             Activity::SetConversationHandoff {
                 runtime_id,
                 conversation_id,

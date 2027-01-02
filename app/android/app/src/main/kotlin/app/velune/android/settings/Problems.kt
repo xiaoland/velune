@@ -54,7 +54,7 @@ internal fun problemRecoveryButtons(
         for (action in recovery) {
             when (action) {
                 RecoveryAction.Retry -> if (listRead) refresh = true
-                RecoveryAction.Refresh -> refresh = true
+                RecoveryAction.Refresh, RecoveryAction.Reconnect -> refresh = true
                 is RecoveryAction.ViewConversation -> if (conversations.add(action.conversationId)) {
                     add(ProblemRecoveryButton.Conversation(action.conversationId))
                 }

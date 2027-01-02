@@ -555,6 +555,7 @@ fn manual_send_while_background_check_is_in_flight_wins() {
     )
     .unwrap();
     core.send_turn(TurnRequest {
+        question_id: None,
         submission_id: None,
         cohub_source: velune_agent_runtime::cohub::CohubPromptSource::Human,
         source_runtime_id: "codex".into(),
@@ -696,6 +697,7 @@ fn impact_excludes_side_chats_and_scheduled_runs_and_counts_paused_queues() {
         .conversation
         .id;
     core.send_turn(TurnRequest {
+        question_id: None,
         submission_id: None,
         cohub_source: velune_agent_runtime::cohub::CohubPromptSource::Human,
         source_runtime_id: "codex".into(),
@@ -711,6 +713,7 @@ fn impact_excludes_side_chats_and_scheduled_runs_and_counts_paused_queues() {
     });
     core.queue_after_work(
         TurnRequest {
+            question_id: None,
             submission_id: None,
             cohub_source: velune_agent_runtime::cohub::CohubPromptSource::Human,
             source_runtime_id: "codex".into(),

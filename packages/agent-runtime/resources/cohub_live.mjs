@@ -83,6 +83,7 @@ export class LiveProjection {
     this.turnErrors = new Map();
     this.generationVersion = 0;
     this.pendingInteractions = [];
+    this.messageIdentityConfirmations = new Map();
     this.shuttingDown = false;
   }
 
@@ -115,7 +116,9 @@ export class LiveProjection {
 
     const nativeTurns = turns.map((turn) => {
       const update = this.terminalUpdates.get(turn.id);
-      return withTurnUsage(withTurnEndDetails(turn, update), update);
+      const resolved = withTurnUsage(withTurnEndDetails(turn, update), update);
+      this.noteMessageIdentity(resolved);
+      return resolved;
     });
     const { messages, executions } = await projectTurnFragments({
       ...inputs,
@@ -360,6 +363,7 @@ export class LiveProjection {
   async projectPersistedTurn(sessionClient, rawTurn) {
     const update = this.terminalUpdates.get(rawTurn.id);
     const turn = withTurnUsage(withTurnEndDetails(rawTurn, update), update);
+    this.noteMessageIdentity(turn);
     const recordId = `cohub-turn:${turn.id}`;
     const records = this.baseExecutions.records;
     const existing = records.findIndex(({ id }) => id === recordId);
@@ -431,7 +435,18 @@ export class LiveProjection {
     return this.settledTurnIds.has(id) || this.terminalUpdates.get(id)?.status != null;
   }
 
+  noteMessageIdentity(turn) {
+    const previousId = turn?.meta?.clientMessageId;
+    if (typeof previousId !== "string" || !previousId || typeof turn?.id !== "string" || !turn.id) return;
+    this.messageIdentityConfirmations.set(previousId, `cohub-user:${turn.id}`);
+  }
+
+  messageIdentityConfirmationList() {
+    return [...this.messageIdentityConfirmations].map(([previousId, currentId]) => ({ previousId, currentId }));
+  }
+
   activateTurn(turn) {
+    this.noteMessageIdentity(turn);
     const previous = this.streamingTurn;
     const details = previous?.id === turn.id ? previous : this.queuedTurns.get(turn.id);
     this.queuedTurns.delete(turn.id);
@@ -642,6 +657,7 @@ export class LiveProjection {
       activeTurnStatus: this.streamingTurnStatus,
       queuedMessages: this.queuedMessages(),
       pendingInteractions: this.pendingInteractions,
+      messageIdentityConfirmations: this.messageIdentityConfirmationList(),
     };
   }
 
@@ -740,6 +756,7 @@ export class LiveProjection {
       activeTurnStatus: this.streamingTurnStatus,
       queuedMessages: this.queuedMessages(),
       pendingInteractions: this.pendingInteractions,
+      messageIdentityConfirmations: this.messageIdentityConfirmationList(),
     };
   }
 

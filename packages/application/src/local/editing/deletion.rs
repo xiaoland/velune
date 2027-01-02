@@ -1,70 +1,5 @@
 use super::*;
 
-#[derive(Clone, Copy)]
-enum PiEntryUse<'a> {
-    Single(&'a str),
-    Multiple,
-}
-
-pub(super) struct DeletionPlan<'a> {
-    eligible: bool,
-    tail_index: usize,
-    link_tail: Option<(usize, &'a crate::config::ConversationSegmentReference)>,
-    kind: Option<RuntimeKind>,
-    pi_local_ok: bool,
-    pi_entry_use: std::collections::HashMap<&'a str, PiEntryUse<'a>>,
-}
-
-impl<'a> DeletionPlan<'a> {
-    fn ineligible() -> Self {
-        Self {
-            eligible: false,
-            tail_index: 0,
-            link_tail: None,
-            kind: None,
-            pi_local_ok: false,
-            pi_entry_use: std::collections::HashMap::new(),
-        }
-    }
-
-    pub(super) fn flags_for(&self, message_id: &str) -> (bool, bool) {
-        if !self.eligible {
-            return (false, false);
-        }
-        let Some(kind) = self.kind else {
-            return (false, false);
-        };
-        let id = if let Some((segment_count, tail)) = self.link_tail {
-            let Some((display_index, id)) = segment_message_id(message_id, segment_count) else {
-                return (false, false);
-            };
-            if display_index != self.tail_index {
-                return match tail.message_origins.get(message_id) {
-                    Some(ids) => (true, !ids.is_empty()),
-                    None => (false, false),
-                };
-            }
-            id
-        } else {
-            message_id
-        };
-        let exact = match kind {
-            RuntimeKind::Pi => {
-                self.pi_local_ok
-                    && id.rsplit(':').next() == Some("0")
-                    && pi_entry(id).is_some_and(|entry| match self.pi_entry_use.get(entry) {
-                        None => true,
-                        Some(PiEntryUse::Single(only)) => *only == message_id,
-                        Some(PiEntryUse::Multiple) => false,
-                    })
-            }
-            RuntimeKind::Codex166 | RuntimeKind::ClaudeCode => true,
-            _ => false,
-        };
-        (exact, exact)
-    }
-}
-
 pub(in crate::local) enum DeletionCompletion {
     Portable(Box<PortableDeletion>),
     Pi {
@@ -105,93 +40,30 @@ impl CoreRuntime {
                     && snapshot.conversation.runtime_id == runtime_id
             })
             .ok_or_else(|| RuntimeError::invalid("会话未打开"))?;
-        if self
-            .resolve_runtime_address(&current.context_runtime_id)
-            .configured_instance()?
-            .type_id
-            == RuntimeKind::Pi
-            && self.link_of(conversation_id).is_none_or(|link| {
-                super::segment_message_id(message_id, link.segments.len())
-                    .is_some_and(|(index, _)| index + 1 == link.segments.len())
-            })
+        let plan = self.deletion_plan(&current).operation(message_id, false);
+        plan.target()?;
+        if matches!(&plan, HistoryOperationPlan::Native(point) if point.pi_entry().is_some() && point.direct())
         {
             return Ok(None);
         }
-        self.check_handoff_input(&current)?;
         self.check_edit_revision(&current, Some(expected_revision))?;
         self.ensure_work_ended()?;
         self.require_input_access()?;
         self.prepare_edit_sources(&current).map(Some)
     }
 
+    #[cfg(test)]
     pub(super) fn deletion_source(
         &self,
         snapshot: &ConversationSnapshot,
         message_id: &str,
     ) -> Option<(usize, Vec<String>)> {
-        if snapshot.conversation.parent_conversation_id.is_some()
-            || matches!(
-                snapshot.run_state,
-                RunState::Running | RunState::Stopping | RunState::Elsewhere
-            )
-            || snapshot.actions.input_access != crate::conversation::InputAccess::Editable
-        {
-            return None;
+        let plan = self.deletion_plan(snapshot).operation(message_id, false);
+        match plan {
+            HistoryOperationPlan::Native(point) => Some(point.into_target().into_source()),
+            HistoryOperationPlan::Rebuild(target) => Some(target.into_source()),
+            _ => None,
         }
-        let message = snapshot
-            .messages
-            .iter()
-            .find(|m| m.id == message_id && m.role == MessageRole::User)?;
-        let (index, id, kind) = if let Some(link) = self.link_of(&snapshot.conversation.id) {
-            let index = link.segments.len().checked_sub(1)?;
-            let tail = &link.segments[index];
-            if tail.deleted || tail.handoff.is_some() || tail.cutoff.is_some() {
-                return None;
-            }
-            let (display_index, id) = link.segments.iter().enumerate().find_map(|(i, _)| {
-                message_id
-                    .strip_prefix(&format!("segment-{i}:"))
-                    .map(|id| (i, id))
-            })?;
-            if display_index != index {
-                let ids = tail.message_origins.get(message_id)?;
-                return Some((display_index, ids.clone()));
-            }
-            (index, id.to_owned(), tail.runtime_type_id)
-        } else {
-            (
-                0,
-                message_id.to_owned(),
-                self.resolve_runtime_address(&snapshot.conversation.runtime_id)
-                    .configured_instance()
-                    .ok()?
-                    .type_id,
-            )
-        };
-        let exact = match kind {
-            RuntimeKind::Pi => {
-                id.rsplit(':').next() == Some("0")
-                    && pi_entry(&id).is_some()
-                    && !snapshot
-                        .messages
-                        .iter()
-                        .any(|other| other.id != message_id && pi_entry(&other.id) == pi_entry(&id))
-                    && self
-                        .resolve_runtime_address(&snapshot.context_runtime_id)
-                        .configured_instance()
-                        .ok()
-                        .and_then(|runtime| self.pi_history_configuration(runtime).ok())
-                        .is_some_and(|config| {
-                            matches!(
-                                config.execution,
-                                velune_agent_runtime::execution::ExecutionTarget::Local
-                            )
-                        })
-            }
-            RuntimeKind::Codex166 | RuntimeKind::ClaudeCode => message.role == MessageRole::User,
-            _ => false,
-        };
-        exact.then_some((index, vec![id]))
     }
 
     pub(crate) fn delete_user_message(
@@ -211,29 +83,32 @@ impl CoreRuntime {
                 s.conversation.id == conversation_id && s.conversation.runtime_id == runtime_id
             })
             .ok_or_else(|| RuntimeError::invalid("会话未打开"))?;
-        self.check_handoff_input(&current)?;
         let revision = self.check_edit_revision(&current, Some(expected_revision))?;
+        let plan = self.deletion_plan(&current).operation(message_id, truncate);
         let tail_runtime = self
-            .resolve_runtime_address(&current.context_runtime_id)
+            .resolve_runtime_address(plan.target()?.runtime_id())
             .configured_instance()?
             .clone();
-        if tail_runtime.type_id == RuntimeKind::Pi
-            && self.deletion_source(&current, message_id).is_some()
+        if let HistoryOperationPlan::Native(point) = &plan
+            && point.pi_entry().is_some()
+            && point.direct()
             && let Some(result) = self.try_start_pi_mutation(
                 &current,
-                message_id,
+                point,
                 &tail_runtime,
                 &revision,
-                pi_async::PiMutation::Delete { truncate },
+                pi_async::PiMutation::Delete,
             )?
         {
             return Ok(result);
         }
         self.ensure_work_ended()?;
         self.require_input_access()?;
-        let (index, native_message_ids) = self
-            .deletion_source(&current, message_id)
-            .ok_or_else(|| RuntimeError::invalid("这条消息当前不支持原生删除"))?;
+        let (index, native_message_ids) = match &plan {
+            HistoryOperationPlan::Native(point) => point.source(),
+            HistoryOperationPlan::Rebuild(target) => target.source(),
+            _ => return Err(RuntimeError::invalid("这条消息当前不支持原生删除")),
+        };
         let (link, sources, _) = match self.edit_read.take() {
             Some(LoadedEditRead::Sources(loaded)) => {
                 self.finish_edit_sources(&current, loaded, None)?
@@ -244,10 +119,13 @@ impl CoreRuntime {
         let source = sources
             .last()
             .ok_or_else(|| RuntimeError::invalid("会话缺少原生来源"))?;
-        if truncate && native_message_ids.is_empty() {
-            return Err(RuntimeError::invalid(
-                "此消息已不在当前原生上下文，无法精确截断",
-            ));
+        let fresh_plan = self
+            .deletion_plan_from_source(&current, source)
+            .operation(message_id, truncate);
+        if !fresh_plan.target()?.matches_source(source)
+            || fresh_plan.target()?.source() != (index, native_message_ids.clone())
+        {
+            return Err(edit_history_changed("deletion_source"));
         }
         let runtime = self
             .resolve_runtime_address(&source.conversation.runtime_id)
@@ -266,15 +144,11 @@ impl CoreRuntime {
         let target_read = self.prepare_history_read(&runtime.id, &source.conversation.id)?;
         let native_id = native_id.to_owned();
         let message_id = message_id.to_owned();
-        if runtime.type_id == RuntimeKind::Pi {
-            let config = self.pi_history_config(&runtime)?;
-            if !config.execution.is_local() {
-                return Err(RuntimeError::invalid("远程 Pi 暂不支持安全删除消息"));
+        if let HistoryOperationPlan::Native(point) = fresh_plan {
+            if !point.revalidate(source) || !point.exact_pi_entry(source) {
+                return Err(edit_history_changed("deletion_source"));
             }
-            let message = native_message_ids
-                .into_iter()
-                .next()
-                .ok_or_else(|| RuntimeError::invalid("此消息已不在当前原生上下文"))?;
+            let config = self.pi_history_config(&runtime)?;
             self.invalidate_execution()?;
             self.backup_edit_links()?;
             let directory = self.options.home_directory.join("conversation-edits");
@@ -285,15 +159,7 @@ impl CoreRuntime {
                 reads
                     .load()?
                     .check_sources(&sources.iter().collect::<Vec<_>>())?;
-                velune_agent_runtime::history::delete_pi_message(
-                    &config,
-                    location.path(),
-                    &message,
-                    truncate,
-                    &digest,
-                    &directory,
-                )
-                .map_err(|error| RuntimeError::context("删除 Pi 消息", error))?;
+                point.delete_pi(&config, location.path(), &digest, &directory)?;
                 let history = target_read
                     .load()
                     .map_err(|error| RuntimeError::operation_completed(error.to_string()))?;
@@ -370,7 +236,7 @@ impl CoreRuntime {
                             && let Err(cleanup) =
                                 velune_agent_runtime::import::cleanup_owned_import(&config, &owner)
                         {
-                            return Err(RuntimeError::invalid_message(format!(
+                            return Err(RuntimeError::copy_created(format!(
                                 "{error}；新副本无法清理：{cleanup}；恢复路径：{}",
                                 owner.source_path().display()
                             )));
@@ -491,8 +357,6 @@ impl CoreRuntime {
             self.invalidate_execution()?;
             self.backup_edit_links()?;
             self.store_links(links)?;
-            self.delivery
-                .discard_history_pages(&current.conversation.runtime_id, &current.conversation.id);
             self.session.logical_projection = Some(projection);
             self.session.set_history(fresh);
             Ok(())
@@ -613,80 +477,5 @@ impl CoreRuntime {
         }
         link.segments.push(target_segment);
         Ok(())
-    }
-
-    pub(super) fn deletion_plan<'a>(
-        &'a self,
-        snapshot: &'a ConversationSnapshot,
-    ) -> DeletionPlan<'a> {
-        if !matches!(
-            snapshot.actions.input_access,
-            crate::conversation::InputAccess::Editable
-        ) || snapshot.conversation.parent_conversation_id.is_some()
-            || matches!(
-                snapshot.run_state,
-                RunState::Running | RunState::Stopping | RunState::Elsewhere
-            )
-        {
-            return DeletionPlan::ineligible();
-        }
-        let (tail_index, link_tail, kind) =
-            if let Some(link) = self.link_of(&snapshot.conversation.id) {
-                let Some(index) = link.segments.len().checked_sub(1) else {
-                    return DeletionPlan::ineligible();
-                };
-                let tail = &link.segments[index];
-                if tail.deleted || tail.handoff.is_some() || tail.cutoff.is_some() {
-                    return DeletionPlan::ineligible();
-                }
-                (
-                    index,
-                    Some((link.segments.len(), tail)),
-                    tail.runtime_type_id,
-                )
-            } else {
-                let Ok(runtime) = self
-                    .resolve_runtime_address(&snapshot.conversation.runtime_id)
-                    .configured_instance()
-                else {
-                    return DeletionPlan::ineligible();
-                };
-                (0, None, runtime.type_id)
-            };
-        let pi_local_ok = kind == RuntimeKind::Pi
-            && self
-                .resolve_runtime_address(&snapshot.context_runtime_id)
-                .configured_instance()
-                .ok()
-                .and_then(|runtime| self.pi_history_configuration(runtime).ok())
-                .is_some_and(|config| {
-                    matches!(
-                        config.execution,
-                        velune_agent_runtime::execution::ExecutionTarget::Local
-                    )
-                });
-        let mut pi_entry_use = std::collections::HashMap::new();
-        if pi_local_ok {
-            for message in &snapshot.messages {
-                if let Some(entry) = pi_entry(&message.id) {
-                    pi_entry_use
-                        .entry(entry)
-                        .and_modify(|used| {
-                            if matches!(*used, PiEntryUse::Single(first) if first != message.id.as_str()) {
-                                *used = PiEntryUse::Multiple;
-                            }
-                        })
-                        .or_insert(PiEntryUse::Single(message.id.as_str()));
-                }
-            }
-        }
-        DeletionPlan {
-            eligible: true,
-            tail_index,
-            link_tail,
-            kind: Some(kind),
-            pi_local_ok,
-            pi_entry_use,
-        }
     }
 }

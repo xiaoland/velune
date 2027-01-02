@@ -24,7 +24,8 @@ mod claude_composed;
 mod claude_loaded;
 pub use claude_loaded::ReportedNames;
 mod claude_detached;
-pub use claude::ClaudeReturnedInput;
+pub(crate) use claude::claude_failure_evidence;
+pub use claude::{ClaudeEditPoints, ClaudeLaterFact, ClaudeLaterState, ClaudeReturnedInput};
 pub use claude_composed::ClaudeComposedAcceptance;
 #[cfg(all(test, unix))]
 mod claude_protocol_tests;
@@ -38,10 +39,13 @@ mod codex_fork;
 pub use codex_fork::CodexForkPoints;
 mod codex_background;
 mod interactive_history;
+pub(crate) use codex::observe_takeover;
 pub use codex::{
     CodexAdmissionError, CodexCommand, CodexDelivery, CodexInterruptDelivery,
-    CodexInterruptReceipt, CodexOperationReceipt, CodexOperationTicket, ThreadChange,
-    manage_thread, manage_thread_at, resume_provider_matches, update_read_state,
+    CodexInterruptReceipt, CodexOperationReceipt, CodexOperationTicket, ExternalQueueReceipt,
+    ThreadChange, manage_thread, manage_thread_at, observed_resume_provider_matches,
+    previous_external_submission, recover_external_archive, release_external_control,
+    resume_provider_matches, submit_external_queue, update_read_state,
 };
 pub use interactive_history::{custom_history_command, interactive_history_command};
 pub(crate) mod codex_history;
@@ -97,12 +101,13 @@ impl Error {
         self.version_out_of_range.as_deref()
     }
     pub(crate) fn with_user_message(mut self, message: &str) -> Self {
-        let message: String = message
+        let truncated: String = message
             .trim()
             .chars()
             .filter(|c| !c.is_control())
             .take(300)
             .collect();
+        let message = velune_conversation::sanitize_upstream_failure_text(&truncated);
         if !message.is_empty() {
             self.user_message = Some(message);
         }
@@ -110,6 +115,14 @@ impl Error {
     }
     pub fn user_message(&self) -> Option<&str> {
         self.user_message.as_deref()
+    }
+    /// Only errors that establish the original conversation was not mutated
+    /// may authorize rebuilding an edit.
+    pub fn rewind_safe_to_rebuild(&self) -> bool {
+        matches!(
+            self.code,
+            "claude_replay_boundary_unavailable" | "rewind_rejected" | "fork_rejected"
+        )
     }
     pub fn code(&self) -> &'static str {
         self.code
@@ -558,7 +571,7 @@ impl NativeSession {
         if self.dependencies.is_some() {
             return Err(Error::with_code("运行时正在确认设置", "operation_pending"));
         }
-        if self.turn_running() {
+        if self.turn_running() || self.claude_later_pending() {
             Err(Error::new("运行时仍在执行"))
         } else {
             Ok(())

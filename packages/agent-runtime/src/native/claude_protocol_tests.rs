@@ -690,36 +690,6 @@ fn claude_malformed_user_question_is_answered_without_failing_the_connection() {
 }
 
 #[test]
-fn claude_api_retry_is_visible_as_a_notice() {
-    let mut f = Fixture::new("ordinary");
-    f.poll_until(|session| session.has_pending_requests());
-    f.emit(
-        json!({"type":"system","subtype":"api_retry","attempt":3,"max_retries":10,
-        "retry_delay_ms":4000,"error_status":401,"error":"authentication_failed"}),
-    );
-    f.fence();
-    f.fence();
-    let notices: Vec<_> = f
-        .session
-        .snapshot()
-        .unwrap()
-        .messages
-        .iter()
-        .flat_map(|m| m.blocks.iter())
-        .filter_map(|b| match b {
-            MessageBlock::Notice { text } => Some(text.clone()),
-            _ => None,
-        })
-        .collect();
-    assert!(
-        notices
-            .iter()
-            .any(|t| t.contains("3/10") && t.contains("401")),
-        "{notices:?}"
-    );
-}
-
-#[test]
 fn claude_interrupt_that_never_ends_the_turn_is_closed_out() {
     let mut f = Fixture::new("ordinary");
     f.poll_until(|session| session.has_pending_requests());
@@ -755,4 +725,5 @@ fn claude_is_launched_to_echo_the_user_frames_it_reads() {
     );
 }
 
+mod retry;
 mod transcript;

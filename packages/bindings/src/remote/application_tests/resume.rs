@@ -119,6 +119,7 @@ impl Window {
                         assert_eq!(watch.since, FULL_SNAPSHOT);
                     }
                     changes.push(ConversationChange {
+                        observation: None,
                         runtime_id: watch.runtime_id.clone(),
                         conversation_id: watch.conversation_id.clone(),
                         since: watch.since,
@@ -252,6 +253,7 @@ fn exercise(order: [bool; 2]) {
             let app = connect(&fixture.client);
             let ready = start.elapsed();
             let watch = ConversationWatch {
+                observation_cursor: 0,
                 runtime_id: RUNTIME.into(),
                 conversation_id: CHAT.into(),
                 since: rendered.cursor,

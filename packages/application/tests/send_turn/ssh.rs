@@ -354,6 +354,7 @@ fn ssh_files_commit_one_send_queue_entry_and_edited_fork() {
     let edited = std::thread::scope(|scope| {
         let editor = scope.spawn(|| {
             fixture.execute(Command::EditMessage {
+                submission_id: None,
                 runtime_id: "synthetic".into(),
                 conversation_id: CONVERSATION.into(),
                 message_id: editable.message_id.clone(),

@@ -118,12 +118,13 @@ impl NativeSession {
             .foreground
             .as_ref()
             .is_some_and(|command| inputs.includes(&command.id));
-        if !matches_current
-            && !callback
-            && (!self.turn_running() || self.claude.result_is_terminal)
-            && let Some(id) = inputs.ids().find(|id| self.claude.steers.contains(*id))
+        if !matches_current && !callback && (!self.turn_running() || self.claude.result_is_terminal)
         {
-            self.claude_accept_steer(id)?;
+            if let Some(id) = inputs.ids().find(|id| self.claude_later_holds(Some(id))) {
+                self.claude_start_later(id)?;
+            } else if let Some(id) = inputs.ids().find(|id| self.claude.steers.contains(*id)) {
+                self.claude_accept_steer(id)?;
+            }
         }
         if !self.turn_running()
             || self

@@ -1,6 +1,13 @@
 use super::*;
 use crate::send_plan::PreviousSelection;
 
+mod takeover;
+pub(crate) use takeover::observe_takeover;
+pub use takeover::{recover_external_archive, release_external_control};
+mod external_queue;
+pub use external_queue::{
+    ExternalQueueReceipt, previous_external_submission, submit_external_queue,
+};
 mod interactions;
 mod projection;
 mod settings;
@@ -8,7 +15,7 @@ mod threads;
 pub use projection::update_read_state;
 use projection::{project_error, turn_completed_at};
 pub(super) use projection::{project_item, project_turn_error, turn_outcome};
-pub use settings::resume_provider_matches;
+pub use settings::{observed_resume_provider_matches, resume_provider_matches};
 
 mod commands;
 mod live_records;

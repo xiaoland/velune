@@ -1,5 +1,7 @@
 package app.velune.android
 
+import kotlinx.coroutines.flow.map
+import android.os.SystemClock
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -22,6 +24,7 @@ internal data class ConversationHeader(
     val nativeId: String? = null,
     val conversationId: String? = null,
     val deviceNameAmbiguous: Boolean = false,
+    val dispatchPending: Boolean = false,
 ) {
     val connectionInterrupted: Boolean get() = connection.interrupted
 }
@@ -85,6 +88,9 @@ fun ConversationScreen(
         deviceNameAmbiguous = device?.shortId != null,
         project = if (listed == null) existingTarget?.project else listed.project?.let(listing::projectName),
         connection = connection,
+        dispatchPending = remote?.outbox.orEmpty().any {
+            it.peerId == peer && it.conversationId == conversationId && !it.needsAttention
+        },
         conversationId = conversationId,
         nativeId = listed?.nativeId?.takeIf(String::isNotBlank) ?: existingTarget?.nativeId,
     )
@@ -104,10 +110,8 @@ fun ConversationScreen(
             }
         } else null
     }
-    // Recomposition after the write must not count as reading the same message again.
-    // Leaving the conversation or displaying a new message resumes automatic reads.
-    val lastMessage = state.transcript.latestReadMessageId ?: state.conversation?.updatedAtUnixMs
-    var markedUnread by remember(model, conversationId, lastMessage) { mutableStateOf(false) }
+    // The host compares this with the time the user marked the conversation unread.
+    val visitStarted = remember(model, conversationId) { SystemClock.elapsedRealtime() }
     val sessionMenu = (listedMenuRow ?: resolvedMenuRow)?.let { row ->
         SessionPageCommands(
             row.copy(manageable = row.manageable && !connection.interrupted),
@@ -115,15 +119,7 @@ fun ConversationScreen(
             infoChanges = { workspace.sessionInfoChanges() },
             readInfo = { workspace.sessionInfo(it.listed.conversation.runtimeId, it.listed.conversation.id) },
         ) { target, action, value ->
-            val prior = markedUnread
-            if (action == SessionManagementAction.MarkUnread) markedUnread = true
-            try {
-                workspace.manage(target, action, value)
-            } catch (error: Exception) {
-                if (action == SessionManagementAction.MarkUnread) markedUnread = prior
-                throw error
-            }
-            if (action == SessionManagementAction.MarkRead) markedUnread = false
+            workspace.manage(target, action, value)
             if (action == SessionManagementAction.Delete) back()
         }
     }
@@ -170,11 +166,14 @@ fun ConversationScreen(
                     reply = model::reply,
                     compact = model::compact,
                     setConversationHandoff = model::setConversationHandoff,
+                    takeover = model::takeover,
                 ),
                 delivery = QueueDeliveryActions(
                     resumeQueue = model::resumeQueue,
                     resolveQueuedDelivery = model::resolveQueuedDelivery,
-                    queueActions = QueueActions(model::changeQueued, model::queueExecutionOptions, model::uploadQueuedAttachment),
+                    queueActions = QueueActions(model::changeQueued, model::queueExecutionOptions, model::uploadQueuedAttachment,
+                        refreshCatalog = { options, mode -> model.historyEditor.refreshCatalog(checkNotNull(model.snapshot), options, mode) },
+                        catalogChanges = model.hub.requests.dataChanges(model.peer, app.velune.bindings.application.DataTopic.RUNTIME_MODELS).map { Unit }),
                 ),
             ),
             execution = ExecutionSettingsChoices(
@@ -210,11 +209,12 @@ fun ConversationScreen(
         newSession = newSession,
         quota = quota,
         reading = model.reading,
+        outbox = { ConversationOutbox(hub, peer, conversationId) },
         existing = target is ConversationTarget.Existing,
         listing = listing,
         collaborationWorkspace = workspace,
         listedUnread = listed?.unread ?: unreadAtOpen,
-        acknowledgeRead = if (markedUnread) null else workspace::acknowledgeDisplayedRead,
+        acknowledgeRead = { workspace.acknowledgeDisplayedRead(it, visitStarted) },
         sessionMenu = sessionMenu,
         menuOwner = ConversationMenuOwner(peer, runtime, conversationId),
     )

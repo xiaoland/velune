@@ -30,16 +30,7 @@ impl CoreRuntime {
             .ok_or_else(|| RuntimeError::not_found("网关", &runtime.gateway_id))?;
         let provider = gateway
             .resolve_dispatch(key)
-            .map_err(|error| {
-                RuntimeError::invalid(match error {
-                    "provider is disabled" => "所选模型所属的提供商已停用，请启用提供商或重新选择",
-                    "model route is disabled" => "所选模型路由已停用，请启用路由或重新选择",
-                    "model route has no available target" => {
-                        "所选模型路由没有可用成员，请检查成员模型"
-                    }
-                    _ => "所选会话模型已不存在，请重新选择",
-                })
-            })?
+            .map_err(|reason| reason.failure())?
             .provider();
         let protocols = crate::config::runtime_provider_protocols(runtime.type_id);
         if !protocols.contains(&provider.protocol) {

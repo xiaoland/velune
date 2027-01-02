@@ -49,7 +49,7 @@ import VeluneBindings
         }
         return RemoteServiceSnapshot(version: 1, deviceId: "mac-a", controlIngress: true, portForwardIngress: false, portForwards: [],
             descriptor: nil, contacts: contacts, members: contacts.map { DeviceMember(peerId: $0.peerId, name: $0.name, canExecute: true) },
-            incomingPairings: [], outgoingPairings: [], pending: [], controllers: controllers,
+            incomingPairings: [], outgoingPairings: [], pending: [], outbox: [], controllers: controllers,
             network: NetworkState(saved: nil, phase: .applied, appliedRevision: nil, generation: nil,
                                   errorCode: nil, facilities: [], relayCandidates: []),
             mcpGateway: McpGatewayState(config: nil, revision: 0, identityRevision: 0,

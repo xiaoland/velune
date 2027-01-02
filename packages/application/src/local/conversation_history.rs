@@ -5,6 +5,11 @@ use crate::{SnapshotResult, config::ConversationLink};
 use browsing::{HistoryRead, HistorySnapshot, LoadedHistory, history_read_changed};
 use history::{HistoryPageRead, HistoryPageRequest};
 
+mod source;
+#[cfg(test)]
+mod tests;
+mod validation;
+pub(in crate::local) use validation::history_refresh_busy;
 mod window;
 
 pub(crate) enum ConversationRead {
@@ -28,6 +33,7 @@ enum HistoryParts<T, P> {
 pub(crate) struct ConversationHistoryRequest {
     runtime_id: String,
     id: String,
+    generation: u64,
     parts: HistoryParts<Result<HistoryRead, RuntimeError>, (HistoryRead, HistoryPageRequest)>,
     submission: bool,
     reopens_projection: bool,
@@ -39,6 +45,7 @@ pub(crate) struct ConversationHistoryRequest {
 pub(crate) struct LoadedConversationHistory {
     runtime_id: String,
     id: String,
+    generation: u64,
     parts: HistoryParts<Result<LoadedHistory, RuntimeError>, LoadedPage>,
     sources: Vec<runtime_source::RuntimeSourceKey>,
     reopens_projection: bool,
@@ -97,6 +104,7 @@ impl ConversationHistoryRequest {
         let Self {
             runtime_id,
             id,
+            generation,
             parts,
             submission,
             reopens_projection,
@@ -182,6 +190,7 @@ impl ConversationHistoryRequest {
         LoadedConversationHistory {
             runtime_id,
             id,
+            generation,
             parts,
             sources,
             reopens_projection,
@@ -220,6 +229,16 @@ impl LoadedConversationHistory {
         self.sources
             .iter()
             .any(|source| source.reader().requires_history_validation())
+    }
+
+    pub(in crate::local) fn read_failure(&self) -> Option<crate::Failure> {
+        let error = match &self.parts {
+            HistoryParts::Native(result) => result.as_ref().err(),
+            HistoryParts::Linked { parts, .. } => parts.iter().find_map(|part| part.as_ref().err()),
+            HistoryParts::Page(result) | HistoryParts::Submission(result) => result.as_ref().err(),
+            HistoryParts::Unchanged => None,
+        };
+        error.map(crate::Failure::from)
     }
 
     pub(super) fn restart_tail(&self) -> Option<&LoadedHistory> {
@@ -295,17 +314,20 @@ impl CoreRuntime {
         runtime_id: &str,
         id: &str,
     ) -> Result<ConversationRead, RuntimeError> {
-        if self.cage_history_blocked(runtime_id)
-            && let Some(snapshot) = self.read_present_conversation(runtime_id, id)?
-        {
-            return Ok(ConversationRead::Ready(Box::new(snapshot)));
+        if self.cage_history_blocked(runtime_id) && self.conversation_is_present(runtime_id, id)? {
+            self.sync_projection()?;
+            return Ok(ConversationRead::Ready(Box::new(self.snapshot_result()?)));
         }
         self.require_detached_turn_connection(id, true)?;
-        if !self.session.history_requires_reload && self.conversation_is_present(runtime_id, id)? {
-            if !self.history_needs_full_view(runtime_id, id)?
+        if self.conversation_is_present(runtime_id, id)?
+            && (!self.session.history_requires_reload
+                || self.session.history_validation_failure.is_some())
+        {
+            if self.session.history_validation_failure.is_none()
+                && !self.history_needs_full_view(runtime_id, id)?
                 && self.history_requires_source_validation(runtime_id, id)?
             {
-                let mut prepared = self.prepare_conversation_refresh(runtime_id, id)?;
+                let mut prepared = self.prepare_history_refresh(runtime_id, id)?;
                 if let ConversationRead::Load(read) = &mut prepared {
                     read.reopens_projection = true;
                 }
@@ -324,7 +346,10 @@ impl CoreRuntime {
         runtime_id: &str,
         id: &str,
     ) -> Result<ConversationRead, RuntimeError> {
-        if !self.session.history_requires_reload && self.conversation_is_present(runtime_id, id)? {
+        if self.conversation_is_present(runtime_id, id)?
+            && (!self.session.history_requires_reload
+                || self.session.history_validation_failure.is_some())
+        {
             self.sync_projection()?;
             return Ok(ConversationRead::Present);
         }
@@ -337,6 +362,33 @@ impl CoreRuntime {
         runtime_id: &str,
         id: &str,
     ) -> Result<ConversationRead, RuntimeError> {
+        if let Some(outage) = self.cage_history_outage(runtime_id) {
+            return Err(RuntimeError::from(outage.failure.clone()));
+        }
+        let prepared = self.prepare_history_refresh(runtime_id, id)?;
+        if matches!(prepared, ConversationRead::Ready(_))
+            && self.session.history_validation_failure.is_some()
+            && self.session.presents(id)
+        {
+            return Err(history_refresh_busy());
+        }
+        Ok(prepared)
+    }
+
+    pub(crate) fn prepare_source_refresh(
+        &mut self,
+        runtime_id: &str,
+        id: &str,
+    ) -> Result<ConversationRead, RuntimeError> {
+        let result = self.prepare_history_refresh(runtime_id, id);
+        self.report_history_validation(runtime_id, id, false, result)
+    }
+
+    fn prepare_history_refresh(
+        &mut self,
+        runtime_id: &str,
+        id: &str,
+    ) -> Result<ConversationRead, RuntimeError> {
         self.require_detached_turn_connection(id, true)?;
         if self.session.executing()
             || self.session.requires_live_connection()
@@ -344,6 +396,8 @@ impl CoreRuntime {
             || self.session.pending_native_fork.is_some()
             || self.session.unsubmitted_draft.is_some()
             || self.session.side.is_some()
+            || (self.history_needs_full_view(runtime_id, id)?
+                && self.history_requires_source_validation(runtime_id, id)?)
         {
             if let Ok(Some(target)) = self.control_target() {
                 self.control_observations.invalidate(&target);
@@ -440,6 +494,7 @@ impl CoreRuntime {
         &mut self,
         loaded: LoadedConversationHistory,
     ) -> Result<(), RuntimeError> {
+        loaded.verify_source(self)?;
         if self.addresses_source(loaded.runtime_id(), loaded.id())
             && !self.submission_requires_fresh_head(loaded.runtime_id(), loaded.id())
         {
@@ -458,12 +513,13 @@ impl CoreRuntime {
         self.install_submission_history(snapshot, projection, None)
     }
 
-    fn install_submission_history(
+    pub(super) fn install_submission_history(
         &mut self,
-        snapshot: HistorySnapshot,
+        mut snapshot: HistorySnapshot,
         projection: Option<continuation::LogicalProjection>,
         mut window: Option<HistoryWindow>,
     ) -> Result<(), RuntimeError> {
+        self.confirm_legacy_refresh(&mut snapshot);
         let received = if !self.execution_source_is_current() {
             None
         } else if self.session.projected().is_some_and(|previous| {
@@ -546,6 +602,7 @@ impl CoreRuntime {
             ConversationHistoryRequest {
                 runtime_id: runtime_id.to_owned(),
                 id: id.to_owned(),
+                generation: self.history_source_generation(id),
                 parts,
                 submission: false,
                 reopens_projection: false,
@@ -575,31 +632,35 @@ impl CoreRuntime {
         &mut self,
         loaded: LoadedConversationHistory,
     ) -> Result<SnapshotResult, RuntimeError> {
+        loaded.verify_source(self)?;
         if self.session.executing()
             || self.session.requires_live_connection()
             || self.session.cohub_observation.is_live()
+            || (loaded.validates_external_source()
+                && self.history_needs_full_view(loaded.runtime_id(), loaded.id())?)
+            || self.detached_turns.contains(loaded.id())
         {
+            if !loaded.reopens_projection {
+                if let Some(error) = loaded.read_failure() {
+                    return Err(RuntimeError::from(error));
+                }
+                if self.session.history_validation_failure.is_some() {
+                    return Err(history_refresh_busy());
+                }
+            }
             return self.snapshot_result();
         }
         if matches!(loaded.parts, HistoryParts::Unchanged) {
             self.verify_reused_history(&loaded)?;
             return self.snapshot_result();
         }
-        if let HistoryParts::Native(Err(error)) = &loaded.parts
-            && crate::local::browsing::cage_outage(&crate::Failure::from(error).code)
-            && let Ok(runtime) = self
-                .resolve_runtime_address(&loaded.runtime_id)
-                .configured_instance()
-        {
-            self.observe_history_read(runtime, crate::HistoryReadStage::Index, Some(error));
-            if let Some(snapshot) =
-                self.read_present_conversation(&loaded.runtime_id, &loaded.id)?
-            {
-                return Ok(snapshot);
-            }
-        }
         if let HistoryParts::Submission(page) = loaded.parts {
-            self.install_loaded_window(page?.ok_or_else(history_read_changed)?)?;
+            let page = page?.ok_or_else(history_read_changed)?;
+            let watch = self.session.source.take();
+            let result = self.install_loaded_window(page);
+            self.session.source = watch;
+            result?;
+            self.clear_history_validation();
             return self.snapshot_result();
         }
         let (snapshot, projection, _) = self.finish_loaded_history(loaded)?;
@@ -607,7 +668,11 @@ impl CoreRuntime {
             .read_control_target(&snapshot, projection.as_ref())
             .ok()
             .flatten();
-        self.install_submission_history(snapshot, projection, None)?;
+        let watch = self.session.source.take();
+        let result = self.install_submission_history(snapshot, projection, None);
+        self.session.source = watch;
+        result?;
+        self.clear_history_validation();
         if let Some(target) = control_target {
             self.control_observations.invalidate(&target);
         }
@@ -627,6 +692,7 @@ impl CoreRuntime {
         loaded: LoadedConversationHistory,
     ) -> Result<(SnapshotResult, bool), RuntimeError> {
         let started = std::time::Instant::now();
+        loaded.verify_source(self)?;
         if loaded.reopens_projection {
             return self
                 .finish_conversation_refresh(loaded)
@@ -636,14 +702,22 @@ impl CoreRuntime {
             runtime_id,
             id,
             parts,
-            sources,
             ..
         } = loaded;
         if let Some(snapshot) = self.read_present_conversation(&runtime_id, &id)? {
             return Ok((snapshot, true));
         }
-        let (snapshot, projection, reusable) =
-            self.finish_loaded_history_parts(id, parts, sources)?;
+        let present = self.conversation_is_present(&runtime_id, &id)?;
+        if present && self.history_needs_full_view(&runtime_id, &id)? {
+            return self.snapshot_result().map(|result| (result, true));
+        }
+        let (snapshot, projection, reusable) = self.finish_loaded_history_parts(parts)?;
+        if present {
+            if reusable {
+                self.install_submission_history(snapshot, projection, None)?;
+            }
+            return self.snapshot_result().map(|result| (result, true));
+        }
 
         let previous = self.session.key;
         self.focus_new();
@@ -669,17 +743,13 @@ impl CoreRuntime {
         ),
         RuntimeError,
     > {
-        let LoadedConversationHistory {
-            id, parts, sources, ..
-        } = loaded;
-        self.finish_loaded_history_parts(id, parts, sources)
+        loaded.verify_source(self)?;
+        self.finish_loaded_history_parts(loaded.parts)
     }
 
     fn finish_loaded_history_parts(
         &self,
-        id: String,
         parts: HistoryParts<Result<LoadedHistory, RuntimeError>, LoadedPage>,
-        sources: Vec<runtime_source::RuntimeSourceKey>,
     ) -> Result<
         (
             HistorySnapshot,
@@ -688,18 +758,12 @@ impl CoreRuntime {
         ),
         RuntimeError,
     > {
-        if sources.iter().any(|source| !source.is_current(self)) {
-            return Err(history_read_changed());
-        }
-        let current_link = self.conversation_links.iter().find(|link| link.id == id);
         let (snapshot, projection, reusable) = match parts {
             HistoryParts::Unchanged | HistoryParts::Page(_) | HistoryParts::Submission(_) => {
                 unreachable!("window has a separate finish step")
             }
-            HistoryParts::Native(part) if current_link.is_none() => {
-                (self.finish_history_read(part?)?, None, true)
-            }
-            HistoryParts::Linked { link, parts } if current_link == Some(&link) => {
+            HistoryParts::Native(part) => (self.finish_history_read(part?)?, None, true),
+            HistoryParts::Linked { link, parts } => {
                 let mut parts = parts.into_iter();
                 let (snapshot, projection) = self.read_link_with(&link, |_| {
                     self.finish_history_read(parts.next().expect("each segment has a read result")?)
@@ -707,56 +771,21 @@ impl CoreRuntime {
                 let reusable = !projection.has_history_gap(&snapshot.messages);
                 (snapshot, Some(projection), reusable)
             }
-            _ => return Err(history_read_changed()),
         };
         Ok((snapshot, projection, reusable))
     }
 
     fn verify_reused_history(
-        &self,
+        &mut self,
         loaded: &LoadedConversationHistory,
     ) -> Result<(), RuntimeError> {
+        loaded.verify_source(self)?;
         if self.session.history_requires_reload
             || !self.conversation_is_present(&loaded.runtime_id, &loaded.id)?
-            || loaded.sources.iter().any(|source| !source.is_current(self))
         {
             return Err(history_read_changed());
         }
+        self.clear_history_validation();
         Ok(())
-    }
-
-    pub(crate) fn report_history_validation<T>(
-        &mut self,
-        id: &str,
-        external: bool,
-        result: Result<T, RuntimeError>,
-    ) -> Result<T, RuntimeError> {
-        if !external {
-            return result;
-        }
-        let result = result.map_err(|error| {
-            let mut failure = crate::Failure::from(error);
-            if failure.code != "history_source_changed" {
-                failure.message = format!(
-                    "远端历史暂时无法确认，已显示的内容可能过期。{}",
-                    failure.message
-                );
-                failure.phase = "history_source_validation".into();
-            }
-            RuntimeError::from(failure)
-        });
-        if self.session.presents(id) && matches!(self.session.active_state, ActiveState::History(_))
-        {
-            match &result {
-                Ok(_) => self.session.history_validation_failure = None,
-                Err(RuntimeError::Contract(failure))
-                    if failure.phase == "history_source_validation" =>
-                {
-                    self.session.history_validation_failure = Some(failure.clone());
-                }
-                Err(_) => {}
-            }
-        }
-        result
     }
 }

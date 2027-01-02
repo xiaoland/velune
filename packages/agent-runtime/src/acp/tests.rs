@@ -18,6 +18,17 @@ fn permission_projection_uses_effect_declared_by_agent() {
 }
 
 #[test]
+fn auth_required_user_message_is_redacted_before_application_display() {
+    let error = rpc_error(&json!({"code":-32000,
+            "message":"Sign in again Authorization: Bearer acp-secret"}))
+    .unwrap();
+    assert_eq!(
+        error.user_message(),
+        Some("Sign in again Authorization: Bearer [redacted]")
+    );
+}
+
+#[test]
 fn rpc_error_keeps_code_message_and_native_data() {
     let error = rpc_error(&json!({"code":-32000,"message":"synthetic unavailable",
             "data":{"upstreamCode":"server_overloaded","requestId":"synthetic"}}))
@@ -278,8 +289,26 @@ fn control_rejection_keeps_the_connection_and_turn_error_preserves_output() {
             .iter()
             .all(|message| message.turn_usage.is_none())
     );
-    assert!(snapshot.messages.iter().flat_map(|m| &m.blocks).any(|b|
-        matches!(b, MessageBlock::Notice {text} if text.contains("after execution") && text.contains("toolRan"))));
+    let failure = snapshot
+        .messages
+        .iter()
+        .flat_map(|m| &m.blocks)
+        .find_map(|b| match b {
+            MessageBlock::RuntimeFailure {
+                failure, detail, ..
+            } => Some((*failure, detail)),
+            _ => None,
+        })
+        .expect("terminal ACP error becomes a typed failure");
+    assert_eq!(failure.0, crate::conversation::RuntimeFailureKind::Other);
+    assert!(failure.1.contains("after execution"), "{}", failure.1);
+    assert!(failure.1.contains("toolRan"), "{}", failure.1);
+    assert!(
+        failure.1.contains("Authorization: Bearer [redacted]"),
+        "{}",
+        failure.1
+    );
+    assert!(!failure.1.contains("acp-secret"), "{}", failure.1);
     client.close_session().unwrap();
 }
 

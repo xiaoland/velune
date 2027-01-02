@@ -91,7 +91,9 @@ impl NativeSession {
             "DeepSeek",
             None,
         )?;
-        if let Some(detail) = &end.notice {
+        if let Some((failure, detail)) = &end.failure {
+            self.runtime_failure(*failure, detail);
+        } else if let Some(detail) = &end.notice {
             self.notice(detail);
         }
         self.dsh_settle_usage();

@@ -235,7 +235,7 @@ final class DeviceQuotaStore: ObservableObject {
     private func composerTargetMatches(_ request: ComposerQuotaRequest, owner: ConversationStore) -> Bool {
         guard let device, device === owner.device, !device.isShuttingDown else { return false }
         return request.conversationID == (owner.isDraft ? nil : owner.snapshot?.conversation.id)
-            && request.conversationCursor == owner.snapshot?.cursor
+            && request.recordedQuota == owner.recordedQuotaFacts
             && request.binding == composerBinding(runtimeID: request.runtimeID)
             && request.configurationRevision == device.configurationRevision
             && request.providerReportRevision == device.providerReportRevision

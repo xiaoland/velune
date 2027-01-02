@@ -76,6 +76,7 @@ fn native_control_wait_keeps_owner_responsive_and_rejection_retry_is_explicit() 
         &app,
         "control-view",
         Command::SteerTurn {
+            submission_id: None,
             runtime_id: "synthetic".into(),
             conversation_id: id.clone(),
             target_runtime_id: Some("synthetic".into()),
