@@ -17,12 +17,29 @@ def simctl(*args, timeout=60):
     return subprocess.check_output(["xcrun", "simctl", *args], text=True, stderr=subprocess.PIPE, timeout=timeout).strip()
 
 
+def version(text):
+    return tuple(map(int, text.split(".")))
+
+
 def simulator_spec():
-    runtime_list = json.loads(simctl("list", "runtimes", "-j"))["runtimes"]
-    runtimes = [runtime for runtime in runtime_list if runtime["isAvailable"] and runtime["identifier"].startswith("com.apple.CoreSimulator.SimRuntime.iOS-")]
-    runtime = max(runtimes, key=lambda entry: tuple(map(int, entry["version"].split("."))))
-    device_type = "com.apple.CoreSimulator.SimDeviceType.iPad-Pro-13-inch-M4"
-    return device_type, runtime["identifier"]
+    # Device identifiers vary with the runtime (M4 iPads carry a memory suffix), so
+    # both come from what this host offers for the selected SDK's major version.
+    sdk = version(subprocess.check_output(["xcrun", "--sdk", "iphonesimulator", "--show-sdk-version"], text=True).strip())
+    runtimes = [entry for entry in json.loads(simctl("list", "runtimes", "-j"))["runtimes"]
+                if entry["isAvailable"] and ".SimRuntime.iOS-" in entry["identifier"] and version(entry["version"])[0] == sdk[0]]
+    if not runtimes:
+        raise ValueError("no iOS simulator runtime matches the selected SDK")
+    runtime = max(runtimes, key=lambda entry: version(entry["version"]))
+    ipads = [entry for entry in runtime["supportedDeviceTypes"] if entry["productFamily"] == "iPad"]
+    device = next((entry for entry in ipads if entry["name"].startswith("iPad Pro 13-inch")), ipads[0])
+    return device["identifier"], runtime["identifier"]
+
+
+def simulator_failure(error):
+    # simctl names only the runner's own simulators; its launch arguments hold no invitation.
+    if isinstance(error, subprocess.CalledProcessError) and error.cmd[:2] == ["xcrun", "simctl"]:
+        return {"command": error.cmd[2], "exitCode": error.returncode, "detail": (error.stderr or "").strip()[:400]}
+    return {}
 
 
 def screenshot_contains(path, fixture):
@@ -91,7 +108,7 @@ def scenario(args, fault, app_id):
                 and ipad.get("pairings") == ["awaitingApproval"])
     except (OSError, ValueError, subprocess.SubprocessError, TimeoutError, KeyError) as error:
         # Never print subprocess arguments, raw errors, or log content.
-        report = {"passed": False, "phase": "simulator orchestration", "reason": type(error).__name__, "fault": fault}
+        report = {"passed": False, "phase": "simulator orchestration", "reason": type(error).__name__, "fault": fault, **simulator_failure(error)}
         (output / "orchestration.json").write_text(json.dumps(report))
         print(json.dumps(report), flush=True)
         return False
@@ -111,7 +128,26 @@ def scenario(args, fault, app_id):
                     print(f"{fault}: simulator {command} failed", flush=True)
 
 
+def check_simulator():
+    """Creates and boots the simulator the flow needs, so an unusable host fails before the long builds."""
+    device = None
+    try:
+        device = simctl("create", "Velune Flow 1 check", *simulator_spec())
+        simctl("boot", device)
+        simctl("bootstatus", device, "-b", timeout=300)
+        return 0
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        print(json.dumps({"reason": type(error).__name__, **simulator_failure(error)}), flush=True)
+        return 1
+    finally:
+        if device:
+            subprocess.run(["xcrun", "simctl", "shutdown", device], stderr=subprocess.DEVNULL)
+            subprocess.run(["xcrun", "simctl", "delete", device], stderr=subprocess.DEVNULL)
+
+
 def main():
+    if sys.argv[1:] == ["--check-simulator"]:
+        return check_simulator()
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("app", "bindings", "codex", "output", "scratch"):
         parser.add_argument("--" + name, type=Path, required=True)
