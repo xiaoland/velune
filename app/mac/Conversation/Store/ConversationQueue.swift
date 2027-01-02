@@ -53,7 +53,7 @@ extension ConversationStore {
             changeQueue(.discardUnknown(id: message.id, operationId: operation))
         }
     }
-    func resumeQueue() { guard inputSubmissionAllowed else { return }; changeQueue(.resume) }
+    func resumeQueue() { guard inputAccess == .editable else { return }; changeQueue(.resume) }
     @discardableResult
     func changeQueue(_ operation: SendQueueOperation, submissionId: String? = nil,
                              beforeDispatch: (@Sendable () throws -> Void)? = nil, prepare: () -> Void = {},

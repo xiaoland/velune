@@ -299,7 +299,11 @@ internal fun ConversationContent(
     }
     // Keep unfinished answers while temporarily viewing an attachment. Never save secret answers in a Bundle.
     val pendingInteraction = state.interactions.firstOrNull()
-    val answers = remember(pendingInteraction) { QuestionDraft(pendingInteraction?.kind) }
+    val drafts = remember(state.conversation?.id) { mutableMapOf<String, QuestionDraft>() }
+    val retainedIDs = state.controls.interactionReplies.map { it.interactionId }.toSet() + state.interactions.map { it.id }
+    LaunchedEffect(retainedIDs) { drafts.keys.retainAll(retainedIDs) }
+    val emptyAnswers = remember { QuestionDraft(null) }
+    val answers = pendingInteraction?.let { drafts.getOrPut(it.id) { QuestionDraft(it.kind) } } ?: emptyAnswers
     val attachmentController = rememberChatAttachments(actions.history.chatAttachments)
     attachmentController?.linkedFile?.let { request ->
         key(request) { LinkedFilePreview(request, attachmentController) { attachmentController.linkedFile = null } }
@@ -495,7 +499,7 @@ internal fun ConversationContent(
                     key(interaction.id) {
                         InteractionCard(
                             interaction, answers, busy = state.replyingInteractionId == interaction.id, connected = !header.connectionInterrupted,
-                            childConversation = state.isChildConversation,
+                            access = state.controls.interactionReplies.find { it.interactionId == interaction.id },
                         ) { reply -> actions.composer.turns.reply(interaction.id, reply) }
                     }
                 }

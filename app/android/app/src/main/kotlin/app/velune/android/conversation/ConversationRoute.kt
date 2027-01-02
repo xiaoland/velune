@@ -166,6 +166,7 @@ fun ConversationScreen(
                     reply = model::reply,
                     compact = model::compact,
                     setConversationHandoff = model::setConversationHandoff,
+                    takeover = model::takeover,
                 ),
                 delivery = QueueDeliveryActions(
                     resumeQueue = model::resumeQueue,

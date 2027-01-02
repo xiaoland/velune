@@ -12,6 +12,7 @@ use velune_agent_runtime::native::ClaudeLaterState;
 use velune_application_api::FailureClass;
 
 mod native_later;
+mod question_queue;
 mod submission;
 mod submission_evidence;
 
@@ -38,6 +39,8 @@ pub(super) struct QueuedTurn {
     mcp: bool,
     #[serde(skip)]
     attachments: Option<QueuedAttachmentStage>,
+    #[serde(skip)]
+    steering: bool,
     #[serde(skip)]
     native_later_disabled: bool,
 }
@@ -154,6 +157,7 @@ impl QueuedTurn {
             recovered: false,
             mcp: false,
             attachments: None,
+            steering: false,
             native_later_disabled: false,
         }
     }
@@ -631,7 +635,14 @@ impl CoreRuntime {
         let admission = Self::submission_admission(&self.session, &head);
         let native_count = snapshot.follow_up.queue.len();
         let local_count = queue.turns.len();
+        let editable = self.editable_messages(snapshot);
+        let edit_in_place_unavailable_reason = if editable.is_empty() {
+            None
+        } else {
+            Self::input_access_reason(snapshot.actions.input_access).map(str::to_owned)
+        };
         FollowUp {
+            interaction_replies: Vec::new(),
             failure_notice: None,
             context_preparation: queue.preparation.as_ref().map(|gate| {
                 crate::conversation::ContextPreparation {
@@ -652,6 +663,7 @@ impl CoreRuntime {
                 }
             }),
             control_handoff: snapshot.follow_up.control_handoff,
+            external_controller: snapshot.follow_up.external_controller.clone(),
             guest_connection_lost: self
                 .detached_turns
                 .connection_lost(&snapshot.conversation.id),
@@ -687,10 +699,16 @@ impl CoreRuntime {
             } else {
                 queue.paused.clone()
             },
-            waiting: self.queue_waiting(
-                snapshot.actions.input_access,
-                super::model_selection::TurnPurpose::QueuePreview,
-            ),
+            waiting: if snapshot.actions.input_access == InputAccess::ExternalQueue
+                && !snapshot.follow_up.queue.is_empty()
+            {
+                Some(QueueWait::ExternalController)
+            } else {
+                self.queue_waiting(
+                    snapshot.actions.input_access,
+                    super::model_selection::TurnPurpose::QueuePreview,
+                )
+            },
             can_stop_sub_agents: self
                 .session
                 .active_state
@@ -710,9 +728,9 @@ impl CoreRuntime {
                             && velune_agent_runtime::version::variant(runtime.type_id).can_compact
                     })
                 && !snapshot.messages.is_empty(),
-            editable: self.editable_messages(snapshot),
+            editable,
             edit_unavailable_reason: None,
-            edit_in_place_unavailable_reason: None,
+            edit_in_place_unavailable_reason,
             can_fork: self.forkable(snapshot),
         }
     }

@@ -579,7 +579,7 @@ impl Error {
     }
 
     pub(crate) fn delivery_unknown(&self) -> bool {
-        matches!(self, Self::Contract(failure) if failure.code == Self::INDETERMINATE.1)
+        matches!(self, Self::Contract(failure) if failure.code == Self::INDETERMINATE.1 || failure.code == "delivery_unknown")
     }
 
     pub(crate) fn delivery_accepted(&self) -> bool {

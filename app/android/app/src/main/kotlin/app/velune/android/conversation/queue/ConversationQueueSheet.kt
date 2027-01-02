@@ -198,7 +198,7 @@ internal fun ConversationQueueSheet(
             val messageOrder = queue.messages.map { it.id }
             var activeOrderHandle by remember { mutableStateOf<HandleOrder?>(null) }
             val order = rememberHandleOrder(
-                messageOrder, queue.reorderable,
+                messageOrder, if (state.controls.externalController == null) queue.reorderable else IntRange.EMPTY,
                 enabled = !header.connectionInterrupted && queue.changesInProgress.isEmpty(),
             ) { from, to, reviewedOrder ->
                 if (messageOrder != reviewedOrder) {
@@ -218,6 +218,7 @@ internal fun ConversationQueueSheet(
                 itemsIndexed(state.queue.messages, key = { _, message -> message.id }) { index, message ->
                     QueueRow(
                         message, queueOptions(state, message, index),
+                        ownerWaiting = state.controls.externalController?.let { L10n.text("等待 {value} 执行", L10n.text(it.name)) },
                         executionModel = message.editContext?.takeIf(state::queuedExecutionDiffers)?.let { context ->
                             val models = catalogs[context.runtimeId].orEmpty().ifEmpty {
                                 state.execution.nextTurn?.takeIf { it.runtimeId == context.runtimeId }?.models.orEmpty()
@@ -303,6 +304,7 @@ private fun QueuedMessageEditContext.displayModel(models: List<RuntimeModel>): S
 private fun QueueRow(
     message: QueuedMessage,
     options: List<QueueMenuOption>,
+    ownerWaiting: String?,
     executionModel: String?,
     agent: HarnessLabel?,
     busy: Boolean,
@@ -314,7 +316,7 @@ private fun QueueRow(
 ) {
     var selected by remember(message.editContext?.revision) { mutableStateOf<QueueMenuReview?>(null) }
     val haptics = LocalHapticFeedback.current
-    val canOpen = !busy && connected
+    val canOpen = !busy && connected && options.isNotEmpty()
     LaunchedEffect(canOpen) { if (!canOpen) selected = null }
     val files = message.attachments
     Row(
@@ -342,6 +344,7 @@ private fun QueueRow(
                 maxLines = 3, overflow = TextOverflow.Ellipsis,
             )
             val secondary = MaterialTheme.colorScheme.onSurfaceVariant
+            if (ownerWaiting != null) QueueStatusText(ownerWaiting)
             if (message.pendingSteer) {
                 QueueStatusText(L10n.text("等待工具调用结束"))
             }
@@ -365,7 +368,7 @@ private fun QueueRow(
         handle()
         Box(Modifier.size(48.dp), contentAlignment = Alignment.Center) {
             if (busy) CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
-            else IconButton(enabled = connected, onClick = { selected = QueueMenuReview(message, options, messageOrder) }, modifier = Modifier.size(48.dp)) {
+            else if (options.isNotEmpty()) IconButton(enabled = connected, onClick = { selected = QueueMenuReview(message, options, messageOrder) }, modifier = Modifier.size(48.dp)) {
                 Icon(Icons.Filled.MoreVert, contentDescription = L10n.text("排队消息操作"))
             }
             val menuReview = selected

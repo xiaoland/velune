@@ -128,6 +128,9 @@ pub struct ComposerTargetBasis {
 pub struct HistoryComposerInput {
     pub actions: crate::conversation::ConversationActions,
     pub control_handoff: Option<crate::conversation::ControlHandoff>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[uniffi(default = None)]
+    pub external_controller: Option<crate::conversation::ExternalController>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, uniffi::Record)]

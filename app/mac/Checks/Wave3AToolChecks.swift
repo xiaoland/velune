@@ -369,7 +369,11 @@ import VeluneBindings
     precondition(!descendants(short.view).contains { $0 is ToolTextView }, "短说明不应占用日志框")
     precondition(issue.diagnosticText.contains("问题编号：" + issue.id)
                  && issue.diagnosticText.contains("操作编号：" + issue.operationID!)
-                 && issue.diagnosticText.contains(issue.detail))
+                 && issue.diagnosticText.contains(issue.detail)
+                 && issue.diagnosticText.contains("来源：" + issue.source)
+                 && issue.diagnosticText.contains("类别：" + String(describing: issue.failureClass!))
+                 && issue.diagnosticText.contains("代码：" + issue.code!)
+                 && issue.diagnosticText.contains("阶段：" + issue.phase!))
     short.view.layoutSubtreeIfNeeded()
     checkCopyColumn(in: short.view)
     for (label, expected) in [("复制问题编号", issue.id), ("复制操作编号", issue.operationID!),
@@ -392,7 +396,7 @@ import VeluneBindings
     button("清除此记录", in: problems)!.performClick(nil)
     drainProblems()
     precondition(problemDevice.problems.map(\.id) == [issue.id] && problemDevice.mergedProblems.unresolvedCount == 1)
-    let recovery = ProblemWork.beforeSynchronousOperation(transport: problemTransport)!
+    let recovery = problemWorkForCheck(problemTransport)
     let recoveryEvent = ProblemEvent.recovered(activityId: issue.activityKey!, throughAttempt: recovery.attempt, occurredAtUnixMs: ProblemWork.now)
     journal.update({ try $0.applyProblemEvent(scope: $1, event: recoveryEvent) })
     drainProblems()
@@ -765,7 +769,8 @@ import VeluneBindings
             let file = try! String(contentsOf: native.appendingPathComponent("config.toml"), encoding: .utf8)
             precondition(file.contains("velune_local") && file.contains(socket) && file.contains("Contents/Helpers/velune"))
         }
-        try transport.close(mode: .stoppingWork)
+        drainProblemJournal(MacProblemJournal.shared(transport))
+        _ = try problemWorkerResultForCheck { try transport.close(mode: .stoppingWork) }
     } catch { fatalError("内置 Velune MCP 资源库检查失败 \(error)") }
 
     let help = ShortcutHelpController(dismiss: {})

@@ -316,6 +316,15 @@ impl RpcClient {
     ) -> Result<Retained<Value>> {
         self.request_until(method, params, WriteClass::Ordinary, timeout, |_| None)
     }
+    pub(crate) fn read_classified_within(
+        &mut self,
+        method: &str,
+        params: &Value,
+        timeout: Duration,
+        classify: impl Fn(&Value) -> Option<&'static str>,
+    ) -> Result<Retained<Value>> {
+        self.request_until(method, params, WriteClass::Ordinary, timeout, classify)
+    }
     fn request_with_classified(
         &mut self,
         method: &str,

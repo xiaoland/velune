@@ -150,7 +150,9 @@ for line in requests():
     elif text=='hold parent for tasks':
      tasks=[{'id':task,'kind':'shell','description':task,'status':'running','canStop':task=='one','canReadOutput':True} for task in ('one','two')]
      status('velune.background-work-v1',{'version':1,'kind':'snapshot','tasks':tasks,'parentSessionFile':str(source)})
-    elif live_model: (root/'next-model').write_text(f'{provider}/{model}')
+    elif live_model:
+     (root/'next-model').write_text(f'{provider}/{model}')
+     (root/'next-model-written').touch()
     if live_model:
      reply={'role':'assistant','content':[{'type':'text','text':'finished'}],'stopReason':'stop','provider':provider,'model':model}
      emit({'type':'message_start','message':reply}); emit({'type':'message_end','message':reply})

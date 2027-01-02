@@ -317,6 +317,25 @@ impl VeluneApplication {
         )
     }
 
+    pub fn takeover_conversation(
+        &self,
+        runtime_id: String,
+        conversation_id: String,
+        owner_token: String,
+        method: velune_application_api::conversation::TakeoverMethod,
+    ) -> Result<SnapshotResult, BindingError> {
+        request!(
+            self,
+            "takeover_conversation",
+            TakeoverConversation {
+                runtime_id,
+                conversation_id,
+                owner_token,
+                method
+            }
+        )
+    }
+
     pub fn set_conversation_handoff(
         &self,
         runtime_id: String,

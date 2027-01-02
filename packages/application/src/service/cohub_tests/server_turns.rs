@@ -1,5 +1,7 @@
 use super::*;
 
+mod question;
+
 use crate::{
     ComposedTurn, ConversationOrganizationChange, ConversationReference, SendQueueOperation,
     SubmissionReceipt,
@@ -38,6 +40,7 @@ elif op == "read":
             {"kind":"text","text":"[Cloud path](<" + str(root / "note.bin") + ">)"},{"kind":"file","path":str(root / "note.bin"),"bytes":3}]}]
             + ([{"id":"cohub-user:duplicate","role":"user","completed":True,"blocks":[
                 {"kind":"text","text":"Direct evidence unknown"}]}] if native == "space/idle" else []),
+        "pendingInteractions":[{"id":"codex-async:question","kind":{"type":"asyncUserInput","delivery":"conversationInput","questions":[{"id":"0","text":"Synthetic question","options":[],"secret":False}]}}] if (root / "async-question").exists() else [],
         "queuedMessages":[{"id":"cohub-queued:web","text":"Web follow-up","attachments":[],"steerAvailability":"available"}] if running else []}}
 elif op == "summary":
     native = request["nativeId"]
@@ -105,6 +108,9 @@ for raw in sys.stdin:
         if call["text"] == "Direct steer":
             queue.append(queued("direct", "Direct steer", pending_steer=True))
             data = {"turnId":"direct"}
+        elif (pathlib.Path(__file__).parent / "async-question").exists():
+            assert "Synthetic answer" in call["text"]
+            data = {"turnId":"async-answer"}
         else:
             assert call["text"] == "Immediate steer"
             data = {"turnId":"immediate"}
@@ -124,7 +130,8 @@ for raw in sys.stdin:
     direct_evidence = op == "send" and call["text"] == "Direct evidence unknown"
     update = {"nativeId":native,"title":"Cloud session","turnRunning":True,
         "turnId":"direct-evidence" if direct_evidence else "external",
-        "activeTurnStatus":status,"queuedMessages":queue}
+        "activeTurnStatus":status,"queuedMessages":queue,
+        "pendingInteractions":[{"id":"codex-async:question","kind":{"type":"asyncUserInput","delivery":"conversationInput","questions":[{"id":"0","text":"Synthetic question","options":[],"secret":False}]}}] if (pathlib.Path(__file__).parent / "async-question").exists() else []}
     if direct_evidence:
         update["userMessage"] = {"id":"cohub-user:direct-evidence","role":"user","completed":True,
             "blocks":[{"kind":"text","text":call["text"]}]}

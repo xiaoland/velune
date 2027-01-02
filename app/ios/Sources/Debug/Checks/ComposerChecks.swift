@@ -253,6 +253,47 @@ extension PreviewData {
         switched.composer.chooseRuntime("sample", suggestedDirectories: [])
         assert(switched.runtimeID == "claude" && !switched.composer.canChooseAgent)
 
+        var external = locked
+        external.cursor.sequence += 1
+        external.actions.inputAccess = .externalQueue
+        external.followUp.canQueue = true
+        let availability = TakeoverAvailability(ownerToken: "fixture-owner", method: .session,
+                                                unavailableReason: nil, confirmation: nil)
+        let externalOwner = ExternalController(name: "Codex", usesOwnerSettings: true, takeover: availability)
+        external.followUp.externalController = externalOwner
+        switched.merge(external)
+        precondition(!switched.composer.canEditExecution && !switched.composer.canChooseAgent)
+        precondition(switched.composer.primaryMode == .queue && switched.composerStatus(in: nil)?.recovery == .takeover)
+        precondition(switched.controlMenuAction == L10n.text("接管会话"))
+        let input = SubmittedInput(id: "fixture-input", generation: 0, content: .init(text: "fixture", attachments: []))
+        let submission = switched.composer.turnSubmission(.queue, input: input, next: switched.composer.nextTurn)
+        precondition(submission.runtime == external.contextRuntimeId && submission.selection == nil
+                     && submission.turn.effort == nil && submission.turn.permissionMode == nil,
+                     "External queue submissions must use the holder's execution settings")
+        switched.takeoverFailure = (external.contextRuntimeId, external.conversation.id, externalOwner, "fixture failure")
+        precondition(switched.currentTakeoverFailure == "fixture failure")
+        external.cursor.sequence += 1
+        external.followUp.externalController?.takeover.ownerToken = "different-owner"
+        switched.merge(external)
+        precondition(switched.currentTakeoverFailure == nil, "A new owner must not inherit the previous failure")
+        external.cursor.sequence += 1
+        external.followUp.externalController = externalOwner
+        switched.merge(external)
+        switched.takeoverFailure = (external.contextRuntimeId, external.conversation.id, externalOwner, "fixture failure")
+        external.cursor.sequence += 1
+        external.followUp.externalController?.takeover.unavailableReason = "changed"
+        switched.merge(external)
+        precondition(switched.currentTakeoverFailure == nil, "A changed reason must clear the previous failure")
+        switched.activeTakeover = externalOwner
+        external.cursor.sequence += 1
+        external.followUp.externalController = nil
+        switched.merge(external)
+        precondition(switched.composerStatus(in: nil)?.recovery == .takeover,
+                     "The takeover button remains present while the operation settles")
+        switched.activeTakeover = nil
+        precondition(switched.currentTakeoverFailure == nil)
+        precondition(switched.composer.draft == "保留已有会话的输入")
+
         let projectBrowser = ConversationBrowserModel(client: model.client, peer: model.peer)
         projectBrowser.harnesses = harnesses
         let website = workingDirectoryProjects["claude"]![0]

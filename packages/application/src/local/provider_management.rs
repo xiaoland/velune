@@ -339,6 +339,8 @@ impl CoreRuntime {
                 active: d.active as u64,
                 latency_ms: d.latency_ms,
                 margin: d.margin,
+                reset_at_ms: d.reset_at_ms,
+                depleted_windows: d.depleted_windows,
                 daily_used: d.daily_used,
                 blocked_limit: d.blocked_limit,
                 retry_at_ms: d.retry_at_ms,

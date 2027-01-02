@@ -271,9 +271,11 @@ private func awaitData(_ transport: Transport, _ cursor: inout DataCursor,
     defer { _ = try? transport.close() }
     let runtime = RuntimeInstance(enabled: true, id: "synthetic", name: "Synthetic Claude",
                                   typeId: .claudeCode, gatewayId: "default", settings: [:])
-    try transport.telemetryResult.get().binding.recordProblem(scope: transport.stateDirectory.path, problem: DiagnosticProblem(
-        id: UUID().uuidString, occurredAtUnixMs: 1, source: runtime.name, detail: "legacy journal item",
-        code: nil, phase: nil, operationId: nil, peerId: nil, activityKey: nil, resolvedAtUnixMs: nil, failureClass: .defect))
+    let legacy = DiagnosticProblem(id: UUID().uuidString, occurredAtUnixMs: 1, source: runtime.name, detail: "legacy journal item",
+        code: nil, phase: nil, operationId: nil, peerId: nil, activityKey: nil, resolvedAtUnixMs: nil, failureClass: .defect)
+    try problemWorkerResultForCheck {
+        try transport.telemetryResult.get().binding.recordProblem(scope: transport.stateDirectory.path, problem: legacy)
+    }
     let device = DeviceStore(transport: transport)
     var snapshot = try transport.list()
     snapshot.runtimeInstances = [runtime]
@@ -295,7 +297,7 @@ private func awaitData(_ transport: Transport, _ cursor: inout DataCursor,
         reason: .probeTimeout(field: .binary, path: "/synthetic/cage/claude"),
         actions: [.retry, .redetect], message: "探测程序超时", failureClass: nil, userFacing: nil)]
     func acceptList() {
-        let work = ProblemWork.beforeSynchronousOperation(transport: transport)
+        let work = problemWorkForCheck(transport)
         ProblemWork.$current.withValue(work) {
             device.problemLog.reconcileListProblems(snapshot)
             device.applyList(snapshot)

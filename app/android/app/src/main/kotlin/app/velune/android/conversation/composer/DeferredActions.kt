@@ -11,16 +11,16 @@ import kotlinx.coroutines.launch
 
 // Queue only actions that can be addressed from the already displayed session.
 // A steer has no stable turn identifier and must not target a later turn.
-internal fun TurnDestination.Existing.deferred(next: NextTurn, turn: ComposedTurn): Command? {
+internal fun TurnDestination.Existing.deferred(next: NextTurn?, turn: ComposedTurn): Command? {
     val source = snapshot.conversation
     return when (this) {
         is TurnDestination.Send -> Command.SendTurn(
             submissionId = null, sourceRuntimeId = source.runtimeId, conversationId = source.id,
-            targetRuntimeId = next.runtimeId, selection = next.deliveryModel, turn = turn,
+            targetRuntimeId = checkNotNull(next).runtimeId, selection = next.deliveryModel, turn = turn,
         )
         is TurnDestination.Queue -> Command.EditSendQueue(
             submissionId = null, runtimeId = snapshot.contextRuntimeId, conversationId = source.id,
-            operation = SendQueueOperation.Add(source.runtimeId, next.runtimeId, next.deliveryModel, turn),
+            operation = SendQueueOperation.Add(source.runtimeId, next?.runtimeId ?: snapshot.contextRuntimeId, next?.deliveryModel, turn),
         )
         is TurnDestination.Steer -> null
     }

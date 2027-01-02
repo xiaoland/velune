@@ -1,6 +1,13 @@
 use super::*;
 use crate::send_plan::PreviousSelection;
 
+mod takeover;
+pub(crate) use takeover::observe_takeover;
+pub use takeover::{recover_external_archive, release_external_control};
+mod external_queue;
+pub use external_queue::{
+    ExternalQueueReceipt, previous_external_submission, submit_external_queue,
+};
 mod interactions;
 mod projection;
 mod settings;

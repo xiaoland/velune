@@ -12,6 +12,7 @@ extension ConversationStore {
             InteractionQuestion(id: "text", text: "需要保留的约束", options: [], secret: false, defaultText: "默认正文", multiline: true)
         ], delivery: .conversationInput))
         value.pendingInteractions = [request]
+        value.followUp.interactionReplies = [InteractionReplyAccess(interactionId: request.id, allowed: true, answerInParent: false, reason: nil)]
         device.keepPreviewSnapshot(value)
         let window = ConversationWindowModel(application: device, kind: .workspace)
         let source = window.focused
@@ -43,11 +44,13 @@ extension ConversationStore {
         inspect(window, "failed")
         precondition(store.interactionDraft(for: request) === draft && draft.values["text"]?.hasPrefix("切换标签") == true)
         value.pendingInteractions = []
+        value.followUp.interactionReplies = []
         store.checkAccess.apply(value)
         inspect(window, "resolved")
         precondition(store.checkAccess.interactionDrafts.isEmpty && store.checkAccess.interactionReplyFailures.isEmpty, "已完成/忽略/失效的问题应清理内存草稿：drafts=\(store.checkAccess.interactionDrafts.keys) pending=\(store.pendingInteractions.map(\.id)) failures=\(store.checkAccess.interactionReplyFailures)")
         precondition(draft.values.isEmpty && draft.selectedOptions.isEmpty && draft.otherAnswers.isEmpty && draft.page == 0, "已移除的草稿引用也应清除回答")
         value.pendingInteractions = [request]
+        value.followUp.interactionReplies = [InteractionReplyAccess(interactionId: request.id, allowed: true, answerInParent: false, reason: nil)]
         store.checkAccess.apply(value)
         let deletedDraft = store.interactionDraft(for: request)
         deletedDraft.values["text"] = "删除会话时应清理的私有回答"

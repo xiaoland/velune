@@ -1,7 +1,7 @@
 package app.velune.android
 
 import app.velune.bindings.application.ResourceCatalogSnapshot
-import app.velune.bindings.application.LocalizedText
+import app.velune.bindings.conversation.LocalizedText
 import app.velune.bindings.application.ResourceReadFailure
 import app.velune.bindings.application.ResourceSourceContents
 import app.velune.bindings.application.ResourceSourceObservation

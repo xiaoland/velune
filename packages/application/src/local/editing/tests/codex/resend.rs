@@ -508,6 +508,7 @@ fn managed_history_no_choice_codex_send_and_edit_use_the_same_wire_settings() {
             .unwrap();
         } else {
             core.send_turn(TurnRequest {
+                question_id: None,
                 source_runtime_id: "codex".into(),
                 conversation_id: id,
                 runtime_id: "codex".into(),

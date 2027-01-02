@@ -195,14 +195,62 @@ fn read_tail(path: &Path) -> Option<(String, bool)> {
     Some((String::from_utf8_lossy(&bytes).into_owned(), start > 0))
 }
 
-fn codex_boundary(records: impl Iterator<Item = Value>) -> Option<bool> {
-    records
-        .filter(|record| record["type"] == "event_msg")
-        .find_map(|record| match record["payload"]["type"].as_str()? {
-            "task_started" | "turn_started" => Some(true),
-            "task_complete" | "turn_complete" | "turn_aborted" => Some(false),
-            _ => None,
-        })
+fn codex_boundary_kind(record: &Value) -> Option<bool> {
+    if record["type"] != "event_msg" {
+        return None;
+    }
+    match record["payload"]["type"].as_str()? {
+        "task_started" | "turn_started" => Some(true),
+        "task_complete" | "turn_complete" | "turn_aborted" => Some(false),
+        _ => None,
+    }
+}
+
+fn codex_boundary(mut records: impl Iterator<Item = Value>) -> Option<bool> {
+    records.find_map(|record| codex_boundary_kind(&record))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CodexTurnBoundary {
+    pub running: bool,
+    pub unix_ms: i64,
+    pub key: String,
+}
+
+/// Strict form of the external activity scan. An unrecognized or incomplete
+/// tail must never be treated as proof that terminating a writer is safe.
+pub(crate) fn codex_turn_boundary(tail: &str, truncated: bool) -> Option<CodexTurnBoundary> {
+    if !tail.ends_with('\n') {
+        return None;
+    }
+    let mut lines = tail.lines();
+    if truncated {
+        lines.next();
+    }
+    for line in lines.rev() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let record: Value = serde_json::from_str(line).ok()?;
+        if let Some(running) = codex_boundary_kind(&record) {
+            // Codex's timestamp is RFC3339. Explicit millisecond fields
+            // are also unambiguous; a bare number might be epoch seconds.
+            let unix_ms = record["timestamp"]
+                .as_str()
+                .and_then(|_| unix_ms(&record["timestamp"]))
+                .or_else(|| {
+                    ["timestampUnixMs", "timestampMs", "createdAtMs"]
+                        .into_iter()
+                        .find_map(|key| unix_ms(&record[key]))
+                })?;
+            return Some(CodexTurnBoundary {
+                running,
+                unix_ms,
+                key: record_event_key(&record)?,
+            });
+        }
+    }
+    None
 }
 
 fn pi_boundary(records: impl Iterator<Item = Value>) -> Option<bool> {

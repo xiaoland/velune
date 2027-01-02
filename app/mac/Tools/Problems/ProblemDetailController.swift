@@ -29,7 +29,7 @@ import VeluneBindings
         view = NSView()
         let header = makeHeader()
         let body = makeBody()
-        let content = ToolUI.column([header, body], spacing: 12)
+        let content = ToolUI.column([header, body], spacing: 6)
         ToolUI.width(header, in: content)
         ToolUI.width(body, in: content)
         for button in recoveryButtons() { content.addArrangedSubview(button) }
@@ -39,13 +39,14 @@ import VeluneBindings
         let metadata = makeMetadata()
         content.addArrangedSubview(metadata)
         ToolUI.width(metadata, in: content)
-        let scroll = ToolUI.scroll(content, inset: 16)
+        let inset: CGFloat = 10
+        let scroll = ToolUI.scroll(content, inset: inset)
         contentScroll = scroll
         scroll.autohidesScrollers = true
         if isLog {
             // Give the log the remaining height. Scroll the whole document only if the
             // minimum log and the uncompressed fields cannot fit together.
-            let fit = content.heightAnchor.constraint(equalTo: scroll.contentView.heightAnchor, constant: -32)
+            let fit = content.heightAnchor.constraint(equalTo: scroll.contentView.heightAnchor, constant: -2 * inset)
             fit.priority = .init(249)
             fit.isActive = true
         }
@@ -179,14 +180,14 @@ import VeluneBindings
         title.setAccessibilityRole(.init(rawValue: "AXHeading"))
         let labels = ToolUI.column([title], spacing: 3)
         ToolUI.width(title, in: labels)
-        if !entry.device.isEmpty {
+        if entry.store.peerID != nil, !entry.device.isEmpty {
             let device = ToolUI.label(entry.device, secondary: true, lines: 0)
             device.font = appearance.uiFont(size: 12)
             device.isSelectable = true
             labels.addArrangedSubview(device)
             ToolUI.width(device, in: labels)
         }
-        let state = ToolUI.label(recovered ? L10n.text("已恢复") : L10n.text("未恢复"), secondary: true)
+        let state = ToolUI.label(problem.stateText, secondary: true)
         state.font = appearance.uiFont(size: 12)
         state.setContentCompressionResistancePriority(.required, for: .horizontal)
         state.setContentHuggingPriority(.required, for: .horizontal)
@@ -205,12 +206,9 @@ import VeluneBindings
         let message = ToolUI.label(explanation, lines: 0)
         message.font = appearance.uiFont(size: 13)
         message.isSelectable = true
-        let caption = ToolUI.label(L10n.text("诊断详情"), secondary: true)
-        caption.font = appearance.uiFont(size: 12, weight: .medium)
         let detail = makeDetail()
-        let column = ToolUI.column([message, caption, detail], spacing: 6)
-        column.setCustomSpacing(12, after: message)
-        for child in [message, caption, detail] { ToolUI.width(child, in: column) }
+        let column = ToolUI.column([message, detail], spacing: 4)
+        for child in [message, detail] { ToolUI.width(child, in: column) }
         return column
     }
 
@@ -225,11 +223,11 @@ import VeluneBindings
         log.font = appearance.uiFont(size: 12, monospaced: true)
         log.setAccessibilityLabel(L10n.text("诊断详情"))
         let box = log.scrollHost()
-        box.heightAnchor.constraint(greaterThanOrEqualToConstant: 68).isActive = true
+        box.heightAnchor.constraint(greaterThanOrEqualToConstant: 116).isActive = true
         return box
     }
 
-    private func makeMetadata() -> NSGridView {
+    private func makeMetadata() -> NSView {
         var rows: [(String, NSView)] = []
         var actions: [NSView] = []
         func identifier(_ name: String, value id: String, action: String, hint: String) {
@@ -251,32 +249,37 @@ import VeluneBindings
             identifier(L10n.text("操作编号"), value: id, action: L10n.text("复制操作编号"),
                        hint: L10n.text("用于在日志中查找这次操作。"))
         }
-        func field(_ name: String, _ text: String?) {
-            guard let text, !text.isEmpty else { return }
-            let value = ToolUI.label(text, lines: 0)
-            value.font = appearance.uiFont(size: 12)
-            value.isSelectable = true
-            rows.append((name, value))
-            actions.append(NSGridCell.emptyContentView)
-        }
-        field(L10n.text("时间"), problem.occurredAt.formatted(date: .numeric, time: .standard))
-        if problem.occurrences > 1 {
-            field(L10n.text("末次发生"), problem.lastOccurredAt?.formatted(date: .numeric, time: .standard))
-            field(L10n.text("发生次数"), String(problem.occurrences))
-        }
-        field(L10n.text("来源"), problem.subject)
-        field(problem.status == .superseded ? L10n.text("结束时间") : L10n.text("恢复时间"), problem.resolvedAt?.formatted(date: .numeric, time: .standard))
-        field(L10n.text("类别"), problem.failureClass.map { String(describing: $0) })
-        field(L10n.text("代码"), problem.code)
-        field(L10n.text("阶段"), problem.phase)
         let grid = ToolUI.form(rows, labelFont: appearance.uiFont(size: 12))
         let copyColumn = grid.addColumn(with: actions)
         copyColumn.width = 22
         copyColumn.xPlacement = .fill
         grid.column(at: 0).xPlacement = .leading
         grid.columnSpacing = 10
-        grid.rowSpacing = 4
-        return grid
+        grid.rowSpacing = 2
+        let first = problem.occurredAt.formatted(date: .numeric, time: .standard)
+        let time: String
+        if problem.occurrences > 1, let last = problem.lastOccurredAt {
+            let sameDay = Calendar.current.isDate(problem.occurredAt, inSameDayAs: last)
+            let lastText = last.formatted(date: sameDay ? .omitted : .numeric, time: .standard)
+            time = L10n.text("首次 {0}，末次 {1}，发生 {2} 次", first, lastText, problem.occurrences)
+        } else {
+            time = L10n.text("时间：{value}", first)
+        }
+        let metadata = ToolUI.column([grid], spacing: 2)
+        ToolUI.width(grid, in: metadata)
+        func addTime(_ text: String) {
+            let label = ToolUI.label(text, secondary: true, lines: 0)
+            label.font = appearance.uiFont(size: 12)
+            label.isSelectable = true
+            metadata.addArrangedSubview(label)
+            ToolUI.width(label, in: metadata)
+        }
+        addTime(time)
+        if let resolved = problem.resolvedAt {
+            let title = problem.status == .superseded ? L10n.text("结束时间") : L10n.text("恢复时间")
+            addTime("\(title) \(resolved.formatted(date: .numeric, time: .standard))")
+        }
+        return metadata
     }
 
     private func makeActions() -> NSView {

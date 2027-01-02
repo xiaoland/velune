@@ -350,12 +350,9 @@ impl EditPlanning<'_> {
             return Unavailable(reason.clone());
         }
         if placement == EditPlacement::InPlace
-            && snapshot.actions.input_access != crate::conversation::InputAccess::Editable
+            && let Err(error) = CoreRuntime::check_input_access(snapshot.actions.input_access)
         {
-            return Unavailable(
-                RuntimeError::invalid("此运行时不能在原会话中替换这条消息，请在新会话中继续")
-                    .into(),
-            );
+            return Unavailable(error.into());
         }
         if !self.boundaries.users.contains_key(message_id) {
             return Unavailable(RuntimeError::invalid("这条消息当前不能编辑").into());
@@ -633,12 +630,16 @@ impl CoreRuntime {
     ) -> DeletionPlan<'a> {
         let link = self.link_of(&snapshot.conversation.id);
         let mut reason = self.history_edit_unavailable(snapshot);
+        if reason.is_none() {
+            reason = Self::check_input_access(snapshot.actions.input_access)
+                .err()
+                .map(Into::into);
+        }
         if reason.is_none()
-            && (snapshot.actions.input_access != crate::conversation::InputAccess::Editable
-                || matches!(
-                    snapshot.run_state,
-                    RunState::Running | RunState::Stopping | RunState::Elsewhere
-                ))
+            && matches!(
+                snapshot.run_state,
+                RunState::Running | RunState::Stopping | RunState::Elsewhere
+            )
         {
             reason = Some(RuntimeError::invalid("这条消息当前不支持原生删除").into());
         }

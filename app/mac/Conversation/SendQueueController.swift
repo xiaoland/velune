@@ -109,12 +109,15 @@ import VeluneBindings
         let title = pending == 0 ? L10n.text("排队 {value} 条", queue.count) : pending == queue.count
             ? L10n.text("待插入 {value} 条，等待工具调用结束", pending) : L10n.text("排队 {0} 条（{1} 条待插入）", queue.count, pending)
         let followUp = store.followUp
-        let canSend = !store.isChangingSendQueue && store.inputSubmissionAllowed
+        let canSend = !store.isChangingSendQueue && store.inputAccess == .editable
         status.toolTip = nil
         count.stringValue = ""
         primary.isHidden = true
         secondary.isHidden = true
         switch (followUp.paused, followUp.waiting, followUp.contextPreparation) {
+        case _ where !queue.isEmpty && followUp.externalController != nil:
+            if let owner = followUp.externalController { status.stringValue = L10n.text("等待 {value} 执行", L10n.text(owner.name)) }
+            count.stringValue = title
         case (.deliveryUnknown, _, _) where lockedHead != nil:
             guard let head = followUp.queue.first(where: \.deliveryLocked) else { return }
             status.stringValue = QueuePause.deliveryUnknown.explanation
@@ -177,6 +180,12 @@ import VeluneBindings
         text.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         let state = NSTextField(labelWithString: message.pendingSteer ? L10n.text("等待工具调用结束") : isPending(message.id) ? L10n.text("排队中") : "")
         let attachments = NSTextField(labelWithString: message.attachments.isEmpty ? "" : L10n.text("附件 {value}", message.attachments.count))
+        if let reason = actionReason(message.actions.edit), store.followUp.externalController != nil,
+           !isPending(message.id), !message.actions.remove.enabled, !message.actions.steer.enabled {
+            state.stringValue = L10n.text("不可修改或中断")
+            state.toolTip = reason
+            state.setAccessibilityHelp(reason)
+        }
         state.textColor = .secondaryLabelColor
         attachments.textColor = .secondaryLabelColor
         let cell = NSStackView(views: [text, NSView(), state, attachments])

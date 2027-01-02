@@ -1,7 +1,7 @@
 package app.velune.android
 
 import app.velune.bindings.application.AssemblyCondition
-import app.velune.bindings.application.LocalizedText
+import app.velune.bindings.conversation.LocalizedText
 import app.velune.bindings.application.ResourceCatalogSnapshot
 import app.velune.bindings.application.ResourceFileEffect
 import app.velune.bindings.application.ResourceFileResult

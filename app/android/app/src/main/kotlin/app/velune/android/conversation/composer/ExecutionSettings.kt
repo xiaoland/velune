@@ -129,6 +129,7 @@ internal fun ConversationExecutionSettingsContent(
     val switchReason = when {
         context != null && sites.isEmpty() -> L10n.text("请在管理项目中检查可用的执行目录")
         context != null -> null
+        settings.access == ExecutionSettingsAccess.OWNER_SETTINGS -> L10n.text("沿用持有方的模型、推理强度和权限。")
         settings.access == ExecutionSettingsAccess.READ_ONLY -> L10n.text("子代理会话只读")
         header.connectionInterrupted -> L10n.text("设备连接恢复后可以切换")
         settings.access == ExecutionSettingsAccess.BUSY || state.switchingRuntime -> L10n.text("正在准备下一轮")

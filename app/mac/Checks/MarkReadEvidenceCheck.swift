@@ -162,12 +162,10 @@ import VeluneBindings
         let device = DeviceStore(transport: transport)
         device.applyList(latest)
         device.markRead(stale, visit: ConversationVisit())
-        let drained = DispatchGroup()
-        drained.enter()
-        device.performOnQueue { drained.leave() }
-        NativeCheck.require(drained.wait(timeout: .now() + 10) == .success, "MarkRead write did not finish")
-        RunLoop.main.run(until: Date().addingTimeInterval(0.02))
-        let journal = try transport.telemetryResult.get().binding.problemRecords(scope: home.path).records
+        drainReadCheckQueue(device)
+        let journal = try problemWorkerResultForCheck {
+            try transport.telemetryResult.get().binding.problemRecords(scope: home.path).records
+        }
         let conflicts = device.problems.filter { $0.failureClass == .stale }.map(\.source)
             + journal.filter { $0.failure.failureClass == .stale || $0.activity.operation.template == "bindings.organize_conversations" }.map { $0.activity.operation.template }
         NativeCheck.require(conflicts.isEmpty, "Automatic read conflicts appeared in Problems: \(conflicts)")
@@ -197,9 +195,11 @@ import VeluneBindings
 @MainActor private func drainReadCheckQueue(_ device: DeviceStore) {
     let drained = DispatchGroup()
     drained.enter()
-    device.performOnQueue { drained.leave() }
-    NativeCheck.require(drained.wait(timeout: .now() + 10) == .success)
-    RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+    device.performOnQueue { DispatchQueue.main.async { drained.leave() } }
+    awaitReadCheck("MarkRead write did not finish") { drained.wait(timeout: .now()) == .success }
+    var journalDrained = false
+    device.problemLog.afterPendingWrites { journalDrained = true }
+    awaitReadCheck("MarkRead problem journal did not finish") { journalDrained }
 }
 
 @MainActor private func exerciseCohubReadDelivery(device: DeviceStore, transport: Transport, runtime: String,

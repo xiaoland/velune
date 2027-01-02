@@ -1,6 +1,17 @@
 import AppKit
 import Combine
 
+/// Suppress drawing without changing the title's measurement or accessibility name.
+/// AppKit applies its own title color when the cell is disabled.
+@MainActor class ActionFeedbackButtonCell: NSButtonCell {
+    var hidesTitle = false
+
+    override func drawTitle(_ title: NSAttributedString, withFrame frame: NSRect, in controlView: NSView) -> NSRect {
+        guard !hidesTitle else { return .zero }
+        return super.drawTitle(title, withFrame: frame, in: controlView)
+    }
+}
+
 /// Shows working and completed states in the button's own space. Icon buttons swap the
 /// image; text buttons hide the title behind a centered indicator, so the idle layout
 /// and the width never change.
@@ -28,26 +39,19 @@ import Combine
         observation = feedback.$phase.sink(receiveValue: render)
     }
 
-    /// A title assigned while the indicator is up must stay hidden until it leaves.
-    func hideTitleIfNeeded() {
-        guard phase != .idle, !showsIcon, let button else { return }
-        let title = NSMutableAttributedString(attributedString: button.attributedTitle)
-        title.addAttribute(.foregroundColor, value: NSColor.clear, range: NSRange(location: 0, length: title.length))
-        button.attributedTitle = title
-    }
-
     func show(_ next: ReloadFeedback.Phase) {
         guard phase != next, let button else { return }
         phase = next
+        if !showsIcon, let cell = button.cell as? ActionFeedbackButtonCell {
+            cell.hidesTitle = next != .idle
+            button.needsDisplay = true
+        }
         indicator?.removeFromSuperview()
         indicator = nil
         switch next {
         case .idle:
             if showsIcon {
                 button.image = idleImage
-            } else {
-                let title = button.title
-                button.title = title
             }
             return
         case .done:
@@ -64,8 +68,6 @@ import Combine
         }
         if showsIcon {
             button.image = NSImage(size: idleImage?.size ?? NSSize(width: 14, height: 14))
-        } else {
-            hideTitleIfNeeded()
         }
         guard let indicator else { return }
         indicator.translatesAutoresizingMaskIntoConstraints = false

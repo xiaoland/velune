@@ -2,7 +2,7 @@ import UIKit
 
 struct ComposerStatus: Equatable {
     enum Recovery: Equatable {
-        case outbox, reload, sync, chooseAgent, chooseModel, chooseProject, resume, cancelHandoff, retryAttachment(String), clearDraft
+        case outbox, reload, sync, chooseAgent, chooseModel, chooseProject, resume, cancelHandoff, takeover, retryAttachment(String), clearDraft
 
         var title: String {
             switch self {
@@ -14,6 +14,7 @@ struct ComposerStatus: Equatable {
             case .chooseProject: L10n.text("重选项目")
             case .resume: L10n.text("恢复 Velune 执行")
             case .cancelHandoff: L10n.text("取消交接")
+            case .takeover: L10n.text("接管")
             case .retryAttachment: L10n.text("重试")
             case .clearDraft: L10n.text("清除草稿")
             }
@@ -23,6 +24,7 @@ struct ComposerStatus: Equatable {
     let message: String
     var recovery: Recovery?
     var failed = false
+    var details: String?
 }
 
 extension ConversationModel {
@@ -72,6 +74,18 @@ extension ConversationModel {
             return .init(message: L10n.text("{0}：{1}", file.name, L10n.diagnostic(issue)), failed: true)
         }
         if let connection { return .init(message: L10n.text("执行设备{value}，远端可能仍在运行。", connection), recovery: .reload) }
+        if let owner = activeTakeover ?? snapshot?.followUp.externalController {
+            let name = L10n.text(owner.name)
+            var lines = [snapshot?.actions.inputAccess == .externalQueue
+                ? L10n.text("发送后由 {value} 执行。", name)
+                : L10n.text("当前由 {value} 控制，暂不能发送。", name)]
+            if owner.usesOwnerSettings { lines.append(L10n.text("沿用持有方的模型、推理强度和权限。")) }
+            if let reason = owner.takeover.unavailableReason { lines.append(L10n.diagnostic(reason)) }
+            if let currentTakeoverFailure { lines.append(currentTakeoverFailure) }
+            return .init(message: L10n.text("由 {value} 控制", name),
+                recovery: owner.takeover.method != nil ? .takeover : nil, failed: currentTakeoverFailure != nil,
+                details: lines.joined(separator: "\n\n"))
+        }
         switch snapshot?.followUp.controlHandoff {
         case .released: return .init(message: L10n.text("控制权已交还，草稿可继续编辑"), recovery: .resume)
         case .releasing: return .init(message: L10n.text("正在交还控制权…"), recovery: .cancelHandoff)

@@ -6,6 +6,7 @@ use velune_application_api::{
     MAX_WATCHED_CONVERSATIONS, SnapshotUpdate, TranscriptCursor,
 };
 
+mod activity;
 mod observation;
 use observation::{ColdCheck, WatchObservation};
 
@@ -267,27 +268,6 @@ impl Owner {
         }
     }
 
-    fn publish_list_activity(&mut self) {
-        let mut activity = self.application.runtime.published_activity();
-        activity.sort_by(|a, b| {
-            (&a.context_runtime_id, &a.conversation_id)
-                .cmp(&(&b.context_runtime_id, &b.conversation_id))
-        });
-        let side_chats = self.application.runtime.side_chat_activity();
-        if self.list_feed.revision != self.revision
-            || self.list_feed.activity != activity
-            || self.list_feed.side_chats != side_chats
-        {
-            self.list_feed.side_chats = side_chats;
-            self.list_feed.revision = self.revision;
-            self.list_feed.activity = activity;
-            self.list_feed.advance();
-            self.application
-                .runtime
-                .publish_data_change(velune_application_api::DataTopic::SessionInfo);
-        }
-    }
-
     pub(super) fn advance_change_waits(&mut self) {
         let started = Instant::now();
         if self.application.runtime.collect_external_turns() {
@@ -422,6 +402,7 @@ impl Owner {
                 .into_iter()
                 .map(|(_, runtime, id)| self.watch_target(&runtime, &id))
                 .collect();
+        let control_history_changes = self.control_history_changes();
         for (key, ((runtime, native_id), view, context)) in targets {
             let id = &key.1;
             let source = (runtime.clone(), native_id.clone());
@@ -467,7 +448,17 @@ impl Owner {
                         .observed_source_path(&runtime, &native_id)
                         .is_none_or(|path| files.touches(&path))
             });
-            if initial_read || changed || needs_fallback || recovered.contains(&runtime) {
+            if changed {
+                self.application
+                    .runtime
+                    .observed_control_source_changed(&runtime, &native_id);
+            }
+            if initial_read
+                || changed
+                || needs_fallback
+                || recovered.contains(&runtime)
+                || control_history_changes.contains(&key)
+            {
                 refresh_activity |= stores.contains_key(&runtime);
                 self.watch_feed.retained.remove(&key);
                 self.watch_feed.file_epoch = self.watch_feed.file_epoch.wrapping_add(1);

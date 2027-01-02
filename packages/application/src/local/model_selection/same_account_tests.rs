@@ -419,6 +419,7 @@ fn encrypted_history(root: &TempRoot, core: &mut CoreRuntime, gateway: bool) {
 
 fn switch_request(selection: ModelSelection) -> crate::local::TurnRequest {
     crate::local::TurnRequest {
+        question_id: None,
         submission_id: None,
         cohub_source: velune_agent_runtime::cohub::CohubPromptSource::Human,
         source_runtime_id: "codex".into(),

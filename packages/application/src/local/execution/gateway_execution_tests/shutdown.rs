@@ -235,6 +235,7 @@ fn managed_pi_terminal_settles_queue_after_cleanup() {
             attachments: Vec::new(),
         };
         core.send_turn(crate::local::TurnRequest {
+            question_id: None,
             submission_id: None,
             cohub_source: velune_agent_runtime::cohub::CohubPromptSource::Human,
             source_runtime_id: "pi".into(),

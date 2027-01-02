@@ -34,6 +34,7 @@ internal class TurnActions(
     val reply: (interactionId: String, RuntimeInteractionReply) -> Unit,
     val compact: () -> Unit,
     val setConversationHandoff: (release: Boolean) -> Unit,
+    val takeover: (TakeoverRequest) -> Unit = {},
 )
 
 internal class QueueDeliveryActions(

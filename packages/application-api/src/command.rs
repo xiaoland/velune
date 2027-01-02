@@ -493,6 +493,12 @@ domains::command_domains! {
             conversation_id: String,
             recovery_id: String,
         },
+        TakeoverConversation {
+            runtime_id: String,
+            conversation_id: String,
+            owner_token: String,
+            method: velune_conversation::TakeoverMethod,
+        },
         SetConversationHandoff {
             runtime_id: String,
             conversation_id: String,

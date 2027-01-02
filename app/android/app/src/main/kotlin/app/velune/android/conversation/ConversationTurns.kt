@@ -102,7 +102,8 @@ internal fun ConversationModel.setConversationHandoff(release: Boolean) = act {
 
 internal fun ConversationModel.reply(interactionId: String, reply: RuntimeInteractionReply) {
     val current = snapshot ?: return
-    if (mutableState.value.replyingInteractionId == interactionId) return
+    if (mutableState.value.replyingInteractionId == interactionId ||
+        current.followUp.interactionReplies.none { it.interactionId == interactionId && it.allowed }) return
     mutableState.update { it.copy(replyingInteractionId = interactionId) }
     act(submittingFollowUp = FollowUpSubmission.REPLY) {
         try {

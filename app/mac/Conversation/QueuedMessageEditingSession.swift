@@ -100,6 +100,10 @@ enum QueuedDeliveryResolution { case retry, discard }
         return nil
     }
 
+    var noticeText: String? {
+        failure ?? issue ?? (executionLocked ? L10n.text("执行配置已用于准备上下文，仍可修改正文和附件。") : nil)
+    }
+
     var canSave: Bool {
         !saving && !store.isChangingSendQueue && !store.isShuttingDown && issue == nil &&
             !editor.isComposing && (!editor.isEmpty || !retained.isEmpty || !editor.attachments.isEmpty)
@@ -150,6 +154,7 @@ enum QueuedDeliveryResolution { case retry, discard }
                               chooseModel: { [weak self] model in self?.chooseModel(model) },
                               chooseEffort: { [weak self] effort in self?.updateChoice { $0.effort = effort } },
                               choosePermissionMode: { [weak self] mode in self?.updateChoice { $0.permissionMode = mode } },
+                              presentedNotice: noticeText,
                               editable: !saving, cancel: cancel, canCancel: !saving,
                               recordedModelName: retainedModelName(in: next),
                               allowsExecutionChanges: !executionLocked, allowsUnavailableModel: !executionChanged,

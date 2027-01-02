@@ -44,14 +44,27 @@ pub(super) fn queue_steer_unavailable_reason(
 
 impl SubmissionAdmission {
     pub(super) fn resolve(head: &ConversationHead, state: SubmissionState) -> Self {
+        if head.input_access == InputAccess::ExternalQueue
+            && head.control_handoff.is_none()
+            && head.conversation.parent_conversation_id.is_none()
+            && !state.side_chat
+        {
+            return Self {
+                send: Ok(()),
+                accept_queue: Ok(()),
+                offer_queue: true,
+                can_steer: false,
+                steer_availability: QueueSteerAvailability::NativeUnsupported,
+            };
+        }
         let handed_off = matches!(
             head.control_handoff,
             Some(ControlHandoff::Releasing | ControlHandoff::Released)
         );
         let common = if handed_off {
             Err("会话已申请交还，请先恢复 Velune 控制")
-        } else if head.input_access != InputAccess::Editable {
-            Err("当前会话不能提交输入")
+        } else if let Some(reason) = CoreRuntime::input_access_reason(head.input_access) {
+            Err(reason)
         } else if head.conversation.parent_conversation_id.is_some() {
             Err("原生 sub-agent 会话由启动它的会话继续，不能直接发送")
         } else if matches!(head.run_state, RunState::Stopping | RunState::Elsewhere)
@@ -117,33 +130,26 @@ impl SubmissionAdmission {
         snapshot.follow_up.can_steer = self.can_steer;
         snapshot.follow_up.can_resume &= self.send.is_ok();
         snapshot.follow_up.can_compact &= self.accept_queue.is_ok();
+        if matches!(
+            snapshot.actions.input_access,
+            InputAccess::ExternalQueue
+                | InputAccess::ExternalController
+                | InputAccess::ExternalExecution
+        ) {
+            snapshot.actions.can_cancel = false;
+            snapshot.actions.can_switch = false;
+            snapshot.follow_up.can_resume = false;
+            snapshot.follow_up.can_compact = false;
+            snapshot.follow_up.can_stop_sub_agents = false;
+        }
         let handed_off = matches!(
             snapshot.follow_up.control_handoff,
             Some(ControlHandoff::Releasing | ControlHandoff::Released)
         );
-        if snapshot.actions.input_access != InputAccess::Editable || handed_off {
-            for editable in &mut snapshot.follow_up.editable {
-                editable.in_place = false;
-            }
-            if !snapshot.follow_up.editable.is_empty() {
-                snapshot.follow_up.edit_in_place_unavailable_reason = Some(
-                    match snapshot.actions.input_access {
-                        InputAccess::CheckingControl => "正在确认会话控制权",
-                        InputAccess::ExternalController => "会话由另一客户端控制",
-                        InputAccess::ControlUnavailable => "暂时无法取得会话控制权",
-                        InputAccess::ExternalExecution => "当前回复在另一客户端中执行",
-                        InputAccess::ReadOnly => "此会话为只读",
-                        InputAccess::Editable => "会话已交还原生客户端",
-                    }
-                    .into(),
-                );
-            }
-        }
         if handed_off {
-            snapshot.follow_up.can_fork = false;
-            for turn in &mut snapshot.transcript_turns {
-                turn.can_fork = false;
-            }
+            snapshot.actions.can_cancel = false;
+            snapshot.actions.can_switch = false;
+            snapshot.follow_up.can_stop_sub_agents = false;
         }
     }
 }
@@ -187,19 +193,135 @@ impl CoreRuntime {
         )
     }
 
+    fn question_controller_name(&self, head: &ConversationHead) -> Option<String> {
+        let target = self.control_observation_target(
+            &head.context_runtime_id,
+            &head.conversation.id,
+            self.control_target().ok().flatten()?,
+        );
+        let owner = self.control_observations.external_controller(&target)?;
+        (owner.name != "外部进程" && !owner.name.is_empty()).then_some(owner.name)
+    }
+
+    pub(super) fn interaction_reply_admission(
+        &self,
+        head: &ConversationHead,
+        interaction: &crate::conversation::RuntimeInteraction,
+    ) -> Result<(), String> {
+        if matches!(
+            head.control_handoff,
+            Some(ControlHandoff::Releasing | ControlHandoff::Released)
+        ) {
+            return Err("会话已申请交还，请先恢复 Velune 控制".into());
+        }
+        if interaction.requires_live_reply() {
+            if matches!(
+                head.input_access,
+                InputAccess::ExternalController
+                    | InputAccess::ExternalQueue
+                    | InputAccess::ExternalExecution
+            ) {
+                return Err(self.question_controller_name(head).map_or_else(
+                    || "由其他客户端控制，请在其他客户端中回答".into(),
+                    |name| format!("由 {name} 控制，请在 {name} 中回答"),
+                ));
+            }
+            if self.session.active_state.live().is_none() {
+                return Err("原先等待回答的运行进程已不可用".into());
+            }
+            if head.input_access != InputAccess::Editable
+                && head.conversation.parent_conversation_id.is_none()
+            {
+                return Err("当前会话不能提交输入".into());
+            }
+            return Ok(());
+        }
+        if self.question_delivery_unknown(&head.conversation.id, &interaction.id) {
+            return Err("消息送达结果未知".into());
+        }
+        if self.async_question_answer_pending(&interaction.id) {
+            return Err("正在提交回答".into());
+        }
+        if head.conversation.parent_conversation_id.is_some() {
+            return Err("请回到父会话回答这个问题。".into());
+        }
+        let admission = Self::submission_admission(&self.session, head);
+        if admission.offer_queue || admission.can_steer {
+            Ok(())
+        } else {
+            admission.send.map_err(|reason| {
+                match head.input_access {
+                    InputAccess::ExternalController => self
+                        .question_controller_name(head)
+                        .map(|name| format!("{name} 正在控制此会话；草稿已保留，释放后可继续")),
+                    InputAccess::ExternalExecution => self
+                        .question_controller_name(head)
+                        .map(|name| format!("此会话正在 {name} 中执行，请等待执行结束")),
+                    _ => None,
+                }
+                .unwrap_or_else(|| reason.to_owned())
+            })
+        }
+    }
+
     pub(super) fn apply_submission_admission(&self, snapshot: &mut ConversationSnapshot) {
         let admission = Self::submission_admission(
             &self.session,
             &ConversationHead::from_native_state(snapshot),
         );
         admission.apply(snapshot);
-        if self.session.send_queue.preparation_cancellable() {
+        let head = ConversationHead::from_native_state(snapshot);
+        snapshot.follow_up.interaction_replies = head
+            .pending_interactions
+            .iter()
+            .map(|interaction| {
+                let access = self.interaction_reply_admission(&head, interaction);
+                crate::conversation::InteractionReplyAccess {
+                    interaction_id: interaction.id.clone(),
+                    allowed: access.is_ok(),
+                    answer_in_parent: !interaction.requires_live_reply()
+                        && head.conversation.parent_conversation_id.is_some(),
+                    reason: access.err().or_else(|| {
+                        (head.input_access == InputAccess::ExternalQueue
+                            && !interaction.requires_live_reply())
+                        .then(|| {
+                            self.question_controller_name(&head).map_or_else(
+                                || "提交后由其他客户端执行".into(),
+                                |name| format!("提交后由 {name} 执行"),
+                            )
+                        })
+                    }),
+                }
+            })
+            .collect();
+        // A receipt can hide a question while its message is still in the local queue.
+        // Keep its identity in the projection so clients can retain an unfinished draft.
+        for id in self.queued_question_ids(&head.conversation.id) {
+            if !snapshot
+                .follow_up
+                .interaction_replies
+                .iter()
+                .any(|reply| reply.interaction_id == id)
+            {
+                snapshot.follow_up.interaction_replies.push(
+                    crate::conversation::InteractionReplyAccess {
+                        interaction_id: id.to_owned(),
+                        allowed: false,
+                        answer_in_parent: false,
+                        reason: None,
+                    },
+                );
+            }
+        }
+        let owns_input = snapshot.actions.input_access == InputAccess::Editable
+            && self.check_handoff_input(snapshot).is_ok();
+        if owns_input && self.session.send_queue.preparation_cancellable() {
             snapshot.actions.can_cancel = true;
         }
         if matches!(&self.session.active_state, ActiveState::Native(native) if native.claude_later_pending())
         {
             snapshot.actions.can_send = false;
-            snapshot.actions.can_cancel = true;
+            snapshot.actions.can_cancel = owns_input;
         }
         if self.session.side.is_some() {
             snapshot.follow_up.can_resume = false;

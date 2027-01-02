@@ -2,7 +2,9 @@ use super::*;
 use crate::conversation::{
     QueuedMessageActionReview, QueuedMessageActions, QueuedMessageMoveReview,
 };
-use crate::local::follow_up::edits::COHUB_QUEUE_EDIT_UNAVAILABLE;
+use crate::local::follow_up::edits::{
+    COHUB_QUEUE_EDIT_UNAVAILABLE, EXTERNAL_QUEUE_EDIT_UNAVAILABLE,
+};
 use crate::local::submission::{SubmissionAdmission, queue_steer_unavailable_reason};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -146,6 +148,9 @@ impl CoreRuntime {
         item: &QueuedMessage,
         intent: QueueActionIntent,
     ) -> Result<(), RuntimeError> {
+        if item.id.starts_with("codex-queued:") {
+            return Err(RuntimeError::invalid(EXTERNAL_QUEUE_EDIT_UNAVAILABLE));
+        }
         if !item.id.starts_with("cohub-queued:") || !self.is_cohub_context() {
             return Err(RuntimeError::invalid("此 Cohub 排队消息已发出或删除"));
         }
@@ -266,7 +271,11 @@ impl CoreRuntime {
                 item.operation_id.clone(),
             )
         };
-        let unsupported = unavailable(COHUB_QUEUE_EDIT_UNAVAILABLE);
+        let unsupported = unavailable(if item.id.starts_with("codex-queued:") {
+            EXTERNAL_QUEUE_EDIT_UNAVAILABLE
+        } else {
+            COHUB_QUEUE_EDIT_UNAVAILABLE
+        });
         QueuedMessageActions {
             edit: unsupported.clone(),
             withdraw: unsupported.clone(),

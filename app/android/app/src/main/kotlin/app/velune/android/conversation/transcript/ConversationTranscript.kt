@@ -91,6 +91,10 @@ internal class ConversationTranscript(
             ),
             outgoing = reconcile(outgoing, justAcknowledged),
             interactions = next.pendingInteractions,
+            takeoverFailure = state.takeoverFailure?.takeIf {
+                it.request.runtimeId == next.contextRuntimeId && it.request.conversationId == next.conversation.id &&
+                    it.request.owner == next.followUp.externalController
+            },
             controls = TurnControls.from(next),
             contextRuntimeId = next.contextRuntimeId,
             execution = state.execution.copy(canSwitch = next.actions.canSwitch),

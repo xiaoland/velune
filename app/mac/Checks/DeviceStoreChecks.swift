@@ -200,7 +200,8 @@ extension DeviceStore {
         isolated.catalogFailureForCheck = nil
         let refreshed = try! isolated.executionCatalog()
         precondition(refreshed.connectionID(for: AgentID(agent.id)) == EnvironmentConnectionID(environment.id))
-        try! isolated.close()
+        drainProblemJournal(MacProblemJournal.shared(isolated))
+        _ = try! problemWorkerResultForCheck { try isolated.close() }
         print("PASS saved agent remains committed when subsequent catalog refresh fails")
     }
 
@@ -301,6 +302,36 @@ extension DeviceStore {
         model.fillIfEmpty("外部运行时的新输入", attachments: [])
         precondition(!store.canSend && !store.canQueue && !ComposerContext(tab: window.focused, model: model).submission().canSubmitDraft,
                      "核心判定外部运行仍必须禁止提交")
+        var availability = TakeoverAvailability(ownerToken: "fixture-owner", method: .session, unavailableReason: nil, confirmation: nil)
+        external.actions.inputAccess = .externalQueue
+        external.followUp.canQueue = true
+        external.followUp.externalController = ExternalController(name: "Codex", usesOwnerSettings: true, takeover: availability)
+        adopt(external)
+        let queueInput = ComposerContext(tab: window.focused, model: model)
+        precondition(queueInput.submission().action == .queue && queueInput.submission().canSubmitDraft,
+                     "外部持有方接纳排队时，草稿必须能发送")
+        precondition(!queueInput.executionChoicesEditable && store.controlCommand?.method == .session,
+                     "沿用持有方设置时禁用选择器，两种接管可用时优先会话级")
+        let failedCommand = store.controlCommand!
+        store.takeoverFailure = (failedCommand, "fixture failure")
+        precondition(store.currentTakeoverFailure == "fixture failure")
+        external.followUp.externalController?.takeover.ownerToken = "different-owner"
+        adopt(external)
+        precondition(store.currentTakeoverFailure == nil, "A new owner must not inherit the previous failure")
+        external.followUp.externalController?.takeover = availability
+        adopt(external)
+        store.takeoverFailure = (store.controlCommand!, "fixture failure")
+        availability.method = .processConfirmed
+        external.followUp.externalController?.takeover = availability
+        adopt(external)
+        precondition(store.currentTakeoverFailure == nil, "Changed takeover availability must clear the previous failure")
+        precondition(store.controlCommand?.method == .processConfirmed,
+                     "只有进程级可用时必须走进程级确认")
+        availability.method = nil
+        availability.unavailableReason = "fixture unavailable"
+        external.followUp.externalController?.takeover = availability
+        adopt(external)
+        precondition(store.controlCommand == nil, "两种接管皆不可用时隐藏接管")
         store.close()
         try? FileManager.default.removeItem(at: home)
         FileHandle.standardError.write(Data("PASS background admission: background body sends, early turn/external activity blocks stale idle, actual turn queues, external snapshot blocks\n".utf8))

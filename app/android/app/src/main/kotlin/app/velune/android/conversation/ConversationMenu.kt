@@ -82,15 +82,17 @@ internal fun ConversationMenu(
     var page by rememberSaveable { mutableStateOf<ConversationMenuPage?>(null) }
     val toolbar = rememberConversationToolbar()
     var pending by remember() { mutableStateOf<Pair<SessionPageCommands, SessionCommandDialog>?>(null) }
-    var release by remember() { mutableStateOf(false) }
+    var release by remember(state.ownerRequest) { mutableStateOf(false) }
+    val takeover = state.takeoverRequest ?: state.takeoverPending?.takeIf { it == state.displayOwnerRequest }
+    var takeoverConfirmation by remember(takeover) { mutableStateOf(false) }
     var failure by remember() { mutableStateOf<String?>(null) }
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
     val facts = ConversationPageMenuFacts(
         outline = hasOutline, retainedDrafts = state.composer.drafts.isNotEmpty(), loading = state.loading,
         existing = existing, attachments = hasAttachments, canCompact = state.controls.canCompact,
-        canRelease = state.controls.controlHandoff == ControlHandoff.CAN_RELEASE, connected = connected,
-        busy = state.busy, problems = openProblems != null,
+        canRelease = takeover != null || state.controls.controlHandoff == ControlHandoff.CAN_RELEASE, connected = connected,
+        busy = state.busy || state.takeoverPending != null, problems = openProblems != null,
     )
     val tools = remember(facts) { conversationPageMenuTools(facts) }
     val options = remember(session?.row) { session?.row?.menuOptions().orEmpty() }
@@ -125,7 +127,14 @@ internal fun ConversationMenu(
                 ConversationMenuAction.BACKGROUND_TASKS -> shortcut(ConversationShortcut.BackgroundTasks) { show(ConversationTool.BACKGROUND_TASKS) }
                 ConversationMenuAction.COLLABORATION -> shortcut(ConversationShortcut.Collaboration) { show(ConversationTool.COLLABORATION) }
                 ConversationMenuAction.COMPACT -> ConversationAction(L10n.text("压缩上下文"), Icons.Outlined.Compress, tool.enabled, perform = turns.compact)
-                ConversationMenuAction.RELEASE_CONTROL -> ConversationAction(L10n.text("释放会话控制权…"), Icons.Outlined.SwapHoriz, tool.enabled) { release = true }
+                ConversationMenuAction.RELEASE_CONTROL -> ConversationAction(
+                    if (state.takeoverPending != null) L10n.text("正在接管…") else if (takeover != null) L10n.text("接管会话") else L10n.text("释放会话控制权…"),
+                    Icons.Outlined.SwapHoriz, tool.enabled,
+                ) {
+                    if (takeover == null) release = true
+                    else if (takeover.owner.takeover.confirmation != null) takeoverConfirmation = true
+                    else turns.takeover(takeover)
+                }
                 ConversationMenuAction.PROBLEMS -> shortcut(ConversationShortcut.Problems, checkNotNull(openProblems))
                 else -> error("Unsupported page tool ${tool.action}")
             }
@@ -197,6 +206,10 @@ internal fun ConversationMenu(
             pending = null
             if (ownsMenu()) execute(commands, dialog.command, value)
         }) { title -> if (ownsMenu()) commands.execute(commands.row, dialog.command, title) }
+    }
+    if (takeoverConfirmation && takeover != null) TakeoverConfirmation(takeover, { takeoverConfirmation = false }) {
+        takeoverConfirmation = false
+        if (ownsMenu()) turns.takeover(takeover)
     }
     if (release) AlertDialog(
         onDismissRequest = { release = false },

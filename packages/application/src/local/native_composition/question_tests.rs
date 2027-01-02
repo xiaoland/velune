@@ -48,12 +48,46 @@ for line in sys.stdin:
             result.update(model=thread.get('model') or 'synthetic-persisted', modelProvider=thread['modelProvider'])
     elif method == 'thread/backgroundTerminals/list':
         result = {'data': []}
+    elif method == 'thread/queue/add':
+        if (root / 'queue-reject').exists():
+            print(json.dumps({'id': message['id'], 'error': {'code': -32000,
+                             'message': 'synthetic queue rejection'}}), flush=True)
+            continue
+        queued = {'id':'queued-answer','clientUserMessageId':params['clientUserMessageId'],'input':params['input']}
+        (root / 'queued-answer.json').write_text(json.dumps(queued))
+        result = {} if (root / 'queue-unknown').exists() else {'queuedSubmission':queued}
+    elif method == 'thread/queue/list':
+        queued = root / 'queued-answer.json'
+        visible = not (root / 'queue-unknown').exists() or (root / 'queue-reveal').exists()
+        result = {'data':[json.loads(queued.read_text())] if queued.exists() and visible else [],'nextCursor':None}
+    elif method == 'thread/items/list':
+        result = {'data':[], 'nextCursor':None}
+    elif method == 'turn/steer':
+        if (root / 'end-before-steer').exists() or (root / 'end-after-steer').exists():
+            terminal = {'method':'turn/completed','params':{'threadId':'abc-def','turn':{'id':'answer-turn','status':'completed'}}}
+            rejected = {'id': message['id'], 'error': {'code': -32000,'message': 'turn ended'}}
+            if (root / 'end-before-steer').exists():
+                print(json.dumps(terminal), flush=True)
+                print(json.dumps(rejected), flush=True)
+            else:
+                print(json.dumps(rejected), flush=True)
+                import time
+                time.sleep(0.1)
+                print(json.dumps(terminal), flush=True)
+            continue
+        if (root / 'hold-steer').exists():
+            import time
+            time.sleep(0.5)
+        result = {'turnId':'answer-turn'}
     elif method == 'turn/start':
         if (root / 'reject').exists():
             print(json.dumps({'id': message['id'], 'error': {'code': -32000,
                              'message': 'synthetic rejection'}}), flush=True)
             continue
         result = {'turn': {'id': 'answer-turn'}}
+        if (root / 'running-question').exists():
+            print(json.dumps({'method':'turn/started','params':{'threadId':'abc-def','turn':{'id':'answer-turn'}}}), flush=True)
+            print(json.dumps({'method':'item/completed','params':{'threadId':'abc-def','turnId':'answer-turn','item':{'id':'live-question','type':'agentMessage','delivery':'async','text':'Synthetic question','questions':[{'title':'Synthetic question'}]}}}), flush=True)
     elif method != 'initialize':
         print(json.dumps({'id': message['id'], 'error': {'code': -32601,
                          'message': 'unexpected synthetic method: ' + method}}), flush=True)
@@ -194,10 +228,19 @@ for line in sys.stdin:
         Self { root, application }
     }
 
+    fn interaction_id(&self) -> &'static str {
+        if self.root.join("running-question").exists() {
+            "codex-async:live-question"
+        } else {
+            "codex-async:question"
+        }
+    }
+
     fn answer(&mut self) -> Result<crate::SnapshotResult, RuntimeError> {
+        let interaction_id = self.interaction_id();
         self.application.runtime.reply_runtime_interaction(
             "codex",
-            "codex-async:question",
+            interaction_id,
             RuntimeInteractionReply::Answers {
                 answers: vec![InteractionAnswer {
                     question_id: "0".into(),
@@ -205,6 +248,80 @@ for line in sys.stdin:
                 }],
             },
         )
+    }
+
+    fn external_control(&mut self, queue: bool) {
+        use velune_agent_runtime::control::{Observation, Owner};
+        let core = &mut self.application.runtime;
+        let target = core.control_target().unwrap().unwrap();
+        core.observed_conversations
+            .insert(("codex".into(), "codex:abc-def".into()));
+        core.control_observations = super::super::control::ControlObservations::fixture(
+            target,
+            Observation::ExternalControl {
+                owner: Box::new(Owner {
+                    pid: 42,
+                    uid: 501,
+                    start: "fixture".into(),
+                    start_unix_ms: None,
+                    binary: self.root.join("codex"),
+                    name: "Codex".into(),
+                    sockets: vec![],
+                    locks: vec![],
+                    state_db: None,
+                    queue_db: None,
+                }),
+                queue: queue.then(Vec::new),
+                takeover: Box::new(crate::conversation::TakeoverAvailability {
+                    owner_token: "fixture-owner".into(),
+                    method: None,
+                    unavailable_reason: None,
+                    confirmation: None,
+                }),
+                history_stamp: None,
+            },
+        );
+    }
+
+    fn start_running(&mut self) {
+        fs::write(self.root.join("running-question"), []).unwrap();
+        let core = &mut self.application.runtime;
+        let head = core.submission_context().unwrap();
+        core.send_turn(async_turn_request(&head, "ordinary message".into()))
+            .unwrap();
+        for _ in 0..100 {
+            core.poll_runtime_events().unwrap();
+            if core.session.turn_running()
+                && core
+                    .submission_context()
+                    .unwrap()
+                    .pending_interactions
+                    .iter()
+                    .any(|question| question.id == "codex-async:live-question")
+            {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("live turn did not present the asynchronous question");
+    }
+
+    fn question_visible(&mut self) -> bool {
+        let id = self.interaction_id();
+        self.application
+            .runtime
+            .current_snapshot()
+            .unwrap()
+            .pending_interactions
+            .iter()
+            .any(|item| item.id == id)
+    }
+
+    fn count_requests(&self, method: &str) -> usize {
+        self.requests()
+            .iter()
+            .filter(|record| record["method"] == method)
+            .count()
     }
 
     fn requests(&self) -> Vec<Value> {
@@ -252,7 +369,15 @@ for line in sys.stdin:
 
 impl Drop for Fixture {
     fn drop(&mut self) {
-        self.application.runtime.shutdown_active().unwrap();
+        let core = &mut self.application.runtime;
+        for _ in 0..200 {
+            if !core.session.native_controls.pending() {
+                break;
+            }
+            core.advance().unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        core.shutdown_active().unwrap();
     }
 }
 
@@ -474,3 +599,56 @@ fn a_native_catalog_id_cannot_change_a_restored_questions_managed_provider() {
             .all(|marks| marks.resolved_async_questions.is_empty())
     );
 }
+
+#[test]
+fn question_reply_access_follows_message_admission_and_live_ownership() {
+    let mut fixture = Fixture::new("access", Some("synthetic-current"));
+    let core = &mut fixture.application.runtime;
+    let mut head = core.submission_context().unwrap();
+    let question = head.pending_interactions[0].clone();
+    let mut live = question.clone();
+    live.kind = InteractionKind::UserInput { questions: vec![] };
+    for access in [
+        crate::conversation::InputAccess::ExternalController,
+        crate::conversation::InputAccess::ExternalExecution,
+        crate::conversation::InputAccess::ReadOnly,
+    ] {
+        head.input_access = access;
+        assert!(core.interaction_reply_admission(&head, &question).is_err());
+        assert!(core.interaction_reply_admission(&head, &live).is_err());
+    }
+    head.input_access = crate::conversation::InputAccess::Editable;
+    assert_eq!(
+        core.interaction_reply_admission(&head, &live).unwrap_err(),
+        "原先等待回答的运行进程已不可用",
+    );
+    head.input_access = crate::conversation::InputAccess::ExternalQueue;
+    assert!(core.interaction_reply_admission(&head, &question).is_ok());
+    assert_eq!(
+        core.interaction_reply_admission(&head, &live).unwrap_err(),
+        "由其他客户端控制，请在其他客户端中回答",
+    );
+    fixture.external_control(true);
+    let core = &mut fixture.application.runtime;
+    assert_eq!(
+        core.interaction_reply_admission(&head, &live).unwrap_err(),
+        "由 Codex 控制，请在 Codex 中回答",
+    );
+    head.input_access = crate::conversation::InputAccess::ExternalController;
+    assert_eq!(
+        core.interaction_reply_admission(&head, &question)
+            .unwrap_err(),
+        "Codex 正在控制此会话；草稿已保留，释放后可继续",
+    );
+    head.input_access = crate::conversation::InputAccess::ExternalExecution;
+    assert_eq!(
+        core.interaction_reply_admission(&head, &question)
+            .unwrap_err(),
+        "此会话正在 Codex 中执行，请等待执行结束",
+    );
+    head.control_handoff = Some(crate::conversation::ControlHandoff::Released);
+    assert!(core.interaction_reply_admission(&head, &question).is_err());
+}
+
+#[path = "question_delivery_tests.rs"]
+mod delivery;

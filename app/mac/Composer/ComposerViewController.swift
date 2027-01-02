@@ -298,6 +298,7 @@ private struct RemoteComposerState: Equatable {
         if store.loadedParentConversationID != nil { return L10n.text("子代理会话由父会话继续") }
         if !store.inputSubmissionAllowed { return store.inputAccess.composerPlaceholder }
         let mode = KeyboardShortcutSettings.shared.sendMode
+        if store.inputAccess == .externalQueue { return L10n.text("{value} 排队，等待持有方执行", mode.sendKey) }
         guard store.isGenerating else {
             return mode == .returnSends ? L10n.text("输入消息，Return 发送，⇧Return 换行，/ 命令") : L10n.text("输入消息，⌘Return 发送，/ 命令")
         }

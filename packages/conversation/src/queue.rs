@@ -123,6 +123,7 @@ pub enum QueueWait {
     SubAgents,
     Control,
     DeliveryConfirmation,
+    ExternalController,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, uniffi::Record)]

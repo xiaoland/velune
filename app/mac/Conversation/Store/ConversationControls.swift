@@ -50,9 +50,42 @@ extension ConversationStore {
         guard let transport else { recordProblem(L10n.text("本地核心未配置")); return }
         requestControl(.stopSubAgents, key: .execution, operation: { try transport.stopSubAgents(runtimeID: runtimeID, conversationID: conversationID) })
     }
-    func changeControl(_ command: ConversationControlCommand) {
+    func changeControl(_ command: ConversationControlCommand, in window: NSWindow? = nil) {
+        guard command.enabled, command == controlCommand else { return }
+        if command.method == .processConfirmed, let external = command.external {
+            guard let window, window.isVisible, window.attachedSheet == nil else { return }
+            guard let confirmation = external.takeover.confirmation else { return }
+            let alert = ToolUI.confirmationAlert(
+                title: L10n.text(confirmation.title),
+                detail: confirmation.paragraphs.map(L10n.text).joined(separator: "\n\n"),
+                action: L10n.text(confirmation.action), destructive: true)
+            alert.buttons.first?.keyEquivalent = "\r"
+            alert.beginSheetModal(for: window) { [weak self] response in
+                if response == .alertSecondButtonReturn, let self {
+                    guard command == controlCommand else {
+                        takeoverFailure = (command, L10n.text("会话状态已变化，请重新确认"))
+                        return
+                    }
+                    performControl(command)
+                }
+            }
+            return
+        }
+        performControl(command)
+    }
+
+    private func performControl(_ command: ConversationControlCommand) {
         guard command.enabled, command == controlCommand, let transport else { return }
-        enqueueSnapshot(.handoff, { try transport.changeControl(command) }, scope: projectionScope())
+        takeoverFailure = nil
+        enqueueSnapshot(.handoff, { try transport.changeControl(command) }, scope: projectionScope(), prepare: {
+            if command.action == .takeover { activeTakeover = command.disabled() }
+        }, consumeReceipt: { [weak self] _ in
+            self?.activeTakeover = nil
+        }, onFailure: { [weak self] error in
+            if command.action == .takeover {
+                self?.takeoverFailure = (command, AppProblem.failure(error).localizedDetail)
+            }
+        }, presentFailure: { _ in command.action != .takeover })
     }
     func cancel() {
         guard canCancel else { return }

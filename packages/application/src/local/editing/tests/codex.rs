@@ -1,5 +1,5 @@
 use super::*;
-use crate::conversation::{ExecutionKind, TurnOutcome};
+use crate::conversation::{ControlHandoff, ExecutionKind, TurnOutcome};
 use serde_json::Value;
 use velune_agent_runtime::{
     execution::ExecutionTarget,
@@ -129,6 +129,28 @@ fn codex_fork_includes_the_resumed_answer_and_excludes_the_next_request() {
         assert_eq!(CodexForkPoints::new(&s).through("question").unwrap(), "b");
         assert_eq!(CodexForkPoints::new(&s).before("next").unwrap(), "b");
         assert!(CodexForkPoints::new(&s).before("question").is_none());
+    }
+}
+
+#[test]
+fn result_fork_plan_allows_external_control_but_respects_handoff() {
+    let root = TempRoot::new("codex-fork-control");
+    let mut app = application(&root);
+    let core = &mut app.runtime;
+    let mut snapshot = replay(
+        "legacy",
+        json!([
+            {"id":"a","status":"completed","items":[user("question"), reply("answer", "final_answer")]}
+        ]),
+        None,
+    );
+    snapshot.actions.input_access = crate::conversation::InputAccess::ExternalQueue;
+    core.stamp_forkable_turns(&mut snapshot);
+    assert!(snapshot.transcript_turns[0].can_fork);
+    for handoff in [ControlHandoff::Releasing, ControlHandoff::Released] {
+        snapshot.follow_up.control_handoff = Some(handoff);
+        core.stamp_forkable_turns(&mut snapshot);
+        assert!(!snapshot.transcript_turns[0].can_fork);
     }
 }
 

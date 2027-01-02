@@ -412,11 +412,17 @@ impl Owner {
         if matches!(route, CommandRoute::Handoff(_)) || edits_queue {
             self.signal(crate::local::OwnerEvent::Handoff);
         }
-        if matches!(command, Command::SetConversationHandoff { .. }) {
+        if matches!(
+            command,
+            Command::SetConversationHandoff { .. } | Command::TakeoverConversation { .. }
+        ) {
             self.signal(crate::local::OwnerEvent::Scheduled);
         }
         match command {
-            Command::SetConversationHandoff {
+            Command::TakeoverConversation {
+                conversation_id, ..
+            }
+            | Command::SetConversationHandoff {
                 conversation_id, ..
             }
             | Command::BeginHandoffSummary {

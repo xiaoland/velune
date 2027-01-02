@@ -14,8 +14,8 @@ extension ComposerContext {
     func submission(for context: SubmissionContext = .draft) -> ComposerSubmission {
         let check: AttachmentCheck = context == .menu ? .cached : .verify
         let input = ComposerSubmission.Input(
-            hasContent: context != .afterCommand && (!model.isEmpty || !model.attachments.isEmpty ||
-                        editingTarget?.retainedAttachments.isEmpty == false),
+            hasContent: (context != .afterCommand && !model.isEmpty) || !model.attachments.isEmpty ||
+                        editingTarget?.retainedAttachments.isEmpty == false,
             isComposing: model.isComposing)
         if let editingTarget {
             return input.idle(canSend: editingTarget.enabled && inputIssue(attachments: check) == nil &&
@@ -27,6 +27,7 @@ extension ComposerContext {
         let issue = inputIssue(attachments: check)
         let inputAllowed = issue == nil
         let configured = nextTurn?.canStart == true && inputAllowed
+        if store.inputAccess == .externalQueue { return input.duringTurn(canQueue: inputAllowed && store.canQueue) }
         if store.followUp.contextPreparation != nil || store.isGenerating || store.followUp.isCompacting {
             return input.duringTurn(canQueue: configured && store.canQueue)
         }
@@ -51,7 +52,7 @@ extension ComposerContext {
     }
 
     var offersDailyException: Bool {
-        guard editingTarget == nil, !store.isSideChat, case .managed? = nextTurn?.deliveryModel else { return false }
+        guard !usesOwnerSettings, editingTarget == nil, !store.isSideChat, case .managed? = nextTurn?.deliveryModel else { return false }
         return composerAccountQuotas.contains { entry in
             entry.limits.contains { rule in
                 rule.dailyPercent != nil && entry.windows.contains { $0.id == rule.windowId }
@@ -68,7 +69,7 @@ extension ComposerContext {
         store.captureComposerTarget(composer.id)
         guard submission().canSubmitDraft, store.allowsAttachments || composer.attachments.isEmpty else { return }
         if presentAvailabilityPrompt() { return }
-        if let peer = store.deferredPeer, let hub = DeviceHub.shared, let nextTurn,
+        if let peer = store.deferredPeer, let hub = DeviceHub.shared,
            let snapshot = store.snapshot, let id = store.loadedConversationID {
             guard composer.attachments.isEmpty else {
                 store.presentOperationNotice(L10n.text("重新连接后才能发送本机附件"))
@@ -76,18 +77,22 @@ extension ComposerContext {
             }
             let submitted = composer.captureDraft()
             let request = submitted.message(next: nextTurn)
-            var turn = store.composedTurn(text: request.text, attachments: [], runtimeID: nextTurn.runtimeId)
+            let externalQueue = store.inputAccess == .externalQueue
+            guard let runtime = externalQueue ? snapshot.contextRuntimeID : nextTurn?.runtimeId else { return }
+            let selection = externalQueue ? nil : nextTurn?.deliveryModel
+            var turn = externalQueue ? ComposedTurn(text: request.text, effort: nil, permissionMode: nil, attachments: [])
+                : store.composedTurn(text: request.text, attachments: [], runtimeID: runtime)
             turn.ignoreDailyLimit = ignoreDailyLimit
             let command: VeluneBindings.Command
             let source = snapshot.conversation.runtimeID
             if store.canQueue {
-                let add = SendQueueOperation.add(sourceRuntimeId: source, targetRuntimeId: nextTurn.runtimeId,
-                                                 selection: nextTurn.deliveryModel, turn: turn)
+                let add = SendQueueOperation.add(sourceRuntimeId: source, targetRuntimeId: runtime,
+                                                 selection: selection, turn: turn)
                 command = .editSendQueue(submissionId: nil, runtimeId: snapshot.contextRuntimeID, conversationId: id, operation: add)
             } else {
                 guard store.canSend else { return }
                 command = .sendTurn(submissionId: nil, sourceRuntimeId: source, conversationId: id,
-                                    targetRuntimeId: nextTurn.runtimeId, selection: nextTurn.deliveryModel, turn: turn)
+                                    targetRuntimeId: runtime, selection: selection, turn: turn)
             }
             let pending = PendingDelivery(.queue)
             store.beginDelivery(pending)
@@ -98,7 +103,7 @@ extension ComposerContext {
             }
             return
         }
-        if !(store.followUp.contextPreparation != nil && store.canQueue),
+        if !usesOwnerSettings, !(store.followUp.contextPreparation != nil && store.canQueue),
            let target = nextTurn, tab.prepareContinuationIfNeeded(using: composer, target: target, ignoreDailyLimit: ignoreDailyLimit) { return }
         let submitted = composer.captureDraft()
         var request = submitted.message(next: nextTurn)

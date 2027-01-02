@@ -225,6 +225,7 @@ enum MessageEditPresentation: String, CaseIterable, Identifiable {
                               chooseModel: { [weak self] value in self?.updateChoice { $0.model = value } },
                               chooseEffort: { [weak self] value in self?.updateChoice { $0.effort = value } },
                               choosePermissionMode: { [weak self] value in self?.updateChoice { $0.permissionMode = value } },
+                              presentedNotice: noticeText,
                               editable: !closed && !submitting,
                               cancel: { [weak self] in self?.cancel() }, canCancel: !submitting,
                               retryAttachment: { [weak self] in self?.retryAttachment($0) },

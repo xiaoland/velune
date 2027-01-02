@@ -93,7 +93,7 @@ adb -s "$ANDROID_SERIAL" shell am start -S -n app.velune.android/.GalleryActivit
 ```
 
 - 在已启动的隔离模拟器安装中文调试版后，运行 `python3 -B scripts/check-android-session-order.py --serial "$ANDROID_SERIAL" "$TMPDIR/session-order"`。脚本重新打开 `session-browser`，用系统触摸事件检查置顶行的长按菜单、拖动换位、恢复自动排序及点按打开。真实列表同时处理点击、滚动和长按，单测只验证移动距离时会漏掉按住松手后误进会话的问题。见[手势识别](../../app/android/app/src/main/kotlin/app/velune/android/browser/SessionOrderGesture.kt)及[对应控件](../../app/android/app/src/main/kotlin/app/velune/android/browser/SessionRows.kt)。
-- 用隔离的中继连接实测从启动到确认。点标题和点更多看会话信息分别计时。上滚要看到新内容并保留原锚点。选完配置、接续另一端草稿再发送，核对宿主只按所选设置执行一次。
+- 用专用模拟器和隔离的中继实测从启动到确认。点标题和点更多看会话信息分别计时。上滚要看到新内容并保留原锚点。选完配置、接续另一端草稿再发送，核对宿主只按所选设置执行一次。
 - 用配套生成的 Kotlin 绑定和原生库冷启动主界面。Android 14 的应用进程可能将 /data/user/0 映射到 /data/data，在设备列表尚为空时也要能启动远控服务。[日志目录检查](../../packages/telemetry/src/local_log/files.rs) 只接受系统持有且目标匹配的别名，进入应用目录后仍拒绝符号链接。
 - 调试画廊的 `running` 场景中，输入一条新消息并排队。在队列中把新消息的推理强度改为 high，保存后移回输入区。检查输入区保留正文和 high，队列里仍有原消息和附件。
 - `queue-delivery-unknown` 场景中，放弃结果未知的消息。检查其余消息留在队列里，原消息的再次发送操作消失。

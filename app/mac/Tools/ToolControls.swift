@@ -2,6 +2,11 @@ import AppKit
 import Combine
 
 @MainActor class ToolButton: NSButton {
+    override class var cellClass: AnyClass? {
+        get { ActionFeedbackButtonCell.self }
+        set { super.cellClass = newValue }
+    }
+
     private let perform: () -> Void
 
     private var available = true
@@ -12,10 +17,6 @@ import Combine
         let slot = ActionFeedbackSlot(button: self)
         feedbackSlot = slot
         return slot
-    }
-
-    override var title: String {
-        didSet { feedbackSlot?.hideTitleIfNeeded() }
     }
 
     override var isEnabled: Bool {

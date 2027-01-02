@@ -92,10 +92,11 @@ extension ConversationStore {
     func enqueueSnapshot(_ name: Operation, _ operation: @escaping () throws -> SnapshotResult, scope: ProjectionScope,
                                  prepare: () -> Void = {}, consumeReceipt: ((Result<SnapshotResult, Error>) -> Void)? = nil,
                                  onRejected: ((Error) -> Void)? = nil, onFailure: ((Error) -> Void)? = nil,
+                                 presentFailure: ((Error) -> Bool)? = nil,
                                  reportsFailure: Bool = true,
                                  completion: @escaping (SnapshotResult) -> Void = { _ in }) -> Bool {
         enqueue(name, operation, prepare: prepare, consumeReceipt: consumeReceipt, onRejected: onRejected, onFailure: onFailure,
-                reportsFailure: reportsFailure) { [weak self] value in
+                presentFailure: presentFailure, reportsFailure: reportsFailure) { [weak self] value in
             self?.applySnapshotResult(value, scope: scope)
             completion(value)
         }

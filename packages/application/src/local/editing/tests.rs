@@ -351,6 +351,8 @@ for line in sys.stdin:
     );
     for access in [
         crate::conversation::InputAccess::ExternalController,
+        crate::conversation::InputAccess::ExternalQueue,
+        crate::conversation::InputAccess::ExternalExecution,
         crate::conversation::InputAccess::ReadOnly,
     ] {
         view.actions.input_access = access;
@@ -534,6 +536,47 @@ fn editing_choices_matches_deletion_source_across_pi_codex_and_linked_messages()
     assert!(choices[0].delete_only);
     assert!(!choices[1].delete_only);
     assert!(!choices[2].delete_only);
+
+    for access in [
+        crate::conversation::InputAccess::ExternalController,
+        crate::conversation::InputAccess::ExternalQueue,
+        crate::conversation::InputAccess::ExternalExecution,
+    ] {
+        snapshot.actions.input_access = access;
+        let external = core.editable_messages(&snapshot);
+        assert!(
+            external
+                .iter()
+                .any(|edit| edit.message_id == choices[0].message_id)
+        );
+        assert!(
+            external
+                .iter()
+                .all(|edit| !edit.in_place && !edit.delete_only && !edit.delete_following)
+        );
+        assert!(
+            core.history_edit_plan(&snapshot, &choices[0].message_id, EditPlacement::Fork, None)
+                .target()
+                .is_ok()
+        );
+        assert!(
+            core.history_edit_plan(
+                &snapshot,
+                &choices[0].message_id,
+                EditPlacement::InPlace,
+                None
+            )
+            .target()
+            .is_err()
+        );
+        assert!(
+            core.deletion_plan(&snapshot)
+                .operation(&choices[0].message_id, false)
+                .target()
+                .is_err()
+        );
+    }
+    snapshot.actions.input_access = crate::conversation::InputAccess::Editable;
 
     snapshot.conversation.id = "linked:conv".into();
     snapshot.conversation.runtime_id = "codex".into();

@@ -112,7 +112,8 @@ import VeluneBindings
         let mode = context.effectivePermissionMode
         permission.title = mode?.localizedLabel ?? L10n.text("权限模式")
         permission.setAccessibilityValue(mode?.localizedLabel)
-        permission.toolTip = mode?.localizedDetail ?? L10n.text("选择权限模式")
+        permission.toolTip = context.usesOwnerSettings ? readOnly(context) : mode?.localizedDetail ?? L10n.text("选择权限模式")
+        permission.isEnabled = !context.usesOwnerSettings
         permission.setAccessibilityHelp(permission.toolTip)
         permission.contentTintColor = mode?.allowsFullAccess == true ? .systemOrange : nil
         permission.isHidden = mode == nil && context.permissionModeOptions.isEmpty && context.nextTurn?.chosenPermissionUnavailable != true
@@ -149,7 +150,8 @@ import VeluneBindings
     }
 
     private func readOnly(_ context: ComposerContext) -> String {
-        context.store.loadedParentConversationID != nil ? L10n.text("子代理的执行配置由父会话继续") : L10n.text("此消息的执行配置只可查看")
+        if context.usesOwnerSettings { return L10n.text("沿用持有方的模型、推理强度和权限。") }
+        return context.store.loadedParentConversationID != nil ? L10n.text("子代理的执行配置由父会话继续") : L10n.text("此消息的执行配置只可查看")
     }
 
     private func renderList(resetScroll: Bool = false) {

@@ -1,5 +1,6 @@
 package app.velune.android
 
+import app.velune.bindings.conversation.InputAccess
 import app.velune.bindings.BindingException
 import app.velune.bindings.application.ComposerContextKey
 import app.velune.bindings.application.ComposerInput
@@ -110,27 +111,10 @@ internal class ConversationComposerSession(
     }
     fun selectedRuntimeId(): String =
         choicesForExecution().runtimeId ?: snapshot?.contextRuntimeId ?: target.runtimeId
-    fun ConversationState.withRuntime(runtime: String) = if (runtime == execution.selectedRuntimeId) this else
-        copy(
-            execution = execution.copy(
-                selectedRuntimeId = runtime,
-                nextTurn = null,
-                explicitTurnChoice = null,
-                firstTurnChoices = null,
-                catalogModels = emptyList(),
-                modelObservation = null,
-                modelCatalogNote = null,
-                providers = emptyList(),
-                loadingModelCatalog = false,
-                modelCatalogFailure = null,
-            ),
-            composer = composer.copy(ready = false),
-        )
-
     fun selectRuntime(runtimeId: String) {
         val current = state.value
         val owner = composerOwner ?: return
-        if (!current.canEditDraft || !current.execution.canSwitch || current.submittingTurn || current.execution.switchingRuntime) {
+        if (!current.executionSettings().canEdit || !current.execution.canSwitch || current.submittingTurn || current.execution.switchingRuntime) {
             return
         }
         if (current.execution.selectedRuntimeId == runtimeId && current.composer.ready) return
@@ -139,7 +123,7 @@ internal class ConversationComposerSession(
             try {
                 composerLock.withLock {
                     val latest = state.value
-                    if (composerOwner != owner || !latest.canEditDraft || !latest.execution.canSwitch) return@withLock
+                    if (composerOwner != owner || !latest.canEditDraft || latest.controls.externalController?.usesOwnerSettings == true || !latest.execution.canSwitch) return@withLock
                     selection.chooseRuntime(owner, runtimeId)
                     catalog.invalidateModels()
                     state.update {
@@ -644,6 +628,7 @@ internal class ConversationComposerSession(
                         canSend = input.actions.canSend,
                         inputAccess = input.actions.inputAccess,
                         controlHandoff = input.controlHandoff,
+                        externalController = input.externalController,
                     ),
                     execution = it.execution.copy(canSwitch = input.actions.canSwitch),
                 )
@@ -695,7 +680,8 @@ internal class ConversationComposerSession(
                     modelObservation = catalog.observation(catalogTarget),
                     modelCatalogNote = catalog.staleNote(catalogTarget),
                 ),
-                composer = it.composer.copy(ready = resolved?.canStart == true &&
+                composer = it.composer.copy(ready = (resolved?.canStart == true ||
+                    it.controls.inputAccess == InputAccess.EXTERNAL_QUEUE && draft.input != null) &&
                     it.composer.failure == null && !it.composer.disconnected && it.composer.accessBlock == null),
             )
         }

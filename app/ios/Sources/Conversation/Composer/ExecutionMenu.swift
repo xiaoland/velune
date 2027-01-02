@@ -15,6 +15,7 @@ enum ExecutionMenu {
     }
 
     static func readOnlyReason(_ model: ConversationModel) -> String? {
+        if model.snapshot?.followUp.externalController?.usesOwnerSettings == true { return L10n.text("沿用持有方的模型、推理强度和权限。") }
         if model.composer.continuedByParent { return L10n.text("子代理的执行配置由父会话继续") }
         if model.editing != nil { return L10n.text("此消息的执行配置只可查看") }
         if model.snapshot?.actions.inputAccess == .readOnly { return L10n.text("此会话的执行配置只可查看") }

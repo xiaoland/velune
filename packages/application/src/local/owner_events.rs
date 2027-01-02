@@ -65,6 +65,8 @@ impl CoreRuntime {
         );
         self.execution_workers
             .set_waker(self.owner_waker(OwnerEvent::Sessions));
+        self.control_observations
+            .set_waker(self.owner_waker(OwnerEvent::Sessions));
         self.subscription_quota
             .set_identity_waker(self.owner_waker(OwnerEvent::Resources));
         self.signal_owner(OwnerEvent::Resources);

@@ -3,6 +3,7 @@ package app.velune.android.preview
 import app.velune.bindings.application.WorkingDirectoryProject
 import app.velune.android.BackgroundTasksState
 import app.velune.android.ConversationState
+import app.velune.android.TurnControls
 import app.velune.android.ComposerState
 import app.velune.android.TranscriptState
 import app.velune.android.DeviceListing
@@ -40,6 +41,9 @@ import app.velune.bindings.conversation.ConversationTitle
 import app.velune.bindings.conversation.EditableMessage
 import app.velune.bindings.conversation.ApprovalMode
 import app.velune.bindings.conversation.InteractionKind
+import app.velune.bindings.conversation.AsyncQuestionDelivery
+import app.velune.bindings.conversation.InteractionQuestion
+import app.velune.bindings.conversation.InteractionReplyAccess
 import app.velune.bindings.conversation.InteractionOption
 import app.velune.bindings.conversation.MessageRole
 import app.velune.bindings.conversation.ModelSelection
@@ -509,6 +513,34 @@ internal object PreviewFixtures {
     }
 
     fun newConversation() = ConversationState(loading = false, composer = ComposerState(ready = true))
+
+    fun asyncQuestionConversation(): ConversationState {
+        val id = "async-question-preview"
+        val interaction = RuntimeInteraction(
+            id,
+            InteractionKind.AsyncUserInput(
+                listOf(
+                    InteractionQuestion(
+                        "release-checks",
+                        "异步问题：发布前还需要确认什么？",
+                        emptyList(),
+                        false,
+                        defaultText = "已核对变更和回归结果，建议继续。",
+                        multiline = true,
+                    ),
+                ),
+                AsyncQuestionDelivery.CONVERSATION_INPUT,
+            ),
+        )
+        return completedConversation().copy(
+            interactions = listOf(interaction),
+            controls = TurnControls().copy(
+                interactionReplies = listOf(
+                    InteractionReplyAccess(id, allowed = true, answerInParent = false, reason = "提交后由 Codex 执行"),
+                ),
+            ),
+        )
+    }
 
     fun newConversationWithAttachment() = newConversation().run {
         copy(

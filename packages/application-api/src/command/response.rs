@@ -147,6 +147,7 @@ responses! {
     ReadBackgroundTaskOutput(crate::BackgroundTaskOutput),
     StopBackgroundTask(crate::BackgroundTaskList),
     SetConversationHandoff(SnapshotResult),
+    TakeoverConversation(SnapshotResult),
     RecoverContinuationAssociation(crate::ContinuationReceipt),
     OpenSideChat(SnapshotResult),
     SendSideChat(SnapshotResult),

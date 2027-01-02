@@ -32,7 +32,7 @@ import VeluneBindings
         journal.afterPendingWrites { finished = true }
         waitFor("journal queue did not drain") { finished }
     }
-    func work() -> ProblemWork { ProblemWork.beforeSynchronousOperation(transport: transport)! }
+    func work() -> ProblemWork { problemWorkForCheck(transport) }
     func fail(_ work: ProblemWork) {
         first.recordProblem(TransportError.rejected("synthetic read failure"), source: "synthetic read",
                             activityKey: "check:read", presentWindow: false, work: work)
@@ -80,6 +80,30 @@ import VeluneBindings
     print("PASS problem journal attempt replay, count, recovery, dismissal, two windows and late startup read")
     exit(0)
 }
+// Check entry points are synchronous, but AppKit must keep processing receipts
+// while core storage work runs. The deadline turns a stuck worker into a failure.
+@MainActor private final class ProblemCheckReply<T: Sendable> {
+    var result: Result<T, Error>?
+}
+
+@MainActor func problemWorkerResultForCheck<T: Sendable>(_ operation: @escaping @Sendable () throws -> T) throws -> T {
+    let reply = ProblemCheckReply<T>()
+    DispatchQueue.global(qos: .userInitiated).async {
+        let result = Result(catching: operation)
+        DispatchQueue.main.async { reply.result = result }
+    }
+    let deadline = Date().addingTimeInterval(10)
+    while reply.result == nil && Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.01)) }
+    guard let result = reply.result else { throw TransportError.rejected("Problem check worker did not finish") }
+    return try result.get()
+}
+
+@MainActor func problemWorkForCheck(_ transport: Transport) -> ProblemWork {
+    let work = try! problemWorkerResultForCheck { ProblemWork.begin(transport: transport) }
+    guard let work else { preconditionFailure("Problem check could not allocate an attempt") }
+    return work
+}
+
 @MainActor func drainProblemJournal(_ journal: MacProblemJournal) {
     var done = false
     journal.afterPendingWrites { done = true }
@@ -100,7 +124,7 @@ import VeluneBindings
                           explanation: LocalizedText(template: "暂时无法连接设备或外部服务。请稍后重试。", args: []),
                           recovery: [.retry])
     func insert(_ key: String, detail: String, time: Int64, operation: String?, copy: UserFacing?) {
-        let work = ProblemWork.beforeSynchronousOperation(transport: problemTransport)!
+        let work = problemWorkForCheck(problemTransport)
         let activity = ProblemActivity(id: key, operation: LocalizedText(template: source, args: []),
                                        subject: "这台 Mac", conversationId: nil, peerId: nil)
         let failure = Failure(message: detail, code: "history_unavailable", phase: "read", currentRevision: nil,

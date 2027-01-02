@@ -17,6 +17,7 @@ import app.velune.android.conversationConnection
 import app.velune.bindings.conversation.InputAccess
 import app.velune.bindings.conversation.QueuePause
 import app.velune.bindings.conversation.RunState
+import app.velune.bindings.conversation.TakeoverMethod
 import kotlinx.coroutines.CoroutineScope
 
 internal enum class PreviewGroup(val title: String) {
@@ -108,6 +109,22 @@ internal object PreviewCatalog {
         conversation("history-edit-removed", "历史编辑目标消失", "首次提交时移除目标，查看复制编辑内容") {
             val preview = HistoryEditPreview.REMOVED
             PreviewConversation(PreviewFixtures.macPeer, PreviewFixtures.historyEditConversation(preview), historyEditPreview = preview)
+        },
+        conversation("takeover-session", "会话级接管", "由 Codex 控制，接管后恢复本地执行") {
+            PreviewConversation(PreviewFixtures.macPeer, takeoverPreview(TakeoverMethod.SESSION))
+        },
+        conversation("takeover-process", "进程级接管", "确认、取消与草稿保留") {
+            PreviewConversation(PreviewFixtures.macPeer, takeoverPreview(TakeoverMethod.PROCESS_CONFIRMED))
+        },
+        conversation("takeover-busy", "持有方正在执行", "等待持有方执行队列，查看不可接管理由") {
+            PreviewConversation(PreviewFixtures.macPeer, takeoverPreview(null))
+        },
+        conversation("async-question-access", "异步问题接管与恢复", "同一问题和草稿在外部排队、不可回答与恢复后切换") {
+            PreviewConversation(
+                PreviewFixtures.macPeer,
+                PreviewFixtures.asyncQuestionConversation(),
+                questionAccessPreview = true,
+            )
         },
         conversation("running", "运行中会话", "查看审批、工作过程和大纲，试用排队、插入本轮及停止") {
             PreviewConversation(PreviewFixtures.macPeer, PreviewFixtures.runningConversation())

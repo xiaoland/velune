@@ -178,6 +178,7 @@ impl CoreRuntime {
         runtime_id: &str,
     ) -> Result<SnapshotResult, RuntimeError> {
         self.ensure_active(runtime_id)?;
+        self.require_input_access()?;
         if !self
             .session
             .active_state

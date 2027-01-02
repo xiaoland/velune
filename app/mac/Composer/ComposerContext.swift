@@ -15,6 +15,7 @@ struct ComposerEditingTarget {
     let chooseModel: (ModelSelection?) -> Void
     let chooseEffort: (String?) -> Void
     let choosePermissionMode: (String?) -> Void
+    var presentedNotice: String? = nil
     var editable = true
     var cancel: (() -> Void)? = nil
     var canCancel = true
@@ -48,13 +49,15 @@ struct ComposerEditingTarget {
     var nextTurnAgentID: String? { nextTurn?.runtimeId }
     var nextTurnModel: ModelSelection? { nextTurn?.model }
     var chosenModel: ModelSelection? { nextTurn?.choice.model }
-    var chosenModelUnavailable: Bool { nextTurn?.chosenModelUnavailable ?? false }
+    var usesOwnerSettings: Bool { editingTarget == nil && store.followUp.externalController?.usesOwnerSettings == true }
+    var chosenModelUnavailable: Bool { !usesOwnerSettings && nextTurn?.chosenModelUnavailable == true }
     enum AttachmentCheck { case cached, verify }
 
     var inputIssue: String? { inputIssue(attachments: .verify) }
     func inputIssue(attachments check: AttachmentCheck) -> String? {
         if let editingTarget { return editingTarget.issue ?? attachmentIssue(check) }
         if store.loadedParentConversationID != nil { return nil }
+        if usesOwnerSettings { return attachmentIssue(check) }
         if let issue = executionTargetIssue { return issue }
         if let issue = store.effortPreparationIssue(for: nextTurn) { return issue }
         if !store.isSideChat, let issue = store.device.composerInputs.issue(for: model.id, in: targetID, allowOffline: store.deferredPeer != nil) { return issue }
@@ -136,6 +139,7 @@ struct ComposerEditingTarget {
         }
     }
     var availabilityIssue: String? {
+        if usesOwnerSettings { return nil }
         if let environment = store.device.disabledEnvironment(for: nextTurnAgentID) {
             return L10n.text("运行环境「{value}」已停用，不能用于新轮次", environment.localizedName)
         }
@@ -162,7 +166,7 @@ struct ComposerEditingTarget {
     var modelChoices: [RuntimeModel] { nextTurn?.models ?? [] }
     var modelCatalog: RuntimeModelCatalog? { nextTurnAgentID.flatMap { store.modelCatalog(for: $0) } }
     var executionChoicesEditable: Bool {
-        !store.isShuttingDown && editingTarget?.editable != false
+        !usesOwnerSettings && !store.isShuttingDown && editingTarget?.editable != false
             && editingTarget?.allowsExecutionChanges != false
             && (editingTarget != nil || store.loadedParentConversationID == nil)
     }

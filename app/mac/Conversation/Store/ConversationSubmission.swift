@@ -172,15 +172,28 @@ extension ConversationStore {
 
     private func queue(_ request: MessageSubmission, input: ComposerModel?,
                        completion: @escaping (MessageSubmission.Outcome) -> Void) -> Bool {
-        guard let next = request.next ?? nextTurn, next.canStart,
-              canQueue, let conversationID = loadedConversationID, let source = snapshot?.conversation.runtimeID else { return false }
-        var turn = composedTurn(text: request.text, attachments: request.attachments, runtimeID: next.runtimeId, choice: request.choice)
+        guard canQueue, let conversationID = loadedConversationID, let source = snapshot?.conversation.runtimeID else { return false }
+        let next = request.next ?? nextTurn
+        let target: String
+        let selection: ModelSelection?
+        if inputAccess == .externalQueue {
+            guard let runtimeID = snapshot?.contextRuntimeID else { return false }
+            target = runtimeID
+            selection = nil
+        } else {
+            guard let next, next.canStart else { return false }
+            target = next.runtimeId
+            selection = next.deliveryModel
+        }
+        var turn = inputAccess == .externalQueue
+            ? ComposedTurn(text: request.text, effort: nil, permissionMode: nil, attachments: request.attachments)
+            : composedTurn(text: request.text, attachments: request.attachments, runtimeID: target, choice: request.choice)
         turn.ignoreDailyLimit = request.ignoreDailyLimit
         let submission = submissionID(tracking: input != nil)
         let register = input.flatMap { device.composerInputs.prepareSubmission(submission, model: $0, in: conversationID) }
         if input != nil, register == nil { return false }
         let pending = PendingDelivery(.queue)
-        let started = changeQueue(.add(sourceRuntimeId: source, targetRuntimeId: next.runtimeId, selection: next.deliveryModel, turn: turn),
+        let started = changeQueue(.add(sourceRuntimeId: source, targetRuntimeId: target, selection: selection, turn: turn),
                            submissionId: submission, beforeDispatch: register, prepare: {
             beginDelivery(pending)
             _ = outgoing.begin(text: request.text, attachments: request.attachments, queued: true, id: submission)

@@ -278,6 +278,8 @@ fn pi_live_model_switch_preserves_background_work_and_send_acceptance() {
             .unwrap();
         if mode == "live-model" {
             assert!(follow.queue.is_empty());
+            // Pi acknowledges the prompt before recording the model used to deliver it.
+            fixture.wait("next-model-written");
             let next_prompt = wire
                 .iter()
                 .position(|request| request["message"] == next)

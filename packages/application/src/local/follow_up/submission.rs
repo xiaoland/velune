@@ -48,6 +48,7 @@ impl CoreRuntime {
                 InputAccess::CheckingControl
                     | InputAccess::ControlUnavailable
                     | InputAccess::ExternalController
+                    | InputAccess::ExternalQueue
                     | InputAccess::ExternalExecution
             )
         {
@@ -217,6 +218,67 @@ impl CoreRuntime {
         }
     }
 
+    pub(in crate::local) fn steer_queued_turn(
+        &mut self,
+        id: &str,
+        files: Option<&super::super::attachments::StagedAttachments>,
+    ) -> Result<(), RuntimeError> {
+        let index = self.session.send_queue.position(id)?;
+        let request = self.session.send_queue.turns[index].request.clone();
+        let question = request.question_id.is_some();
+        let mut turn = request.turn.clone();
+        if question {
+            // The current turn already has its execution settings applied.
+            turn.permission_mode = None;
+        }
+        self.session.send_queue.turns[index].steering = true;
+        let mut dispatched = false;
+        let (result, ticket, operation_id) = self.dispatch_send(|core| {
+            core.record_recovered_dispatch(id)?;
+            dispatched = true;
+            let operation_id = core.send_operation_id().map(str::to_owned);
+            core.steer_with_operation_id(
+                &turn,
+                (!question).then_some(request.runtime_id.as_str()),
+                operation_id.as_deref(),
+                files,
+            )
+        });
+        if let Some(ticket) = ticket {
+            self.wait_for_queued_submission(id, ticket, operation_id);
+        } else {
+            let ended = question
+                && !self.session.turn_running()
+                && result
+                    .as_ref()
+                    .is_err_and(|error| !error.delivery_unknown() && !error.delivery_accepted());
+            if dispatched
+                && (question
+                    || self.session.send_queue.turns[index].recovered
+                    || result.is_ok()
+                    || result
+                        .as_ref()
+                        .is_err_and(|error| error.delivery_unknown() || error.delivery_accepted()))
+            {
+                self.settle_queued_delivery(id, operation_id, result.as_ref().map(|_| ()));
+            } else {
+                self.session.send_queue.turns[index].steering = false;
+            }
+            let retained = question
+                && (ended
+                    || result.as_ref().is_err_and(|error| {
+                        matches!(
+                            error,
+                            RuntimeError::OutstandingWork(_) | RuntimeError::Busy(_)
+                        )
+                    }));
+            if !retained {
+                result?;
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn wait_for_queued_submission(
         &mut self,
         id: &str,
@@ -280,7 +342,42 @@ impl CoreRuntime {
         let Ok(index) = self.session.send_queue.position(id) else {
             return;
         };
+        // A rejected insertion into a turn that has already ended can safely
+        // remain queued. An indeterminate delivery must never be sent again.
+        let ended_while_steering = self.session.send_queue.turns[index].steering
+            && self.session.send_queue.turns[index]
+                .request
+                .question_id
+                .is_some()
+            && !self.session.turn_running()
+            && result.is_err_and(|error| !error.delivery_unknown() && !error.delivery_accepted());
+        self.session.send_queue.turns[index].steering = false;
+        let deferred = RuntimeError::outstanding_work();
+        let result = if ended_while_steering {
+            Err(&deferred)
+        } else {
+            result
+        };
         let accepted = result.is_ok() || result.is_err_and(RuntimeError::delivery_accepted);
+        let question = self.session.send_queue.turns[index]
+            .request
+            .question_id
+            .clone();
+        let rejected_question = question.is_some() && result.is_err_and(|error| {
+            !error.delivery_accepted() && !error.delivery_unknown()
+                && !matches!(error, RuntimeError::OutstandingWork(_) | RuntimeError::Busy(_))
+                && !matches!(error, RuntimeError::Contract(failure) if failure.code == "control_held_elsewhere")
+        });
+        let conversation_id = self.session.send_queue.turns[index]
+            .request
+            .conversation_id
+            .clone();
+        if accepted
+            && let Some(question) = question.as_deref()
+            && let Err(error) = self.mark_async_question_resolved(&conversation_id, question)
+        {
+            tracing::warn!(event = "async_question_marks_store_failed", %error);
+        }
         if self.session.send_queue.turns[index].mcp {
             self.settle_mcp_queued(
                 id,
@@ -294,7 +391,7 @@ impl CoreRuntime {
                 if turns[index].delivery.operation_id() != Some(attempt.as_str()) {
                     return Err(RuntimeError::invalid("账本中的派发尝试已改变"));
                 }
-                if accepted {
+                if accepted || rejected_question {
                     turns.remove(index);
                 } else {
                     turns[index].delivery = QueueDelivery::Ready;
@@ -331,9 +428,16 @@ impl CoreRuntime {
             }
             Err(error) => {
                 tracing::warn!(target: "velune_application", event = "queued_turn_not_sent", detail = %error);
-                turn.delivery = operation_id.map_or(QueueDelivery::Ready, |operation_id| {
-                    QueueDelivery::NotAccepted { operation_id }
-                });
+                if rejected_question {
+                    queue.turns.remove(index);
+                    queue.paused = Some(QueuePause::SendFailed);
+                    return;
+                }
+                turn.delivery = operation_id
+                    .or_else(|| question.as_ref().map(|_| crate::new_record_key()))
+                    .map_or(QueueDelivery::Ready, |operation_id| {
+                        QueueDelivery::NotAccepted { operation_id }
+                    });
                 queue.paused = Some(QueuePause::SendFailed);
             }
         }

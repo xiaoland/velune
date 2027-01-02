@@ -142,7 +142,7 @@ final class ConversationComposerSession: ObservableObject {
     var sending: String? { transcriptOutgoing.last?.content.text }
     @Published var submittingDraft = false
     var canEditTarget: Bool { peer == "preview" || composerLoaded && composerOwner != nil }
-    var canEditExecution: Bool { canEditTarget && !busy && !discardingDraft && !switchingInput && !continuedByParent }
+    var canEditExecution: Bool { snapshot?.followUp.externalController?.usesOwnerSettings != true && canEditTarget && !busy && !discardingDraft && !switchingInput && !continuedByParent }
     var canReadQuota: Bool { !runtimeID.isEmpty && peer != "preview" && snapshot?.conversation.parentConversationId == nil }
     private var canChangeInput: Bool {
         composerLoaded && inputSync.input != nil && !inputSync.pendingBinding && !busy && !submittingDraft && !discardingDraft &&
@@ -277,7 +277,7 @@ final class ConversationComposerSession: ObservableObject {
         if runtimeID.isEmpty { return L10n.text("请选择代理") }
         if needsAgentSelection { return L10n.text("所选代理位于另一设备，输入已保留。") }
         return switch snapshot?.actions.inputAccess {
-        case .none, .editable: nil
+        case .none, .editable, .externalQueue: nil
         case .checkingControl: L10n.text("正在检查会话控制权…")
         case .externalController: L10n.text("另一个客户端正在控制此会话。草稿可继续编辑，暂不能发送。")
         case .controlUnavailable: L10n.text("暂时无法确认会话控制权，正在重试。")
@@ -291,9 +291,10 @@ final class ConversationComposerSession: ObservableObject {
     var hasInput: Bool { !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || hasAttachments }
     private func readyForInput(deferred: Bool = false) -> Bool {
         !loading && !submittingDraft && !discardingDraft && !switchingInput && pendingCreation == nil && pendingSubmission == nil && hasInput
+            && conversation?.activeTakeover == nil
             && attachmentImports.isEmpty && !inputAttachments.contains { $0.deliveryIssue != nil }
             && (composerFailure == nil || (deferred && !targetWriteFailed)) && (composerLoaded || peer == "preview")
-            && !needsAgentSelection && projectAvailable
+            && (snapshot?.actions.inputAccess == .externalQueue || !needsAgentSelection && projectAvailable)
     }
     var canSend: Bool {
         guard readyForInput(),
@@ -329,7 +330,7 @@ final class ConversationComposerSession: ObservableObject {
     }
 
     private var canSubmitFollowUp: Bool {
-        peer != "preview" && readyForInput() && snapshot?.followUp.canQueue == true && nextTurn?.canStart == true
+        peer != "preview" && readyForInput() && snapshot?.followUp.canQueue == true && (snapshot?.actions.inputAccess == .externalQueue || nextTurn?.canStart == true)
     }
     var canQueue: Bool { canSubmitFollowUp }
     var canSteer: Bool {
@@ -343,7 +344,7 @@ final class ConversationComposerSession: ObservableObject {
     var primaryMode: TurnSubmission.Mode { recovery == nil && snapshot?.followUp.canQueue == true ? .queue : .send }
     var deferredMode: TurnSubmission.Mode? {
         guard !isNew, recovery == nil, let snapshot, readyForInput(deferred: true),
-              nextTurn?.canStart == true else { return nil }
+              (snapshot.actions.inputAccess == .externalQueue || nextTurn?.canStart == true) else { return nil }
         if snapshot.followUp.canQueue { return .queue }
         return snapshot.actions.canSend ? .send : nil
     }

@@ -13,7 +13,7 @@ extension WorkspaceController {
         if let pane, pane.sideChatOwnsInput {
             switch command {
             case .stop: return pane.canStopSideChat ? { pane.stopSideChat() } : nil
-            case .submit, .steer, .stopSubAgents, .continueTurn, .compactContext, .chooseRuntime, .chooseModel,
+            case .submit, .steer, .stopSubAgents, .continueTurn, .compactContext, .sessionControl, .chooseRuntime, .chooseModel,
                  .chooseEffort, .choosePermission, .executionSettings: return nil
             default: break
             }
@@ -100,6 +100,9 @@ extension WorkspaceController {
         case .continueTurn:
             guard let model, model.canResume else { return nil }
             return model.resume
+        case .sessionControl:
+            guard let model, model.controlMenuAction != nil, !model.busy, model.activeTakeover == nil else { return nil }
+            return { model.requestSessionControl(from: self.presenter) }
         case .compactContext:
             guard let model, model.snapshot?.followUp.canCompact == true else { return nil }
             return model.compact

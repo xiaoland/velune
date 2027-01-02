@@ -101,6 +101,8 @@ final class ConversationStore: ObservableObject {
     typealias ProjectionScope = ConversationProjection.ProjectionScope
     typealias PolledSnapshot = ConversationProjection.PolledSnapshot
     @Published private var pendingDelivery: PendingDelivery?
+    @Published var activeTakeover: ConversationControlCommand?
+    @Published var takeoverFailure: (command: ConversationControlCommand, message: String)?
     @Published var startingControl = false
     var executionStarting: Bool { startingControl || pendingDelivery?.startsExecution == true }
     var pendingSendCancellation: VeluneSendCancellation? { pendingDelivery?.cancellation }
@@ -589,7 +591,7 @@ final class ConversationStore: ObservableObject {
         if conversationChanged { creationFailure = nil }
         if coreDelivery { outgoing.reconcile(value) }
         guard snapshot != value else { return }
-        interactions.reconcile(conversationID: value.conversation.id, pending: value.pendingInteractions)
+        interactions.reconcile(conversationID: value.conversation.id, pending: value.pendingInteractions, retainedIDs: Set(value.followUp.interactionReplies.map(\.interactionId)))
         snapshot = value; projectionRuntimeID = value.contextRuntimeID; activeSelectionID = value.conversation.id
         if !isSideChat && !isDraft { device.rememberConversationTitle(value.conversation) }
         if targetFactsChanged {

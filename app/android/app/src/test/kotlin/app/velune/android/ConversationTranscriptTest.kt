@@ -1,5 +1,7 @@
 package app.velune.android
 
+import app.velune.bindings.application.Command
+import app.velune.bindings.application.SendQueueOperation
 import app.velune.bindings.application.ComposerInputContent
 import app.velune.bindings.application.ComposerTargetBasis
 import app.velune.bindings.application.ComposerTargetChoices
@@ -121,6 +123,20 @@ class ConversationTranscriptTest {
         assertNull(steer.optimisticSubmissionId)
         assertEquals("submission:1:queue", queue.submissionId)
         assertEquals("submission:1:steer", steer.submissionId)
+    }
+
+    @Test
+    fun deferredExternalQueueUsesHolderRuntimeWithoutLocalNextTurn() {
+        val external = snapshot().copy(contextRuntimeId = "holder", actions = ConversationActions(InputAccess.EXTERNAL_QUEUE, true, false, false))
+        val queued = TurnDestination.Queue(external, "submission:1:queue")
+        val turn = composeTurnRequest("answer", emptyList(), null)
+        val command = queued.deferred(null, turn) as Command.EditSendQueue
+        val operation = command.operation as SendQueueOperation.Add
+        assertEquals("holder", command.runtimeId)
+        assertEquals("runtime", operation.sourceRuntimeId)
+        assertEquals("holder", operation.targetRuntimeId)
+        assertNull(operation.selection)
+        assertEquals(turn, operation.turn)
     }
 
     @Test

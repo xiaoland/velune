@@ -203,6 +203,8 @@ impl CoreRuntime {
             return Ok(());
         }
         let queue_id = head.id.clone();
+        let question = head.request.question_id.clone();
+        let conversation_id = head.request.conversation_id.clone();
         match state {
             ClaudeLaterState::Pending | ClaudeLaterState::Unknown | ClaudeLaterState::Queued => {
                 self.session.send_queue.turns[0].delivery = QueueDelivery::Native {
@@ -215,6 +217,13 @@ impl CoreRuntime {
                     state,
                     ClaudeLaterState::Started | ClaudeLaterState::Completed
                 );
+                if consumed
+                    && let Some(question) = question.as_deref()
+                    && let Err(error) =
+                        self.mark_async_question_resolved(&conversation_id, question)
+                {
+                    tracing::warn!(event = "async_question_marks_store_failed", %error);
+                }
                 self.persist_recovered_queue_edit(&queue_id, |turns, index| {
                     if consumed {
                         turns.remove(index);

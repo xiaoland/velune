@@ -2,7 +2,7 @@ import AppKit
 
 /// Keeps the scroller floating over the content, so it never takes width from the rows.
 /// AppKit rewrites `scrollerStyle` whenever the system preference or the pointing device changes.
-@MainActor final class OverlayScrollView: NSScrollView {
+@MainActor class OverlayScrollView: NSScrollView {
     override init(frame: NSRect) {
         super.init(frame: frame)
         super.scrollerStyle = .overlay

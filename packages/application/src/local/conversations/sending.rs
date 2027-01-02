@@ -22,7 +22,6 @@ enum SendTarget {
     Selected,
     Current,
     EditedFork(Box<TurnOptions>),
-    Question,
     Mcp(Option<velune_agent_runtime::native::CodexCollaborationMode>),
 }
 
@@ -89,19 +88,57 @@ impl CoreRuntime {
         self.send_owned_turn(request, SendTarget::EditedFork(Box::new(options)), files)
     }
 
-    pub(in crate::local) fn send_question_turn(
-        &mut self,
-        request: TurnRequest,
-    ) -> Result<SnapshotResult, RuntimeError> {
-        self.send_owned_turn(request, SendTarget::Question, None)
-    }
-
     fn send_owned_turn(
         &mut self,
         mut request: TurnRequest,
         target: SendTarget,
         files: Option<&StagedAttachments>,
     ) -> Result<SnapshotResult, RuntimeError> {
+        let question = request.question_id.clone();
+        let conversation_id = request.conversation_id.clone();
+        if let Some(id) = question.as_deref() {
+            if self.async_question_answer_pending(id) {
+                return Err(RuntimeError::busy());
+            }
+            if self.question_delivery_unknown(&conversation_id, id) {
+                return Err(RuntimeError::invalid("消息送达结果未知"));
+            }
+        }
+        // Reuse the receiver's durable identity through unknown outcomes or a
+        // restart. A known rejection permits a new attempt on the next submit.
+        if question.is_some()
+            && let Some(id) = request.submission_id.as_deref()
+        {
+            request.submission_id = Some(self.next_question_submission_id(id)?);
+        }
+        if matches!(target, SendTarget::Selected)
+            && let Some(result) = self.submit_to_external_queue(&request)?
+        {
+            return self.finish_message_question(Ok(result), &conversation_id, question.as_deref());
+        }
+        // An answer uses the delivery choices of an ordinary message. Prefer
+        // inserting into the current turn when that operation is available.
+        let insert = question.is_some()
+            && self
+                .submission_context()
+                .is_some_and(|head| Self::submission_admission(&self.session, &head).can_steer);
+        if insert {
+            self.check_submission_cancelled(&request.conversation_id)?;
+            let queue_id = self.queue_after_work(request, files);
+            self.steer_queued_turn(&queue_id, files)?;
+            let receipt = if self
+                .question_queue_delivery(
+                    &conversation_id,
+                    question.as_deref().expect("question insertion"),
+                )
+                .is_some()
+            {
+                crate::SubmissionReceipt::Queued { queue_id }
+            } else {
+                crate::SubmissionReceipt::Sending
+            };
+            return self.accepted_submission_result(receipt);
+        }
         let result = self.send_to_target(&mut request, target, None, files);
         self.update_send_control(&result);
         match result {
@@ -110,11 +147,64 @@ impl CoreRuntime {
                 let queue_id = self.queue_after_work(request, files);
                 self.accepted_submission_result(crate::SubmissionReceipt::Queued { queue_id })
             }
-            result => result.map(|mut result| {
-                result.submission_receipt = Some(crate::SubmissionReceipt::Sending);
-                result
-            }),
+            result => {
+                let result = result.map(|mut result| {
+                    result.submission_receipt = Some(crate::SubmissionReceipt::Sending);
+                    result
+                });
+                self.finish_message_question(result, &conversation_id, question.as_deref())
+            }
         }
+    }
+
+    fn next_question_submission_id(&self, base: &str) -> Result<String, RuntimeError> {
+        let Some(target) = self.control_target()? else {
+            return Ok(base.to_owned());
+        };
+        if !matches!(
+            target.probe,
+            velune_agent_runtime::control::Probe::CodexQueue
+        ) {
+            return Ok(base.to_owned());
+        }
+        let mut id = base.to_owned();
+        for attempt in 1.. {
+            match velune_agent_runtime::native::previous_external_submission(&target, &id) {
+                Err(error) if error.code() == "external_queue_rejected" => {
+                    id = format!("{base}:{attempt}");
+                }
+                _ => return Ok(id),
+            }
+        }
+        unreachable!("unbounded attempt sequence")
+    }
+
+    fn finish_message_question(
+        &mut self,
+        result: Result<SnapshotResult, RuntimeError>,
+        conversation_id: &str,
+        question: Option<&str>,
+    ) -> Result<SnapshotResult, RuntimeError> {
+        let Some(id) = question else { return result };
+        if self.defer_async_question_mark(conversation_id, id) {
+            return result;
+        }
+        if result.is_ok()
+            || result
+                .as_ref()
+                .is_err_and(|error| error.delivery_accepted())
+        {
+            self.mark_async_question_resolved(conversation_id, id)
+                .map_err(RuntimeError::after_delivery)?;
+            if let Ok(mut result) = result {
+                result.snapshot = self
+                    .snapshot_result()
+                    .map_err(RuntimeError::after_delivery)?
+                    .snapshot;
+                return Ok(result);
+            }
+        }
+        result
     }
 
     pub(in crate::local) fn send_mcp_turn(
@@ -144,6 +234,23 @@ impl CoreRuntime {
         {
             return Err(RuntimeError::invalid("会话来源与共享身份不匹配"));
         }
+        if let Some(runtime_id) = self
+            .session
+            .projected()
+            .map(|view| view.context_runtime_id.clone())
+            && let Some(result) = self.submit_to_external_queue(&TurnRequest {
+                question_id: None,
+                submission_id: None,
+                cohub_source: Default::default(),
+                source_runtime_id: source_runtime_id.clone(),
+                conversation_id: conversation_id.clone(),
+                runtime_id,
+                selection: None,
+                turn: turn.clone(),
+            })?
+        {
+            return Ok(result);
+        }
         if self.session.active_state.live().is_none()
             && (self.observe_current_external_turn()
                 || self
@@ -161,6 +268,7 @@ impl CoreRuntime {
             .clone();
         let result = self.send_to_target(
             &mut TurnRequest {
+                question_id: None,
                 submission_id: None,
                 cohub_source: velune_agent_runtime::cohub::CohubPromptSource::Human,
                 source_runtime_id,

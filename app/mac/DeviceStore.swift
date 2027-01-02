@@ -565,20 +565,24 @@ final class DeviceStore: ObservableObject {
             self.performOnQueue { [weak self] in
                 DispatchQueue.main.async {
                     guard let self else { completion(.failure(TransportError.closed)); return }
-                    self.performOnQueue { [weak self] in
-                        let result = Result { try transport.close(mode: mode) }
-                        ProblemWork.complete {
-                            guard let self else { completion(.failure(TransportError.closed)); return }
-                            self.isShuttingDown = false
-                            switch result {
-                            case .success(let receipt):
-                                self.started = false
-                                self.nativeUserMessageTask?.cancel()
-                                self.problemLog.afterPendingWrites { completion(.success(receipt)) }
-                            case .failure(let failure):
-                                self.recordProblem(failure, source: L10n.text("退出 Velune"), presentWindow: false)
-                                self.dataFeed.start(transport, for: self)
-                                completion(.failure(failure))
+                    // The journal needs the live telemetry writer. Drain admitted receipts
+                    // before Transport.close shuts that writer down.
+                    self.problemLog.afterPendingWrites {
+                        self.performOnQueue { [weak self] in
+                            let result = Result { try transport.close(mode: mode) }
+                            ProblemWork.complete {
+                                guard let self else { completion(.failure(TransportError.closed)); return }
+                                self.isShuttingDown = false
+                                switch result {
+                                case .success(let receipt):
+                                    self.started = false
+                                    self.nativeUserMessageTask?.cancel()
+                                    completion(.success(receipt))
+                                case .failure(let failure):
+                                    self.recordProblem(failure, source: L10n.text("退出 Velune"), presentWindow: false)
+                                    self.dataFeed.start(transport, for: self)
+                                    completion(.failure(failure))
+                                }
                             }
                         }
                     }

@@ -90,7 +90,7 @@ internal fun ComposerActionButtons(
                     if (state.offersInsertion(submit, connected && ready)) {
                         ComposerQueueMenu(queue, steer)
                     } else {
-                        ComposerIconButton(unavailable ?: L10n.text("排队，本轮结束后发送"), ready, queue) {
+                        ComposerIconButton(unavailable ?: state.controls.externalController?.let { L10n.text("等待 {value} 执行", L10n.text(it.name)) } ?: L10n.text("排队，本轮结束后发送"), ready, queue) {
                             Icon(Icons.AutoMirrored.Filled.PlaylistAdd, contentDescription = L10n.text("排队"))
                         }
                     }

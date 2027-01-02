@@ -2,6 +2,9 @@ import Foundation
 
 extension ConversationComposerSession {
     func turnSubmission(_ mode: TurnSubmission.Mode, input: SubmittedInput, next: NextTurn?) -> TurnSubmission {
+        if mode == .queue, let snapshot, snapshot.actions.inputAccess == .externalQueue {
+            return TurnSubmission(mode, runtime: snapshot.contextRuntimeId, selection: nil, turn: input.turn(choice: nil))
+        }
         let runtime = next?.runtimeId ?? runtimeID
         return TurnSubmission(mode, runtime: runtime, selection: peer == "preview" ? selection : next?.deliveryModel,
                               turn: input.turn(choice: submissionChoice(for: runtime)))

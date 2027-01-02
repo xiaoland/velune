@@ -511,6 +511,7 @@ fn check_repeated_deletion_after_reload(
     assert!(!root.join("unexpected-send").exists());
     std::fs::write(root.join("allow-send"), "authorized synthetic turn").unwrap();
     core.send_turn(super::super::super::conversations::TurnRequest {
+        question_id: None,
         submission_id: None,
         cohub_source: velune_agent_runtime::cohub::CohubPromptSource::Human,
         source_runtime_id: "claude".into(),

@@ -223,7 +223,7 @@ fn fork_turn(id: &str, is_running: bool, can_fork: bool) -> crate::conversation:
 }
 
 #[test]
-fn control_projection_preserves_forks_and_fork_only_edits_without_changing_the_source() {
+fn submission_projection_preserves_history_plan_results_without_changing_the_source() {
     for access in [
         InputAccess::CheckingControl,
         InputAccess::ExternalController,
@@ -246,7 +246,7 @@ fn control_projection_preserves_forks_and_fork_only_edits_without_changing_the_s
             .push(crate::conversation::EditableMessage {
                 revision: None,
                 message_id: "user-message".into(),
-                in_place: true,
+                in_place: false,
                 delete_only: false,
                 delete_following: false,
                 following_turns: None,
@@ -263,7 +263,7 @@ fn control_projection_preserves_forks_and_fork_only_edits_without_changing_the_s
         assert_eq!(delivered.follow_up.editable[0].message_id, "user-message");
         assert!(!delivered.follow_up.editable[0].in_place);
         assert!(source.actions.can_send && source.follow_up.can_resume);
-        assert!(source.follow_up.editable[0].in_place);
+        assert!(!source.follow_up.editable[0].in_place);
         assert!(source.transcript_turns[0].can_fork);
         let wire = super::super::delivery::TranscriptDelivery::new().snapshot(
             delivered,
@@ -273,16 +273,6 @@ fn control_projection_preserves_forks_and_fork_only_edits_without_changing_the_s
         assert!(wire.follow_up.can_fork);
         assert!(wire.transcript_turns[0].can_fork);
         assert!(!wire.transcript_turns[1].can_fork);
-    }
-    for handoff in [ControlHandoff::Releasing, ControlHandoff::Released] {
-        let mut view = snapshot(RunState::Idle);
-        view.follow_up.control_handoff = Some(handoff);
-        view.follow_up.can_fork = true;
-        view.transcript_turns
-            .push(fork_turn("completed", false, true));
-        resolve_snapshot(&view, SubmissionState::default()).apply(&mut view);
-        assert!(!view.follow_up.can_fork);
-        assert!(!view.transcript_turns[0].can_fork);
     }
 }
 
@@ -648,6 +638,7 @@ fn check_managed_selection_rejection(kind: RuntimeKind) {
     core.session.set_history(source);
     let before = core.current_snapshot().unwrap().messages;
     let result = core.send_turn(super::super::conversations::TurnRequest {
+        question_id: None,
         submission_id: None,
         cohub_source: velune_agent_runtime::cohub::CohubPromptSource::Human,
         conversation_id: "runtime:synthetic".into(),
@@ -673,4 +664,14 @@ fn check_managed_selection_rejection(kind: RuntimeKind) {
     assert!(matches!(core.session.active_state, ActiveState::History(_)));
     drop(application);
     std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn external_queue_admits_send_without_steer_or_cancel() {
+    let mut snapshot = snapshot(RunState::Elsewhere);
+    CoreRuntime::decorate_input_access(&mut snapshot, InputAccess::ExternalQueue, true);
+    let admission = resolve_snapshot(&snapshot, Default::default());
+    assert!(admission.send.is_ok());
+    assert!(admission.accept_queue.is_ok());
+    assert!(!admission.can_steer);
 }

@@ -109,7 +109,8 @@ import AppKit
         queuedActions.update(title: queued, visible: editing == nil && !actions.isEmpty,
                              help: actions.contains { $0.needsAttention } ? L10n.text("需要处理") : queued)
         let inputIssue = context.inputIssue(attachments: .cached)
-        let message = inputIssue == context.attachmentDeliveryIssue ? nil : inputIssue
+        let message = (editing == nil ? store.currentTakeoverFailure : nil) ??
+            (inputIssue == context.attachmentDeliveryIssue || inputIssue == editing?.presentedNotice ? nil : inputIssue)
         if issue.stringValue != (message ?? "") {
             issue.stringValue = message ?? ""
             issue.toolTip = message
@@ -133,17 +134,29 @@ import AppKit
         self.steer.perform = steer
 
         let control = editing == nil ? store.controlCommand : nil
-        let showHandoff = control?.action == .cancelRelease || control?.action == .resume
+        let showHandoff = control?.action == .cancelRelease || control?.action == .resume || control?.action == .takeover
         handoffText.isHidden = control?.action != .cancelRelease
-        handoff.update(title: control?.title ?? "", visible: showHandoff, enabled: control?.enabled == true,
+        let takingOver = control?.action == .takeover && store.pendingOperations[.handoff] != nil
+        handoff.update(title: takingOver ? L10n.text("正在接管…") : control?.action == .takeover ? L10n.text("接管") : control?.title ?? "", visible: showHandoff, enabled: control?.enabled == true,
                        help: control?.action == .resume ? L10n.text("控制权已交还，草稿可继续编辑") : nil)
-        handoff.perform = { [weak store] in
-            if let control, showHandoff { store?.changeControl(control) }
+        handoff.perform = { [weak store, weak handoff] in
+            if let control, showHandoff { store?.changeControl(control, in: handoff?.window) }
         }
 
-        let lockMessage = editing == nil && !showHandoff ? store.inputLockMessage : nil
+        let external = editing == nil ? store.followUp.externalController : nil
+        let lockMessage = external.map { owner in
+            var lines = [store.inputSubmissionAllowed
+                ? L10n.text("发送后由 {value} 执行。", L10n.text(owner.name))
+                : L10n.text("当前由 {value} 控制，暂不能发送。", L10n.text(owner.name))]
+            if owner.usesOwnerSettings { lines.append(L10n.text("沿用持有方的模型、推理强度和权限。")) }
+            if let reason = owner.takeover.unavailableReason {
+                lines.append(L10n.diagnostic(reason))
+            }
+            if let failure = store.currentTakeoverFailure { lines.append(failure) }
+            return lines.joined(separator: "\n\n")
+        } ?? (editing == nil && !showHandoff ? store.inputLockMessage : nil)
         if access.toolTip != lockMessage { accessPopover?.close() }
-        access.update(title: store.inputAccess.composerTitle, visible: lockMessage != nil, help: lockMessage)
+        access.update(title: external.map { L10n.text("由 {value} 控制", L10n.text($0.name)) } ?? store.inputAccess.composerTitle, visible: lockMessage != nil, help: lockMessage)
         access.perform = { [weak self] in
             if let lockMessage { self?.showAccess(lockMessage) }
         }
@@ -174,7 +187,7 @@ import AppKit
         } else {
             submit.setAccessibilityIdentifier("composer-submit")
             submit.update(title: submission.action.title,
-                          visible: !showHandoff && lockMessage == nil && submission.action != .none,
+                          visible: (external != nil ? store.inputSubmissionAllowed : !showHandoff && lockMessage == nil) && submission.action != .none,
                           enabled: submission.enabled,
                           help: disabledHelp ?? (submission.action == .resume ? store.continueHelp : submission.action == .queue ? L10n.text("本轮结束后发送") : L10n.text("发送消息")))
             submit.perform = submission.action == .resume ? resume : send

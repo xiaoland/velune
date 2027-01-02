@@ -7,6 +7,7 @@ import app.velune.bindings.application.submissionOutcome
 import app.velune.bindings.application.ComposerAttachment
 import app.velune.bindings.application.ComposerSubmissionStatus
 import app.velune.bindings.application.SnapshotResult
+import app.velune.bindings.conversation.InputAccess
 import kotlinx.coroutines.CancellationException
 
 internal fun List<ComposerAttachment>.turnReferences(): List<String> =
@@ -94,11 +95,12 @@ internal class ConversationSubmission(private val conversation: ConversationMode
         val optimisticId = destination.optimisticSubmissionId
         val current = state.value
         if (!current.inputReady || !current.composer.hasInput || current.composer.draft.trim() != text) return
-        val next = current.execution.nextTurn ?: return
-        if (destination.startsNewTurn && !next.canStart) return
+        val externalQueue = destination is TurnDestination.Queue && current.controls.inputAccess == InputAccess.EXTERNAL_QUEUE
+        val next = current.execution.nextTurn.takeUnless { externalQueue }
+        if (!externalQueue && (next == null || destination.startsNewTurn && !next.canStart)) return
         if (conversation.deferSubmission()) {
             val existing = destination as? TurnDestination.Existing ?: return
-            val turn = composeTurnRequest(text, current.composer.attachments.turnReferences(), current.execution.explicitTurnChoice)
+            val turn = composeTurnRequest(text, current.composer.attachments.turnReferences(), current.execution.explicitTurnChoice.takeUnless { externalQueue })
             val command = existing.deferred(next, turn) ?: return
             conversation.enqueueLocal(command, current.composer)
             return
@@ -119,10 +121,10 @@ internal class ConversationSubmission(private val conversation: ConversationMode
             val result = try {
                 val input = composer.prepareDelivery(destination.submissionId, submitted)
                 val turn = composeTurnRequest(text, submitted.attachments.turnReferences(),
-                    current.execution.explicitTurnChoice, destination.startsNewTurn)
+                    current.execution.explicitTurnChoice.takeUnless { externalQueue }, destination.startsNewTurn)
                 when (destination) {
                     is TurnDestination.Create -> composer.creation.create(
-                        destination, input, checkNotNull(composer.ownerForDelivery), checkNotNull(current.execution.firstTurnChoices), next, turn, dispatch,
+                        destination, input, checkNotNull(composer.ownerForDelivery), checkNotNull(current.execution.firstTurnChoices), checkNotNull(next), turn, dispatch,
                     )
                     is TurnDestination.Existing -> dispatch.send {
                         destination.submit(it, next, turn)

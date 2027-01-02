@@ -66,7 +66,7 @@ internal fun ConversationComposer(
     val spacing = LocalAppearance.current.spacingScale
     val dock = rememberComposerDock()
     val selectedAgent = listing.harnessLabels[state.execution.selectedRuntimeId]
-    val agentUnavailable = selectedAgent?.availabilityMessage
+    val agentUnavailable = selectedAgent?.availabilityMessage.takeUnless { state.controls.inputAccess == InputAccess.EXTERNAL_QUEUE }
     val chooseAttachments = rememberComposerAttachmentPicker(actions.addAttachments)
     val canAttach = state.canEditDraft && !state.loading && !state.composer.waitingForHistory &&
         !state.busy && !connectionInterrupted && !destinationPending && !state.composer.uploadingAttachment
@@ -146,13 +146,15 @@ internal fun ConversationComposer(
         ) { draftMatchesEditor ->
             ComposerAttachmentIcon(canAttach, state.composer.uploadingAttachment, chooseAttachments)
             Box(Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
+                val ownerSettings = state.executionSettings().access == ExecutionSettingsAccess.OWNER_SETTINGS
                 ExecutionTargetButton(state.execution.nextTurn.executionSummary(), selectedAgent,
-                    enabled = !destinationPending, onClick = { openExecutionSettings(ExecutionSettingsStep.OVERVIEW) })
+                    enabled = !destinationPending || ownerSettings, readOnly = ownerSettings,
+                    onClick = { openExecutionSettings(ExecutionSettingsStep.OVERVIEW) })
             }
             ComposerActionButtons(
                 state, actions.turns, automaticRecovery, connected = !connectionInterrupted && !dispatchPending,
                 canDefer = canDefer || (!connectionInterrupted && dispatchPending),
-                inputEnabled = draftMatchesEditor && !destinationPending && !projectUnavailable,
+                inputEnabled = draftMatchesEditor && !destinationPending && (!projectUnavailable || state.controls.inputAccess == InputAccess.EXTERNAL_QUEUE),
                 unavailable = unavailable, stop = stop, requestStop = requestStop, executionBlocked = agentUnavailable != null,
             )
         }
@@ -254,14 +256,17 @@ private fun ComposerStatus(
     agentUnavailable: String?,
 ) {
     val lockMessage = if (connectionInterrupted) null else when (state.controls.inputAccess) {
-        InputAccess.EDITABLE -> null
+        InputAccess.EDITABLE, InputAccess.EXTERNAL_QUEUE -> null
         InputAccess.CHECKING_CONTROL -> L10n.text("正在检查会话控制权…")
         InputAccess.EXTERNAL_CONTROLLER -> L10n.text("另一个客户端正在控制此会话，草稿可继续编辑，暂不能发送。")
         InputAccess.CONTROL_UNAVAILABLE -> L10n.text("暂时无法确认会话控制权，正在重试。")
         InputAccess.EXTERNAL_EXECUTION -> L10n.text("其他客户端正在执行。可继续编辑草稿，等本轮结束后再发送。")
         InputAccess.READ_ONLY -> if (state.canEditDraft) L10n.text("此会话当前不能提交，草稿可继续编辑。") else L10n.text("此会话当前只可阅读。")
     }
-    when (state.controls.controlHandoff.takeUnless { connectionInterrupted }) {
+    val runningElsewhere = state.runState == RunState.ELSEWHERE && lockMessage == null
+    if (!connectionInterrupted && state.displayOwnerRequest != null) {
+        ExternalControllerStatus(state, actions.turns, runningElsewhere)
+    } else when (state.controls.controlHandoff.takeUnless { connectionInterrupted }) {
         ControlHandoff.RELEASED, ControlHandoff.RELEASING -> Row(Modifier.padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
             val releasing = state.controls.controlHandoff == ControlHandoff.RELEASING
             Text(if (releasing) L10n.text("正在交还控制权…") else L10n.text("控制权已交还"), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.weight(1f))
@@ -274,7 +279,7 @@ private fun ComposerStatus(
         }
     }
     val preparing = when {
-        connectionInterrupted || lockMessage != null || state.composer.failure != null || automaticRecovery -> null
+        connectionInterrupted || state.displayOwnerRequest != null || lockMessage != null || state.composer.failure != null || automaticRecovery -> null
         agentUnavailable != null -> agentUnavailable
         state.readyForNewTurn -> L10n.text("会话当前无法继续，请刷新会话再试。").takeIf {
             state.conversation != null && !state.controls.canSend && !state.controls.canQueue && !state.controls.canCancel && !state.running &&
@@ -299,7 +304,7 @@ private fun ComposerStatus(
         automaticRecovery -> null
         state.runState == RunState.STOPPING -> Tone.Attention to L10n.text("正在停止")
         progress != null -> Tone.Active to progress
-        state.runState == RunState.ELSEWHERE && lockMessage == null -> Tone.Attention to L10n.text("正在其他地方运行")
+        runningElsewhere && state.displayOwnerRequest == null -> Tone.Attention to L10n.text("正在其他地方运行")
         else -> null
     }
     runNotice?.let { (tone, label) ->

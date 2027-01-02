@@ -24,6 +24,8 @@ mod summary;
 pub use summary::*;
 mod origin;
 pub use origin::*;
+mod localized_text;
+pub use localized_text::LocalizedText;
 mod actions;
 pub use actions::*;
 mod queue;

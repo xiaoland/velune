@@ -3,6 +3,7 @@ package app.velune.android
 import app.velune.bindings.application.resolveComposerStop
 import app.velune.bindings.application.ComposerInputContent
 import app.velune.bindings.conversation.RunState
+import app.velune.bindings.conversation.InputAccess
 
 enum class FollowUpSubmission(private val label: String) {
     RESUME("正在继续"), QUEUE("正在排队"), STEER("正在插入本轮"), RESUME_QUEUE("正在恢复队列"), REPLY("正在提交答复");
@@ -46,12 +47,12 @@ internal enum class SubmitAction { SEND, RESUME, QUEUE }
 
 internal val ConversationState.inputReady: Boolean
     get() = controls.acceptsInput && canEditDraft && !loading && !composer.waitingForHistory &&
-        !submittingTurn && composer.ready && composer.failure == null &&
+        !submittingTurn && takeoverPending == null && composer.ready && composer.failure == null &&
         !execution.switchingRuntime && !composer.uploadingAttachment && !composer.hasUndeliverableAttachments && !queue.withdrawSyncing
 
 // The runtime can accept a queue entry or a cancellation before the turn starts.
 internal fun ConversationState.submitAction(recovering: Boolean, hasDraft: Boolean = composer.hasInput): SubmitAction? = when {
-    !controls.acceptsInput || !canEditDraft || runState == RunState.STOPPING -> null
+    !controls.acceptsInput || !canEditDraft || runState == RunState.STOPPING && controls.inputAccess != InputAccess.EXTERNAL_QUEUE -> null
     controls.canQueue -> SubmitAction.QUEUE.takeIf { hasDraft }
     running || recovering || controls.canCancel || controls.isCompacting -> null
     !hasDraft && controls.canResume && controls.canSend && usesCurrentRuntime -> SubmitAction.RESUME
@@ -73,7 +74,7 @@ internal fun ConversationState.stopAction(recovering: Boolean, connected: Boolea
 }
 
 internal val ConversationState.canSubmitNextTurn: Boolean
-    get() = inputReady && execution.nextTurn?.canStart == true
+    get() = inputReady && (controls.inputAccess == InputAccess.EXTERNAL_QUEUE || execution.nextTurn?.canStart == true)
 
 internal val ConversationState.submissionProgress: String?
     get() = when {

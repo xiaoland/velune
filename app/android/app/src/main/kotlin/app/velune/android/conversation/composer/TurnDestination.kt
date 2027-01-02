@@ -33,15 +33,15 @@ internal sealed class TurnDestination(val submissionId: String, val followUp: Fo
     sealed class Existing(val snapshot: DeliveredSnapshot, submissionId: String, followUp: FollowUpSubmission?) :
         TurnDestination(submissionId, followUp) {
         protected val source get() = snapshot.conversation
-        abstract fun submit(device: VeluneApplication, next: NextTurn, turn: ComposedTurn): SnapshotResult
+        abstract fun submit(device: VeluneApplication, next: NextTurn?, turn: ComposedTurn): SnapshotResult
     }
 
     class Send(snapshot: DeliveredSnapshot, submissionId: String) : Existing(snapshot, submissionId, null) {
-        override fun submit(device: VeluneApplication, next: NextTurn, turn: ComposedTurn) =
+        override fun submit(device: VeluneApplication, next: NextTurn?, turn: ComposedTurn) =
             device.sendTurn(
                 sourceRuntimeId = source.runtimeId,
                 conversationId = source.id,
-                targetRuntimeId = next.runtimeId,
+                targetRuntimeId = checkNotNull(next).runtimeId,
                 selection = next.deliveryModel,
                 turn = turn,
                 submissionId = submissionId,
@@ -49,14 +49,14 @@ internal sealed class TurnDestination(val submissionId: String, val followUp: Fo
     }
 
     class Queue(snapshot: DeliveredSnapshot, submissionId: String) : Existing(snapshot, submissionId, FollowUpSubmission.QUEUE) {
-        override fun submit(device: VeluneApplication, next: NextTurn, turn: ComposedTurn) =
+        override fun submit(device: VeluneApplication, next: NextTurn?, turn: ComposedTurn) =
             device.sendQueue(
                 runtimeId = snapshot.contextRuntimeId,
                 conversationId = source.id,
                 operation = SendQueueOperation.Add(
                     sourceRuntimeId = source.runtimeId,
-                    targetRuntimeId = next.runtimeId,
-                    selection = next.deliveryModel,
+                    targetRuntimeId = next?.runtimeId ?: snapshot.contextRuntimeId,
+                    selection = next?.deliveryModel,
                     turn = turn,
                 ),
                 submissionId = submissionId,
@@ -64,12 +64,12 @@ internal sealed class TurnDestination(val submissionId: String, val followUp: Fo
     }
 
     class Steer(snapshot: DeliveredSnapshot, submissionId: String) : Existing(snapshot, submissionId, FollowUpSubmission.STEER) {
-        override fun submit(device: VeluneApplication, next: NextTurn, turn: ComposedTurn) =
+        override fun submit(device: VeluneApplication, next: NextTurn?, turn: ComposedTurn) =
             device.steerTurn(
                 runtimeId = source.runtimeId,
                 conversationId = source.id,
                 turn = turn,
-                targetRuntimeId = next.runtimeId,
+                targetRuntimeId = checkNotNull(next).runtimeId,
                 submissionId = submissionId,
             )
     }

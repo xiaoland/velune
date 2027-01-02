@@ -5,7 +5,7 @@ import app.velune.bindings.VeluneTelemetry
 import app.velune.bindings.application.ConfigurationSnapshot
 import app.velune.bindings.application.Failure
 import app.velune.bindings.application.FailureClass
-import app.velune.bindings.application.LocalizedText
+import app.velune.bindings.conversation.LocalizedText
 import app.velune.bindings.application.UserFacing
 import app.velune.bindings.telemetry.ProblemActivity
 import app.velune.bindings.telemetry.ProblemEvent

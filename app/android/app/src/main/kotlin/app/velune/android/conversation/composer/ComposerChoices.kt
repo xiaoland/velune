@@ -25,6 +25,7 @@ import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.ExpandMore
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
@@ -130,10 +131,17 @@ internal val TurnExecutionState.composerPermissionLabel: String?
         ?: nextTurn?.permissionMode)?.label?.let { L10n.text(it) }
 
 @Composable
-internal fun ExecutionTargetButton(summary: ExecutionSummary, agent: HarnessLabel?, enabled: Boolean, onClick: () -> Unit) {
+internal fun ExecutionTargetButton(
+    summary: ExecutionSummary, agent: HarnessLabel?, enabled: Boolean, readOnly: Boolean, onClick: () -> Unit,
+) {
+    val colors = ButtonDefaults.filledTonalButtonColors()
     FilledTonalButton(
         onClick = onClick,
         enabled = enabled,
+        colors = if (readOnly) colors.copy(
+            containerColor = colors.disabledContainerColor,
+            contentColor = colors.disabledContentColor,
+        ) else colors,
         contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
         modifier = Modifier.semantics { onClick(label = L10n.text("下一轮执行设置"), action = null) },
     ) {
@@ -144,11 +152,11 @@ internal fun ExecutionTargetButton(summary: ExecutionSummary, agent: HarnessLabe
             val density = LocalDensity.current
             val gap = 6.dp
             val badgeWidth = 18.dp
-            val arrowWidth = 16.dp
+            val arrowWidth = if (readOnly) 0.dp else 16.dp
             val modelWidth = with(density) {
                 measurer.measure(summary.model, modelStyle, maxLines = 1, softWrap = false).size.width.toDp()
             }
-            val available = maxWidth - arrowWidth - gap - modelWidth
+            val available = maxWidth - arrowWidth - (if (readOnly) 0.dp else gap) - modelWidth
             val effortWidth = summary.effort?.let {
                 with(density) { measurer.measure(it, effortStyle, maxLines = 1, softWrap = false).size.width.toDp() } + gap
             }?.takeIf { it <= available }
@@ -161,7 +169,7 @@ internal fun ExecutionTargetButton(summary: ExecutionSummary, agent: HarnessLabe
                         Text(checkNotNull(summary.effort), Modifier.padding(start = gap), style = effortStyle, maxLines = 1)
                     }
                 }
-                Icon(Icons.Filled.ExpandMore, contentDescription = null, modifier = Modifier.size(arrowWidth))
+                if (!readOnly) Icon(Icons.Filled.ExpandMore, contentDescription = null, modifier = Modifier.size(arrowWidth))
             }
         }
     }

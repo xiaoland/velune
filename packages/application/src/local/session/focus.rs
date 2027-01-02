@@ -14,10 +14,14 @@ impl CoreRuntime {
             })
             .collect();
         if self.observed_conversations == observed {
+            // Active subscription leases also keep detailed control probes alive
+            // when the transcript itself has not changed.
+            self.control_observations.renew_detail_leases();
             return;
         }
         self.note_hidden_cohub_histories(&observed);
         self.observed_conversations = observed;
+        self.refresh_observed_control_targets();
         self.signal_owner(OwnerEvent::Sessions);
         self.signal_owner(OwnerEvent::Cohub);
         self.signal_owner(OwnerEvent::Detached);

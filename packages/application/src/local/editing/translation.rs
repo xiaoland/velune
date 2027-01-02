@@ -305,6 +305,7 @@ impl CoreRuntime {
                 self.bind_native_edit_input();
                 self.send_fork_with_attachments(
                     super::conversations::TurnRequest {
+                        question_id: None,
                         submission_id: None,
                         cohub_source: velune_agent_runtime::cohub::CohubPromptSource::Human,
                         source_runtime_id: target_runtime.id.clone(),

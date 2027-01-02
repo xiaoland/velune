@@ -102,6 +102,8 @@ pub struct RouteDecision {
     pub active: u64,
     pub latency_ms: Option<u64>,
     pub margin: Option<f64>,
+    pub reset_at_ms: Option<i64>,
+    pub depleted_windows: Vec<String>,
     pub daily_used: Option<f64>,
     pub blocked_limit: Option<QuotaLimit>,
     pub retry_at_ms: Option<i64>,

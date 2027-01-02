@@ -51,6 +51,7 @@ impl Owner {
                 }
                 (
                     TurnRequest {
+                        question_id: None,
                         submission_id,
                         cohub_source: velune_agent_runtime::cohub::CohubPromptSource::Human,
                         source_runtime_id,

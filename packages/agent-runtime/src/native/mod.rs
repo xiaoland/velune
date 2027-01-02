@@ -39,11 +39,13 @@ mod codex_fork;
 pub use codex_fork::CodexForkPoints;
 mod codex_background;
 mod interactive_history;
+pub(crate) use codex::observe_takeover;
 pub use codex::{
     CodexAdmissionError, CodexCommand, CodexDelivery, CodexInterruptDelivery,
-    CodexInterruptReceipt, CodexOperationReceipt, CodexOperationTicket, ThreadChange,
-    manage_thread, manage_thread_at, observed_resume_provider_matches, resume_provider_matches,
-    update_read_state,
+    CodexInterruptReceipt, CodexOperationReceipt, CodexOperationTicket, ExternalQueueReceipt,
+    ThreadChange, manage_thread, manage_thread_at, observed_resume_provider_matches,
+    previous_external_submission, recover_external_archive, release_external_control,
+    resume_provider_matches, submit_external_queue, update_read_state,
 };
 pub use interactive_history::{custom_history_command, interactive_history_command};
 pub(crate) mod codex_history;

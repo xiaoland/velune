@@ -606,7 +606,12 @@ impl<'a> borrowed::Activity<'a> {
                 trace_owner_queue: true,
                 ..Traits::MUTATION
             },
-            Self::SetConversationHandoff {
+            Self::TakeoverConversation {
+                runtime_id,
+                conversation_id,
+                ..
+            }
+            | Self::SetConversationHandoff {
                 runtime_id,
                 conversation_id,
                 ..

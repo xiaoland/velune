@@ -17,12 +17,21 @@ final class ConversationModel: ObservableObject {
     let target: ConversationTarget
     private var transcript = ConversationTranscript()
     private(set) var requests: [ConversationRequest] = []
+    private var retainedRequests: [ConversationRequest] = []
     private var settledRequestIDs: Set<String> = []
     private var opening = false
     private let intents = ConversationIntentQueue()
     private var olderHistory: Task<Void, Never>?
     @Published var busy = false
     @Published var pendingStop: String?
+    @Published var activeTakeover: ExternalController?
+    @Published var takeoverFailure: (runtimeID: String, conversationID: String, owner: ExternalController, message: String)?
+    var currentTakeoverFailure: String? {
+        guard let failure = takeoverFailure, let snapshot,
+              failure.runtimeID == snapshot.contextRuntimeId, failure.conversationID == snapshot.conversation.id,
+              failure.owner == snapshot.followUp.externalController else { return nil }
+        return failure.message
+    }
     @Published var loading = true
     @Published var failure: String? { didSet { clearFailureOnRead = false } }
     private var clearFailureOnRead = false
@@ -402,9 +411,17 @@ final class ConversationModel: ObservableObject {
         if installed {
             if clearFailureOnRead { recoverReadFailure() }
             // Keep unfinished answers across tab changes, only for the original live request.
+            let previousRequests = requests + retainedRequests
             requests = next.pendingInteractions.compactMap { interaction in
                 guard !settledRequestIDs.contains(interaction.id) else { return nil }
-                return requests.first { $0.matches(interaction, in: next) } ?? ConversationRequest(interaction, in: next)
+                let request = (requests + retainedRequests).first { $0.matches(interaction, in: next) } ?? ConversationRequest(interaction, in: next)
+                request.updateAccess(in: next)
+                return request
+            }
+            let retainedIDs = Set(next.followUp.interactionReplies.map(\.interactionId))
+            retainedRequests = previousRequests.filter { request in
+                request.conversation == next.conversation.id && retainedIDs.contains(request.interaction.id)
+                    && !requests.contains { $0 === request }
             }
             composer.reconcileOutgoing()
         }

@@ -1,7 +1,10 @@
 use super::*;
 
-/// What the catalog is read for; a conversation, project or explicit model narrows it.
+/// What a catalog read is for: the runtime and agent it runs on, and the conversation,
+/// project and model that narrow it.
 struct CatalogTarget<'a> {
+    runtime: RuntimeInstance,
+    agent: Option<CohubAgent>,
     conversation_id: Option<&'a str>,
     project: Option<&'a str>,
     model_id: Option<&'a str>,
@@ -74,9 +77,9 @@ impl CoreRuntime {
             .require_available()?
             .into_execution();
         match self.prepare_target_catalog_with(
-            runtime.instance().clone(),
-            agent,
             CatalogTarget {
+                runtime: runtime.instance().clone(),
+                agent,
                 conversation_id,
                 project,
                 model_id,
@@ -123,9 +126,9 @@ impl CoreRuntime {
         model_id: Option<&str>,
     ) -> Result<RuntimeCatalog, RuntimeError> {
         match self.prepare_target_catalog_with(
-            runtime,
-            agent,
             CatalogTarget {
+                runtime,
+                agent,
                 conversation_id,
                 project,
                 model_id,
@@ -167,9 +170,9 @@ impl CoreRuntime {
             .require_available()?
             .into_execution();
         self.prepare_target_catalog_with(
-            runtime.instance().clone(),
-            agent,
             CatalogTarget {
+                runtime: runtime.instance().clone(),
+                agent,
                 conversation_id,
                 project,
                 model_id,
@@ -223,16 +226,17 @@ impl CoreRuntime {
 
     fn prepare_target_catalog_with(
         &self,
-        runtime: RuntimeInstance,
-        agent: Option<CohubAgent>,
-        CatalogTarget {
-            conversation_id,
-            project,
-            model_id,
-        }: CatalogTarget<'_>,
+        target: CatalogTarget<'_>,
         shared: bool,
         mode: RuntimeModelReadMode,
     ) -> Result<SharedRuntimeCatalog, RuntimeError> {
+        let CatalogTarget {
+            runtime,
+            agent,
+            conversation_id,
+            project,
+            model_id,
+        } = target;
         let execution = self.resolve_runtime_execution(&runtime)?;
         let catalog_model = if runtime.type_id != RuntimeKind::ClaudeCode {
             None
