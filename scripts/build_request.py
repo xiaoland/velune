@@ -149,4 +149,3 @@ def queue_request_or_report(args, root, state_dir):
     target = run_request_target(args)
     return register_or_rerequest(root, state_dir, target, args.profile, identity,
                                  native_only=args.android_native_only)
-

@@ -17,6 +17,9 @@ CODEX_CLASSIFY = "codex_failure_kind"
 ALLOWED_CLASSIFY_BOUNDARIES = {
     # Definition and focused boundary tests.
     "packages/conversation/src/failure_text.rs",
+    # External provider and gateway response input boundaries.
+    "packages/gateway/src/runtime/failure.rs",
+    "packages/ai-provider/src/acp_cli/acp.rs",
     # External agent transcript/event input boundaries.
     "packages/agent-runtime/src/activity/tail.rs",
     "packages/agent-runtime/src/projection/events.rs",

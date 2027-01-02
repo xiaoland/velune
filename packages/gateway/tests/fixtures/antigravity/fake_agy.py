@@ -108,7 +108,7 @@ for line in sys.stdin:
         if scenario == "auth":
             send(id=request_id, error=wire["authentication_required"])
             continue
-        if scenario in ("tool", "steer"):
+        if scenario in ("tool", "steer", "weekly_quota"):
             (mcp_server,) = params["mcpServers"]
         send(id=request_id, result=session)
     elif method == "session/set_config_option":
@@ -125,10 +125,16 @@ for line in sys.stdin:
     elif method == "session/prompt":
         assert params["sessionId"] == session_id
         assert params["prompt"] == [{"type": "text", "text": "fixture prompt"}]
+        if scenario == "invalid_input":
+            send(id=request_id, error={"code": -32602, "message": "Tool schema requires a name"})
+            continue
         if scenario == "prompt_exit":
             raise SystemExit(2)
-        if scenario in ("tool", "steer"):
+        if scenario in ("tool", "steer", "weekly_quota"):
             output = invoke_echo()
+            if scenario == "weekly_quota":
+                send(id=request_id, error={"code": -32011, "message": "Your weekly usage quota has been exhausted (synthetic reset at 08:00 UTC)"})
+                continue
             prefix = "After tools."
             if scenario == "steer":
                 send(method="session/update", params={"sessionId":session_id,"update":{

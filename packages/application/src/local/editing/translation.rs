@@ -108,7 +108,7 @@ impl TranslationWork {
                 reader
                     .with_native_id(imported.native_id)
                     .load()
-                    .map_err(RuntimeError::copy_created)?,
+                    .map_err(|error| RuntimeError::copy_created_in("fork_prepare", error))?,
             )
         } else {
             reference = Some(serde_json::to_string(&json!({
@@ -226,7 +226,7 @@ impl CoreRuntime {
                 && error.class() != crate::FailureClass::OutcomeUnknown
                 && !error.delivery_accepted()
             {
-                RuntimeError::copy_created(error)
+                RuntimeError::copy_created_in("fork_open", error)
             } else {
                 error
             }
@@ -287,8 +287,8 @@ impl CoreRuntime {
                     selection.clone(),
                 )?;
             }
-            self.name_fork(&current)?;
             if let TranslationAction::Edit(edit) = action {
+                self.name_fork(&current)?;
                 let TranslatedEdit {
                     options,
                     mut turn,
@@ -317,7 +317,7 @@ impl CoreRuntime {
                     staged,
                 )
             } else {
-                self.snapshot_result()
+                self.finish_opened_fork(&current)
             }
         })();
         if let Err(error) = result {

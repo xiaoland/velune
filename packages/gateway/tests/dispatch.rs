@@ -348,3 +348,6 @@ fn gateway_config(protocol: Api, upstream: &str) -> GatewayConfig {
 
 #[path = "dispatch/smart_routes.rs"]
 mod smart_routes;
+
+#[path = "dispatch/upstream_failure.rs"]
+mod upstream_failure;

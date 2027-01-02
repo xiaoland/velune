@@ -59,6 +59,25 @@ pub enum Error {
 }
 
 impl Error {
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::MissingBinary | Self::RelativeBinary(_) => "invalid_configuration",
+            Self::InvalidCommand | Self::MissingCommandType => "invalid_command",
+            Self::ChildExited => "process_exit",
+            Self::Timeout(_) => "timeout",
+            Self::ScopeTransitionBusy => "scope_transition_busy",
+            Self::StopTargetChanged => "stop_target_changed",
+            Self::CommandFailed(_) => "command_failed",
+            Self::CommandRejected(_) => "command_rejected",
+            Self::Transport(_) => "transport",
+            Self::Sdk(_) => "sdk",
+            Self::NotStarted => "not_started",
+            Self::Execution(error) => error.code(),
+            Self::Io(_) => "io",
+            Self::Json(_) => "contract",
+        }
+    }
+
     /// 明确未执行或被 Pi 拒绝的回退，可以从已核对的历史重建。
     pub fn rewind_safe_to_rebuild(&self) -> bool {
         matches!(

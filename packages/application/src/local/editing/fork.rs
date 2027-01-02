@@ -440,13 +440,11 @@ impl CoreRuntime {
                     .ok_or_else(|| RuntimeError::invalid("会话未打开"))?;
                 match *copy {
                     Ok(copy) => {
-                        self.install_fork_copy(copy)
-                            .map_err(RuntimeError::copy_created)?;
-                        self.name_fork(&request.original)
-                            .map_err(RuntimeError::copy_created)?;
-                        self.snapshot_result()
+                        self.open_fork_copy(copy)
+                            .map_err(|error| RuntimeError::copy_created_in("fork_open", error))?;
+                        self.finish_opened_fork(&request.original)
                             .map(ForkStep::completed)
-                            .map_err(RuntimeError::copy_created)
+                            .map_err(|error| RuntimeError::copy_created_in("fork_open", error))
                     }
                     Err(failure) if failure.can_rebuild() => {
                         tracing::warn!(target: "velune_application", event = "conversation_fork_fallback", detail = %failure.error);
@@ -498,6 +496,82 @@ impl CoreRuntime {
         self.focus_new();
         self.present_history(history, None);
         self.snapshot_result()
+    }
+
+    pub(super) fn finish_opened_fork(
+        &mut self,
+        source: &ConversationSnapshot,
+    ) -> Result<crate::SnapshotResult, RuntimeError> {
+        let title = self.next_fork_title(source);
+        let rename = match &mut self.session.active_state {
+            ActiveState::Pi(session) => {
+                // Naming is maintenance once the copied transcript is open. The
+                // owner processes its native receipt independently of the fork.
+                session.set_name(&title).map_err(|error| {
+                    session.report_rename_failure(&error);
+                    RuntimeError::pi_context("fork_name", "分叉会话命名", error)
+                })
+            }
+            state => state
+                .live_mut()
+                .ok_or_else(|| RuntimeError::invalid("分叉会话尚不可命名"))
+                .and_then(|live| {
+                    live.rename(&title)
+                        .map_err(|error| RuntimeError::runtime_operation("分叉会话命名", error))
+                }),
+        };
+        if let Err(error) = rename {
+            self.report_opened_fork_maintenance("fork_name", error);
+        }
+        if let Err(error) = self.sync_projection() {
+            self.report_opened_fork_maintenance("fork_refresh", error);
+        }
+        if let Err(error) = self.session.refresh_pending_native_fork() {
+            self.report_opened_fork_maintenance("fork_refresh", error);
+        }
+        let result = self.snapshot_result()?;
+        if result
+            .snapshot
+            .as_ref()
+            .is_none_or(|snapshot| snapshot.conversation.id == source.conversation.id)
+        {
+            return Err(RuntimeError::invalid("分叉会话尚未打开"));
+        }
+        Ok(result)
+    }
+
+    fn report_opened_fork_maintenance(&self, phase: &str, error: RuntimeError) {
+        let failure = crate::Failure::from(error);
+        let detail = velune_conversation::sanitize_upstream_explanation(
+            failure
+                .external_message
+                .as_deref()
+                .unwrap_or(&failure.message),
+        );
+        let conversation_id = self.session.conversation_id().unwrap_or_default();
+        tracing::warn!(target: "velune_application", event = "conversation_fork_maintenance_failed", conversation_id, phase, code = %failure.code, reason = %detail);
+        if let Some(telemetry) = &self.telemetry {
+            let _ = telemetry.record_problem(
+                &self.options.home_directory.to_string_lossy(),
+                velune_telemetry::DiagnosticProblem {
+                    id: super::super::failure_notice::failure_id(conversation_id, phase),
+                    occurred_at_unix_ms: crate::scheduled_tasks::now(),
+                    source: "执行会话".into(),
+                    detail,
+                    code: Some(failure.code.clone()),
+                    phase: Some(phase.into()),
+                    operation_id: None,
+                    peer_id: None,
+                    activity_key: None,
+                    resolved_at_unix_ms: None,
+                    failure_class: failure.class(),
+                    title: None,
+                    explanation: None,
+                    recovery: None,
+                    shutdown_work_ids: Vec::new(),
+                },
+            );
+        }
     }
 
     pub(super) fn name_fork(&mut self, source: &ConversationSnapshot) -> Result<(), RuntimeError> {

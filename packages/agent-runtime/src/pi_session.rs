@@ -50,6 +50,7 @@ struct HistoryRequest {
     runtime_id: String,
     model_record_key: Option<String>,
     snapshot: HistorySnapshot,
+    preserve_title: bool,
     deadline: Option<std::time::Instant>,
 }
 
@@ -450,7 +451,6 @@ impl PiSession {
                                 }
                             }
                         };
-                        let installed = matches!(outcome, HistorySnapshot::Installed);
                         if let Some(PendingAction::HistoryMetadata(request)) = self
                             .running
                             .as_mut()
@@ -458,9 +458,10 @@ impl PiSession {
                         {
                             request.snapshot = outcome;
                         }
-                        if !installed {
-                            continue;
-                        }
+                        // The correlated snapshot already installed its authoritative
+                        // header and body. Reapplying the legacy header could restore
+                        // an older name and invalidate that same history.
+                        continue;
                     } else if frame.as_ref().is_some_and(|frame| {
                         frame.get("snapshotVersion").is_some() || frame.get("requestId").is_some()
                     }) {
@@ -537,6 +538,16 @@ impl PiSession {
     }
     pub fn set_name(&mut self, name: &str) -> Result<()> {
         self.enqueue_name(name).map(drop)
+    }
+
+    pub fn report_rename_failure(&mut self, error: &Error) {
+        let detail = velune_conversation::sanitize_upstream_explanation(&error.to_string());
+        tracing::warn!(target: "velune_agent_runtime", event = "pi_rename_failed", phase = "rename", code = error.code(), reason = %detail);
+        if let Some(running) = &mut self.running {
+            running.projection.apply_event(
+                &json!({"type":"extension_error","event":"Pi session rename","error":detail}),
+            );
+        }
     }
 
     pub fn set_name_confirmed(&mut self, name: &str) -> Result<()> {

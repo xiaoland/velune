@@ -59,4 +59,3 @@ internal fun DeviceListing.loadedListInput(source: List<ListedConversation>): Lo
     }
     return LoadedSessionInput(rows, LoadedConversationWindow(facts))
 }
-

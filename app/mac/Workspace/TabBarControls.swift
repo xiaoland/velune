@@ -201,4 +201,3 @@ final class TabStripView: NSView {
         shadow?.draw(in: top, angle: flipped ? 90 : 270)
     }
 }
-

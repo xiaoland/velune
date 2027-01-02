@@ -301,6 +301,26 @@ pub fn sanitize_upstream_failure_text(text: &str) -> String {
     redact_credentials(text)
 }
 
+/// External error explanations may echo user input or identify an account.
+/// Accept only the explanation field at the caller; discard embedded payloads.
+pub fn sanitize_upstream_explanation(text: &str) -> String {
+    static EMAIL: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)[a-z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-z0-9.-]+\.[a-z]{2,}").unwrap()
+    });
+    static BODY: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"(?i)\b(?:request body|request payload|prompt|messages|input|payload)\s*[:=]\s*(?:\{|\[|```|"[^"\n]{80,})|\{\s*"(?:messages|input|prompt)"\s*:|\[\s*\{\s*"role"\s*:"#).unwrap()
+    });
+    let text = BODY.find(text).map_or(text, |found| &text[..found.start()]);
+    let clean = redact_credentials_for_diagnostic(text);
+    let clean = EMAIL.replace_all(&clean, "[redacted]");
+    let text: String = clean
+        .chars()
+        .filter(|ch| !ch.is_control() || ch.is_whitespace())
+        .take(600)
+        .collect();
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 fn http_status_in_text(text: &str) -> Option<u64> {
     static STATUS: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
@@ -362,8 +382,13 @@ pub fn classify_upstream_failure_text(text: &str) -> RuntimeFailureKind {
         return RuntimeFailureKind::ServerOverloaded;
     }
     if has(&["usage", "limit", "exceeded"])
+        || has(&["usage", "limit", "reached"])
+        || has(&["usage", "limit", "is", "reached"])
         || has(&["quota", "exceeded"])
         || has(&["quota", "exhausted"])
+        || has(&["quota", "has", "been", "exhausted"])
+        || has(&["insufficient", "quota"])
+        || has(&["exceeded", "your", "current", "quota"])
         || has(&["daily", "quota"])
     {
         return RuntimeFailureKind::QuotaExceeded;
@@ -480,6 +505,42 @@ mod tests {
             sanitize_upstream_failure_text("每日额度已用完"),
             "每日额度已用完"
         );
+    }
+
+    #[test]
+    fn upstream_explanation_preserves_validation_and_removes_echoed_json() {
+        for (input, expected) in [
+            (
+                "Invalid input: tools.3.name is too long",
+                "Invalid input: tools.3.name is too long",
+            ),
+            (
+                "messages: at least one message is required",
+                "messages: at least one message is required",
+            ),
+            (
+                "messages.3.content: Input should be a valid list",
+                "messages.3.content: Input should be a valid list",
+            ),
+            (
+                r#"Tool schema invalid. input: {"messages":[{"content":"private-canary"}]}"#,
+                "Tool schema invalid.",
+            ),
+        ] {
+            assert_eq!(sanitize_upstream_explanation(input), expected);
+        }
+    }
+
+    #[test]
+    fn upstream_explanation_redacts_echoed_body_and_limits_visible_text() {
+        let text = "Quota exhausted. Account test@example.invalid. Bearer sk-syntheticsecret123\nRequest body: {\"messages\":[{\"content\":\"private request canary\"}]}";
+        let clean = sanitize_upstream_explanation(text);
+        assert!(clean.contains("Quota exhausted"));
+        assert!(!clean.contains("test@example.invalid"));
+        assert!(!clean.contains("sk-syntheticsecret123"));
+        assert!(!clean.contains("private request canary"));
+        let long = sanitize_upstream_explanation(&"额度已经用完。".repeat(1000));
+        assert_eq!(long.chars().count(), 600);
     }
 
     #[test]

@@ -73,6 +73,7 @@ struct Peer<'a> {
     listener: TcpListener,
     wire: Option<BufReader<TcpStream>>,
     root: TempRoot,
+    diagnostics: Option<std::sync::Arc<velune_telemetry::ClientTelemetry>>,
 }
 
 impl<'a> Peer<'a> {
@@ -149,7 +150,26 @@ exec /usr/bin/python3 -S "${{0%/*}}/peer.py" "$@"
             "fixture":(runtime.fixture)(root.path())});
         configure(&mut config);
         root.write("peer.json", config.to_string());
-        let app = Self::open(&root);
+        let diagnostics = config.get("gatewayProbe").map(|_| {
+            velune_telemetry::ClientTelemetry::open_service(
+                &root.join("app"),
+                velune_telemetry::TelemetryIdentity::new("test", "upstream-failure").unwrap(),
+                None,
+            )
+            .unwrap()
+        });
+        let app = if let Some(owner) = &diagnostics {
+            ApplicationService::open_with_telemetry(
+                Options {
+                    home_directory: root.join("app"),
+                    resources_directory: root.to_path_buf(),
+                },
+                owner.clone(),
+            )
+            .unwrap()
+        } else {
+            Self::open(&root)
+        };
         let config = RuntimeInstance {
             enabled: true,
             id: RUNTIME_ID.into(),
@@ -176,6 +196,7 @@ exec /usr/bin/python3 -S "${{0%/*}}/peer.py" "$@"
             listener,
             wire: None,
             root,
+            diagnostics,
         }
     }
 
@@ -714,3 +735,6 @@ fn pi_c06_late_abort_preserves_terminal() {
 fn acp_c06_force_end() {
     check_stopping(&ACP, true);
 }
+
+#[path = "runtime_contract/upstream_failure.rs"]
+mod upstream_failure;

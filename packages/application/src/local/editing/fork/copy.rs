@@ -79,8 +79,13 @@ impl ForkCopyWork {
     }
 }
 
-fn created_fork_error(id: &str, error: impl std::fmt::Display) -> RuntimeError {
-    RuntimeError::copy_created(format!("分叉 {id} 已创建，但执行准备失败：{error}"))
+fn created_fork_error(id: &str, error: impl std::fmt::Display + 'static) -> RuntimeError {
+    let mut failure = crate::Failure::from(RuntimeError::copy_created_in("fork_prepare", error));
+    failure.diagnostics = failure.diagnostics.clone().context(
+        &format!("分叉 {id} 已创建，但执行准备失败"),
+        &failure.message,
+    );
+    RuntimeError::from(failure)
 }
 
 impl CoreRuntime {
@@ -173,6 +178,11 @@ impl CoreRuntime {
         &mut self,
         loaded: LoadedForkCopy,
     ) -> Result<(), RuntimeError> {
+        self.open_fork_copy(loaded)?;
+        self.session.refresh_pending_native_fork()
+    }
+
+    pub(super) fn open_fork_copy(&mut self, loaded: LoadedForkCopy) -> Result<(), RuntimeError> {
         if !loaded.source.is_current(self)
             || self.session.conversation_id() != Some(loaded.conversation.as_str())
         {
@@ -205,6 +215,6 @@ impl CoreRuntime {
                 }
             }
         }
-        self.session.refresh_pending_native_fork()
+        Ok(())
     }
 }

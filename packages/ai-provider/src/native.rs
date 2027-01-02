@@ -11,6 +11,7 @@ use velune_ai::{
 };
 
 pub(crate) mod response;
+mod stream_failure;
 
 pub struct NativeHttp {
     target: HttpTarget,

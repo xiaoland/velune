@@ -317,7 +317,9 @@ impl CoreRuntime {
                         .expect("a Pi session has an active runtime instance"),
                     model_record_key,
                 )
-                .map_err(|error| RuntimeError::context("runtime state", error))?
+                .map_err(|error| {
+                    RuntimeError::pi_context("projection_sync", "runtime state", error)
+                })?
         {
             self.drain_runtime()?;
         }

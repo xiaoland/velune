@@ -181,17 +181,14 @@ impl PiSession {
                     .client
                     .release_pi_transition(receipt.ticket);
             }
-            if let Some(running) = &mut self.running {
-                if !rename_action && !background_action {
+            if rename_action {
+                self.report_rename_failure(error);
+            } else if let Some(running) = &mut self.running {
+                if !background_action {
                     running.history_pending = false;
                 }
-                let event = if rename_action {
-                    "Pi session rename"
-                } else {
-                    "Pi operation"
-                };
                 running.projection.apply_event(
-                    &json!({"type":"extension_error","event":event,"error":error.to_string()}),
+                    &json!({"type":"extension_error","event":"Pi operation","error":error.to_string()}),
                 );
             }
             if background_action {
@@ -350,10 +347,18 @@ impl PiSession {
                 self.invalidate_history();
             }
             PendingAction::Rename(name) => {
-                if let Some(snapshot) = self.running()?.projection.snapshot.as_mut() {
+                let running = self.running()?;
+                if let Some(snapshot) = running.projection.snapshot.as_mut() {
                     snapshot.conversation.title =
                         crate::conversation::conversation_title(Some(&name), None);
                     snapshot.revision = snapshot.revision.saturating_add(1);
+                }
+                // The already outstanding snapshot may have captured a title
+                // before this proven rename, even if its receipt arrives later.
+                for action in running.pending.values_mut() {
+                    if let PendingAction::HistoryMetadata(request) = action {
+                        request.preserve_title = true;
+                    }
                 }
                 self.invalidate_history();
             }

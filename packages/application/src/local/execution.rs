@@ -429,7 +429,7 @@ impl CoreRuntime {
                 agent_dir = ?runtime.settings.get("agentDir"),
                 detail = %error,
             );
-            RuntimeError::context(&runtime_context, error)
+            RuntimeError::pi_context(phase, &runtime_context, error)
         };
         if let Some(cwd) = cwd {
             self.validate_runtime_cwd(&runtime, cwd)?;

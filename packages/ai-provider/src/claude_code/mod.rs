@@ -168,7 +168,10 @@ impl NativeProvider for ClaudeCode {
             .await
             {
                 Ok(result) => result,
-                Err(kind) => return fail(kind, true),
+                Err(mut failure) => {
+                    failure.submitted = true;
+                    return Err(failure);
+                }
             };
             let checkpoint = run.record_segment(history, &outcome, assistant).await;
             if *stop.borrow() {

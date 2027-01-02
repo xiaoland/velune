@@ -423,7 +423,7 @@ impl Error {
             return Self::native_history("会话分叉", error);
         }
         if code == "fork_created" {
-            return Self::copy_created(error);
+            return Self::copy_created_in("native_fork", error);
         }
         let message = "无法确认是否已创建分叉，请先查看会话列表，不要重复分叉";
         Self::outcome_failure(
@@ -433,15 +433,86 @@ impl Error {
     }
 
     #[track_caller]
+    pub(crate) fn pi_context(
+        phase: &str,
+        context: &str,
+        cause: velune_agent_runtime::Error,
+    ) -> Self {
+        let (class, rejected_field) = Self::cause_class(&cause);
+        let code = cause.code();
+        let (message, diagnostics) = Self::context_parts(context, cause);
+        let mut failure = Failure::new(class, message);
+        failure.code = code.into();
+        failure.phase = phase.into();
+        failure.rejected_field = rejected_field;
+        failure.diagnostics = diagnostics;
+        Self::Contract(failure)
+    }
+
+    #[track_caller]
     pub(crate) fn copy_created(cause: impl Display + 'static) -> Self {
-        Self::outcome_failure(
+        Self::copy_created_in("application", cause)
+    }
+
+    #[track_caller]
+    pub(crate) fn copy_created_in(phase: &str, cause: impl Display + 'static) -> Self {
+        let erased = &cause as &dyn Any;
+        let typed = erased
+            .downcast_ref::<Self>()
+            .map(Failure::from)
+            .or_else(|| erased.downcast_ref::<Failure>().cloned());
+        if let Some(failure) = &typed
+            && failure.code == "fork_created"
+            && failure.external_message.is_some()
+        {
+            return Self::Contract(failure.clone());
+        }
+        let detail = cause.to_string();
+        let mut failure = Failure::new(
+            FailureClass::OutcomeUnknown,
+            "原生副本已创建，但操作未能完成，请从会话列表查找副本",
+        );
+        failure.code = "fork_created".into();
+        let (cause_phase, cause_code, explanation) = if let Some(typed) = typed.as_ref() {
             (
-                FailureClass::OutcomeUnknown,
-                "fork_created",
-                "原生副本已创建，但操作未能完成，请从会话列表查找副本",
-            ),
-            Self::cause_parts(cause),
-        )
+                typed.phase.as_str(),
+                Some(typed.code.as_str()),
+                typed.external_message.as_deref().unwrap_or(&typed.message),
+            )
+        } else if let Some(native) = erased.downcast_ref::<velune_agent_runtime::native::Error>() {
+            (
+                phase,
+                Some(native.code()),
+                native.user_message().unwrap_or(&detail),
+            )
+        } else if let Some(pi) = erased.downcast_ref::<velune_agent_runtime::Error>() {
+            (phase, Some(pi.code()), detail.as_str())
+        } else if let Some(history) = erased.downcast_ref::<HistoryError>() {
+            (history.phase(), Some(history.code()), detail.as_str())
+        } else if let Some(execution) =
+            erased.downcast_ref::<velune_agent_runtime::execution::Error>()
+        {
+            (phase, Some(execution.code()), detail.as_str())
+        } else {
+            (phase, None, detail.as_str())
+        };
+        failure.phase = if cause_phase == "application" {
+            phase
+        } else {
+            cause_phase
+        }
+        .into();
+        let explanation = explanation
+            .split_once("{\"")
+            .map_or(explanation, |(prefix, _)| prefix);
+        let safe = velune_conversation::sanitize_upstream_explanation(explanation);
+        failure.external_message = match cause_code {
+            Some(code) => Some(format!("[{code}] {safe}")),
+            None => (!safe.is_empty()).then_some(safe),
+        };
+        let (_, diagnostics) = Self::cause_parts(cause);
+        failure.diagnostics = diagnostics.context(&failure.message, &detail);
+        Self::Contract(failure)
     }
 
     #[track_caller]

@@ -118,6 +118,34 @@ fn failure_taxonomy_snapshot() {
 }
 
 #[test]
+fn copy_created_retains_typed_cause_in_public_details() {
+    let mut cause = Failure::new(
+        FailureClass::Unavailable,
+        "synthetic open failed for account demo@example.invalid",
+    );
+    cause.phase = "fork_prepare".into();
+    cause.code = "timeout".into();
+    let failure = Failure::from(Error::copy_created(cause));
+    assert_eq!(failure.code, "fork_created");
+    assert_eq!(failure.phase, "fork_prepare");
+    let detail = failure.external_message.as_deref().unwrap();
+    assert!(
+        detail.contains("timeout") && detail.contains("synthetic open failed"),
+        "{detail}"
+    );
+    assert!(!detail.contains("demo@example.invalid"));
+    let wire = velune_mcp::diagnostic(failure).details.unwrap();
+    assert_eq!(wire["cause"]["phase"], "fork_prepare");
+    assert_eq!(wire["cause"]["code"], "fork_created");
+    assert!(
+        wire["cause"]["external_message"]
+            .as_str()
+            .unwrap()
+            .contains("timeout")
+    );
+}
+
+#[test]
 fn indeterminate_operations_keep_native_json_and_ansi_only_in_diagnostics() {
     let raw = "\x1b[31m{\"code\":-32000,\"message\":\"请检查适配器版本与配置\"}\x1b[0m";
     for error in [

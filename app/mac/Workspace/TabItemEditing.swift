@@ -79,4 +79,3 @@ extension TabItemView {
         return image
     }
 }
-

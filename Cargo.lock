@@ -5680,6 +5680,7 @@ dependencies = [
  "tracing",
  "uuid",
  "velune-ai",
+ "velune-conversation",
  "velune-process",
 ]
 
@@ -5805,6 +5806,7 @@ dependencies = [
  "tracing",
  "velune-ai",
  "velune-ai-provider",
+ "velune-conversation",
  "velune-telemetry",
 ]
 

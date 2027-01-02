@@ -9,8 +9,9 @@ pub use analytics::{
 pub use config::*;
 pub use runtime::{
     CredentialMaterial, CredentialRecovery, CredentialResolutionError, CredentialResolver,
-    CredentialTarget, ExecutionBackends, GatewayError, HttpAuthorization, RequestCapabilities,
-    RequestProfile, ResolvedCredential, Runner, RunnerLaunch, RunnerObservation,
+    CredentialTarget, ExecutionBackends, FailureOrigin, GatewayError, GatewayFailure,
+    HttpAuthorization, RequestCapabilities, RequestProfile, ResolvedCredential, Runner,
+    RunnerLaunch, RunnerObservation,
 };
 pub use scheduling::{
     QuotaSnapshot, QuotaSource, QuotaWindow, SchedulingState, SessionIdentity, UnknownQuotaSource,

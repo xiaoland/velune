@@ -173,7 +173,12 @@ async fn gemini_upstream_converts_responses_requests_and_replays_recorded_output
     upstream.reply("a", Reply::json_bytes(429, GEMINI_QUOTA));
     let response = responses_call(false).send().await.unwrap();
     assert_eq!(response.status(), 429);
-    assert_eq!(response.text().await.unwrap(), GEMINI_QUOTA);
+    let body: Value = response.json().await.unwrap();
+    assert_eq!(
+        body["error"]["message"],
+        "You exceeded your current quota, please check your plan."
+    );
+    assert_eq!(body["error"]["code"], 429);
 
     let requests = upstream.requests.lock().unwrap();
     assert_eq!(requests.len(), 3);
