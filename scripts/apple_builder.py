@@ -1,7 +1,7 @@
 """Optional external producer for managed Mac and physical iOS application builds."""
 import os
-from pathlib import Path
 import subprocess
+from pathlib import Path
 
 
 def producer(root, args, command, environment):
@@ -38,6 +38,7 @@ def producer(root, args, command, environment):
 def admission_label(command, label):
     """Keep external transfer and packaging peaks separate from native compiler peaks."""
     from types import SimpleNamespace
+
     from build_targets import script_request
     request = script_request(command, Path(__file__).resolve().parent)
     if request:
