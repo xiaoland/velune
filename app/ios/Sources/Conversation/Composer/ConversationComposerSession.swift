@@ -16,7 +16,7 @@ final class ConversationComposerSession: ObservableObject {
     let client: RemoteClient
     let peer: String
     var associationRecovery: AssociationRecovery?
-    private let target: ConversationTarget
+    let target: ConversationTarget
     private(set) weak var conversation: ConversationModel?
     var snapshot: DeliveredSnapshot? { conversation?.snapshot }
     private var busy: Bool { conversation?.busy ?? true }

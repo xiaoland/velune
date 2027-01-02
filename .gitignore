@@ -27,5 +27,7 @@ AGENTS.local.md
 # svc:end local-config
 
 # Local development records and personal task workspace
+/svc.local.json
 /.personal/
 /.work/
+/tasks/

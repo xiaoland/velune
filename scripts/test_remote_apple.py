@@ -119,8 +119,14 @@ class AppleRemoteTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary).resolve()
             subprocess.run(["git", "init", "-q", str(root)], check=True)
-            (root / ".work").mkdir()
-            (root / ".work/report.md").write_text("local task evidence")
+            for directory in (".work", ".personal", "tasks", "tmp"):
+                (root / directory).mkdir()
+                (root / directory / "report.md").write_text("local task evidence")
+            (root / "svc.local.json").write_text("local tasks")
+            (root / "docs").mkdir()
+            (root / "docs/AGENTS.local.md").write_text("personal instructions")
+            (root / ".svc.env.local").write_text("DEVICE=private")
+            subprocess.run(["git", "add", "-f", "."], cwd=root, check=True)
             (root / "Cargo.toml").write_text("source")
             self.assertEqual([path.as_posix() for path, _ in source_files(root, {})], ["Cargo.toml"])
 

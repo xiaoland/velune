@@ -165,7 +165,7 @@ def source_files(root, environment):
         relative = Path(os.fsdecode(name))
         source = root / relative
         if (ignored_source_path(relative.as_posix()) or
-                any(p in {".git", ".work", ".env", ".svc.env.local", "AGENTS.local.md", "node_modules", ".ssh", ".aws", ".netrc", ".npmrc"} for p in relative.parts)
+                any(p in {".git", ".work", ".env", "node_modules", ".ssh", ".aws", ".netrc", ".npmrc"} for p in relative.parts)
                 or any(p.startswith(".env.") for p in relative.parts)
                 or relative.name.lower() in {"android-release.json", "local.properties", "source-archive.json"}
                 or relative.suffix.lower() in {".p12", ".pfx", ".jks", ".keystore", ".der", ".pem", ".crt", ".cer"}
