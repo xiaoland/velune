@@ -44,8 +44,11 @@ jobs:
         run: |
           xcodebuild -version
           echo "build=$(xcodebuild -version | awk '/Build version/ {print $3}')" >> "$GITHUB_OUTPUT"
-      - name: Check that the iPad simulator boots
-        run: python3 -B tests/acceptance/ios_flow1_ci.py --check-simulator
+      - name: Prepare the iPad simulator
+        run: |
+          set -euo pipefail
+          simulator=$(python3 -B tests/acceptance/ios_flow1_ci.py --prepare-simulator)
+          echo "FLOW1_SIMULATOR=$simulator" >> "$GITHUB_ENV"
       - uses: actions/cache/restore@v4
         id: build-cache
         with:
@@ -90,7 +93,7 @@ jobs:
           set -euo pipefail
           python3 -B tests/acceptance/ios_flow1_ci.py \
             --app "$PWD/build-output/ios/Build/Products/Debug-iphonesimulator/Velune.app" \
-            --bindings "$PWD/build-output/acceptance/bindings" --codex "$FLOW1_CODEX" \
+            --bindings "$PWD/build-output/acceptance/bindings" --codex "$FLOW1_CODEX" --simulator "$FLOW1_SIMULATOR" \
             --scratch "$RUNNER_TEMP/flow1-private" --output "$RUNNER_TEMP/flow1-evidence"
       - uses: actions/upload-artifact@v4
         if: ${{ always() && !cancelled() }}

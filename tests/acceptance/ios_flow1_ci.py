@@ -35,11 +35,19 @@ def simulator_spec():
     return device["identifier"], runtime["identifier"]
 
 
+def boot(device):
+    # The first boot of a new device migrates its data and took nearly four minutes on a hosted runner.
+    simctl("boot", device)
+    simctl("bootstatus", device, "-b", timeout=600)
+
+
 def simulator_failure(error):
     # simctl names only the runner's own simulators; its launch arguments hold no invitation.
-    if isinstance(error, subprocess.CalledProcessError) and error.cmd[:2] == ["xcrun", "simctl"]:
-        return {"command": error.cmd[2], "exitCode": error.returncode, "detail": (error.stderr or "").strip()[:400]}
-    return {}
+    if not isinstance(error, (subprocess.CalledProcessError, subprocess.TimeoutExpired)) or error.cmd[:2] != ["xcrun", "simctl"]:
+        return {}
+    if isinstance(error, subprocess.TimeoutExpired):
+        return {"command": error.cmd[2], "timeoutSeconds": error.timeout}
+    return {"command": error.cmd[2], "exitCode": error.returncode, "detail": (error.stderr or "").strip()[:400]}
 
 
 def screenshot_contains(path, fixture):
@@ -56,17 +64,16 @@ def screenshot_contains(path, fixture):
 def scenario(args, fault, app_id):
     output = args.output / fault
     output.mkdir(parents=True, exist_ok=True)
-    device = None
+    device = args.simulator
     try:
-        device_type, runtime = simulator_spec()
-        device = simctl("create", f"Velune Flow 1 {fault}", device_type, runtime)
-        simctl("boot", device)
-        simctl("bootstatus", device, "-b", timeout=180)
-        simctl("install", device, str(args.app))
-        simctl("launch", device, app_id, "--acceptance", "--acceptance-local-network")
+        # Reinstalling gives each scenario an empty app container without another boot.
+        # The flow itself rejects a container that still holds contacts.
+        subprocess.run(["xcrun", "simctl", "uninstall", device, app_id], stderr=subprocess.DEVNULL, timeout=60)
+        simctl("install", device, str(args.app), timeout=180)
+        simctl("launch", device, app_id, "--acceptance", "--acceptance-local-network", timeout=180)
         # Wait for the app's hook to be registered before the first notification.
         container = Path(simctl("get_app_container", device, app_id, "data"))
-        deadline = time.monotonic() + 30
+        deadline = time.monotonic() + 120
         log = container / "Documents/acceptance/log.txt"
         while not log.is_file() or " ready" not in log.read_text():
             if time.monotonic() >= deadline:
@@ -113,48 +120,40 @@ def scenario(args, fault, app_id):
         print(json.dumps(report), flush=True)
         return False
     finally:
-        if device:
-            # A fresh simulator has no user account or existing app data. The flow
-            # enters the invitation through the debug hook, without opening its UI.
-            if not (output / "ipad.png").is_file():
-                try:
-                    simctl("io", device, "screenshot", str(output / "ipad.png"))
-                except (OSError, subprocess.SubprocessError):
-                    print(f"{fault}: screenshot unavailable", flush=True)
-            for command in ("shutdown", "delete"):
-                try:
-                    simctl(command, device)
-                except (OSError, subprocess.SubprocessError):
-                    print(f"{fault}: simulator {command} failed", flush=True)
+        # The simulator has no user account. The flow enters the invitation through
+        # the debug hook, without opening its UI.
+        if not (output / "ipad.png").is_file():
+            try:
+                simctl("io", device, "screenshot", str(output / "ipad.png"))
+            except (OSError, subprocess.SubprocessError):
+                print(f"{fault}: screenshot unavailable", flush=True)
 
 
-def check_simulator():
-    """Creates and boots the simulator the flow needs, so an unusable host fails before the long builds."""
-    device = None
+def prepare_simulator():
+    """Creates the flow's simulator and completes its slow first boot, so an unusable host fails before the long builds."""
     try:
-        device = simctl("create", "Velune Flow 1 check", *simulator_spec())
-        simctl("boot", device)
-        simctl("bootstatus", device, "-b", timeout=300)
-        return 0
+        device = simctl("create", "Velune Flow 1", *simulator_spec())
+        boot(device)
+        simctl("shutdown", device)
     except (OSError, ValueError, subprocess.SubprocessError) as error:
-        print(json.dumps({"reason": type(error).__name__, **simulator_failure(error)}), flush=True)
+        print(json.dumps({"reason": type(error).__name__, **simulator_failure(error)}), file=sys.stderr, flush=True)
         return 1
-    finally:
-        if device:
-            subprocess.run(["xcrun", "simctl", "shutdown", device], stderr=subprocess.DEVNULL)
-            subprocess.run(["xcrun", "simctl", "delete", device], stderr=subprocess.DEVNULL)
+    print(device)
+    return 0
 
 
 def main():
-    if sys.argv[1:] == ["--check-simulator"]:
-        return check_simulator()
+    if sys.argv[1:] == ["--prepare-simulator"]:
+        return prepare_simulator()
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("app", "bindings", "codex", "output", "scratch"):
         parser.add_argument("--" + name, type=Path, required=True)
+    parser.add_argument("--simulator", required=True, help="device printed by --prepare-simulator")
     args = parser.parse_args()
     args.scratch.mkdir(parents=True, exist_ok=True)
     args.output.mkdir(parents=True, exist_ok=True)
     app_id = plistlib.loads((args.app / "Info.plist").read_bytes())["CFBundleIdentifier"]
+    boot(args.simulator)
     outcomes = {fault: scenario(args, fault, app_id) for fault in ("none", "partial", "unapproved")}
     print(json.dumps(outcomes), flush=True)
     return 0 if all(outcomes.values()) else 1
