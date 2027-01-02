@@ -155,6 +155,53 @@ jobs:
         if: ${{ !cancelled() && steps.workspace.outcome == 'success' }}
         with:
           python-version: '3.13'
+      - name: Exercise real Mac session menu control
+        if: ${{ !cancelled() && matrix.platform == 'macos' && steps.workspace.outcome != 'skipped' }}
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/velune-native-acceptance"
+          app=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["app"])' "$out/build.json")
+          npm install --prefix "$RUNNER_TEMP/codex-session-control" --no-audit --no-fund @openai/codex@0.180.0
+          export CI_CODEX=$(find "$RUNNER_TEMP/codex-session-control/node_modules" -type f -name codex -perm +111 -print -quit)
+          test -n "$CI_CODEX"
+          export PATH="$(dirname "$CI_CODEX"):$PATH"
+          python3 -B scripts/check-macos-composer.py session-control --app "$app" --output "$out/session-control"
+          python3 - "$out" <<'PY'
+          import json, sys
+          from pathlib import Path
+          root = Path(sys.argv[1])
+          doctor = json.loads((root / 'build.json').read_text())
+          receipt = json.loads((root / 'session-control/receipt.json').read_text())
+          assert receipt['check'] == 'session-control' and receipt['exitCode'] == 0
+          assert all(receipt[key] == doctor[key] for key in ('executableSHA256', 'bindingsSHA256'))
+          PY
+      - name: Exercise disconnected remote composers
+        if: ${{ !cancelled() && matrix.platform == 'macos' && steps.workspace.outcome != 'skipped' }}
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/velune-native-acceptance"
+          app=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["app"])' "$out/build.json")
+          export CI_CODEX=$(find "$RUNNER_TEMP/codex-session-control/node_modules" -type f -name codex -perm +111 -print -quit)
+          test -n "$CI_CODEX"
+          export PATH="$(dirname "$CI_CODEX"):$PATH"
+          python3 -B scripts/check-macos-composer.py remote-delivery --app "$app" --output "$out/remote-delivery"
+          python3 - "$out" <<'PY'
+          import json, sys
+          from pathlib import Path
+          root = Path(sys.argv[1])
+          doctor = json.loads((root / 'build.json').read_text())
+          receipt = json.loads((root / 'remote-delivery/receipt.json').read_text())
+          assert receipt['check'] == 'remote-delivery' and receipt['exitCode'] == 0
+          assert all(receipt[key] == doctor[key] for key in ('executableSHA256', 'bindingsSHA256'))
+          PY
+      - name: Observe the real DeepSeek session writer lock
+        if: ${{ !cancelled() && matrix.platform == 'macos' && steps.workspace.outcome != 'skipped' }}
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/velune-native-acceptance"
+          app=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["app"])' "$out/build.json")
+          npm install --prefix "$RUNNER_TEMP/dsh-native-lock" --no-audit --no-fund @deepseek-ai/dsh@0.2.0-rc.2
+          python3 -B scripts/check-deepseek-native-lock.py "$out/deepseek-native-lock" "$app" "$RUNNER_TEMP/dsh-native-lock/node_modules/.bin/dsh"
       - name: Encode light and dark workspace journeys
         if: ${{ !cancelled() && steps.workspace.outcome == 'success' }}
         run: |

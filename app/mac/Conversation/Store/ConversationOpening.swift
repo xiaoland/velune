@@ -195,6 +195,12 @@ extension ConversationStore {
     }
     func finishConversationLoading() {
         readingConversationID = nil
-        if !isShuttingDown, deferredSelection == nil { noteSeen(); requestComposerTarget(.refresh) }
+        if !isShuttingDown, deferredSelection == nil {
+            noteSeen()
+            requestComposerTarget(.refresh)
+            // Applying the opening snapshot happens while readingConversationID
+            // suppresses polling. Resume change delivery once the read settles.
+            followProjection()
+        }
     }
 }

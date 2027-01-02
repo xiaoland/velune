@@ -55,7 +55,17 @@ class NativeInputsTests(unittest.TestCase):
                 self.assertEqual(consumers({path}), expected)
 
     def test_native_acceptance_is_selected_when_its_runner_changes(self):
-        self.assertEqual(consumers({"scripts/check-macos-composer.py"}), {"macos"})
+        for path in (
+            "scripts/check-macos-composer.py",
+            "scripts/check-macos-session-control.py",
+            "scripts/macos_session_control.py",
+            "scripts/macos_remote_delivery.py",
+            "scripts/macos-session-control-fixture.py",
+            "scripts/macos-session-control-ui.swift",
+            "scripts/check-deepseek-native-lock.py",
+        ):
+            with self.subTest(path=path):
+                self.assertEqual(consumers({path}), {"macos"})
         self.assertEqual(consumers({"scripts/check-macos-composer-runner.py"}), set())
 
     def test_merge_candidate_routes_both_sides_of_a_rename(self):

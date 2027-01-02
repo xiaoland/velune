@@ -16,12 +16,12 @@ ROOT = Path(__file__).resolve().parent.parent
 STATE = ROOT / "build-output/build-state"
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-import apple_builder
 import bindgen_cache
 import build_gate
 import build_queue
 import build_request
 import build_stages
+import apple_builder
 import macos_build
 import process_tree
 from build_files import copy, sync, write

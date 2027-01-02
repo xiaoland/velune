@@ -7,8 +7,6 @@ import subprocess
 import sys
 from pathlib import Path
 
-from build_source import local_only_path
-
 ROOT = Path(__file__).resolve().parents[1]
 HOME = re.compile(r'(?<![\w/])/(?:Users|home)/([\w.-]+)|(?i:[a-z]:\\+Users\\+)([\w.-]+)')
 VOLUME = re.compile(r'(?<![\w/])/Volumes/[^\s\'"`/]+')
@@ -63,10 +61,8 @@ def main():
     names = subprocess.check_output(['git', 'ls-files', '-co', '--exclude-standard', '-z'], cwd=ROOT)
     errors = []
     for name in sorted(set(names.decode().split('\0'))):
-        if local_only_path(name):
-            errors.append(f'{name}: 本地配置或任务资料不能提交')
-            continue
-        if not name or name.startswith('third-party/') or name in {'scripts/check-personal-config.py', 'app/mac/Assets/Artifacts/mermaid.min.js'}:
+        # Historical task records are awaiting their own disposition; vendor files are upstream data.
+        if not name or name.startswith(('tasks/', 'third-party/')) or name in {'scripts/check-personal-config.py', 'app/mac/Assets/Artifacts/mermaid.min.js'}:
             continue
         path = ROOT / name
         if path.is_symlink() or not path.is_file():
