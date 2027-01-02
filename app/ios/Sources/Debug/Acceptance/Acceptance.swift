@@ -80,7 +80,7 @@ enum Acceptance {
 
     enum Operation: String {
         case open, manage, group, drop
-        case text, key, runtime, dequeue, device
+        case text, key, send, runtime, dequeue, device
         case keycommand, command, tool, attach, attachments, pair, peer, enable
         case notice, model, row, language, alert, forget, pane, close
         case resize, palette, latency, reads, lists, until, edit, fork
@@ -93,7 +93,7 @@ enum Acceptance {
         var scope: Scope {
             switch self {
             case .open, .manage, .group, .drop, .listRefresh, .problem: .filteredDevice
-            case .text, .key, .runtime, .dequeue, .device, .sendWithCatalog: .focusedConversation
+            case .text, .key, .send, .runtime, .dequeue, .device, .sendWithCatalog: .focusedConversation
             case .keycommand, .command, .tool, .attach, .attachments, .pair, .pairCheck, .peer, .enable, .notice, .model, .row, .language,
                  .alert, .forget, .pane, .close, .resize, .palette, .latency, .reads, .lists, .until, .edit,
                  .fork, .find, .selftest, .appearance, .push, .publishes, .wait, .snapshot, .dump: .window
@@ -128,6 +128,10 @@ enum Acceptance {
         case .attach: addAttachment(step, controller: controller)
         case .attachments: await readAttachments(controller: controller)
         case .key: pressReturn(step, controller: controller, workspace: workspace)
+        case .send:
+            guard let composer = workspace?.acceptancePanes.acceptanceConversation?.acceptanceComposer,
+                  composer.model === controller?.model else { return log("send: no rendered composer") }
+            log("send button taken=\(composer.acceptanceSend())")
         case .pair: await pair(step, windowStore: windowStore)
         case .pairCheck: await checkPairing(step, windowStore: windowStore)
         case .listRefresh:

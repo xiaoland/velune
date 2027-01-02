@@ -8,7 +8,7 @@
 | 本地配置与开发环境 | `python3 -B scripts/check-personal-config.py` |
 | 自有源码、测试或夹具 | 安装 `ast-grep` 后运行 `python3 -B scripts/check-source-size.py` |
 | [客户端文案与译文](../../CONTRIBUTING.md#客户端翻译) | `python3 -B scripts/check-client-i18n.py`。检查翻译后能否区分资源类别，用户输入、导入内容和已有规则名保留原文 |
-| 客户端显示核心状态或失败 | `python3 -B scripts/check-client-judgments.py`。拦下客户端新增的错误码解读和运行状态判断。已有的登记在 [client-judgments.json](../../scripts/client-judgments.json)，移入核心后同步改小，不增加登记。同一脚本要求 Mac 的 hover 一律用 `HoverTracking`：手写监听区在滚动时会留下 hover 状态 |
+| 客户端显示核心状态或失败 | `python3 -B scripts/check-client-judgments.py`。拦下客户端新增的错误码解读和运行状态判断。已有的登记在 [client-judgments.json](../../scripts/client-judgments.json)，移入核心后同步改小，不增加登记。同一脚本要求 Mac 的 hover 一律用 `HoverTracking`：手写监听区在滚动时会留下 hover 状态；禁止打开 `NSTextTable.collapsesBorders`，边框归各个单元格所有 |
 | Rust、执行流程或依赖 | [Rust 验证](#rust-验证) · [执行边界](#执行边界) · [依赖治理](#依赖治理) |
 | 原生客户端 | [三端验收场景](native-clients.md) · [界面状态](#界面状态) · [图标对齐](#图标对齐) · [iPad 与 iPhone 真机](#ipad-与-iphone-真机验收) |
 | 正文 Markdown | [共享语法、复制与查找](#正文-markdown) |
@@ -23,7 +23,7 @@
 - 准备结果只交给渲染解析器。解析后、渲染或提取查找文本前，移除 Rust 返回的临时标记，且只处理普通文本节点。整条复制、存储与同步始终用原文；不得删除原文自带的零宽字符，也不得替换代码和链接地址。iPad 的独立块随其列表与引用层级一起测量和布局。
 - 客户端不自动请求正文 Markdown 里的图片地址，避免把代理输出中的会话信息带到外部。iPad 将替代文字显示为链接；有外层链接时用外层目标，否则才使用图片地址。真实消息附件不受这条正文规则影响。
 - 在[共享样例](../../packages/test-support/fixtures/transcript-markdown.json)增加有唯一 `id` 的 `source`、期望 `text` 和实际出现的 `strong`、`emphasis`、`strike`、`code`、`links` 数组。不要填渲染器内部标记。覆盖一条应生效和一条不应生效的相邻语法；易受影响的代码字面量、链接目标与嵌套块应同时检查。
-- Mac 用 `scripts/admit python3 -B scripts/check-macos-composer.py file-links --offline` 检查隔离开发包的 AppKit 输出。iPad 用 `scripts/admit python3 -B scripts/check-ios-markdown-model.py` 检查真实 Swift 解析和模型，用 `agent-build bash scripts/check-ios-transcript-text.sh` 检查 UIKit 测量与复制。Android 用 `scripts/admit app/android/gradlew -p app/android :app:testDebugUnitTest` 检查 CommonMark JVM 输出和查找文本。iPad 模型和 Android JVM 检查用宿主 Rust 进程取准备结果，不加载面向设备编译的库。
+- Mac 用 `scripts/admit python3 -B scripts/check-macos-composer.py file-links --offline` 检查隔离开发包的 AppKit 输出；用 `scripts/admit python3 -B scripts/check-macos-composer.py markdown-table --offline` 把表格与分隔线、引用、列表及相邻表格的组合真实绘制到位图。iPad 用 `scripts/admit python3 -B scripts/check-ios-markdown-model.py` 检查真实 Swift 解析和模型，用 `agent-build bash scripts/check-ios-transcript-text.sh` 检查 UIKit 测量与复制。Android 用 `scripts/admit app/android/gradlew -p app/android :app:testDebugUnitTest` 检查 CommonMark JVM 输出和查找文本。iPad 模型和 Android JVM 检查用宿主 Rust 进程取准备结果，不加载面向设备编译的库。
 
 ## Rust 验证
 
@@ -208,3 +208,13 @@ Android 消息操作用[同一轮的控件树与原始截图](native-clients.md#
 - 用 `enable` 选择启用的配对设备，`group` 切换分组。对照 `ui.sidebarSections`、`listGroups` 和逐设备的 `listActivity` 检查分组、分叉和运行中数量。
 - `attach` 生成测试图片或文件，`attachments` 读取已加载消息中的附件。`find` 定位匹配项。`edit` 和 `fork` 可以直接提交修改或创建会话，只在隔离副本中执行。用 `selftest` 检查合成数据下的转录合并、草稿和布局恢复。
 - 用 `reads` 对比历史页和完整会话的读取耗时，`lists` 对比索引预览和完整列表，`publishes` 统计观察对象的更新次数。比较 Markdown 渲染时，用同一 Debug 构建分别带 `--markdown-lab=swiftui` 和 `--markdown-lab=uikit` 启动，在相同窗口宽度和文字大小下比较首次滚动与后续往返。
+
+### iPad 端到端流程
+
+[独立 macOS CI](../../.github/workflows/e2e-ios.yml) 在目标为 main 的 PR、手动触发和 `ci/e2e-ios` 分支推送时执行。使用真实 Debug iPad App、宿主 Python 绑定和 Codex 0.166.0，本机 Responses 服务回放[独立夹具](../../tests/acceptance/fixtures/ios_flow1.json)。当前夹具的短文本待真实脱敏样本替换。`exchanges` 可保存逐次 Responses SSE 的 `events` 数组，包含多段文本和工具调用；`reply_texts` 记录期望的完整文本块，当前仅有一次模型请求。
+
+CI 的单命令入口为 `python3 -B tests/acceptance/ios_flow1_ci.py --app <Debug 模拟器 App> --bindings <宿主 Python 绑定目录> --codex <真实 Codex 可执行文件> --scratch <私有目录> --output <公开证据目录>`。每个场景使用新模拟器和空宿主 HOME，分别验证完整回复、截断回复和拒不批准配对。公开产物仅包含经过字段筛选的状态、宿主诊断及 App 截图。原始状态、请求文件、邀请码和进程日志均留在私有临时目录。
+
+用 `scripts/ios-acceptance.py launch/run --simulator <UDID>` 选择已经启动的模拟器；真机的 `devices/deploy/launch/run` 调用方式照旧。`send` 步骤通过当前界面的发送按钮触发，`dump.model.transcript` 来自已安装的完整消息缓存，`dump.ui.panes` 记录可见行。通过状态、截图（macOS Vision OCR 核对完整输入与回复）、宿主快照和模型请求次数共同判定。
+
+对已部署并以 `--acceptance` 启动的专用空数据真机，可用 `tests/acceptance/ios_flow1.py --device <UDID> --app-id <独立 Bundle ID> --bind <宿主可达局域网 IP>:0`，另传同样的 `--bindings`、`--codex`、`--scratch` 与 `--output`。Linux 可用 `--binding-controller` 代替设备，验证宿主配对和真实 Codex 链路；该模式不验证 iPad 界面。`--fault partial` 和 `--fault unapproved` 分别要求流程以非零状态退出。

@@ -70,6 +70,7 @@ RULES = {
         r"|\.\s*(?:wait|sync)\s*(?:\(|\{)"
     ),
     "hover-tracking": re.compile(r"\bNSTrackingArea\("),
+    "appkit-table-border-collapse": re.compile(r"\bcollapsesBorders\s*=\s*true\b"),
 }
 ADVICE = {
     "failure-code": "让核心在结果里给出分类或可用操作，客户端按类型显示。",
@@ -81,6 +82,7 @@ ADVICE = {
     "problem-local-reducer": "计数、合并、恢复和关闭由核心归约器给出；客户端只安装已提交快照。",
     "problem-log-blocking": "问题日志不得阻塞调用线程；同步结果直接入队，异步操作挂起等待起始水位。",
     "hover-tracking": "改用 HoverTracking。自行重建监听区会在滚动时丢失离开事件，留下 hover 状态。",
+    "appkit-table-border-collapse": "不要打开 AppKit 表格边框合并；合并算法会把相邻普通 NSTextBlock 当作表格块。每个单元格只画自己拥有的边。",
 }
 
 
@@ -198,6 +200,11 @@ class JudgmentTests(unittest.TestCase):
     def test_private_hover_tracking_is_found(self):
         self.assertEqual(self.rules("let area = NSTrackingArea(rect: .zero, options: options, owner: self)"), {"hover-tracking": 1})
         self.assertFalse(self.rules("private lazy var hover = HoverTracking(self) { _ in }"))
+
+    def test_appkit_table_border_collapse_is_found(self):
+        self.assertEqual(self.rules("table.collapsesBorders = true"), {"appkit-table-border-collapse": 1})
+        self.assertFalse(self.rules("table.collapsesBorders = false"))
+        self.assertFalse(self.rules("// table.collapsesBorders = true"))
 
     def test_displaying_core_facts_is_allowed(self):
         for source in ("if activity.running {", "Text(problem.code)", '// code == "old"', "if snapshot.actions.canCancel {",

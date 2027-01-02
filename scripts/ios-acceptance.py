@@ -6,6 +6,7 @@ import os
 import plistlib
 import re
 import secrets
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -269,12 +270,33 @@ def deploy(args):
     print(f"已部署到 {device['name']}，以 --acceptance 启动")
 
 
+def simctl(*args):
+    return subprocess.check_output(["xcrun", "simctl", *args], text=True, stderr=subprocess.PIPE, timeout=30).strip()
+
+
+def simulator(device):
+    return {"identifier": device, "simulator": True}
+
+
+def simulator_file(device, app, relative):
+    return Path(simctl("get_app_container", device["identifier"], app, "data")) / relative
+
+
 def launch(device, app):
+    if device.get("simulator"):
+        simctl("launch", "--terminate-running-process", device["identifier"], app, "--acceptance", "--acceptance-local-network")
+        return
     devicectl("device", "process", "launch", "--device", device["identifier"],
               "--terminate-existing", app, "--acceptance", "-q")
 
 
 def copy_from(device, source, destination, app):
+    if device.get("simulator"):
+        path = simulator_file(device, app, source)
+        if not path.is_file():
+            return False
+        shutil.copyfile(path, destination)
+        return True
     for _ in range(3):
         if devicectl("device", "copy", "from", "--device", device["identifier"], "--domain-type", "appDataContainer",
                      "--domain-identifier", app, "--source", source, "--destination", destination, "-q",
@@ -292,7 +314,7 @@ def finished_runs(path):
 
 
 def run(args):
-    device = resolve_device(args.device)
+    device = simulator(args.simulator) if getattr(args, "simulator", None) else resolve_device(args.device)
     app = args.app_id
     text = args.steps
     if text.startswith("@"):
@@ -309,11 +331,21 @@ def run(args):
         json.dump(steps, file)
         request = file.name
     try:
-        devicectl("device", "copy", "to", "--device", device["identifier"], "--domain-type", "appDataContainer",
+        if device.get("simulator"):
+            destination = simulator_file(device, app, "Documents/acceptance/request.json")
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            pending = destination.with_suffix(".tmp")
+            shutil.copyfile(request, pending)
+            pending.replace(destination)
+        else:
+            devicectl("device", "copy", "to", "--device", device["identifier"], "--domain-type", "appDataContainer",
                   "--domain-identifier", app, "--source", request, "--destination", "Documents/acceptance/request.json", "-q")
     finally:
         os.unlink(request)
-    devicectl("device", "notification", "post", "--device", device["identifier"], "--name", app + ".acceptance", "-q")
+    if device.get("simulator"):
+        simctl("spawn", device["identifier"], "notifyutil", "-p", app + ".acceptance")
+    else:
+        devicectl("device", "notification", "post", "--device", device["identifier"], "--name", app + ".acceptance", "-q")
     budget = args.timeout or 30 + sum(step.get("seconds", 1) for step in steps if step.get("op") == "wait") + len(steps)
     deadline = time.monotonic() + budget
     while True:
@@ -352,7 +384,7 @@ def app_identifier(value):
 
 
 def main():
-    parser = argparse.ArgumentParser(description='Drive a Debug Velune build on a real iPad/iPhone through its acceptance hook.\n\n  ios-acceptance.py devices\n  ios-acceptance.py deploy [--device ID] [--app-id ID] [--team TEAM] [--no-build] [--force-install]\n  ios-acceptance.py run OUT_DIR STEPS [--device ID] [--app-id ID] [--timeout SECONDS]\n\nSTEPS is a JSON array, or @path to a file holding one. The hook exists only in\nDebug builds launched with `--acceptance`.\n', formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser = argparse.ArgumentParser(description='Drive a Debug Velune build on a real iPad/iPhone or a booted simulator through its acceptance hook.\n\n  ios-acceptance.py devices\n  ios-acceptance.py deploy [--device ID] [--app-id ID] [--team TEAM] [--no-build] [--force-install]\n  ios-acceptance.py run OUT_DIR STEPS [--device ID | --simulator UDID] [--app-id ID] [--timeout SECONDS]\n\nSTEPS is a JSON array, or @path to a file holding one. The hook exists only in\nDebug builds launched with `--acceptance`.\n', formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("devices", help="列出连接的真机")
     deploy_parser = commands.add_parser("deploy", help="构建 Debug 并以 --acceptance 启动，设备确认已有相同签名包时沿用")
@@ -361,11 +393,15 @@ def main():
     deploy_parser.add_argument("--no-build", action="store_true", help="使用已有构建产物")
     deploy_parser.add_argument("--force-install", action="store_true", help="重新安装，即使设备已有相同签名包")
     launch_parser = commands.add_parser("launch", help="以 --acceptance 重启已安装的 App")
-    launch_parser.add_argument("--device")
+    launch_target = launch_parser.add_mutually_exclusive_group()
+    launch_target.add_argument("--device")
+    launch_target.add_argument("--simulator", help="已启动的模拟器 UDID")
     run_parser = commands.add_parser("run", help="执行一组验收步骤并取回截图与状态")
     run_parser.add_argument("out")
     run_parser.add_argument("steps")
-    run_parser.add_argument("--device")
+    run_target = run_parser.add_mutually_exclusive_group()
+    run_target.add_argument("--device")
+    run_target.add_argument("--simulator", help="已启动的模拟器 UDID")
     run_parser.add_argument("--timeout", type=float)
     for command in (deploy_parser, launch_parser, run_parser):
         command.add_argument("--app-id", type=app_identifier, default=APP, help="使用独立的验收 App 标识")
@@ -377,7 +413,7 @@ def main():
     elif args.command == "deploy":
         deploy(args)
     elif args.command == "launch":
-        launch(resolve_device(args.device), args.app_id)
+        launch(simulator(args.simulator) if args.simulator else resolve_device(args.device), args.app_id)
     else:
         run(args)
 

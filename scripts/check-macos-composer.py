@@ -382,7 +382,7 @@ WORKSPACE_CHECKS = {
     'cohub-sdk-settings': ['--check-cohub-ui', '--cohub-sdk-settings-only'],
     'runtime-interaction': ['--check-runtime-interactions'],
     'runtime-resolution': ['--check-message-experience', '--experience-runtime-resolution-only'],
-    'native-row-order': ['--check-message-experience', '--experience-native-row-order-only'],
+    'native-row-order': ['--check-message-experience', '--experience-native-row-order-only'], 'markdown-table': ['--check-markdown-table-drawing'],
     'change-review': ['--check-background-tasks'],
     'side-chat': ['--check-native-side-chat'],
     'xurl-copy': ['--check-xurl-copy'],

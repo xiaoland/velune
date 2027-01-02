@@ -1,7 +1,7 @@
 from __future__ import annotations
 
-import json
 import itertools
+import json
 import threading
 import time
 from collections import Counter
@@ -22,7 +22,8 @@ class ResponsesProvider:
     def __init__(self, model: str, hold_seconds: float = 60, *, port: int = 0,
                  fallback: Callable[[str], Stage | None] | None = None, chunk_delay: float = 0,
                  observe: Callable[[dict], None] | None = None, control: Callable | None = None,
-                 observe_execution: Callable[[str, str | None, str | None], None] | None = None):
+                 observe_execution: Callable[[str, str | None, str | None], None] | None = None,
+                 replay_events: Callable[[str, int], list[dict] | None] | None = None):
         self.model = model
         self.hold_seconds = hold_seconds
         self.stages: dict[str, Stage] = {}
@@ -34,6 +35,7 @@ class ResponsesProvider:
         self.chunk_delay = chunk_delay
         self.observe = observe or (lambda _: None)
         self.observe_execution = observe_execution
+        self.replay_events = replay_events
         self.control = control
         self._server = ThreadingHTTPServer(("127.0.0.1", port), self._handler())
         self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
@@ -182,6 +184,10 @@ class ResponsesProvider:
                 stage.started.set()
                 if not stage.released.wait(provider.hold_seconds):
                     self.send_error(504, "fixture request held too long")
+                    return
+                events = provider.replay_events(name, provider.calls[name]) if provider.replay_events else None
+                if events is not None:
+                    self.stream(f"event: {event['type']}\ndata: {json.dumps(event)}\n\n".encode() for event in events)
                     return
                 if stage.reply is None:
                     self.send_error(500, "synthetic upstream failure")

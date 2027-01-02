@@ -22,6 +22,48 @@ class BuilderTests(unittest.TestCase):
         self.addCleanup(directory.cleanup)
         self.root = Path(directory.name).resolve()
 
+    def test_ios_authorization_must_match_the_project_and_requested_team(self):
+        from ipad_builder.package import IOS_BUNDLE_ID, ios_signing
+
+        grants = {
+            'application-identifier': 'TEAM.' + IOS_BUNDLE_ID,
+            'com.apple.developer.team-identifier': 'TEAM',
+            'get-task-allow': True,
+            'irrelevant': True,
+        }
+        kit = SimpleNamespace(ios_credentials=lambda *_: (self.root / 'profile', grants, 'signer'))
+        _, allowed, _ = ios_signing(kit, self.root, None, ['DEVELOPMENT_TEAM=TEAM'])
+        self.assertNotIn('irrelevant', allowed)
+        with self.assertRaises(ValueError):
+            ios_signing(kit, self.root, None, ['DEVELOPMENT_TEAM=OTHER'])
+        grants['application-identifier'] = 'TEAM.wrong'
+        with self.assertRaises(ValueError):
+            ios_signing(kit, self.root, None, [])
+
+    def test_failed_verification_preserves_previous_app_and_receipt(self):
+        import os
+
+        from ipad_builder import package
+
+        target = self.root / 'build-output/ios/Build/Products/Debug-iphoneos/Velune.app'
+        target.mkdir(parents=True)
+        (target / 'Velune').write_bytes(b'old')
+        receipt = self.root / 'product'
+        receipt.write_bytes(b'original')
+        build = SimpleNamespace(repo=self.root, mac=False, profile='dev')
+        with (
+            patch.dict(
+                os.environ,
+                {'VELUNE_IOS_XCODE_PRODUCT': str(receipt), 'VELUNE_IOS_DERIVED_DATA': 'build-output/ios'},
+            ),
+            patch.object(package, 'ios', side_effect=lambda c, app, signing: app.mkdir()),
+            patch.object(package.subprocess, 'run', side_effect=OSError('invalid signature')),
+            self.assertRaisesRegex(OSError, 'invalid signature'),
+        ):
+            package.publish(build, None)
+        self.assertEqual((target / 'Velune').read_bytes(), b'old')
+        self.assertEqual(receipt.read_bytes(), b'original')
+
     def test_wire_format_and_unsafe_paths(self):
         src = self.root / 'input'
         src.write_bytes(b'abc')
@@ -98,7 +140,14 @@ class BuilderTests(unittest.TestCase):
     def test_cache_rejects_changed_kit_and_modified_output(self, _):
         config = self.root / 'target.json'
         config.write_text('v1')
-        args = ('ios', 'dev', 'iphoneos', self.root / 'native', self.root, SimpleNamespace(inputs=[config]))
+        args = (
+            'ios',
+            'dev',
+            'iphoneos',
+            self.root / 'native',
+            self.root,
+            SimpleNamespace(inputs=[], pins=config, bindgen=config),
+        )
         cache = Cache(*args)
         cache.native.mkdir()
         for name in cache.names:

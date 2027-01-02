@@ -35,6 +35,8 @@ extension Acceptance {
             "network": "\(String(describing: windowStore.directory.state?.network))".prefix(600).description,
             "interfaces": interfaces(),
             "pairings": windowStore.directory.state?.outgoingPairings.map { "\($0.peerId.prefix(8)) \($0.name) \($0.phase) code=\($0.verificationCode ?? "-")" } ?? [],
+            "pairingPhases": windowStore.directory.state?.outgoingPairings.map { "\($0.phase)" } ?? [],
+            "sessionHosts": windowStore.directory.peers.map(\.name),
             "contacts": windowStore.directory.state?.contacts.map { "\($0.peerId.prefix(8)) \($0.name) hostsSessions=\($0.hostsSessions)" } ?? [],
             "problemCount": ProblemStore.shared.items.count,
             "problemRepeats": ProblemStore.shared.items.map(\.count).reduce(0, +),
@@ -94,6 +96,16 @@ extension Acceptance {
             entry["canSend"] = model.composer.canSend
             entry["primary"] = model.composer.primarySubmit.map { "\($0)" } ?? "none"
             entry["messages"] = model.snapshot?.messageIds.count ?? 0
+            entry["conversationID"] = model.snapshot?.conversation.id ?? ""
+            entry["runState"] = model.snapshot.map { "\($0.runState)" } ?? ""
+            entry["transcript"] = model.snapshot?.messageIds.compactMap { id -> [String: Any]? in
+                guard let message = model.message(id) else { return nil }
+                return ["id": id, "role": "\(message.role)", "completed": message.completed,
+                        "texts": message.blocks.compactMap { block -> String? in
+                            if case .text(let text) = block { return text }
+                            return nil
+                        }]
+            } ?? []
             entry["queue"] = model.presentedFollowUp?.queue.count ?? 0
             entry["outgoing"] = model.composer.transcriptOutgoing.map {
                 ["id": $0.id, "text": $0.content.text, "acknowledged": $0.acknowledged]

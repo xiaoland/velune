@@ -12,6 +12,27 @@ from remote_build_worker import GIB
 
 
 class RemoteSpaceTests(unittest.TestCase):
+    def test_host_tuning_changes_reclaim_without_lowering_admission(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "build-headroom-gib").write_text("6")
+            (root / "reclaim-batch-gib").write_text("7.5")
+            with patch.object(worker, "free_bytes", return_value=26 * GIB):
+                self.assertEqual(worker.pressure_target(root), 0)
+                self.assertEqual(worker.pressure_target(root, 30 * GIB), 43.5 * GIB)
+            with patch.object(worker, "free_bytes", return_value=25 * GIB):
+                self.assertEqual(worker.pressure_target(root), 33.5 * GIB)
+                (root / "min-free-gib").write_text("30")
+                self.assertEqual(worker.pressure_target(root), 43.5 * GIB)
+
+    def test_invalid_tuning_uses_defaults_without_disabling_reclamation(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(worker, "free_bytes", return_value=28 * GIB):
+            root = Path(directory)
+            for invalid in ("", "nan", "-1", "inf", "1e308", "oops"):
+                for name in ("min-free-gib", "build-headroom-gib", "reclaim-batch-gib"):
+                    (root / name).write_text(invalid)
+                self.assertEqual(worker.pressure_target(root), 48 * GIB)
+
     def test_full_pool_recovers_and_rechecks_before_selecting(self):
         free = {"first": 9, "second": 15}
         attempts = []

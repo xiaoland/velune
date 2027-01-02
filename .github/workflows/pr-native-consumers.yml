@@ -126,7 +126,7 @@ jobs:
           out="$RUNNER_TEMP/velune-native-acceptance"
           app=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["app"])' "$out/build.json")
           checks=(
-            editor experience appkit-bootstrap wave4-settings fork-tree
+            editor markdown-table experience appkit-bootstrap wave4-settings fork-tree
             composer admission outgoing-submissions late-send-echo
             mark-read-evidence mark-read-common aggregated-list interactions
           )
@@ -139,6 +139,7 @@ jobs:
           grep -F 'PASS wave4 settings' "$out/wave4-settings/native.log"
           grep -F 'PASS fork tree' "$out/fork-tree/native.log"
           grep -F 'PASS offscreen native editor' "$out/editor/native.log"
+          grep -F 'PASS Markdown table drawing' "$out/markdown-table/native.log"
           grep -F 'PASS actual window lifecycle' "$out/experience/native.log"
           grep -F 'PASS new process' "$out/experience/reopen.log"
           python3 - "$out" workspace-screenshots "${checks[@]}" <<'PY'

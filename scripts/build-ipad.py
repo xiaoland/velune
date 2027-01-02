@@ -15,6 +15,8 @@ from build_inputs import source_identity
 from ipad_builder.cache import Cache
 from ipad_builder.compiler import Compiler
 from ipad_builder.device import Device
+from ipad_builder.package import ios_signing, publish
+from ipad_builder.resources import verify
 from remote_build import reachable_host
 
 repo = P.cwd().resolve()
@@ -27,6 +29,8 @@ def load_kit():
     sys.path.insert(0, str(path))
     import kit
 
+    if not hasattr(kit, 'pins') or not hasattr(kit, 'assets'):
+        raise ValueError('请按 scripts/ipad_builder/README.md 更新本机 kit.py 的资源和签名配置')
     return kit
 
 
@@ -60,7 +64,7 @@ def build():
     ):
         raise ValueError('不支持的构建目标')
     kit = load_kit()
-    kit.verify(repo, not ios)
+    verify(repo, not ios, kit.pins)
     if not ios:
         from build_stages import paths
 
@@ -93,8 +97,7 @@ def build():
         work = P(tmp)
         try:
             device = Device(kit.device_id(repo), kit.app, work)
-            if ios:
-                kit.prepare_ios(device, extra)
+            signing = ios_signing(kit, repo, device, extra) if ios else None
             c = Compiler(platform, profile, purpose, work, native, repo, kit, device)
             c.toolchain = None if '--rebuild' in extra else cache.read(work)
             if c.toolchain:
@@ -123,7 +126,7 @@ def build():
             if before != source_identity(repo, platform):
                 raise ValueError('源码变化，停止发布')
             with stage('package_sign'):
-                kit.publish(c, extra)
+                publish(c, signing)
         finally:
             log = out / 'build-state/compilerlab' / (platform + '-' + profile + '-' + purpose)
             log.mkdir(exist_ok=True, parents=True)

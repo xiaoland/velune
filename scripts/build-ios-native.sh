@@ -51,7 +51,4 @@ trap 'rm -rf "$workspace"' EXIT
 python3 -I scripts/android-licenses.py "$features" "$workspace/rust-licenses.txt" "$rust_target"
 python3 scripts/build-support.py copy "$workspace/rust-licenses.txt" "$output/rust-licenses.txt"
 python3 scripts/build-support.py copy LICENSE "$output/project-license.txt"
-{
-  cat app/ios/Licenses/MarkdownUI-LICENSE.txt app/ios/Licenses/NetworkImage-LICENSE.txt app/mac/Licenses/swift-cmark-COPYING.txt
-  cat app/mac/Licenses/SwiftPackages/*.txt
-} | python3 scripts/build-support.py write "$output/swift-licenses.txt"
+python3 -B scripts/ios_licenses.py | python3 scripts/build-support.py write "$output/swift-licenses.txt"

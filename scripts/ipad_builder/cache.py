@@ -13,10 +13,13 @@ driver = here.parents[1]
 
 
 def key(platform, profile, purpose, repo, kit):
-    inputs = [here.parent / 'build-ipad.py', *here.glob('*.py'), *kit.inputs]
+    inputs = [here.parent / 'build-ipad.py', *here.glob('*.py'), *kit.inputs, kit.pins, kit.bindgen]
     inputs.extend(
         driver / 'scripts' / name
         for name in [
+            'macos_manifest.py',
+            'macos-info.plist',
+            'ios_licenses.py',
             'remote_apple.py',
             'remote_build.py',
             'remote_apple_worker.py',

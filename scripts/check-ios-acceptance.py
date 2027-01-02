@@ -228,6 +228,30 @@ class DeploymentTests(unittest.TestCase):
         self.assertEqual(daily_receipt.read_bytes(), daily_contents)
         self.assertEqual(len(list(self.product.parent.glob(".velune-install-*.json"))), 2)
 
+    def test_simulator_uses_its_own_container_and_notification(self):
+        self.args.simulator = "isolated-simulator"
+        self.args.steps = '[{"op":"dump","name":"state"}]'
+        self.args.out = str(self.directory / "evidence")
+        self.args.timeout = 2
+        container = self.directory / "sim-data"
+        files = container / "Documents/acceptance"
+        files.mkdir(parents=True)
+        (files / "log.txt").write_text("old done\n")
+
+        def simctl(*command):
+            if command[0] == "get_app_container":
+                self.assertEqual(command[1:], ("isolated-simulator", self.args.app_id, "data"))
+                return str(container)
+            self.assertEqual(command, ("spawn", "isolated-simulator", "notifyutil", "-p", self.args.app_id + ".acceptance"))
+            self.assertEqual(json.loads((files / "request.json").read_text()), [{"op": "dump", "name": "state"}])
+            (files / "log.txt").write_text("old done\nnew dump state\nnew done\n")
+            (files / "state.json").write_text('{}')
+
+        with patch.object(acceptance, "simctl", side_effect=simctl):
+            acceptance.run(self.args)
+        self.assertEqual((Path(self.args.out) / "state.json").read_text(), '{}')
+        acceptance.devicectl.assert_not_called()
+
     def test_dump_requires_a_receipt_from_this_run(self):
         self.args.steps = '[{"op":"dump"}]'
         self.args.out = str(self.directory / "evidence")

@@ -7,6 +7,7 @@
 | 设计问题 | 参考接口 | 回归场景 |
 | --- | --- | --- |
 | 侧栏操作如何和类别列对齐？ | [ToolSidebar.action](../../app/mac/Tools/ToolSidebar.swift) 复用整行按钮与列表符号列。标题决定首行基线，符号不改变文字缩进。 | [在浅色、深色下测量 1× 和 2× 图标与字身的实际笔画](../../app/mac/Checks/SidebarSymbolChecks.swift) |
+| Markdown 表格边框归谁绘制？ | [表格渲染](../../app/mac/TranscriptRendering/MarkdownRendering.swift) 不使用 AppKit 边框合并。每个单元格只画右边和下边，首列补左边、首行补上边；分隔线、引用和列表块可以安全相邻。 | [相邻块真实绘制到位图并测量 0.5 pt 细线](../../app/mac/Checks/TranscriptMarkdownTableChecks.swift) |
 | 哪些尺寸交给 AppKit？ | [消息文档](../../app/mac/Conversation/TranscriptTableController.swift)随视口自动调宽，[虚拟列表](../../app/mac/Conversation/TranscriptTableLayout.swift)按行高设置文档高度。[分屏](../../app/mac/Workspace/PaneSplitView.swift)在缩窗时保留用户比例，拖动范围包含分隔线的实际位置。 | [等高更新后切回同宽标签](../../app/mac/Checks/TranscriptTableChecks.swift)，[缩窗、重新定位分隔线、放大](../../app/mac/Checks/ShellMotionChecks.swift) |
 | 编辑器如何显示提交受阻的原因？ | [ComposerEditingTarget](../../app/mac/Composer/ComposerContext.swift)保留提交判断及编辑面板已显示的提示。[排队编辑](../../app/mac/Conversation/QueuedMessageEditorController.swift)用必需约束把提示底部留白计入适配高度。 | [排队编辑提示只出现一次且距底边至少 12 点](../../app/mac/Checks/QueuedMessageEditorChecks.swift)，[普通消息的 Sheet 和浮动编辑器](../../app/mac/Checks/MessageEditorVisualChecks.swift) |
 | 操作反馈如何占用按钮原有空间？ | [ActionFeedbackSlot](../../app/mac/Tools/ActionFeedbackSlot.swift)在反馈期间停止绘制文字按钮的标题，保留原生标题测量及辅助功能名称。[设置按钮](../../app/mac/Settings/Controls/SettingsTitleCells.swift)复用同一绘制逻辑。 | [进行中、完成、禁用、重建及改标题时检查标题绘制](../../app/mac/Checks/ActionFeedbackButtonChecks.swift) |

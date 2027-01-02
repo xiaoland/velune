@@ -129,26 +129,7 @@ elif [[ "${VELUNE_APPLE_REMOTE_BUILD:-}" != 1 || -z "${VELUNE_APPLE_REMOTE_HOST:
   python3 -I scripts/android-licenses.py local-runtime,remote "$licenses" "$(rustc -vV | awk '/^host:/ {print $2}')"
 fi
 end_stage
-cat <<'PLIST' | python3 scripts/macos_identity.py stamp --purpose "$purpose" --root "$PWD" | python3 scripts/build-support.py write "$app/Contents/Info.plist"
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0"><dict>
-<key>CFBundleIconFile</key><string>Velune</string>
-<key>CFBundleDevelopmentRegion</key><string>en</string>
-<key>CFBundleLocalizations</key><array><string>en</string><string>zh-Hans</string><string>zh-Hant</string></array>
-<key>LSMinimumSystemVersion</key><string>15.0</string>
-<key>NSHighResolutionCapable</key><true/>
-<key>UTExportedTypeDeclarations</key><array><dict>
-<key>UTTypeIdentifier</key><string>local.velune.conversation-link</string>
-<key>UTTypeDescription</key><string>Velune conversation link</string>
-<key>UTTypeConformsTo</key><array><string>public.data</string></array>
-</dict><dict>
-<key>UTTypeIdentifier</key><string>local.velune.conversation-group</string>
-<key>UTTypeDescription</key><string>Velune conversation list group</string>
-<key>UTTypeConformsTo</key><array><string>public.data</string></array>
-</dict></array>
-</dict></plist>
-PLIST
+python3 scripts/macos_identity.py stamp --purpose "$purpose" --root "$PWD" < scripts/macos-info.plist | python3 scripts/build-support.py write "$app/Contents/Info.plist"
 begin_stage package_sign
 prepared="$PWD/build-output/build-state/prepared/macos-$profile/libvelune_bindings.dylib"
 prepared_stamp="$PWD/build-output/build-state/prepared/macos-$profile/signature.json"
@@ -274,30 +255,7 @@ plist['VeluneDisplayVersion']=version
 plist['CFBundleGetInfoString']=version
 sys.stdout.buffer.write(plistlib.dumps(plist))
 PY
-python3 - "$profile" "$purpose" "$app/Contents/Info.plist" "$product_version" "$hapi_tunwg" "$swiftpm_version" <<'PY' | python3 scripts/build-support.py write "$resources/build-manifest.json"
-import hashlib,json,os,platform,plistlib,re,subprocess,sys
-from pathlib import Path
-def cmd(*args): return subprocess.check_output(args,text=True).strip()
-profile,purpose=sys.argv[1:3]
-context=plistlib.loads(Path(sys.argv[3]).read_bytes())['VeluneExecutionContext']
-version=sys.argv[4]
-provenance=json.loads(cmd('python3','scripts/build-support.py','source-provenance'))
-schema=int(re.search(r'const CURRENT_SCHEMA_VERSION: u32 = (\d+);', Path('packages/application/src/repository.rs').read_text()).group(1))
-manifest={'source_commit':provenance['source_commit'],'dirty':provenance['dirty'],'lock_sha256':hashlib.sha256(Path('Cargo.lock').read_bytes()).hexdigest(),'bindings_version':'0.1.0','uniffi_version':'0.32.2','ui_version':version,'simulation':False,'control_transport':'uniffi','language_contract':'typed','config_schema_version':schema,'supported_modes':['conversation_projection','llm_gateway','runtime_instances','synthetic_preview'],'native_verified':False,'rust':cmd('rustc','--version'),'swift':cmd('xcrun','swiftc','--version'),'xcode':cmd('xcodebuild','-version'),'architecture':platform.machine(),'macos':platform.mac_ver()[0],'build_command':f'bash scripts/build-macos.sh --profile {profile} --purpose {purpose}','profile':profile,'purpose':purpose,'execution_context':context}
-manifest['go']=cmd('go','version')
-if os.environ.get('VELUNE_APPLE_REMOTE_BUILD') == '1' and os.environ.get('VELUNE_APPLE_REMOTE_IDENTITY'):
-    native_toolchain=json.loads(os.environ['VELUNE_APPLE_REMOTE_IDENTITY'])
-    manifest['native_toolchain']=native_toolchain
-    manifest['rust']=native_toolchain['rust_go'].splitlines()[0]
-    manifest['go']=native_toolchain['rust_go'].splitlines()[-1]
-manifest['swiftpm']=sys.argv[6]
-manifest['xurl_revision']=Path('build-output/runtime-support/xurl/REVISION').read_text().strip()
-manifest['hapi_tunwg_revision']=Path(sys.argv[5]).parent.name
-manifest['hapi_tunwg_sha256']=hashlib.sha256(Path(sys.argv[5]).read_bytes()).hexdigest()
-manifest['relaykit_go_mod_sha256']=hashlib.sha256(Path('packages/ai-provider/relaykit-bridge/go.mod').read_bytes()).hexdigest()
-manifest['relaykit_go_sum_sha256']=hashlib.sha256(Path('packages/ai-provider/relaykit-bridge/go.sum').read_bytes()).hexdigest()
-print(json.dumps(manifest,ensure_ascii=False,indent=2))
-PY
+python3 -B scripts/macos_manifest.py "$profile" "$purpose" "$app/Contents/Info.plist" "$hapi_tunwg" "$swiftpm_version" | python3 scripts/build-support.py write "$resources/build-manifest.json"
 codesign --force --sign "$identity" "$app/Contents/Helpers/velune"
 codesign --force --sign "$identity" "$app/Contents/Helpers/velune-quit"
 codesign --force --sign "$identity" "$app/Contents/Resources/xurl/bin/xurl"

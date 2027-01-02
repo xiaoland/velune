@@ -3,6 +3,7 @@
 import contextlib
 import ctypes
 import fcntl
+import math
 import os
 import re
 import select
@@ -111,12 +112,18 @@ BUILD_HEADROOM = 12 * GIB
 RECLAIM_BATCH = 16 * GIB
 
 
-def low_free(root):
-    """Free-space floor in bytes; a host overrides the default in <root>/min-free-gib."""
+def configured_bytes(root, name, default):
     try:
-        return int(float((root / "min-free-gib").read_text()) * 1024 ** 3)
-    except (OSError, ValueError):
-        return LOW_FREE
+        gib = float((root / name).read_text())
+        if math.isfinite(gib) and gib >= 0:
+            return int(gib * GIB)
+    except (OSError, ValueError, OverflowError):
+        pass
+    return default
+
+
+def low_free(root):
+    return configured_bytes(root, "min-free-gib", LOW_FREE)
 
 
 def free_bytes(root):
@@ -180,8 +187,11 @@ def cargo_cache_lock(path, apply):
 
 
 def pressure_target(root, required_free=0):
-    trigger = max(low_free(root), APPLE_START_FREE_BYTES, required_free) + BUILD_HEADROOM
-    return trigger + RECLAIM_BATCH if free_bytes(root) < trigger else 0
+    headroom = configured_bytes(root, "build-headroom-gib", BUILD_HEADROOM)
+    trigger = max(low_free(root), APPLE_START_FREE_BYTES, required_free) + headroom
+    if free_bytes(root) >= trigger:
+        return 0
+    return trigger + configured_bytes(root, "reclaim-batch-gib", RECLAIM_BATCH)
 
 
 def reclaim_for_build(root, *, keep=None, live=None, routine=False, required_free=0):

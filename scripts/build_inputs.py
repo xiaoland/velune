@@ -55,14 +55,14 @@ def source_inputs(platform):
                   "scripts/apple_link_inputs.py", "scripts/remote_build.py", "scripts/remote_build_worker.py"]
     if platform == "macos":
         paths = ["app/mac" if p == "app/macos" else p for p in paths]
-        paths += ["Package.swift", "Package.resolved", "assets", "scripts/build-macos.sh", "scripts/macos_build.py", "scripts/macos_identity.py", "scripts/macos_slots.py", "scripts/macos_signing.py", "scripts/render-app-icon.swift", "scripts/quit-macos.swift",
+        paths += ["Package.swift", "Package.resolved", "assets", "scripts/build-macos.sh", "scripts/macos_build.py", "scripts/macos_manifest.py", "scripts/macos-info.plist", "scripts/macos_identity.py", "scripts/macos_slots.py", "scripts/macos_signing.py", "scripts/render-app-icon.swift", "scripts/quit-macos.swift",
                   "scripts/install-hapi-tunwg.sh", "scripts/hapi-relay-supervisor.c", "scripts/install-xurl.sh", "scripts/macos-swbuild.py",
                   CLOUDFLARE_TEMPLATE.as_posix()]
     elif platform == "windows":
         paths += ["global.json", ".gitattributes", "assets", "app/mac/Licenses", "scripts/build-windows.ps1", "scripts/render-windows-icon.ps1",
                   "scripts/dotnet-licenses.py", "scripts/install-xurl.ps1"]
     elif platform == "ios":
-        paths += ["app/mac/Licenses", "app/mac/L10n.swift", "app/mac/ClientTelemetry.swift", "app/mac/TelemetryExporters.swift", "app/mac/RemoteNetworkSettings.swift", "app/mac/SideChatIcon.swift", "app/mac/WorkspaceModel/PaneLayout.swift", "app/mac/TranscriptRendering/TranscriptMarkdownDocument.swift", "scripts/build-ios.sh", "scripts/build-ios-native.sh"]
+        paths += ["app/mac/Licenses", "app/mac/L10n.swift", "app/mac/ClientTelemetry.swift", "app/mac/TelemetryExporters.swift", "app/mac/RemoteNetworkSettings.swift", "app/mac/SideChatIcon.swift", "app/mac/WorkspaceModel/PaneLayout.swift", "app/mac/TranscriptRendering/TranscriptMarkdownDocument.swift", "scripts/build-ios.sh", "scripts/build-ios-native.sh", "scripts/ios_licenses.py"]
     if platform == "android":
         paths += ["scripts/build-android.sh", "scripts/build-android-native.sh", "scripts/android_lint_metadata.py",
                   "scripts/remote_android.py", "scripts/remote-android-build.sh",

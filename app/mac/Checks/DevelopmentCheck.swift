@@ -99,6 +99,7 @@ enum DevelopmentCheck {
         .init("--check-continuation-preparation", .beforeAppBootstrap, run: continuationPreparationChecks),
         .init("--check-queued-message-editor", .beforeAppBootstrap, run: queuedMessageEditorChecks),
         .init("--check-native-side-chat", .beforeAppBootstrap, run: nativeSideChatPresentationChecks),
+        .init("--check-markdown-table-drawing", .beforeAppBootstrap, run: markdownTableDrawingChecks),
         .init("--check-execution-pickers", .beforeAppBootstrap, run: runExecutionPickerChecks),
         .init("--check-composer-ownership", .beforeAppBootstrap, run: composerOwnershipCheck),
         .init("--check-composer-controls", .beforeAppBootstrap, requires: "--check-editor-visual", run: runEditorVisualCheck),
