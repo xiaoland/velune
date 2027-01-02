@@ -23,6 +23,12 @@ pub struct ConversationActivityFact {
     pub stop_target: Option<String>,
     pub can_stop_background: bool,
     pub resumable: bool,
+    #[uniffi(default = false)]
+    pub background_tasks_running: bool,
+    #[uniffi(default = false)]
+    pub subagents_running: bool,
+    #[uniffi(default = false)]
+    pub background_kind_unknown: bool,
 }
 
 impl ConversationActivityFact {
@@ -42,6 +48,9 @@ impl ConversationActivityFact {
             stop_target: None,
             can_stop_background: false,
             resumable: false,
+            background_tasks_running: false,
+            subagents_running: false,
+            background_kind_unknown: false,
         }
     }
 }

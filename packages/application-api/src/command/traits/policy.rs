@@ -27,6 +27,7 @@ impl<'a> borrowed::Composer<'a> {
                 | ComposerInputOperation::Forget { .. }
                 | ComposerInputOperation::RegisterSubmission { .. }
                 | ComposerInputOperation::RegisterEditSubmission { .. }
+                | ComposerInputOperation::RegisterSideChatSubmission { .. }
                 | ComposerInputOperation::BeginSubmission { .. }
                 | ComposerInputOperation::ResolveSubmission { .. }
                 | ComposerInputOperation::QuerySubmission { .. }

@@ -274,6 +274,7 @@ fn a_collapsed_group_counts_the_signals_of_rows_it_does_not_load() {
         Some(crate::ConversationGroupSignals {
             waiting: 0,
             running: 0,
+            background_running: 0,
             failed: 1,
             unread,
         })

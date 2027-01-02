@@ -10,6 +10,8 @@ struct MessageSubmission {
     var ignoreDailyLimit = false
     /// Runs after the core restores an unsent input. Return true when the failure is handled.
     var onNotSent: ((Error) -> Bool)?
+    /// Runs when a failed call turns out to have been accepted.
+    var onAccepted: (() -> Void)?
 
     enum Route {
         case send(input: ComposerModel? = nil)

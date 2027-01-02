@@ -69,6 +69,7 @@ final class SideChatViewController: UIViewController, UITextViewDelegate {
     private var submission: Task<Void, Never>?
     private var modelObservation: AnyCancellable?
     private var observationFailed = false
+    private var uncheckedQuestion: (id: String, text: String)?
     private var openingFailure: String?
     private var scheduled = false
     var close: (() -> Void)?
@@ -284,7 +285,7 @@ final class SideChatViewController: UIViewController, UITextViewDelegate {
     }
 
     private var canSend: Bool {
-        submission == nil && !observationFailed && model?.snapshot?.actions.canSend == true
+        submission == nil && model?.snapshot?.actions.canSend == true
             && model?.busy == false && !question.isEmpty
     }
     var canStop: Bool {
@@ -293,37 +294,74 @@ final class SideChatViewController: UIViewController, UITextViewDelegate {
     private var question: String { prompt.text.trimmingCharacters(in: .whitespacesAndNewlines) }
 
     @objc private func sendQuestion() {
-        guard canSend, prompt.markedTextRange == nil, let id = model?.snapshot?.conversation.id else { return }
+        guard canSend, prompt.markedTextRange == nil, let model, let id = model.snapshot?.conversation.id else { return }
         let turn = ComposedTurn(text: question, effort: choice.effort, permissionMode: choice.permissionMode, attachments: [])
         let choice = self.choice, runtime = self.runtime
-        performTurn(.send, source: "发送侧聊问题") {
-            try $0.sendSideChat(sideChatId: id, targetRuntimeId: runtime, selection: choice.model, turn: turn)
-        } onSuccess: { [weak self] in
-            self?.prompt.text = ""
-            self?.model?.scrollToLatest()
+        let submissionID = composerSubmissionId(nonce: UUID().uuidString.lowercased())
+        model.failure = nil
+        submission = Task { [weak self, model, client, peer] in
+            defer {
+                self?.submission = nil
+                self?.render()
+            }
+            do {
+                // An earlier question whose outcome never arrived may already have been sent.
+                if let earlier = self?.uncheckedQuestion {
+                    let status = try await self?.conclusion(of: earlier.id)
+                    if status == .registered || status == .dispatching {
+                        throw ContinuationIssue(detail: L10n.text("发送结果待核对；不会自动重发。"))
+                    }
+                    self?.uncheckedQuestion = nil
+                    if status == .accepted, earlier.text == turn.text {
+                        self?.acceptQuestion()
+                        return
+                    }
+                }
+                do {
+                    let result = try await client.application(peer, operation: .send) {
+                        try $0.sendSideChat(sideChatId: id, targetRuntimeId: runtime, selection: choice.model,
+                                            turn: turn, submissionId: submissionID)
+                    }
+                    if let snapshot = result.snapshot { model.merge(snapshot) }
+                    self?.acceptQuestion()
+                } catch where !Task.isCancelled {
+                    self?.uncheckedQuestion = (submissionID, turn.text)
+                    switch try? await self?.conclusion(of: submissionID) {
+                    case .accepted:
+                        self?.uncheckedQuestion = nil
+                        self?.acceptQuestion()
+                        self?.resubscribe()
+                    case .notSent:
+                        self?.uncheckedQuestion = nil
+                        throw error
+                    case .unknown:
+                        self?.uncheckedQuestion = nil
+                        throw ContinuationIssue(detail: L10n.text("发送结果未知"))
+                    default:
+                        throw ContinuationIssue(detail: L10n.text("发送结果待核对；不会自动重发。"))
+                    }
+                }
+            } catch where !Task.isCancelled { model.report(error, source: "发送侧聊问题") }
+            catch {}
         }
+        render()
+    }
+
+    private func acceptQuestion() {
+        prompt.text = ""
+        model?.scrollToLatest()
+    }
+
+    /// The core decides whether a question whose reply was lost had been sent.
+    private func conclusion(of id: String) async throws -> ComposerSubmissionStatus? {
+        try await client.application(peer, operation: .conversationWrite) {
+            try $0.manageComposerInputs(operation: .querySubmission(submissionId: id, original: nil))
+        }.submission?.status
     }
 
     @objc func stopTurn() {
         guard canStop else { return }
         model?.stop()
-    }
-
-    private func performTurn(_ operation: NativeOperation, source: String,
-                             request: @escaping (VeluneApplication) throws -> SnapshotResult, onSuccess: (() -> Void)? = nil) {
-        guard let model else { return }
-        model.failure = nil
-        submission = Task { [weak self, model, client, peer] in
-            do {
-                let result = try await client.application(peer, operation: operation, request)
-                if let snapshot = result.snapshot { model.merge(snapshot) }
-                onSuccess?()
-            } catch where !Task.isCancelled { model.report(error, source: source) }
-            catch {}
-            self?.submission = nil
-            self?.render()
-        }
-        render()
     }
 
     @objc private func reviewRequest() {

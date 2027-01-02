@@ -1,5 +1,6 @@
 import AppKit
 import Combine
+import VeluneBindings
 
 @MainActor final class TabItemView: NSView, NSDraggingSource, NSTextFieldDelegate {
     let tab: EditorTab
@@ -22,6 +23,7 @@ import Combine
     private var slideEscape: UUID?
     private var middlePress: NSPoint?
     private var showingProgress = false
+    private var unreadBesideActivity = false
     var watching: Set<AnyCancellable> = []
     var refreshScheduled = false
     static let closeInset: CGFloat = 6
@@ -107,14 +109,18 @@ import Combine
         icon.isHidden = true
         dot.isHidden = true
         let showsClose = editor == nil && hovering
-        let waiting = store?.tabIsWaiting == true
-        let running = !waiting && store?.tabIsRunning == true
-        let listed = waiting || running || (selected && active && window?.isKeyWindow == true) ? nil : conversation
-        let unread = listed?.unread == true
+        let listed = conversation
+        let projection = store?.tabListIndicator(status: listed?.status ?? .read)
+        let indicator = projection?.activity ?? .none
+        let waiting = indicator == .waiting
+        let running = indicator == .running
+        let background = indicator.staticSymbol == "terminal"
+        unreadBesideActivity = indicator != .none || showsClose
+        let unread = projection?.unread == true
         let failed = unread && listed?.failed == true
-        let status: String? = if waiting { L10n.text("等待你的回应") } else if running { L10n.text("正在运行") }
-            else if failed { L10n.text("未读，上一轮失败") } else if unread { L10n.text("未读") } else { nil }
-        setAccessibilityHelp(status)
+        let readLabel = failed ? L10n.text("未读，上一轮失败") : unread ? L10n.text("未读") : nil
+        let status = indicator.label
+        setAccessibilityHelp([status, readLabel].compactMap { $0 }.joined(separator: L10n.text("，")))
         let showProgress = running && !showsClose
         if showingProgress != showProgress {
             showingProgress = showProgress
@@ -125,14 +131,16 @@ import Combine
         } else if tab is ArtifactTab {
             show(icon: "flowchart", tint: .secondaryLabelColor, label: nil)
         } else if waiting {
-            show(icon: "exclamationmark.circle.fill", tint: .systemOrange, label: status)
-        } else if unread {
-            if failed { show(icon: "exclamationmark.circle.fill", tint: .systemRed, label: status) }
-            else {
-                dot.layer?.backgroundColor = NSColor.controlAccentColor.cgColor
-                dot.isHidden = false
-                dot.toolTip = L10n.text("未读")
-            }
+            show(icon: "hand.raised.fill", tint: .systemOrange, label: status)
+        } else if background {
+            show(icon: "terminal", tint: .secondaryLabelColor, label: status)
+        } else if unread && failed && !running {
+            show(icon: "exclamationmark.circle.fill", tint: .systemRed, label: readLabel)
+        }
+        if unread && (unreadBesideActivity || !failed) {
+            dot.layer?.backgroundColor = (failed ? NSColor.systemRed : .controlAccentColor).cgColor
+            dot.isHidden = false
+            dot.toolTip = readLabel
         }
         needsLayout = true
         needsDisplay = true
@@ -166,7 +174,8 @@ import Combine
         editor?.field.frame = label.frame.insetBy(dx: 0, dy: -1)
         icon.frame = closeRect
         spinner.frame = closeRect.insetBy(dx: 2, dy: 2)
-        dot.frame = NSRect(x: closeRect.midX - 3.5, y: closeRect.midY - 3.5, width: 7, height: 7)
+        let dotX = unreadBesideActivity ? bounds.maxX - closeRect.midX : closeRect.midX
+        dot.frame = NSRect(x: dotX - 3.5, y: closeRect.midY - 3.5, width: 7, height: 7)
     }
 
     var closeRect: NSRect {

@@ -1,10 +1,12 @@
 package app.velune.android
 
 import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Spacer
@@ -21,6 +23,7 @@ import androidx.compose.material.icons.filled.PanTool
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowUp
+import androidx.compose.material.icons.outlined.Terminal
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -50,6 +53,9 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import app.velune.bindings.application.ConversationGroupSignals
+import app.velune.bindings.application.ConversationListIndicator
+import app.velune.bindings.application.ConversationRunIndicator
+import app.velune.bindings.application.conversationGroupRunIndicator
 import app.velune.bindings.application.ConversationGroupKey
 
 @Composable
@@ -117,7 +123,11 @@ private fun FoldedGroupSignals(signals: ConversationGroupSignals) {
         horizontalArrangement = Arrangement.spacedBy(6.dp),
     ) {
         if (signals.waiting > 0u) Icon(Icons.Filled.PanTool, null, Modifier.size(14.dp), tint = Tone.Attention.color())
-        if (signals.running > 0u) CircularProgressIndicator(Modifier.size(12.dp), strokeWidth = 1.5.dp)
+        when (conversationGroupRunIndicator(signals)) {
+            ConversationRunIndicator.RUNNING -> CircularProgressIndicator(Modifier.size(12.dp), strokeWidth = 1.5.dp)
+            ConversationRunIndicator.BACKGROUND -> Icon(Icons.Outlined.Terminal, null, Modifier.size(14.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+            else -> Unit
+        }
         if (signals.failed > 0u) Icon(Icons.Filled.Error, null, Modifier.size(14.dp), tint = Tone.Negative.color())
         if (signals.unread > 0u) StatusDot(Tone.Active, size = 7.dp)
     }
@@ -126,6 +136,7 @@ private fun FoldedGroupSignals(signals: ConversationGroupSignals) {
 internal fun foldedGroupSignalLabel(signals: ConversationGroupSignals): String? = listOfNotNull(
     signals.waiting.takeIf { it > 0u }?.let { L10n.text("{value} 个会话等待你处理", it.toString()) },
     signals.running.takeIf { it > 0u }?.let { L10n.text("{value} 个正在运行", it.toString()) },
+    signals.backgroundRunning.takeIf { it > 0u }?.let { L10n.text("{value} 个会话后台仍在运行", it.toString()) },
     signals.failed.takeIf { it > 0u }?.let { L10n.text("{value} 个未读的失败会话", it.toString()) },
     signals.unread.takeIf { it > 0u }?.let { L10n.text("{value} 个未读", it.toString()) },
 ).joinToString(L10n.text("，")).ifEmpty { null }
@@ -187,11 +198,12 @@ internal fun SessionItem(
     manage: (SessionManagementAction) -> Unit,
 ) {
     val listed = row.listed
+    val marks = row.trailingIndicator.rowMarks()
     val progress = pending?.state?.collectAsState()?.value?.pendingLabel
     val status = when {
         progress != null -> progress to Tone.Active
         row.waiting -> L10n.text("等待回应") to Tone.Attention
-        listed.failed && !row.running -> L10n.text("失败") to Tone.Negative
+        listed.failed && listed.status != app.velune.bindings.application.ConversationActivityStatus.ACTIVE -> L10n.text("失败") to Tone.Negative
         else -> null
     }
     val device = row.device.takeIf { showDevice }
@@ -202,13 +214,13 @@ internal fun SessionItem(
     ListItem(
         leadingContent = { HarnessBadge(row.runtime, size = SessionAvatarSize) },
         headlineContent = {
-            Text(row.title, fontWeight = if (listed.status == app.velune.bindings.application.ConversationActivityStatus.UNREAD) FontWeight.SemiBold else null, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text(row.title, fontWeight = if (marks.unread) FontWeight.SemiBold else null, maxLines = 1, overflow = TextOverflow.Ellipsis)
         },
         supportingContent = if (status == null && writeStatus == null && project == null && device == null && environment == null) null else ({
             LocationMetadata(project, device, environment, MaterialTheme.typography.bodyMedium, writeStatus ?: status,
                 deviceFirst = row.deviceNameAmbiguous)
         }),
-        trailingContent = if (fork?.canFold != true && row.trailingIndicator == SessionIndicator.NONE && write == null) null else ({
+        trailingContent = {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 if (write?.running == true) {
                     CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
@@ -218,20 +230,9 @@ internal fun SessionItem(
                     }
                 }
                 if (fork?.canFold == true) ForkToggle(fork, toggleFork)
-                if (write == null) when (row.trailingIndicator) {
-                    SessionIndicator.WAITING -> Icon(Icons.Filled.PanTool, null, Modifier.size(14.dp), tint = Tone.Attention.color())
-                    SessionIndicator.RUNNING -> {
-                        val running = L10n.text("运行中")
-                        CircularProgressIndicator(
-                            Modifier.size(14.dp).semantics { contentDescription = running },
-                            strokeWidth = 1.5.dp,
-                        )
-                    }
-                    SessionIndicator.UNREAD -> StatusDot(Tone.Active)
-                    SessionIndicator.NONE -> Unit
-                }
+                SessionStatusMark(marks, listed.failed)
             }
-        }),
+        },
         colors = ListItemDefaults.colors(containerColor = Color.Transparent),
         modifier = modifier.sessionOrderKeys(move).forkStems(fork, MaterialTheme.colorScheme.outlineVariant)
             .padding(start = ForkIndent * (fork?.depth ?: 0))
@@ -241,7 +242,7 @@ internal fun SessionItem(
                 onLongClick = longPress.takeIf { managementActions.isNotEmpty() && move?.canDrag != true },
             )
             .semantics {
-                row.unreadStateDescription?.let { stateDescription = it }
+                if (marks.unread) row.unreadStateDescription?.let { stateDescription = it }
                 val primaryActions = managementActions.filter { action ->
                     action == SessionManagementAction.Stop || action == SessionManagementAction.Resume ||
                         action == SessionManagementAction.Archive || action == SessionManagementAction.Unarchive
@@ -256,6 +257,34 @@ internal fun SessionItem(
                 }
             },
     )
+}
+
+@Composable
+private fun SessionStatusMark(marks: SessionRowMarks, failed: Boolean) {
+    // One stable slot, with an opaque ring separating the unread badge from the symbol.
+    Box(Modifier.size(18.dp), contentAlignment = Alignment.Center) {
+        when {
+            marks.waiting -> Icon(Icons.Filled.PanTool, L10n.text("等待你处理"), Modifier.size(14.dp), tint = Tone.Attention.color())
+            marks.spinning -> CircularProgressIndicator(
+                Modifier.size(14.dp).semantics { contentDescription = L10n.text("运行中") },
+                strokeWidth = 1.5.dp,
+            )
+            marks.backgroundLabel != null ->
+                Icon(Icons.Outlined.Terminal, marks.backgroundLabel, Modifier.size(14.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        val tone = if (failed) Tone.Negative else Tone.Active
+        if (marks.unreadBadge) {
+            Box(
+                Modifier.align(Alignment.TopEnd).size(8.dp)
+                    .background(MaterialTheme.colorScheme.surface, CircleShape),
+                contentAlignment = Alignment.Center,
+            ) {
+                StatusDot(tone, size = 6.dp)
+            }
+        } else if (marks.unread) {
+            StatusDot(tone)
+        }
+    }
 }
 
 @Composable
@@ -301,3 +330,27 @@ private fun Modifier.forkStems(fork: ForkNode?, color: Color): Modifier = if (fo
 private val ForkIndent = 22.dp
 private val SessionAvatarSize = 28.dp
 internal val SessionTitleInset = 16.dp + SessionAvatarSize + 16.dp
+
+internal data class SessionRowMarks(
+    val unread: Boolean,
+    val waiting: Boolean,
+    val spinning: Boolean,
+    val backgroundLabel: String?,
+) {
+    val unreadBadge: Boolean get() = unread && (waiting || spinning || backgroundLabel != null)
+}
+
+internal fun ConversationListIndicator.rowMarks() = SessionRowMarks(
+    unread = unread,
+    waiting = activity == ConversationRunIndicator.WAITING,
+    spinning = activity == ConversationRunIndicator.RUNNING,
+    backgroundLabel = activity.backgroundLabel,
+)
+
+private val ConversationRunIndicator.backgroundLabel: String?
+    get() = when (this) {
+        ConversationRunIndicator.BACKGROUND_TASKS -> L10n.text("后台任务正在运行")
+        ConversationRunIndicator.SUBAGENTS -> L10n.text("子代理正在运行")
+        ConversationRunIndicator.BACKGROUND -> L10n.text("后台仍在运行")
+        else -> null
+    }

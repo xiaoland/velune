@@ -71,6 +71,12 @@ pub enum ComposerInputOperation {
         context: ComposerContextKey,
         content: ComposerInputContent,
     },
+    /// A side chat question has no shared draft: its client keeps the text, and only the
+    /// delivery outcome is recorded.
+    RegisterSideChatSubmission {
+        submission_id: String,
+        side_chat_id: String,
+    },
     BeginSubmission {
         submission_id: String,
     },

@@ -2,7 +2,8 @@
 """Turn a Mac app built elsewhere (GitHub CI) into this worktree's development build.
 
 CI signs ad-hoc and stamps the runner's own worktree scope. Rebind the bundle to this
-worktree's signing slot and sign it with the local identity; nothing is compiled.
+worktree's signing slot and sign it with the local identity; nothing is compiled. The
+launcher's window helper, unpacked beside the app, is kept for macos-dev.py to use.
 
 Usage: python3 scripts/adopt-macos-app.py <Velune Dev.app>
 """
@@ -36,6 +37,13 @@ def ad_hoc_code(bundle, main):
             yield path
 
 
+def keep_launcher_helper(source, workspace):
+    for helper in source.parent.glob("macos-dev-native-*"):
+        tools = workspace / "build-output/tools"
+        tools.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(helper, tools / helper.name)
+
+
 def adopt(source, workspace):
     macos_identity.validate_bundle(source, "development")
     certificate = signing_identity(os.environ)
@@ -59,6 +67,7 @@ def adopt(source, workspace):
         if destination.exists():
             shutil.rmtree(destination)
         bundle.rename(destination)
+    keep_launcher_helper(source, workspace)
     return destination
 
 

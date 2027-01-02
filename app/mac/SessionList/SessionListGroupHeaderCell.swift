@@ -40,6 +40,7 @@ import AppKit
         let symbols: [(ConversationListGroupStatus, String, NSColor)] = [
             (.listProblem, "exclamationmark.triangle.fill", .systemOrange),
             (.waiting, "hand.raised.fill", .systemOrange),
+            (.background, "terminal", .secondaryLabelColor),
             (.failed, "exclamationmark.circle.fill", .systemRed), (.unread, "circle.fill", .controlAccentColor),
         ]
         for (signal, symbol, color) in symbols {

@@ -103,6 +103,7 @@ pub(super) fn operation_id(operation: &ComposerInputOperation) -> Option<&str> {
     match operation {
         RegisterSubmission { registration } => Some(&registration.submission_id),
         RegisterEditSubmission { submission_id, .. }
+        | RegisterSideChatSubmission { submission_id, .. }
         | BeginSubmission { submission_id }
         | ResolveSubmission { submission_id, .. }
         | QuerySubmission { submission_id, .. }
@@ -374,6 +375,21 @@ impl Stored {
             .collect();
         record.retained_input_id = Some(retained.clone());
         self.retain_draft(retained, content, Some(context), false);
+        self.drafts.submissions.insert(id, record);
+        Ok(())
+    }
+
+    pub(super) fn register_side_chat_submission(
+        &mut self,
+        id: String,
+        side_chat_id: String,
+    ) -> Result<(), Error> {
+        if self.drafts.submissions.contains_key(&id) {
+            return Err(Failure::new(FailureClass::Stale, "发送标识已登记或已结清").into());
+        }
+        self.admit_submission(&id)?;
+        let mut record = DeliveryRecord::tombstone(Status::Registered);
+        record.conversation_id = Some(side_chat_id);
         self.drafts.submissions.insert(id, record);
         Ok(())
     }

@@ -91,7 +91,12 @@ jobs:
         run: |
           set -euo pipefail
           app=$(python3 scripts/build-support.py verify-macos-build | python3 -c 'import json, sys; print(json.load(sys.stdin)["app"])')
-          ditto -c -k --sequesterRsrc --keepParent "$app" "$RUNNER_TEMP/velune-macos-dev.zip"
+          package="$RUNNER_TEMP/velune-macos-dev"
+          mkdir "$package"
+          ditto "$app" "$package/$(basename "$app")"
+          helper=scripts/macos-dev-native.swift
+          xcrun --sdk macosx swiftc -O "$helper" -o "$package/macos-dev-native-$(shasum -a 256 "$helper" | cut -d ' ' -f 1)"
+          ditto -c -k --sequesterRsrc "$package" "$RUNNER_TEMP/velune-macos-dev.zip"
       - uses: actions/upload-artifact@v4
         if: matrix.platform == 'macos'
         with:
@@ -123,7 +128,7 @@ jobs:
           checks=(
             editor experience appkit-bootstrap wave4-settings fork-tree
             composer admission outgoing-submissions late-send-echo
-            mark-read-evidence mark-read-common aggregated-list
+            mark-read-evidence mark-read-common aggregated-list interactions
           )
           failed=0
           for check in "${checks[@]}"; do

@@ -200,8 +200,12 @@ import VeluneBindings
             body.topAnchor.constraint(equalTo: document.topAnchor),
             body.bottomAnchor.constraint(equalTo: document.bottomAnchor)
         ])
-        bodyHeight = scroll.heightAnchor.constraint(equalToConstant: maximumBodyHeight)
-        bodyHeight?.isActive = true
+        // The form is as tall as its content and scrolls past the cap. Below window-resize priority,
+        // so a long form never grows the window.
+        let fitting = scroll.heightAnchor.constraint(equalTo: document.heightAnchor)
+        fitting.priority = NSLayoutConstraint.Priority(490)
+        bodyHeight = scroll.heightAnchor.constraint(lessThanOrEqualToConstant: max(64, maximumBodyHeight))
+        NSLayoutConstraint.activate([fitting, bodyHeight].compactMap { $0 })
         if case .approval(_, let detail, _, _) = interaction.kind {
             if !detail.isEmpty {
                 // Only the runtime’s fallback prompts are UI copy. Commands and arguments stay verbatim.
@@ -217,7 +221,6 @@ import VeluneBindings
                 scroll.isHidden = true
             }
         }
-        updateBodyHeight()
     }
 
     private func configureActions() -> NSStackView {
@@ -322,12 +325,7 @@ import VeluneBindings
     }
 
     private func updateBodyHeight() {
-        let cap = max(64, maximumBodyHeight)
-        if case .approval(_, let detail, _, _) = interaction.kind {
-            bodyHeight?.constant = min(cap, max(32, CGFloat(detail.split(separator: "\n", omittingEmptySubsequences: false).count) * 18 + 12))
-        } else {
-            bodyHeight?.constant = cap
-        }
+        bodyHeight?.constant = max(64, maximumBodyHeight)
     }
 
     @objc private func takeKeyboard() {

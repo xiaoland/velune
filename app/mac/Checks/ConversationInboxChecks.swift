@@ -148,6 +148,19 @@ import VeluneBindings
     precondition(!shown("agent") && !shown("automation"))
     precondition(Set(model.sections.flatMap { $0.contentRows ?? [] }.filter { $0.conversation.id == "prompt" }.map(\.id)).count == 2,
                  "同一会话在两个组里须是两个独立的行")
+    var backgroundOnly = active("background", .idle)
+    backgroundOnly.running = true
+    backgroundOnly.backgroundRunning = true
+    backgroundOnly.subagentsRunning = true
+    var backgroundRows = localRows
+    backgroundRows[4].unread = true
+    backgroundRows[4].status = .unread
+    local.applyList(snapshot(local, backgroundRows))
+    setActivity(local, [localActivity[0], localActivity[1], backgroundOnly])
+    wait("仅后台且未读的会话同时位于进行中和待验收") {
+        ids(.running).contains("background") && ids(.review).contains("background")
+    }
+    local.applyList(snapshot(local, localRows))
     setActivity(local, [active("prompt", .running), active("child", .running, parent: "background")])
     wait("等待结束后离开需处理，仍在进行中") { !ids(.attention).contains("prompt") && ids(.running).contains("prompt") }
     precondition(model.rowID(device: devices[0], conversationID: "prompt").flatMap(model.target)?.conversation.id == "prompt",

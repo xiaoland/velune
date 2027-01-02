@@ -126,6 +126,7 @@ extension ComposerContext {
             return tab.prepareContinuationIfNeeded(using: composer, target: requested, afterProviderRejection: true,
                                                    ignoreDailyLimit: ignoreDailyLimit)
         }
+        if usesLocalInput { request.onAccepted = { submitted.clearIfUnchanged() } }
         let admission = store.submit(request, via: .send(input: composer)) { outcome in
             if usesLocalInput, case .accepted = outcome { submitted.clearIfUnchanged() }
         }

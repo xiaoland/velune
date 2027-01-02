@@ -132,6 +132,7 @@ pub(super) fn tracked_id(command: &Command) -> Option<&str> {
         | Command::EditSendQueue { submission_id, .. }
         | Command::SteerTurn { submission_id, .. }
         | Command::EditMessage { submission_id, .. }
+        | Command::SendSideChat { submission_id, .. }
         | Command::QueueHandoffSummary { submission_id, .. } => submission_id.as_deref()?,
         _ => return None,
     };
@@ -145,7 +146,8 @@ fn status(result: &Result<ApplicationReply, Failure>) -> Status {
             Response::SendTurn(result)
             | Response::EditSendQueue(result)
             | Response::SteerTurn(result)
-            | Response::EditMessage(result) => FirstTurnOutcome::of_result(result.clone()),
+            | Response::EditMessage(result)
+            | Response::SendSideChat(result) => FirstTurnOutcome::of_result(result.clone()),
             Response::QueueHandoffSummary(_) => return Status::Accepted,
             _ => return Status::Unknown,
         },
@@ -221,6 +223,7 @@ fn conversation_id(command: &Command) -> Option<String> {
         | Command::QueueHandoffSummary {
             conversation_id, ..
         } => Some(conversation_id.clone()),
+        Command::SendSideChat { side_chat_id, .. } => Some(side_chat_id.clone()),
         _ => None,
     }
 }
@@ -344,11 +347,29 @@ impl Owner {
     ) -> bool {
         let view = delivery.view.clone();
         let context = delivery.context.clone();
-        let prior = self
+        let mut prior = self
             .application
             .composer
             .submission_receipt(&id)
             .map(|receipt| receipt.status);
+        // The host registers a side chat question on arrival. A client that already asked
+        // about this ID sealed it, so a late command still cannot run.
+        if prior.is_none()
+            && let Command::SendSideChat { side_chat_id, .. } = command
+        {
+            if let Err(error) = self.composer_operation(
+                &view,
+                &context,
+                ComposerInputOperation::RegisterSideChatSubmission {
+                    submission_id: id.clone(),
+                    side_chat_id: side_chat_id.clone(),
+                },
+            ) {
+                let _ = delivery.reply.send(Err(not_sent_after(error)));
+                return false;
+            }
+            prior = Some(Status::Registered);
+        }
         let Some(prior) = prior else {
             let queried = self.composer_operation(
                 &view,

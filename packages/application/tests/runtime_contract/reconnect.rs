@@ -99,7 +99,10 @@ pub(super) fn reconnect(runtime: &Runtime) {
         if reopen {
             reopen_with_output(&peer);
         } else {
-            assert!(lost.actions.can_send);
+            // The turn can settle one snapshot before the dead connection is released.
+            peer.snapshot_when("disconnected conversation can continue", |s| {
+                s.actions.can_send
+            });
         }
         let next = peer.start_turn(CONTINUE);
         assert_ne!(next["pid"], first["pid"]);

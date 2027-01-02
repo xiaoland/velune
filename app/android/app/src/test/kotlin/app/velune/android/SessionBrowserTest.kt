@@ -8,6 +8,8 @@ import app.velune.bindings.application.ConversationListFailure
 import app.velune.bindings.application.ConversationGroupSignals
 import app.velune.bindings.application.FailureClass
 import app.velune.bindings.application.DeliveredMessage
+import app.velune.bindings.application.ConversationListIndicator
+import app.velune.bindings.application.ConversationRunIndicator
 import app.velune.bindings.application.ConversationActivityFact
 import app.velune.bindings.application.ConversationActivity
 import app.velune.bindings.application.ConversationMenuAction
@@ -695,20 +697,37 @@ class SessionBrowserTest {
         )
         assertEquals(signals(1, 2, 1, 1), section.signals)
         assertEquals("1 个会话等待你处理，2 个正在运行，1 个未读的失败会话，1 个未读", foldedGroupSignalLabel(section.signals!!))
+        val background = signals(0, 0, 0, 1).copy(backgroundRunning = 2u)
+        assertEquals("2 个会话后台仍在运行，1 个未读", foldedGroupSignalLabel(background))
         assertNull(foldedGroupSignalLabel(signals(0, 0, 0, 0)))
         assertNull(section.copy(pages = listOf(SessionGroupPage(SessionGroupId("a", key), group(key, 3, 0, folded = true)))).signals)
     }
 
-    @Test fun runningOrWaitingOutranksUnreadInTheTrailingIndicator() {
-        val unread = listed("a", unread = true)
-        assertEquals(SessionIndicator.UNREAD, row(unread).trailingIndicator)
-        assertEquals(SessionIndicator.RUNNING, row(unread).copy(active = fact("codex", "a")).trailingIndicator)
-        assertEquals(SessionIndicator.WAITING, row(unread).copy(active = fact("codex", "a", attentionCount = 1u)).trailingIndicator)
-        assertEquals(SessionIndicator.RUNNING, row(listed("b")).copy(active = fact("codex", "b")).trailingIndicator)
-        assertEquals(SessionIndicator.NONE, row(listed("c")).trailingIndicator)
-        val staleActive = listed("d").copy(status = ConversationActivityStatus.ACTIVE)
-        assertEquals("a stale host row status must not substitute for the current activity fact",
-            SessionIndicator.NONE, row(staleActive).trailingIndicator)
+    @Test fun backgroundAndWaitingUseUnreadBadgesWithoutSpinning() {
+        val background = ConversationListIndicator(ConversationRunIndicator.BACKGROUND_TASKS, true).rowMarks()
+        assertTrue("background and unread must share one slot as icon and badge", background.unreadBadge)
+        assertFalse(background.spinning)
+        assertFalse(background.waiting)
+        assertEquals("后台任务正在运行", background.backgroundLabel)
+        assertEquals("子代理正在运行", ConversationListIndicator(ConversationRunIndicator.SUBAGENTS, false).rowMarks().backgroundLabel)
+        assertEquals("后台仍在运行", ConversationListIndicator(ConversationRunIndicator.BACKGROUND, false).rowMarks().backgroundLabel)
+        assertEquals(SessionRowMarks(false, false, true, null),
+            ConversationListIndicator(ConversationRunIndicator.RUNNING, false).rowMarks())
+        assertEquals(SessionRowMarks(false, true, false, null),
+            ConversationListIndicator(ConversationRunIndicator.WAITING, false).rowMarks())
+        val waiting = ConversationListIndicator(ConversationRunIndicator.WAITING, true).rowMarks()
+        assertTrue(waiting.waiting && waiting.unreadBadge)
+        assertFalse(waiting.spinning)
+        val unreadOnly = ConversationListIndicator(ConversationRunIndicator.NONE, true).rowMarks()
+        assertTrue(unreadOnly.unread)
+        assertFalse(unreadOnly.unreadBadge)
+        val manageable = row(listed("a", unread = true)).copy(active = fact("codex", "a").copy(
+            ownRunning = false, backgroundRunning = true, canStopBackground = true,
+        ))
+        assertEquals(ConversationActivityStatus.UNREAD, manageable.menuTarget().status)
+        assertTrue(manageable.menuTarget().activity?.canStopBackground == true)
+        assertNull(manageable.menuTarget().activity?.stopTarget)
+        assertEquals(ConversationMenuAction.STOP_BACKGROUND, SessionManagementAction.StopBackground.command)
     }
 
     @Test

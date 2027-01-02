@@ -129,6 +129,7 @@ impl VeluneApplication {
         )
     }
 
+    #[uniffi::method(default(submission_id = None))]
     pub fn send_side_chat_cancellable(
         &self,
         side_chat_id: String,
@@ -136,11 +137,13 @@ impl VeluneApplication {
         selection: Option<ModelSelection>,
         turn: ComposedTurn,
         cancellation: Arc<VeluneSendCancellation>,
+        submission_id: Option<String>,
     ) -> Result<SnapshotResult, BindingError> {
         request!(
             self,
             "send_side_chat",
             SendSideChat {
+                submission_id,
                 side_chat_id,
                 target_runtime_id,
                 selection,

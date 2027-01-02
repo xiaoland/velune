@@ -29,6 +29,7 @@ impl Application {
                 },
             )?),
             Activity::SendSideChat {
+                submission_id: _,
                 side_chat_id,
                 target_runtime_id,
                 selection,

@@ -512,6 +512,13 @@ domains::command_domains! {
             permission_mode: Option<String>,
         },
         SendSideChat {
+            #[serde(
+                default,
+                rename = "submissionId",
+                skip_serializing_if = "Option::is_none"
+            )]
+            #[uniffi(default = None)]
+            submission_id: Option<String>,
             side_chat_id: String,
             target_runtime_id: String,
             selection: Option<ModelSelection>,

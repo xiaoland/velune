@@ -1,4 +1,5 @@
 use super::*;
+use crate::work::BackgroundWorkKind;
 
 impl NativeSession {
     pub fn withdraw_unwritten_input(&mut self) {
@@ -43,6 +44,7 @@ impl NativeSession {
                             .map(|id| format!("{runtime_id}:{id}")),
                         conversation_id: Some(format!("{runtime_id}:{thread}")),
                         state: entry.state,
+                        kind: BackgroundWorkKind::Subagent,
                     })
                     .chain(self.codex.terminals.active_work())
                     .collect()
@@ -60,6 +62,12 @@ impl NativeSession {
                                 .as_deref()
                                 .and_then(|id| self.claude_agent_parent(id)),
                             conversation_id: task.conversation_id.clone(),
+                            kind: match task.kind.as_str() {
+                                "local_agent" => BackgroundWorkKind::Subagent,
+                                _ if task.conversation_id.is_some() => BackgroundWorkKind::Subagent,
+                                "local_bash" | "local_workflow" => BackgroundWorkKind::Task,
+                                _ => BackgroundWorkKind::Unknown,
+                            },
                             state: if task.status == BackgroundTaskStatus::Stopping {
                                 BackgroundState::Stopping
                             } else {

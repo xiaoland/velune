@@ -17,6 +17,7 @@ struct BrowserLoadedListProjection {
     struct Section {
         let group: ConversationGroup
         let rows: [ListedConversation]
+        let signalsLoadedOnly: UInt32?
     }
 
     let revision: Revision
@@ -70,12 +71,12 @@ extension ConversationBrowserModel {
                     row.group = section.group.key
                     return row
                 }
-                return .init(group: section.group, rows: rows)
+                return .init(group: section.group, rows: rows, signalsLoadedOnly: section.signalsLoadedOnly)
             }
             input.intent = key
             loadedListProjection = input
         }
-        return input.sections.map { DeviceSection(browser: self, group: $0.group, projectedRows: $0.rows) }
+        return input.sections.map { DeviceSection(browser: self, group: $0.group, projectedRows: $0.rows, signalsLoadedOnly: $0.signalsLoadedOnly) }
     }
 
     private func makeLoadedWindow(_ rows: [ListedConversation], sourceGroups: [String: [ConversationGroupKey]]) -> LoadedConversationWindow {

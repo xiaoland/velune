@@ -257,17 +257,17 @@ impl CoreRuntime {
     }
 
     fn render_browse_row(&self, row: &BrowseRow<'_>) -> ListedConversation {
-        let running = self
-            .observed_activity_facts()
+        let activity = self.observed_activity_facts();
+        let fact = activity
             .iter()
-            .any(|activity| activity.running && activity.conversation_id == row.conversation.id);
-        self.render_browse_row_with_running(row, running)
+            .find(|activity| activity.conversation_id == row.conversation.id);
+        self.render_browse_row_with_activity(row, fact)
     }
 
-    fn render_browse_row_with_running(
+    fn render_browse_row_with_activity(
         &self,
         row: &BrowseRow<'_>,
-        running: bool,
+        activity: Option<&crate::ConversationActivityFact>,
     ) -> ListedConversation {
         let summary = &row.source.summary;
         let mut conversation = summary.projected();
@@ -285,13 +285,7 @@ impl CoreRuntime {
             positions: row.positions,
             pinned: row.pinned,
             unread: row.unread,
-            status: if running {
-                velune_application_api::ConversationActivityStatus::Active
-            } else if row.unread {
-                velune_application_api::ConversationActivityStatus::Unread
-            } else {
-                velune_application_api::ConversationActivityStatus::Read
-            },
+            status: velune_application_api::conversation_activity_status(activity, row.unread),
             archived: row.archived,
             moved: row.moved,
             failed: !row.archived && self.failure_unhandled(summary),

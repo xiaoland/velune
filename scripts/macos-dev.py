@@ -138,28 +138,22 @@ def native_helper():
     private_directory(runtime_directory)
     directory = runtime_directory / "tools"
     private_directory(directory)
-    executable = directory / "macos-dev-native"
-    record = directory / "macos-dev-native.build.json"
+    # The source hash names the helper, so a build from CI and a local one are interchangeable.
+    name = "macos-dev-native-" + hashlib.sha256(source.read_bytes()).hexdigest()
+    executable = directory / name
+    prebuilt = ROOT / "build-output/tools" / name
     with FileLock(directory / "macos-dev-native.lock"):
-        inputs = {"sourceHash": hashlib.sha256(source.read_bytes()).hexdigest(),
-                  "swiftc": run(["xcrun", "swiftc", "--version"]),
-                  "sdkVersion": run(["xcrun", "--sdk", "macosx", "--show-sdk-version"]),
-                  "sdkPath": run(["xcrun", "--sdk", "macosx", "--show-sdk-path"])}
-        try:
-            cached = read_private_json(record)
-        except (OSError, ValueError, LauncherError):
-            cached = None
-        if (cached == inputs and not executable.is_symlink() and executable.is_file()
-                and os.access(executable, os.X_OK)):
+        if not executable.is_symlink() and executable.is_file() and os.access(executable, os.X_OK):
             return executable
         descriptor, temporary = tempfile.mkstemp(prefix=".macos-dev-native-", dir=directory)
         os.close(descriptor)
         try:
-            run(["xcrun", "swiftc", "-O", "-sdk", inputs["sdkPath"], source,
-                 "-o", temporary], timeout=120)
+            if prebuilt.is_file():
+                shutil.copyfile(prebuilt, temporary)
+            else:
+                run(["xcrun", "--sdk", "macosx", "swiftc", "-O", source, "-o", temporary], timeout=120)
             os.chmod(temporary, 0o700)
             os.replace(temporary, executable)
-            private_json(record, inputs)
         finally:
             if os.path.exists(temporary):
                 os.unlink(temporary)

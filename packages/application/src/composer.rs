@@ -578,6 +578,10 @@ impl ComposerInputs {
                 self.resolve_content_attachments(&mut content)?;
                 next.register_edit_submission(submission_id, context, content)?;
             }
+            Op::RegisterSideChatSubmission {
+                submission_id,
+                side_chat_id,
+            } => next.register_side_chat_submission(submission_id, side_chat_id)?,
             Op::BeginSubmission { submission_id } => next.begin_submission(&submission_id)?,
             Op::ResolveSubmission {
                 submission_id,

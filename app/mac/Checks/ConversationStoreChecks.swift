@@ -64,7 +64,11 @@ extension ConversationStore {
         store.checkAccess.isLoading = busy
         if busy, replying, let conversationID = store.loadedConversationID, let request = store.pendingInteractions.first {
             store.checkAccess.interactionReplyInFlight = (InteractionDraftKey(conversationID: conversationID, interactionID: request.id), "正在提交回答", UUID(), request)
-        } else { store.checkAccess.interactionReplyInFlight = nil }
+            store.checkAccess.replyAttempt = store.checkAccess.interactionReplyInFlight?.attempt
+        } else {
+            store.checkAccess.interactionReplyInFlight = nil
+            store.checkAccess.replyAttempt = nil
+        }
     }
     static func checkInteractionVisualFailure(_ store: ConversationStore, _ id: String, _ detail: String) {
         precondition(store.isPreview)

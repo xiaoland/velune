@@ -58,6 +58,7 @@ import VeluneBindings
             addSubview(view)
         }
         status.identifier = .init("conversation-list-status")
+        activity.identifier = .init("conversation-list-activity")
         sideIcon.identifier = .init("conversation-list-side-chat")
         sideIcon.image = SideChatIcon.image
         sideIcon.toolTip = L10n.text("临时侧聊")
@@ -113,15 +114,16 @@ import VeluneBindings
         archiveButton.identifier = .init("conversation-list-archive")
         needsLayout = true
         needsDisplay = true
+        let indicator = data.activity.indicator
         let symbol: String? = if data.request != nil { data.requestRunning ? "arrow.triangle.2.circlepath" : "clock" }
-            else if data.activity.waiting { "hand.raised.fill" } else { nil }
+            else { indicator.staticSymbol }
         activity.image = symbol.flatMap { NSImage(systemSymbolName: $0, accessibilityDescription: nil) }
-        activity.contentTintColor = data.request == nil ? .systemOrange : .secondaryLabelColor
-        activity.toolTip = data.request.map { data.requestRunning ? L10n.text("正在{value}", $0) : L10n.text("已排队：{value}", $0) } ?? (data.activity.waiting ? L10n.text("等待你处理") : nil)
+        activity.contentTintColor = data.request == nil && indicator == .waiting ? .systemOrange : .secondaryLabelColor
+        activity.toolTip = data.request.map { data.requestRunning ? L10n.text("正在{value}", $0) : L10n.text("已排队：{value}", $0) } ?? (symbol == nil ? nil : indicator.label)
         activity.isHidden = symbol == nil
-        let running = data.request == nil && !data.activity.waiting && data.activity.running
+        let running = data.request == nil && indicator == .running
         progress.isHidden = !running
-        progress.toolTip = data.activity.runningLabel
+        progress.toolTip = indicator.label
         if running { progress.startAnimation(nil) } else { progress.stopAnimation(nil) }
         setAccessibilityLabel(data.title)
         let location = data.subtitle ?? data.sourceName.map { L10n.text("执行设备：{value}", $0) }
@@ -176,7 +178,7 @@ import VeluneBindings
         if !sideIcon.isHidden { leading += sideIcon.intrinsicContentSize.width + iconSpacing }
         let read = hovering && data.canMarkRead
         let archive = hovering && data.canArchive
-        let activityWidth: CGFloat = activity.isHidden && progress.isHidden ? 0 : slot
+        let activityWidth: CGFloat = slot
         let minimumTitleWidth = ceil(title.font!.pointSize * 3)
         let spare = right - leading - activityWidth - minimumTitleWidth
         let compact = read && archive && spare < 2 * slot
@@ -196,6 +198,7 @@ import VeluneBindings
         place(readButton)
         place(activity, width: 12, height: 14)
         place(progress, width: 13, height: 13)
+        if activity.isHidden && progress.isHidden { right -= slot }
         // Use the same text alignment edge as the Auto Layout group header.
         let x = leading - title.alignmentRectInsets.left
         let width = max(0, right - x)

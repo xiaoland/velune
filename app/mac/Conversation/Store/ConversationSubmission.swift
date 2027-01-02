@@ -83,8 +83,12 @@ extension ConversationStore {
         guard let transport else { recordProblem(L10n.text("本地核心未配置")); return false }
         let cancellation = VeluneSendCancellation()
         let pending = PendingDelivery(.send(cancellation))
-        let submission = submissionID(tracking: input != nil && !isSideChat)
-        let register = isSideChat ? nil : input.flatMap { device.composerInputs.prepareSubmission(submission, model: $0, in: conversationID) }
+        let submission = submissionID(tracking: input != nil)
+        // A side chat question stays in its own input until accepted; only the outcome is tracked.
+        let register = input.flatMap {
+            isSideChat ? device.composerInputs.prepareSubmissionCheck(submission)
+                : device.composerInputs.prepareSubmission(submission, model: $0, in: conversationID)
+        }
         if input != nil, !isSideChat, register == nil { return false }
         let creating = isDraft && !isSideChat
         let runtimeKind = creating ? device.runtimeInstances.first(where: { $0.id == target })?.typeId : nil
@@ -126,7 +130,7 @@ extension ConversationStore {
             finishDelivery(pending)
             if register != nil, case .failure = result {
                 consumeTrackedFailure(submission, result: result, conversationID: conversationID, createdID: ticket.createdID,
-                                      onNotSent: request.onNotSent, completion: completion)
+                                      onNotSent: request.onNotSent, onAccepted: request.onAccepted, completion: completion)
                 return
             }
             let outcome = settleSubmission(submission, result: result, conversationID: conversationID, createdID: ticket.createdID)
@@ -166,7 +170,7 @@ extension ConversationStore {
         }, reportsFailure: register == nil) { [weak self] value in
             self?.applySnapshotResult(value, scope: ticket.scope)
         }
-        if started, register != nil, let input { device.composerInputs.stageSubmission(submission, model: input, in: conversationID) }
+        if started, !isSideChat, register != nil, let input { device.composerInputs.stageSubmission(submission, model: input, in: conversationID) }
         return started
     }
 
@@ -249,6 +253,7 @@ extension ConversationStore {
     /// A failed call does not prove the message was lost, so the failure is reported only once its receipt settles.
     private func consumeTrackedFailure(_ id: String, result: Result<SnapshotResult, Error>, conversationID: String,
                                        createdID: String? = nil, onNotSent: ((Error) -> Bool)? = nil,
+                                       onAccepted: (() -> Void)? = nil,
                                        completion: @escaping (MessageSubmission.Outcome) -> Void) {
         guard case .failure(let error) = result else { return }
         let work = ProblemWork.current
@@ -262,6 +267,7 @@ extension ConversationStore {
             let destination = receipt.conversationId ?? createdID ?? conversationID
             switch receipt.status {
             case .accepted:
+                onAccepted?()
                 self?.requestProjectionResync()
                 self?.recordAcceptance()
                 device.clearActivityProblem("submission:\(id)", work: work)

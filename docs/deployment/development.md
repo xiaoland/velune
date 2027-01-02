@@ -69,7 +69,7 @@ Mac 开发版和 Apple Silicon 上的 iOS 模拟器 Debug 包使用 Clang 缓存
 
 本机开发版和日常版使用钥匙串中有效的 Apple Development 身份签名，应用、动态库和内置助手使用同一个证书。自动选择先按签名主体排序，再按 SHA-1 排序，以便同一主体的证书续期时延续签名身份。需要指定证书时，用 `security find-identity -v -p codesigning` 查看候选，在本机环境中设定 `VELUNE_CODESIGN_IDENTITY` 为所选证书的 40 位 SHA-1。缺少有效身份时，在 Xcode 的 Settings > Accounts > Manage Certificates 检查证书与本机私钥。证书或对应用的系统授权发生变化时，以 macOS 的实际提示为准。GitHub Actions 的无证书验收与发布流程显式使用 ad-hoc。
 
-不在本机编译也能运行开发版。`PR native consumers` 会上传 `velune-macos-dev`，保留 7 天。用 `gh run download <run> -n velune-macos-dev` 下载，以 `ditto -x -k` 解压，再运行 `python3 scripts/adopt-macos-app.py <应用路径>`。脚本把应用绑定到当前工作树的签名槽位，用本机身份重签后放到开发构建的位置，随后照常用[启动器](../../scripts/macos-dev.py)启动。
+不在本机编译也能运行开发版。`PR native consumers` 会上传 `velune-macos-dev`，保留 7 天。用 `gh run download <run> -n velune-macos-dev` 下载，以 `ditto -x -k` 解压，再运行 `python3 scripts/adopt-macos-app.py <应用路径>`。脚本把应用绑定到当前工作树的签名槽位，用本机身份重签后放到开发构建的位置，并留下随包的启动器窗口工具，启动时不必再编译。之后照常用[启动器](../../scripts/macos-dev.py)启动。
 
 - **签名槽位**使用 `local.velune.development.dev1`、`local.velune.development.dev2`、`local.velune.development.dev3` 三个固定身份。`~/Library/Application Support/Velune/DevelopmentSigning/` 记录工作树和最近使用时间。优先复用原槽位，其次用未登记或原工作树已移除的空闲槽位，再回收最久未使用的空闲槽位。
 - 为避免**启动冲突**，分配与启动共用槽位锁，跳过正在使用的槽位。只剩正在构建或启动的槽位时等待。三个槽位都在运行时先退出一个实例。工作树移动或被回收槽位后先重建，移除工作树前用[启动器](../../scripts/macos-dev.py)退出实例。

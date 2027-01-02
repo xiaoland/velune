@@ -24,7 +24,7 @@ fn same_millisecond_agent_inputs_keep_their_order_and_cannot_answer_a_question()
     let mut bytes = vec![json!({"type":"turn_context","payload":{"turn_id":"kept"}})];
     for id in ["a", "b"] {
         let text = if id == "a" {
-            "选择颜色\n回答：蓝"
+            "选择颜色\n→ 蓝"
         } else {
             "second"
         };
@@ -163,14 +163,14 @@ fn only_a_confirmed_retry_can_change_an_interruption_without_new_items() {
 fn paged_parent_history_uses_the_native_author_even_when_input_was_listed_as_user() {
     let items = vec![
         json!({"turnId":"kept","item":{"id":"q","type":"agentMessage","text":"question","questions":[{"title":"选择颜色","options":["红","蓝"]}]}}),
-        json!({"turnId":"kept","item":{"id":"input","type":"userMessage","content":[{"type":"text","text":"选择颜色\n回答：蓝"}]}}),
+        json!({"turnId":"kept","item":{"id":"input","type":"userMessage","content":[{"type":"text","text":"选择颜色\n→ 蓝"}]}}),
     ];
     let turns = vec![json!({"id":"kept","status":"completed"})];
     let records = [
         json!({"type":"turn_context","payload":{"turn_id":"older"}}),
         json!({"type":"inter_agent_communication","payload":{"id":"old","author":"/root/worker","recipient":"/root","content":"another task"}}),
         json!({"type":"turn_context","payload":{"turn_id":"kept"}}),
-        json!({"type":"response_item","payload":{"type":"agent_message","id":"input","author":"/root/worker","recipient":"/root","content":[{"type":"input_text","text":"选择颜色\n回答：蓝"}]}}),
+        json!({"type":"response_item","payload":{"type":"agent_message","id":"input","author":"/root/worker","recipient":"/root","content":[{"type":"input_text","text":"选择颜色\n→ 蓝"}]}}),
     ].iter().map(Value::to_string).collect::<Vec<_>>().join("\n");
     let metadata = json!({"thread":{"id":"parent"}});
     let rollout = read_rollout_turns(records.as_bytes(), Some(&HashSet::from(["kept"])), true);

@@ -540,7 +540,7 @@ mod async_question_tests {
         );
         assert_eq!(
             velune_agent_runtime::native::codex_question_reply_text(&text).unwrap(),
-            "Choose\n回答：A\n\nDetails\n回答：my own answer"
+            "Choose\n→ A\n\nDetails\n→ my own answer"
         );
         assert!(
             async_answer_text(

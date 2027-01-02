@@ -406,7 +406,7 @@ fn restored_question_answers_with_the_recorded_native_model_without_a_velune_sen
     );
     assert_eq!(
         velune_agent_runtime::native::codex_question_reply_text(sent).unwrap(),
-        "Synthetic question\n回答：Synthetic answer"
+        "Synthetic question\n→ Synthetic answer"
     );
     assert!(fixture.answer().is_err());
     assert_eq!(

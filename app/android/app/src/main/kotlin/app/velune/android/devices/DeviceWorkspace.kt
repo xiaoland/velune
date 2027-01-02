@@ -414,6 +414,17 @@ class DeviceWorkspace internal constructor(
             invalidateList()
             return
         }
+        if (action == SessionManagementAction.StopBackground) {
+            withManagementList {
+                val current = requireMenuTarget(row, action)
+                val fact = checkNotNull(current.active)
+                hub.requests.call(peer, NativeOperation.CANCEL, fact.conversationId) {
+                    it.stopSubAgents(fact.contextRuntimeId, fact.conversationId)
+                }
+                invalidateList()
+            }
+            return
+        }
         if (action == SessionManagementAction.Resume) {
             withManagementList {
                 val current = requireMenuTarget(row, action)

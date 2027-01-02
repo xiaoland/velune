@@ -162,7 +162,7 @@ extension DeviceStore {
                      && !store.executionEnvironments.isEmpty && !store.runtimeTypes.isEmpty
                      && controller.detail != nil, "会话读取失败时仍需挂载真实代理页")
         let model = ConversationWindowModel(application: store, kind: .workspace)
-        let snapshot = SessionListSnapshot(window: model, sections: model.aggregated.sections, key: false)
+        let snapshot = SessionListSnapshot(window: model, sections: model.aggregated.sections)
         precondition(!snapshot.items.contains { if case .deviceError = $0.content { return true }; return false })
         let committed = Date().addingTimeInterval(5)
         while !store.problems.contains(where: { store.directory.problem?.references($0) == true }), Date() < committed {

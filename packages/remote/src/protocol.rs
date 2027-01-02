@@ -5,7 +5,7 @@ pub use velune_application_api::RequestId;
 use velune_application_api::{ApplicationReply, ClientViewId, Command, ExecutionContext, Failure};
 
 pub const PROTOCOL_VERSION: u16 = 3;
-pub(crate) const APPLICATION_WIRE_VERSION: u16 = 64;
+pub(crate) const APPLICATION_WIRE_VERSION: u16 = 65;
 pub(crate) const MAX_SUBMIT_WAIT_MS: u16 = 3_000;
 pub(crate) const MAX_QUERY_WAIT_MS: u16 = 10_000;
 pub const MAX_FRAME_BYTES: usize = 32 * 1024 * 1024;

@@ -1,4 +1,5 @@
 use super::*;
+use crate::work::BackgroundWorkKind;
 use std::time::Instant;
 
 const LIST_METHOD: &str = "thread/backgroundTerminals/list";
@@ -57,6 +58,7 @@ impl Terminals {
             .map(|task| BackgroundTask {
                 parent_conversation_id: None,
                 conversation_id: None,
+                kind: BackgroundWorkKind::Task,
                 state: match task.status {
                     BackgroundTaskStatus::Stopping => BackgroundState::Stopping,
                     _ => BackgroundState::Running,

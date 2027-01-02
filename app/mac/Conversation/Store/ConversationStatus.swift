@@ -76,7 +76,18 @@ extension ConversationStore {
     }
     var tabIsRunning: Bool {
         if isSideChat { return executionStarting || isGenerating }
-        return executionStarting || selectedConversationID.map(device.isConversationRunning) == true
+        return executionStarting || selectedConversationID.flatMap { device.activityFacts[$0] }?.ownRunning == true
+    }
+    func tabListIndicator(status: ConversationActivityStatus) -> ConversationListIndicator {
+        let fact = isSideChat ? nil : selectedConversationID.flatMap { device.activityFacts[$0] }
+        var indicator = conversationListIndicator(activity: fact, status: status)
+        if isSideChat {
+            if tabIsWaiting { indicator.activity = .waiting }
+            else if tabIsRunning { indicator.activity = .running }
+        } else if executionStarting && indicator.activity != .waiting {
+            indicator.activity = .running
+        }
+        return indicator
     }
     var tabIsWaiting: Bool {
         if isSideChat { return !pendingInteractions.isEmpty }

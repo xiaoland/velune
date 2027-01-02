@@ -275,16 +275,20 @@ private struct TabItem: View {
         let id = tab.target.conversation
         let listed = id.flatMap { browser?.listed($0) }
         let active = selected && (focused || !split)
+        let activity = id.flatMap { browser?.activity($0, status: listed?.status ?? .read) }
         HStack(spacing: 6) {
             Group {
-                if let id, browser?.isWaiting(id) == true {
+                if activity?.indicator == .waiting {
                     Image(systemName: "hand.raised.fill").foregroundStyle(.orange).imageScale(.small)
-                } else if let id, browser?.isRunning(id) == true {
+                } else if activity?.indicator == .running {
                     ProgressView().controlSize(.mini)
+                } else if let label = activity?.indicator.label {
+                    Image(systemName: "terminal").foregroundStyle(.secondary).imageScale(.small).help(label)
                 } else if id == nil {
                     Image(systemName: "square.and.pencil").foregroundStyle(.secondary).imageScale(.small)
-                } else if let listed, listed.unread && !selected {
-                    Circle().fill(listed.failed ? Color.red : Color.accentColor).frame(width: 7, height: 7)
+                }
+                if activity?.unread == true {
+                    Circle().fill(listed?.failed == true ? Color.red : Color.accentColor).frame(width: 7, height: 7)
                 }
             }
             TabTitle(windowStore: windowStore, target: tab.target)

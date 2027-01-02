@@ -535,6 +535,7 @@ fn turn_and_credential_inputs(canary: &str, target: &str) -> Vec<(Command, bool)
         ),
         (
             Command::SendSideChat {
+                submission_id: None,
                 side_chat_id: target.into(),
                 target_runtime_id: target.into(),
                 selection: None,

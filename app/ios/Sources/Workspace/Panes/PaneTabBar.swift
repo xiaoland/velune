@@ -79,10 +79,15 @@ final class PaneTabBarView: UIView, UICollectionViewDelegate, UICollectionViewDr
         let selected: Bool
         let focused: Bool
         let status: Status?
+        var unreadBesideActivity = false
+        var failedUnread = false
 
         enum Status: String {
             case waiting = "等待答复"
             case running = "运行中"
+            case backgroundTasks = "后台任务正在运行"
+            case subagents = "子代理正在运行"
+            case background = "后台仍在运行"
             case draft = "新会话"
             case unread = "未读"
             case failed = "失败"
@@ -269,17 +274,29 @@ final class PaneTabBarView: UIView, UICollectionViewDelegate, UICollectionViewDr
 
     private func display(_ tab: WorkspaceTab, in group: PaneGroup, selected: Bool, focused: Bool) -> TabDisplay {
         let status: TabDisplay.Status?
+        var unreadBesideActivity = false
+        var failedUnread = false
         if let id = tab.target.conversation {
             let browser = controller.lists.browser(tab.target.peer)
-            if browser?.isWaiting(id) == true { status = .waiting }
-            else if browser?.isRunning(id) == true { status = .running }
-            else if browser?.listed(id)?.failed == true || controller.windowStore.existingModel(tab.target)?.openFailure != nil { status = .failed }
-            else if !selected, browser?.listed(id)?.unread == true { status = .unread }
-            else { status = nil }
+            let listed = browser?.listed(id)
+            let activity = browser?.activity(id, status: listed?.status ?? .read)
+            switch activity?.indicator ?? .none {
+            case .waiting: status = .waiting
+            case .running: status = .running
+            case .backgroundTasks: status = .backgroundTasks
+            case .subagents: status = .subagents
+            case .background: status = .background
+            case .none:
+                if activity?.unread == true { status = listed?.failed == true ? .failed : .unread }
+                else if controller.windowStore.existingModel(tab.target)?.openFailure != nil { status = .failed }
+                else { status = nil }
+            }
+            unreadBesideActivity = activity?.unread == true && status != .unread && status != .failed
+            failedUnread = unreadBesideActivity && listed?.failed == true
         } else {
             status = .draft
         }
-        return TabDisplay(title: controller.windowStore.tabTitle(tab, in: group), selected: selected, focused: focused, status: status)
+        return TabDisplay(title: controller.windowStore.tabTitle(tab, in: group), selected: selected, focused: focused, status: status, unreadBesideActivity: unreadBesideActivity, failedUnread: failedUnread)
     }
 
     func collectionView(_ collectionView: UICollectionView, didSelectItemAt path: IndexPath) {
@@ -483,6 +500,7 @@ final class PaneTabBarView: UIView, UICollectionViewDelegate, UICollectionViewDr
     private final class TabCell: UICollectionViewCell, UIPointerInteractionDelegate {
         private let title = UILabel()
         private let symbol = UIImageView()
+        private let unread = UIImageView()
         private let spinner = UIActivityIndicatorView(style: .medium)
         private let close = UIButton(type: .system)
         private var selectAction: (() -> Void)?
@@ -495,6 +513,8 @@ final class PaneTabBarView: UIView, UICollectionViewDelegate, UICollectionViewDr
             title.adjustsFontForContentSizeCategory = true
             title.lineBreakMode = .byTruncatingMiddle
             symbol.contentMode = .scaleAspectFit
+            unread.contentMode = .scaleAspectFit
+            unread.image = UIImage(systemName: "circle.fill", withConfiguration: UIImage.SymbolConfiguration(pointSize: 7))
             spinner.hidesWhenStopped = true
             spinner.transform = CGAffineTransform(scaleX: 0.7, y: 0.7)
             var config = UIButton.Configuration.plain()
@@ -505,7 +525,7 @@ final class PaneTabBarView: UIView, UICollectionViewDelegate, UICollectionViewDr
             close.useWorkspaceIconHover()
             close.accessibilityLabel = L10n.text("关闭标签页")
             close.addAction(UIAction { [weak self] _ in self?.closeAction?() }, for: .touchUpInside)
-            let stack = UIStackView(arrangedSubviews: [symbol, spinner, title, close])
+            let stack = UIStackView(arrangedSubviews: [symbol, spinner, unread, title, close])
             stack.alignment = .center
             stack.spacing = 5
             stack.translatesAutoresizingMaskIntoConstraints = false
@@ -554,6 +574,7 @@ final class PaneTabBarView: UIView, UICollectionViewDelegate, UICollectionViewDr
             switch display.status {
             case .waiting: image = "hand.raised.fill"; color = .systemOrange
             case .draft: image = "square.and.pencil"; color = .secondaryLabel
+            case .backgroundTasks, .subagents, .background: image = "terminal"; color = .secondaryLabel
             case .unread: image = "circle.fill"; color = tintColor
             case .failed: image = "exclamationmark.circle.fill"; color = .systemRed
             case .running, nil: image = nil; color = .clear
@@ -563,7 +584,10 @@ final class PaneTabBarView: UIView, UICollectionViewDelegate, UICollectionViewDr
             symbol.isHidden = image == nil
             if display.status == .running { spinner.startAnimating() } else { spinner.stopAnimating() }
             accessibilityLabel = display.title
-            accessibilityValue = display.status.map { L10n.text($0.rawValue) }
+            unread.tintColor = display.failedUnread ? .systemRed : tintColor
+            unread.isHidden = !display.unreadBesideActivity
+            accessibilityValue = [display.status.map { L10n.text($0.rawValue) },
+                                  display.unreadBesideActivity ? (display.failedUnread ? L10n.text("未读，上一轮失败") : L10n.text("未读")) : nil].compactMap { $0 }.joined(separator: L10n.text("，"))
             accessibilityTraits = display.selected ? [.button, .selected] : .button
         }
     }
