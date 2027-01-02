@@ -182,6 +182,7 @@ final class WorkspaceProjectionAttachmentController: EnvironmentSheetController 
         Task { [weak self] in
             guard let self else { return }
             defer { pending = false; rebuild() }
+            let problemWork = await ProblemWork.beginAsync(transport: store.transport)
             do {
                 switch try await store.attachWorkspaceProjection(attachment) {
                 case .attached(let updated, _): onSaved(updated); dismissSheet()
@@ -194,7 +195,7 @@ final class WorkspaceProjectionAttachmentController: EnvironmentSheetController 
                 case .approvalRequired(let detail): issue = .approval(detail)
                 }
             } catch {
-                if let problem = store.recordProblem(error, source: "attachWorkspaceProjection") {
+                if let problem = store.recordProblem(error, source: "attachWorkspaceProjection", work: problemWork) {
                     issue = .failure(problem.localizedDetail)
                 }
             }

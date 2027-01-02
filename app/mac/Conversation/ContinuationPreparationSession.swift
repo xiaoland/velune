@@ -170,9 +170,12 @@ import VeluneBindings
     }
     private func perform<T: Sendable>(_ operation: @escaping @Sendable () throws -> T,
                                      then: @escaping @MainActor (Result<T, Error>) -> Void) {
+        let transport = source?.transport
         DispatchQueue.global(qos: .userInitiated).async {
-            let result = Result { try operation() }
-            DispatchQueue.main.async { then(result) }
+            ProblemWork.run(transport: transport) {
+                let result = Result { try operation() }
+                ProblemWork.complete { then(result) }
+            }
         }
     }
     func start() {
@@ -242,18 +245,21 @@ import VeluneBindings
             return try operations.queue(request, summary)
         }) { [self] result in
             if let submissionID {
-                inputs?.observeSubmission(submissionID) { [weak source = source] receipt in
-                    guard let source, case .failure(let error) = result else { return }
+                let work = ProblemWork.current
+                inputs?.observeSubmission(submissionID) { [weak source = source, weak device = source?.device] receipt in
+                    guard let device, case .failure(let error) = result else { return }
                     switch receipt.status {
-                    case .accepted: source.requestProjectionResync()
-                    case .notSent: source.recordProblem(error, presentWindow: false)
+                    case .accepted:
+                        device.clearActivityProblem("submission:\(submissionID)", work: work)
+                        source?.requestProjectionResync()
+                    case .notSent: device.recordProblem(error, source: L10n.text("发送消息"), activityKey: "submission:\(submissionID)", presentWindow: false, work: work)
                     case .unknown:
-                        source.device.recordProblem(L10n.text("发送结果未知"), presentWindow: false)
+                        device.recordProblem(error, source: L10n.text("发送结果未知"), activityKey: "submission:\(submissionID)", presentWindow: false, work: work)
                     case .registered, .dispatching: break
                     }
                 }
-                if case .failure = result {
-                    source?.device.recordProblem(L10n.text("发送结果待核对；不会自动重发。"), presentWindow: false)
+                if case .failure(let error) = result {
+                    source?.device.recordProblem(error, source: L10n.text("发送结果未知"), activityKey: "submission:\(submissionID)", presentWindow: false, work: work)
                     close()
                     return
                 }

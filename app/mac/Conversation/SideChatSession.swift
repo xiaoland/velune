@@ -55,7 +55,7 @@ extension ConversationWindowModel {
                   device.sideChats[side.parentConversationId]?.sideChatId == side.sideChatId else { return }
             device.performOnQueue {
                 do { try transport.closeSideChat(sideChatID: side.sideChatId) }
-                catch { DispatchQueue.main.async { device.recordProblem(error, source: L10n.text("结束并删除侧聊")) } }
+                catch { ProblemWork.complete { device.recordProblem(error, source: L10n.text("结束并删除侧聊")) } }
             }
         }
     }

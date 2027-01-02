@@ -137,9 +137,9 @@ struct SavedComposerTarget: Codable, Equatable { var choices: ComposerTargetChoi
         guard let worker else { previewTargets[context] = choices; changes.send(); return }
         switch sync.outcome {
         case .saved(let update):
-            worker.queue.async { [weak self] in
+            worker.performProblemWork { [weak self] in
                 let result = Result { try worker.adopt(update) }
-                DispatchQueue.main.async {
+                ProblemWork.complete {
                     guard let self else { return }
                     self.targetFailures.remove(context)
                     if let dirty = self.targetDirty[context], dirty.choices == choices || dirty.revision == expectedRevision { self.targetDirty[context] = nil }
@@ -157,19 +157,27 @@ struct SavedComposerTarget: Codable, Equatable { var choices: ComposerTargetChoi
             device?.recordProblem(TransportError.rejected(detail), source: L10n.text("同步目标执行配置"), presentWindow: false)
         }
     }
+    private func targetProblemKey(_ context: ComposerContextKey) -> String {
+        switch context {
+        case .newConversation: return "composer-target:new"
+        case .conversation(let owner, let id): return "composer-target:\(owner.utf8.count):\(owner):\(id)"
+        }
+    }
+
     private func saveTarget(context: ComposerContextKey, choices: ComposerTargetChoices, baseline: UInt64?, policy: TargetWritePolicy, worker: ComposerInputWorker) {
         targetDirty[context] = .init(choices: choices, revision: baseline)
         changes.send()
-        worker.queue.async { [weak self] in
+        worker.performProblemWork { [weak self] in
             let result = Result { try worker.saveTarget(context: context, observed: baseline, choices: choices, policy: policy) }
-            DispatchQueue.main.async {
+            ProblemWork.complete {
                 guard let self else { return }
                 switch result {
                 case .success(let value):
+                    self.device?.clearActivityProblem(self.targetProblemKey(context))
                     self.targetFailures.remove(context)
                     if self.targetDirty[context]?.choices == choices { self.targetDirty[context] = nil }
                     self.apply(value); self.changes.send()
-                case .failure(let error): self.targetFailures.insert(context); self.changes.send(); self.device?.recordProblem(error, source: L10n.text("同步目标执行配置"), presentWindow: false)
+                case .failure(let error): self.targetFailures.insert(context); self.changes.send(); self.device?.recordProblem(error, source: L10n.text("同步目标执行配置"), activityKey: self.targetProblemKey(context), presentWindow: false)
                 }
             }
         }
@@ -185,7 +193,7 @@ struct SavedComposerTarget: Codable, Equatable { var choices: ComposerTargetChoi
             let registered = try worker.queue.sync {
                 try worker.registerSubmission(id, input: input, in: conversationID, draft: draft)
             }
-            DispatchQueue.main.async { self?.finishStaging(input, submissionID: id, registered: registered) }
+            ProblemWork.complete { self?.finishStaging(input, submissionID: id, registered: registered) }
         }
     }
 
@@ -231,9 +239,9 @@ struct SavedComposerTarget: Codable, Equatable { var choices: ComposerTargetChoi
 
     func settleUnsent(_ id: String, input: UUID, draft: SavedComposerDraft, in conversationID: String) {
         guard let worker else { return }
-        worker.queue.async { [weak self] in
+        worker.performProblemWork { [weak self] in
             let result = Result { try worker.settleUnsent(id, input: input, draft: draft, in: conversationID) }
-            DispatchQueue.main.async {
+            ProblemWork.complete {
                 switch result {
                 case .success(let directory): self?.apply(directory)
                 case .failure(let error): self?.device?.recordProblem(error, source: L10n.text("同步输入"))
@@ -244,9 +252,9 @@ struct SavedComposerTarget: Codable, Equatable { var choices: ComposerTargetChoi
 
     private func readSubmission(_ id: String, pending: (() -> Void)? = nil) {
         guard let worker else { pending?(); return }
-        worker.queue.async { [weak self] in
+        worker.performProblemWork { [weak self] in
             let reply = try? worker.querySubmission(id)
-            DispatchQueue.main.async {
+            ProblemWork.complete {
                 guard let self else { return }
                 guard let (directory, receipt) = reply else { pending?(); return }
                 if let receipt, receipt.status != .registered, receipt.status != .dispatching {
@@ -395,15 +403,16 @@ struct SavedComposerTarget: Codable, Equatable { var choices: ComposerTargetChoi
             return
         }
         pollPending = true; lastPoll = Date()
-        worker.queue.async { [weak self] in
+        worker.performProblemWork { [weak self] in
             let result = Result { try worker.poll(force: force) }
-            DispatchQueue.main.async {
+            ProblemWork.complete {
                 guard let self else { return }
                 self.pollPending = false
                 let refresh = self.forcePollPending
                 self.forcePollPending = false
                 switch result {
                 case .success(let result):
+                    self.device?.clearActivityProblem("composer-poll")
                     self.pollBackoff.succeeded()
                     let changed = self.state?.revision != result.state.revision || !self.available
                     self.apply(result)
@@ -412,7 +421,7 @@ struct SavedComposerTarget: Codable, Equatable { var choices: ComposerTargetChoi
                 case .failure(let error):
                     self.pollBackoff.failed()
                     self.available = false; self.changes.send()
-                    if force { self.device?.recordProblem(error, source: L10n.text("读取共享输入"), presentWindow: false) }
+                    if force { self.device?.recordProblem(error, source: L10n.text("读取共享输入"), activityKey: "composer-poll", presentWindow: false) }
                 }
                 if refresh { self.poll(force: true) }
             }
@@ -472,12 +481,12 @@ struct SavedComposerTarget: Codable, Equatable { var choices: ComposerTargetChoi
         }
         let seed = model.savedDraft
         let id = model.id
-        worker.queue.async { [weak self] in
+        worker.performProblemWork { [weak self] in
             let result = Result {
                 let updated = try worker.perform(.ensure(context: context, inputId: id.uuidString.lowercased(), seed: worker.content(seed)))
                 return (snapshot: updated, baseline: worker.acknowledgedRevision(of: id))
             }
-            DispatchQueue.main.async {
+            ProblemWork.complete {
                 guard let self else { return }
                 switch result {
                 case .success(let acknowledged):
@@ -511,17 +520,18 @@ struct SavedComposerTarget: Codable, Equatable { var choices: ComposerTargetChoi
         if dirty[id] == nil { baselines[id] = state?.inputs.first { UUID(uuidString: $0.id) == id }?.revision }
         dirty[id] = draft
         let observed = baselines[id]
-        worker.queue.async { [weak self] in
+        worker.performProblemWork { [weak self] in
             let result = Result { try worker.save(id: id, observed: observed, draft: draft) }
-            DispatchQueue.main.async {
+            ProblemWork.complete {
                 guard let self else { return }
                 switch result {
                 case .success(let result):
+                    self.device?.clearActivityProblem("composer-save:\(id.uuidString)")
                     self.saveFailures.remove(id)
                     if self.dirty[id] == draft { self.dirty[id] = nil; self.baselines[id] = nil }
                     self.apply(result)
                     self.changes.send()
-                case .failure(let error): self.saveFailures.insert(id); self.available = false; self.changes.send(); self.device?.recordProblem(error, source: L10n.text("同步输入"), presentWindow: false)
+                case .failure(let error): self.saveFailures.insert(id); self.available = false; self.changes.send(); self.device?.recordProblem(error, source: L10n.text("同步输入"), activityKey: "composer-save:\(id.uuidString)", presentWindow: false)
                 }
             }
         }
@@ -592,9 +602,9 @@ struct SavedComposerTarget: Codable, Equatable { var choices: ComposerTargetChoi
         if case .promote(_, _, let conversation, _) = operation { guard runningPromotions.insert(conversation).inserted else { return } }
         let promotionSeed: ComposerTargetChoices?
         if case .promote(_, _, let conversation, _) = operation { promotionSeed = promotions[conversation]?.choices } else { promotionSeed = nil }
-        worker.queue.async { [weak self] in
+        worker.performProblemWork { [weak self] in
             let result = Result { try worker.perform(operation, promotionChoices: promotionSeed) }
-            DispatchQueue.main.async {
+            ProblemWork.complete {
                 guard let self else { return }
                 if case .bind(let context, _, _) = operation { self.runningBindings.remove(context) }
                 if case .promote(_, _, let conversation, _) = operation { self.runningPromotions.remove(conversation) }
@@ -620,8 +630,8 @@ struct SavedComposerTarget: Codable, Equatable { var choices: ComposerTargetChoi
         drain(worker, passes: 3, completion: completion)
     }
     private func drain(_ worker: ComposerInputWorker, passes: Int, completion: @escaping () -> Void) {
-        worker.queue.async { [weak self] in
-            DispatchQueue.main.async {
+        worker.performProblemWork { [weak self] in
+            ProblemWork.complete {
                 guard let self else { completion(); return }
                 self.retryAssociations()
                 if passes > 0 && (!self.runningBindings.isEmpty || !self.runningPromotions.isEmpty) {

@@ -24,8 +24,15 @@ extension ConversationStore {
         guard canReply(to: interaction),
               let runtimeID = projectionRuntimeID, let conversationID = loadedConversationID, let transport else { return }
         let scope = projectionScope()
+        let device = device
+        let activity = "interaction:\(conversationID.utf8.count):\(conversationID):\(interaction.id)"
         interactions.reply(to: interaction, reply: reply, runtimeID: runtimeID, conversationID: conversationID,
-                           transport: transport) { [weak self] result, key in
+                           transport: transport, settled: { [weak self] result in
+            switch result {
+            case .success: device.clearActivityProblem(activity)
+            case .failure(let error): device.recordProblem(error, activityKey: activity, presentWindow: self?.loadedConversationID == conversationID, conversationID: conversationID)
+            }
+        }) { [weak self] result, key in
             self?.applyInteractionReply(result, interaction: interaction, key: key, scope: scope)
         }
     }
@@ -38,7 +45,6 @@ extension ConversationStore {
         case .failure(let error):
             guard pendingInteractions.contains(interaction) else { return }
             interactions.interactionReplyFailures[key] = error.localizedDescription
-            recordProblem(error)
         }
     }
 }

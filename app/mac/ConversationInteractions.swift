@@ -56,6 +56,7 @@ final class ConversationInteractions: ObservableObject {
 
     func reply(to interaction: RuntimeInteraction, reply: RuntimeInteractionReply,
                runtimeID: String, conversationID: String, transport: Transport,
+               settled: @escaping (Result<SnapshotResult, Error>) -> Void,
                completed: @escaping (Result<SnapshotResult, Error>, InteractionDraftKey) -> Void) {
         let attempt = UUID()
         let key = InteractionDraftKey(conversationID: conversationID, interactionID: interaction.id)
@@ -69,10 +70,13 @@ final class ConversationInteractions: ObservableObject {
         replyAttempt = attempt
         interactionReplyInFlight = (key, title, attempt, interaction)
         replyQueue.async { [weak self] in
-            let result = Result { try transport.replyRuntimeInteraction(runtimeID: runtimeID, conversationID: conversationID, interactionID: interaction.id, reply: reply) }
-            DispatchQueue.main.async {
-                guard let self, self.finish(attempt: attempt) else { return }
-                completed(result, key)
+            ProblemWork.run(transport: transport) {
+                let result = Result { try transport.replyRuntimeInteraction(runtimeID: runtimeID, conversationID: conversationID, interactionID: interaction.id, reply: reply) }
+                ProblemWork.complete {
+                    settled(result)
+                    guard let self, self.finish(attempt: attempt) else { return }
+                    completed(result, key)
+                }
             }
         }
     }

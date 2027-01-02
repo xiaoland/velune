@@ -46,7 +46,7 @@ extension OrganizationReceipt {
             } else {
                 source = L10n.text("整理会话「{value}」", title)
             }
-            return item.status.managementError.map { AppProblem.failure($0, source: source) }
+            return item.status.managementError.map { AppProblem.failure($0, source: source).forConversation(item.conversationId) }
         }
         if let problem = listing.managementProblem { problems.append(problem) }
         return problems
@@ -86,9 +86,9 @@ extension ConversationDeletionReceipt {
             switch segment.status {
             case .deleted: return nil
             case .partial(let pending):
-                return .failure(pending.conversationManagementError, source: L10n.text("会话「{value}」的删除已获回执，目录待确认", segments.count == 1 ? title : segment.conversationId))
-            case .rejected(let failure), .unknown(let failure): return .failure(failure.conversationManagementError, source: source)
-            case .notAttempted: return .failure(TransportError.rejected(L10n.text("此会话尚未处理")), source: source)
+                return AppProblem.failure(pending.conversationManagementError, source: L10n.text("会话「{value}」的删除已获回执，目录待确认", segments.count == 1 ? title : segment.conversationId)).forConversation(segment.conversationId)
+            case .rejected(let failure), .unknown(let failure): return AppProblem.failure(failure.conversationManagementError, source: source).forConversation(segment.conversationId)
+            case .notAttempted: return AppProblem.failure(TransportError.rejected(L10n.text("此会话尚未处理")), source: source).forConversation(segment.conversationId)
             }
         }
         if case .pending(let failure) = association {

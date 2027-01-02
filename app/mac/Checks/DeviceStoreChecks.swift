@@ -164,7 +164,11 @@ extension DeviceStore {
         let model = ConversationWindowModel(application: store, kind: .workspace)
         let snapshot = SessionListSnapshot(window: model, sections: model.aggregated.sections, key: false)
         precondition(!snapshot.items.contains { if case .deviceError = $0.content { return true }; return false })
-        precondition(store.problems.contains { $0.id == store.directory.problem?.id })
+        let committed = Date().addingTimeInterval(5)
+        while !store.problems.contains(where: { store.directory.problem?.references($0) == true }), Date() < committed {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.025))
+        }
+        precondition(store.problems.contains { store.directory.problem?.references($0) == true })
         let library = controller.resources.node(nil)!.library
         let ready = Date().addingTimeInterval(10)
         while !library.isLoaded && Date() < ready { RunLoop.main.run(until: Date().addingTimeInterval(0.025)) }

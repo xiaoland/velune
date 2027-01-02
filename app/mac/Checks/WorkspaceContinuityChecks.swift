@@ -485,7 +485,7 @@ import VeluneBindings
     let single = ConversationWindowModel(application: otherDevice, kind: .single)
     let unchangedTab = single.focused
     single.drop(url, on: single.focusedPaneID, zone: .center, from: row)
-    precondition(single.tabCount == 1 && single.focused === unchangedTab && otherDevice.problems.contains { $0.detail.contains("同一设备") },
+    precondition(single.tabCount == 1 && single.focused === unchangedTab && otherDevice.problemLog.operationNotice?.detail.contains("同一设备") == true,
                  "单会话窗口拒绝其他设备的列表行并说明执行设备冲突")
     local.openArtifact(document)
     precondition(local.artifactSheet != nil && local.artifactSheet !== artifact,

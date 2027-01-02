@@ -227,21 +227,23 @@ final class RemoteEndpointBox: @unchecked Sendable {
 
     private func perform(_ action: String, completed: (@MainActor @Sendable (Bool) -> Void)? = nil,
                          _ body: @escaping @Sendable (VeluneRemoteEndpoint) throws -> Void) {
-        let endpoint = endpoint
+        let endpoint = endpoint, local = local
         queue.async { [weak self] in
-            do {
-                guard let opened = endpoint.value else { throw TransportError.unavailable }
-                try body(opened)
-                let snapshot = try opened.readState()
-                DispatchQueue.main.async {
-                    self?.failure = nil
-                    self?.apply(snapshot)
-                    completed?(true)
-                }
-            } catch {
-                DispatchQueue.main.async {
-                    self?.failure = L10n.text("{0}失败：{1}", action, ClientTelemetry.message(error))
-                    completed?(false)
+            ProblemWork.run(transport: local) {
+                do {
+                    guard let opened = endpoint.value else { throw TransportError.unavailable }
+                    try body(opened)
+                    let snapshot = try opened.readState()
+                    ProblemWork.complete {
+                        self?.failure = nil
+                        self?.apply(snapshot)
+                        completed?(true)
+                    }
+                } catch {
+                    ProblemWork.complete {
+                        self?.failure = L10n.text("{0}失败：{1}", action, ClientTelemetry.message(error))
+                        completed?(false)
+                    }
                 }
             }
         }

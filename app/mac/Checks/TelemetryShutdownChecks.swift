@@ -64,12 +64,20 @@ import VeluneBindings
         guard hasNativeTrace(), try telemetry.binding.snapshot().revision == enabled else { fail("stale edit retired the active exporter") }
         print("PASS external telemetry writes disabled and restarted both exporters despite a superseded activation and stale local edit")
         let release = try telemetry.holdNativeTelemetryEventLoopForCheck()
-        store.recordProblem(TransportError.rejected("synthetic read failure"), source: "shutdown check", activityKey: "test:shutdown")
+        func work() -> ProblemWork { ProblemWork.beforeSynchronousOperation(transport: transport)! }
+        func drainProblems() throws {
+            var done = false
+            store.problemLog.afterPendingWrites { done = true }
+            try waitFor("problem journal did not drain") { done }
+        }
+        store.recordProblem(TransportError.rejected("synthetic read failure"), source: "shutdown check", activityKey: "test:shutdown", work: work())
+        try drainProblems()
         guard let resolvedID = store.problems.last?.id else { fail("failure was not published") }
-        store.clearActivityProblem("test:shutdown")
-        store.recordProblem("synthetic dismissed failure", source: "shutdown check")
-        guard let dismissedID = store.problems.last?.id else { fail("failure was not published") }
-        store.problemLog.clearProblem(dismissedID)
+        store.clearActivityProblem("test:shutdown", work: work())
+        store.recordProblem(TransportError.rejected("synthetic dismissed failure"), source: "shutdown check", presentWindow: false, work: work())
+        try drainProblems()
+        guard let dismissed = store.problems.last else { fail("failure was not published") }
+        store.problemLog.clearProblem(dismissed)
         let started = ProcessInfo.processInfo.systemUptime
         let deadline = started + 7
         transport.telemetryShutdownFailureForCheck = .rejected("synthetic telemetry cleanup timeout")
@@ -87,9 +95,9 @@ import VeluneBindings
         guard try telemetry.binding.snapshot().status == "stopped" else { fail("telemetry owner did not stop") }
         let snapshot = directory.appendingPathComponent("mac-window-workspaces/\(windowID).json")
         guard try SavedWindowLayout.decodeSaved(Data(contentsOf: snapshot)) == layout else { fail("workspace recovery point did not persist") }
-        let problems = try telemetry.binding.problems(scope: directory.path)
-        guard problems.contains(where: { $0.id == resolvedID.uuidString && $0.resolvedAtUnixMs != nil }),
-              !problems.contains(where: { $0.id == dismissedID.uuidString }) else {
+        let problems = try telemetry.binding.problemRecords(scope: directory.path).records
+        guard problems.contains(where: { $0.id == resolvedID && $0.status == .recovered }),
+              !problems.contains(where: { $0.id == dismissed.id }) else {
             fail("problem resolution and dismissal did not persist before shutdown completed")
         }
         let elapsed = String(format: "%.2f", ProcessInfo.processInfo.systemUptime - started)

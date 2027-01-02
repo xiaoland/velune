@@ -64,7 +64,7 @@ extension ConversationStore {
         guard canSend, let source = snapshot?.conversation.runtimeID, let conversationID = loadedConversationID else { return false }
         let target = next.runtimeId
         if let project = snapshot?.conversation.creationProject, project.runtimeID != target {
-            recordProblem(L10n.text("所选项目属于另一代理，请重新选择项目或工作目录"))
+            presentOperationNotice(L10n.text("所选项目属于另一代理，请重新选择项目或工作目录"))
             return false
         }
         let model = next.deliveryModel
@@ -107,7 +107,7 @@ extension ConversationStore {
             try register?()
             if creating {
                 return try transport.createAndSend(delivery, in: location, runtimeKind: runtimeKind, composer: composer) { [weak self] created, promoted in
-                    DispatchQueue.main.async {
+                    ProblemWork.complete {
                         if let self { self.publishCreatedIdentity(created, ticket: ticket, previous: conversationID, promoted: promoted) }
                         else if let identity = created.snapshot?.conversation { ticket.consumeCreated(identity, promoted: promoted) }
                     }
@@ -238,27 +238,30 @@ extension ConversationStore {
                                        createdID: String? = nil, onNotSent: ((Error) -> Bool)? = nil,
                                        completion: @escaping (MessageSubmission.Outcome) -> Void) {
         guard case .failure(let error) = result else { return }
+        let work = ProblemWork.current
+        let device = device
         outgoing.remove(id)
         completion(.interrupted(createdConversationID: createdID, reason: .receiptPending))
-        device.composerInputs.observeSubmission(id, pending: { [weak self] in
-            guard let self, loadedConversationID == conversationID else { return }
-            device.recordProblem(L10n.text("发送结果待核对；不会自动重发。"), presentWindow: false)
-        }) { [weak self] receipt in
-            guard let self else { return }
+        device.composerInputs.observeSubmission(id, pending: { [weak device] in
+            device?.recordProblem(error, source: L10n.text("发送结果未知"), activityKey: "submission:\(id)", presentWindow: false, conversationID: conversationID, work: work)
+        }) { [weak self, weak device] receipt in
+            guard let device else { return }
             let destination = receipt.conversationId ?? createdID ?? conversationID
             switch receipt.status {
             case .accepted:
-                requestProjectionResync()
-                recordAcceptance()
+                self?.requestProjectionResync()
+                self?.recordAcceptance()
+                device.clearActivityProblem("submission:\(id)", work: work)
             case .notSent:
                 if (error as? TransportError)?.isSubmissionCancelled != true,
-                   loadedConversationID == destination, onNotSent?(error) != true {
-                    recordProblem(error, source: L10n.text("发送消息"))
+                   !(self?.loadedConversationID == destination && onNotSent?(error) == true) {
+                    device.recordProblem(error, source: L10n.text("发送消息"), activityKey: "submission:\(id)",
+                                         presentWindow: self?.loadedConversationID == destination, conversationID: destination, work: work)
+                } else {
+                    device.clearActivityProblem("submission:\(id)", work: work)
                 }
             case .unknown:
-                if loadedConversationID == destination {
-                    recordProblem(error, source: L10n.text("发送结果未知"), presentWindow: false)
-                }
+                device.recordProblem(error, source: L10n.text("发送结果未知"), activityKey: "submission:\(id)", presentWindow: false, conversationID: destination, work: work)
             case .registered, .dispatching: return
             }
         }
@@ -273,7 +276,7 @@ extension ConversationStore {
             case .accepted:
                 if let snapshot { outgoing.reconcile(snapshot, afterReceipt: true) }
             case .interrupted(_, let reason):
-                recordProblem(L10n.diagnostic(AppProblem.failure(reason.error).detail))
+                recordProblem(reason.error, activityKey: "submission:\(id)", presentWindow: true)
             }
         }
         return outcome
@@ -284,7 +287,7 @@ extension ConversationStore {
             continuationRecovery = (receipt.conversationId, recoveryID)
         }
         if case .accepted(let diagnostic?) = receipt.dispatch {
-            recordProblem(L10n.diagnostic(diagnostic.message))
+            recordProblem(TransportError.observation(diagnostic), activityKey: "continuation:\(receipt.conversationId)", presentWindow: true)
         }
     }
 

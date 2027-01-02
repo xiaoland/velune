@@ -76,6 +76,7 @@ enum DevelopmentCheck {
         .init("--check-pane-headers", .beforeAppBootstrap, run: paneHeaderChecks),
         .init("--check-sidebar-toolbar", .beforeAppBootstrap, run: sidebarToolbarChecks),
         .init("--check-telemetry-shutdown", .beforeAppBootstrap, run: telemetryShutdownChecks),
+        .init("--check-problem-journal", .beforeAppBootstrap, run: problemJournalChecks),
         .init("--check-restart-shutdown", .beforeAppBootstrap, run: restartShutdownChecks),
         .init("--check-quit-refusal", .beforeAppBootstrap, run: quitRefusalChecks),
         .init("--check-shell-motion", .beforeAppBootstrap, run: shellMotionChecks),

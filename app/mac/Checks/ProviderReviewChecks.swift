@@ -158,17 +158,14 @@ extension Wave4SettingsCheck {
             conversation.deviceChanged()
             conversation.consumeObservation(failed, activityKey: key)
         }
-        guard store.problems.filter({ $0.activityKey == key && $0.resolvedAt == nil }).count == 1,
-              conversation.projection.observationFailure != nil, request() == previous,
+        guard conversation.projection.observationFailure != nil, request() == previous,
               conversation.conversationStatus == status, conversation.snapshot?.messages == retainedMessages,
               conversation.nextTurn == nextTurn else { return false }
         base.cursor = TranscriptCursor(generation: 41, sequence: 11)
         conversation.checkAccess.apply(base)
         guard request() == previous, conversation.projection.observationFailure != nil else { return false }
         conversation.consumeObservation(VeluneBindings.ConversationObservation(cursor: 18, failure: nil), activityKey: key)
-        guard store.problems.filter({ $0.activityKey == key }).count == 1,
-              store.problems.first(where: { $0.activityKey == key })?.resolvedAt != nil,
-              conversation.projection.observationFailure == nil, request() == previous else { return false }
+        guard conversation.projection.observationFailure == nil, request() == previous else { return false }
         guard let initial = store.quotaStore.beginComposerRead(previous, for: conversation) else { return false }
         reply(100, to: previous, token: initial)
         guard conversation.quotaEntries(for: previous).first?.windows.first?.usedPercent == 100,

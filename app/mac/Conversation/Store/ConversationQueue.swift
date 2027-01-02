@@ -33,7 +33,7 @@ extension ConversationStore {
     }
     func withdrawQueued(_ message: QueuedMessage) {
         guard let revision = message.actions.withdraw.expectedRevision else {
-            recordProblem(L10n.text("此操作当前不可用"), source: L10n.text("撤回")); return
+            presentOperationNotice(L10n.text("此操作当前不可用"), source: L10n.text("撤回")); return
         }
         let inputs = device.composerInputs
         changeQueue(.withdraw(id: message.id, expectedRevision: revision), completion: { _ in inputs.poll(force: true) })
@@ -44,7 +44,7 @@ extension ConversationStore {
     func resolveQueuedDelivery(_ message: QueuedMessage, by resolution: QueuedDeliveryResolution) {
         let review = resolution == .retry ? message.actions.retryUnknown : message.actions.discardUnknown
         guard let operation = review.operationId else {
-            recordProblem(L10n.text("此操作当前不可用"), source: L10n.text("核对发送结果")); return
+            presentOperationNotice(L10n.text("此操作当前不可用"), source: L10n.text("核对发送结果")); return
         }
         switch resolution {
         case .retry:
@@ -60,7 +60,7 @@ extension ConversationStore {
                              reportsFailure: Bool = true, completion: ((Result<SnapshotResult, Error>) -> Void)? = nil) -> Bool {
         guard !isPreview else { return false }
         guard let runtimeID = projectionRuntimeID, let conversationID = loadedConversationID else {
-            recordProblem(L10n.text("请选择会话"), source: L10n.text(Operation.changeQueue.rawValue)); return false
+            presentOperationNotice(L10n.text("请选择会话"), source: L10n.text(Operation.changeQueue.rawValue)); return false
         }
         guard let transport else {
             recordProblem(L10n.text("本地核心未配置"), source: L10n.text(Operation.changeQueue.rawValue)); return false

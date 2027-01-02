@@ -191,7 +191,9 @@ let terminationLogger = Logger(subsystem: Bundle.main.bundleIdentifier ?? "Velun
         store.shutdownImpact { result in
             guard self.request === request else { return }
             switch result {
-            case .success(let impact): self.evaluated(impact, request: request, intent: intent, closeRefusal: closeRefusal)
+            case .success(let impact):
+                store.clearActivityProblem("shutdown-impact")
+                self.evaluated(impact, request: request, intent: intent, closeRefusal: closeRefusal)
             case .failure(let error):
                 self.assessmentFailed(error, request: request)
             }
@@ -241,6 +243,7 @@ let terminationLogger = Logger(subsystem: Bundle.main.bundleIdentifier ?? "Velun
             self.assess(request, intent: intent)
         }
         guard let previous = current.runtime, let transport = store?.transport else { return }
+        let work = ProblemWork.beforeSynchronousOperation(transport: transport)
         do {
             guard let wait = try transport.waitForShutdownImpactChange(from: previous) else { return }
             request.impactWait = wait
@@ -256,18 +259,18 @@ let terminationLogger = Logger(subsystem: Bundle.main.bundleIdentifier ?? "Velun
                 case .success(nil):
                     break
                 case .failure(let error):
-                    self.assessmentFailed(error, request: request)
+                    self.assessmentFailed(error, request: request, work: work)
                 }
             }
         } catch {
             request.stopWaiting()
-            assessmentFailed(error, request: request)
+            assessmentFailed(error, request: request, work: work)
         }
     }
 
-    private func assessmentFailed(_ error: Error, request: Request) {
+    private func assessmentFailed(_ error: Error, request: Request, work: ProblemWork? = ProblemWork.current) {
         let title = L10n.text("无法检查退出影响")
-        store?.recordProblem(error, source: title, presentWindow: false)
+        store?.recordProblem(error, source: title, activityKey: "shutdown-impact", presentWindow: false, work: work)
         showError(error, title: title, request: request)
     }
 

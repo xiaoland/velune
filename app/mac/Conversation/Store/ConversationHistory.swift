@@ -107,26 +107,11 @@ extension ConversationStore {
                 && value.contextRuntimeID == snapshot?.contextRuntimeID
             let window = keepRequest ? historyWindow : value.olderCursor.map(HistoryWindow.ready)
             apply(value, preserveSelection: preserveSelection, history: window)
-            reportContextPreparationFailure(value)
             return true
         case .remove: resetProjection(); return true
         case .ignore: return false
         case .resync: requestProjectionResync(); return false
         }
-    }
-    /// A queued handoff fails after its sheet has closed. Report each attempt once; a new attempt resolves the last one.
-    private func reportContextPreparationFailure(_ value: ConversationSnapshot) {
-        let key = "context-preparation:\(value.conversation.id)"
-        let preparation = value.followUp.contextPreparation
-        guard let detail = preparation?.failure, let workID = preparation?.workId else {
-            reportedPreparationFailure = nil
-            device.clearActivityProblem(key)
-            return
-        }
-        guard reportedPreparationFailure != workID else { return }
-        reportedPreparationFailure = workID
-        let known = device.problems.contains { $0.activityKey == key && $0.resolvedAt == nil && $0.detail == detail }
-        device.recordProblem(TransportError.rejected(detail), source: L10n.text("压缩上下文"), activityKey: key, presentWindow: !known)
     }
     func applySnapshotResult(_ value: SnapshotResult, scope: ProjectionScope) {
         if value.snapshot == nil, value.submissionReceipt != nil || value.continuation != nil {
@@ -172,9 +157,9 @@ extension ConversationStore {
         }
         let scope = projectionScope()
         historyWindow = .loading(before)
-        requests.runControl { [weak self] in
+        requests.runControl(transport: transport) { [weak self] in
             let result = Result { try transport.readConversationTranscriptWindow(runtimeID: source.runtimeID, conversationID: source.id, before: before) }
-            DispatchQueue.main.async {
+            ProblemWork.complete {
                 self?.consumeOlderHistory(result, before: before, scope: scope)
             }
         }

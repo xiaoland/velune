@@ -46,7 +46,7 @@ extension ConversationStore {
 
     func stopSubAgents() {
         guard canStopSubAgents, !isPreview else { return }
-        guard let runtimeID = projectionRuntimeID, let conversationID = loadedConversationID else { recordProblem(L10n.text("请选择会话")); return }
+        guard let runtimeID = projectionRuntimeID, let conversationID = loadedConversationID else { presentOperationNotice(L10n.text("请选择会话")); return }
         guard let transport else { recordProblem(L10n.text("本地核心未配置")); return }
         requestControl(.stopSubAgents, key: .execution, operation: { try transport.stopSubAgents(runtimeID: runtimeID, conversationID: conversationID) })
     }
@@ -76,7 +76,7 @@ extension ConversationStore {
             }
             return
         }
-        guard let runtimeID = projectionRuntimeID, let conversationID = loadedConversationID else { recordProblem(L10n.text("请选择代理")); return }
+        guard let runtimeID = projectionRuntimeID, let conversationID = loadedConversationID else { presentOperationNotice(L10n.text("请选择代理")); return }
         guard let transport else { recordProblem(L10n.text("本地核心未配置")); return }
         requestStop(runtimeID: runtimeID, conversationID: conversationID, transport: transport)
     }

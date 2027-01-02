@@ -41,7 +41,7 @@ jobs:
     needs: changes
     if: needs.changes.outputs.apple != '[]'
     runs-on: macos-15
-    timeout-minutes: 45
+    timeout-minutes: 75
     strategy:
       fail-fast: false
       matrix:
@@ -128,6 +128,22 @@ jobs:
               assert receipt['check'] == scenario and receipt['exitCode'] == 0
               assert all(receipt[key] == doctor[key] for key in ('executableSHA256', 'bindingsSHA256'))
           PY
+      - name: Extended Mac window checks
+        if: ${{ !cancelled() && matrix.platform == 'macos' && steps.workspace.outcome != 'skipped' }}
+        timeout-minutes: 30
+        env:
+          VELUNE_CODESIGN_IDENTITY: '-'
+        shell: bash
+        run: |
+          set +e
+          out="$RUNNER_TEMP/velune-native-acceptance"
+          app=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["app"])' "$out/build.json")
+          failed=0
+          for check in problem-journal codex-window runtime-editor history-window cohub-ui controls continuation targets queued-editor queue-withdrawal outgoing-submissions recovery owner-events requests device-settings fork archived navigation compaction transcript telemetry-shutdown aggregated-list sidebar tabs project-library provider-analytics background; do
+            python3 scripts/check-macos-composer.py "$check" --app "$app" --output "$out/$check" > "$out/$check.out" 2>&1
+            code=$?; echo "XCHECK $check $code"; [ "$code" = 0 ] || { failed=1; tail -12 "$out/$check.out"; }
+          done
+          exit "$failed"
       - uses: actions/setup-python@v5
         if: ${{ !cancelled() && steps.workspace.outcome == 'success' }}
         with:

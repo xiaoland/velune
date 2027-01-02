@@ -59,33 +59,34 @@ final class ConversationProjection: ObservableObject {
         pollPending = true
         let acknowledgedObservation = observationCursor
         observationQueue.async { [weak self] in
-            let result = Result { () throws -> PollDelivery in
-                guard let since else {
-                    let snapshot: PolledSnapshot = try transport.snapshot(runtimeID: runtimeID, conversationID: selected).snapshot.map { .complete(BindingMapping.snapshot($0)) } ?? .absent
-                    return PollDelivery(snapshot: snapshot, observation: nil)
-                }
-                let watch = ConversationWatch(runtimeId: current.contextRuntimeID, conversationId: selected, since: since,
-                                              observationCursor: acknowledgedObservation)
-                let change = try transport.waitForChanges(conversations: [watch], waitMs: waiting ? 2_500 : 250).conversations.first {
-                    $0.runtimeId == watch.runtimeId && $0.conversationId == watch.conversationId && $0.since == since
-                }
-                let snapshot: PolledSnapshot
-                switch change?.update ?? .unchanged {
-                case .absent: snapshot = .absent
-                case .unchanged: snapshot = .unchanged
-                case .changed(let incoming):
-                    if let base = incoming.base {
-                        snapshot = .changes(base: base, header: BindingMapping.snapshotHeader(incoming), order: incoming.messageIds, changed: incoming.messages)
-                    } else {
-                        snapshot = .complete(BindingMapping.snapshot(incoming))
+            ProblemWork.run(transport: transport) {
+                let result = Result { () throws -> PollDelivery in
+                    guard let since else {
+                        let snapshot: PolledSnapshot = try transport.snapshot(runtimeID: runtimeID, conversationID: selected).snapshot.map { .complete(BindingMapping.snapshot($0)) } ?? .absent
+                        return PollDelivery(snapshot: snapshot, observation: nil)
                     }
+                    let watch = ConversationWatch(runtimeId: current.contextRuntimeID, conversationId: selected, since: since,
+                                                  observationCursor: acknowledgedObservation)
+                    let change = try transport.waitForChanges(conversations: [watch], waitMs: waiting ? 2_500 : 250).conversations.first {
+                        $0.runtimeId == watch.runtimeId && $0.conversationId == watch.conversationId && $0.since == since
+                    }
+                    let snapshot: PolledSnapshot
+                    switch change?.update ?? .unchanged {
+                    case .absent: snapshot = .absent
+                    case .unchanged: snapshot = .unchanged
+                    case .changed(let incoming):
+                        if let base = incoming.base {
+                            snapshot = .changes(base: base, header: BindingMapping.snapshotHeader(incoming), order: incoming.messageIds, changed: incoming.messages)
+                        } else {
+                            snapshot = .complete(BindingMapping.snapshot(incoming))
+                        }
+                    }
+                    return PollDelivery(snapshot: snapshot, observation: change?.observation)
                 }
-                return PollDelivery(snapshot: snapshot, observation: change?.observation)
-            }
-            DispatchQueue.main.async {
-                guard let self else { return }
-                self.pollPending = false
-                completed(runtimeID, result)
+                ProblemWork.complete {
+                    self?.pollPending = false
+                    completed(runtimeID, result)
+                }
             }
         }
     }
@@ -196,13 +197,14 @@ final class ConversationProjection: ObservableObject {
         let runtimeID = snapshot.contextRuntimeID, conversationID = snapshot.conversation.id
         payloadPending = true
         payloadQueue.async { [weak self] in
-            let result = Result {
-                try transport.messagePayloads(runtimeID: runtimeID, conversationID: conversationID, messageIDs: Array(stamps.keys))
-            }
-            DispatchQueue.main.async {
-                guard let self else { return }
-                self.payloadPending = false
-                completed(result, scope, stamps)
+            ProblemWork.run(transport: transport) {
+                let result = Result {
+                    try transport.messagePayloads(runtimeID: runtimeID, conversationID: conversationID, messageIDs: Array(stamps.keys))
+                }
+                ProblemWork.complete {
+                    self?.payloadPending = false
+                    completed(result, scope, stamps)
+                }
             }
         }
     }

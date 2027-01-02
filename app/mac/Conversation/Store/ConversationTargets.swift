@@ -264,7 +264,7 @@ extension ConversationStore {
         objectWillChange.send()
         performOnQueue { [weak self] in
             let result = Result { try transport.prepareComposerTarget(request, overlayChoices: overlay) }
-            DispatchQueue.main.async {
+            ProblemWork.complete {
                 guard let self else { return }
                 let completion = self.targetPreparation.finish(requestID)
                 guard completion != .stale else { return }

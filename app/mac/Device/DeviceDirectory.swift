@@ -101,12 +101,12 @@ extension DeviceStore {
         directory.management.append(request)
         performOnQueue { [weak self] in
             guard request.gate.begin() else { return }
-            DispatchQueue.main.async {
+            ProblemWork.complete {
                 guard let self, let index = self.directory.management.firstIndex(where: { $0.id == request.id }) else { return }
                 self.directory.management[index].running = true
             }
             let result = Result { try operation() }
-            DispatchQueue.main.async {
+            ProblemWork.complete {
                 guard let self else { return }
                 self.directory.management.removeAll { $0.id == request.id }
                 switch result {
@@ -133,13 +133,14 @@ extension DeviceStore {
                 guard let index = directory.management.firstIndex(where: { $0.id == request.id }) else { return }
                 directory.management[index].running = true
             }
+            let work = await ProblemWork.beginAsync(transport: transport)
             let result: Result<T, Error>
             do {
                 result = .success(try await operation())
             } catch {
                 result = .failure(error)
             }
-            await MainActor.run {
+            ProblemWork.$current.withValue(work) {
                 directory.management.removeAll { $0.id == request.id }
                 switch result {
                 case .success(let value):
@@ -173,7 +174,7 @@ extension DeviceStore {
         directory.browserPreferencesSaving += 1
         performListRead { [weak self] in
             let result = Result { try transport.setConversationBrowserPreferences(preferences) }
-            DispatchQueue.main.async {
+            ProblemWork.complete {
                 guard let self else { return }
                 self.directory.browserPreferencesSaving -= 1
                 let latest = revision == self.directory.browserPreferencesGeneration
@@ -210,12 +211,15 @@ extension DeviceStore {
         performListRead { [weak self] in
             let result = Result { try transport.setConversationBrowserLimits(limits) }
             let snapshot = result.map { _ in Result { try transport.list() } }
-            DispatchQueue.main.async {
+            ProblemWork.complete {
                 if case .success(let saved) = result { self?.directory.limits = saved }
                 if case .success(let read) = snapshot {
                     switch read {
-                    case .success(let data): self?.applyList(data)
-                    case .failure(let error): self?.recordProblem(error, source: L10n.text("加载会话"))
+                    case .success(let data):
+                        self?.problemLog.reconcileListProblems(data)
+                        self?.clearActivityProblem("configuration-list")
+                        self?.applyList(data)
+                    case .failure(let error): self?.recordProblem(error, source: L10n.text("加载会话"), activityKey: "configuration-list")
                     }
                 }
                 completion(result)
@@ -224,16 +228,18 @@ extension DeviceStore {
     }
 
     func browse(_ operation: @escaping () throws -> ConfigurationSnapshot, source: String,
-                finished: ((Result<ConfigurationSnapshot, Error>) -> Void)? = nil) {
+                actualList: Bool = false, finished: ((Result<ConfigurationSnapshot, Error>) -> Void)? = nil) {
         guard !isPreview, !isShuttingDown else { return }
         performListRead { [weak self] in
             let result = Result { try operation() }
-            DispatchQueue.main.async {
+            ProblemWork.complete {
                 defer { finished?(result) }
                 guard let self, !self.isShuttingDown else { return }
                 switch result {
-                case .success(let data): self.applyList(data)
-                case .failure(let failure): self.recordProblem(failure, source: source)
+                case .success(let data):
+                    if actualList { self.problemLog.reconcileListProblems(data); self.clearActivityProblem("configuration-list") }
+                    self.applyList(data)
+                case .failure(let failure): self.recordProblem(failure, source: source, activityKey: actualList ? "configuration-list" : nil)
                 }
             }
         }
@@ -263,7 +269,7 @@ extension DeviceStore {
     func setShowsArchived(_ archived: Bool) {
         guard let transport, archived != directory.showsArchived else { return }
         directory.showsArchived = archived
-        browse({ try transport.showArchivedConversations(archived) }, source: L10n.text("切换已归档会话"))
+        browse({ try transport.showArchivedConversations(archived) }, source: L10n.text("切换已归档会话"), actualList: true)
     }
     func noteListedRead(_ id: String) { directory.reads.forget(id) }
 
@@ -277,20 +283,15 @@ extension DeviceStore {
                 if let error = receipt.items.first?.status.managementError { throw error }
                 return receipt.listing
             }
-            DispatchQueue.main.async {
+            ProblemWork.complete {
                 guard let self else { return }
                 let problemKey = "mark-read:" + reference.conversationId
                 switch result {
                 case .success(let listing):
                     self.directory.reads.finish(reference, retryable: false)
-                    if self.problems.contains(where: { $0.activityKey == problemKey && $0.resolvedAt == nil }) {
-                        self.clearActivityProblem(problemKey)
-                    }
+                    self.clearActivityProblem(problemKey)
                     if let snapshot = listing.managementSnapshot { self.applyList(snapshot) }
-                    if let problem = listing.managementProblem {
-                        self.appendProblems([problem])
-                        self.refreshConversations()
-                    }
+                    if listing.managementProblem != nil { self.refreshConversations() }
                 case .failure(let error):
                     let failure = AppProblem.failure(error, source: L10n.text("标为已读"))
                     let retryable = reference.nativeReadState == nil || (failure.code != "read_state_conflict" && failure.code != "runtime_operation_indeterminate")
@@ -325,7 +326,7 @@ extension DeviceStore {
         guard let transport, !isShuttingDown else { completion(.failure(NSError(domain: "Velune", code: 1, userInfo: [NSLocalizedDescriptionKey: L10n.text("核心尚未就绪")]))); return }
         performOnQueue {
             let result = Result { try transport.resolveAgentURI(uri) }
-            DispatchQueue.main.async { completion(result) }
+            ProblemWork.complete { completion(result) }
         }
     }
 }

@@ -55,3 +55,14 @@
 | 读取出错，还能看到上次的记录吗？ | [RecoveryStatus](../../app/mac/Tools/Problems/ProblemsModel.swift) 按设备保存恢复记录和本次读取的错误，成功后一起更新。 | [失败后记录仍可见，下一次成功会清掉错误](../../app/mac/Checks/BackgroundTaskChecks.swift) |
 | 分析页的两个查询会互相覆盖吗？ | [LatestAnalyticsRead](../../app/mac/Analytics/AnalyticsStore.swift) 每次只接收最后发起的查询结果。[用量页](../../app/mac/Analytics/Usage/UsageViewController.swift) 独立跟踪排名和补充信息，切换筛选时让旧请求失效。 | [新查询失败后，旧查询的成功回执不能恢复旧筛选结果](../../app/mac/Checks/ProviderAnalyticsChecks.swift) |
 | 新命令的菜单、默认按键和搜索词写在哪里？ | [ShortcutCommand.definition](../../app/mac/KeyboardCommands.swift) 把同一命令的描述放在一个分支里。[用户设置](../../app/mac/KeyboardShortcuts.swift) 只管理自定义绑定和冲突。 | [菜单和命令面板使用相同的绑定](../../app/mac/Checks/AppKitBootstrapChecks.swift) |
+
+## 问题记录的生命周期
+
+[DeviceProblemLog 与 MacProblemJournal](../../app/mac/DeviceProblemLog.swift) 通过 [Rust 问题入口](rust-interfaces.md#问题记录的生命周期) 安装已提交的 `ProblemSnapshot`。同一 state directory 的本机、远端和多个窗口共用一个 journal，设备按 `activity.peerId` 选择自己的记录。AppKit 使用核心记录 ID 选择行、复用详情窗与复制诊断。发生次数、首次和末次发生时间、结束状态，以及关闭时所见的 attempt 均来自该记录。
+
+- 请求在其实际 worker 开始时通过 `ProblemWork` 取得 core attempt，回执携带相同值回到主线程。异步结算（例如发送回执查询）保留最初的尝试。明确的可重试读取按设备和业务目标定义活动，同一请求的多次回执不产生新的失败次数。外层请求已负责失败时，内层只交付 UI 状态。
+- 实际会话列表读取调用 `reconcileConfigurationProblems`，缓存、预览、分页与管理回执只应用投影。会话观察携带宿主 cursor，并使用实际读取开始时的 attempt。压缩业务工作由后续 7c 接入宿主结算；现有客户端观察暂时携带 work ID。
+- 日志的读取、尝试分配及事件提交都在 worker 上进行。主线程只安装更大的 revision，相同记录不刷新视图。打开问题页时可显式读取新诊断。无法读取或提交日志时在现有问题页显示存储错误。
+- 可当场纠正的校验使用 `presentOperationNotice`，按原调用方式显示独立详情或在问题页显示暂存提示。提示无需持久生命周期，也不增加核心未恢复问题数。
+
+回归使用 [ProblemJournalChecks](../../app/mac/Checks/ProblemJournalChecks.swift)（`scripts/check-macos-composer.py problem-journal`），覆盖同尝试重放、同因重试、恢复、关闭后重放、两个窗口和迟到的启动读取。

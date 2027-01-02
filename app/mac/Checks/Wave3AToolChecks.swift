@@ -291,19 +291,10 @@ import VeluneBindings
         precondition(abs(centers[0] - centers[1]) <= 1, "两个编号的复制按钮应在同一列：\(centers)")
     }
 
-    let issue = AppProblem(id: UUID(), occurredAt: Date(timeIntervalSince1970: 1_782_000_000),
-                           source: "读取会话列表", detail: "执行设备暂时无法读取历史索引。连接恢复后可以重新读取会话列表。",
-                           failureClass: .unavailable, code: "history_unavailable", phase: "read", operationID: "synthetic-operation-42",
-                           activityKey: "history:synthetic",
-                           userFacing: UserFacing(title: LocalizedText(template: "读取会话列表", args: []),
-                                                  explanation: LocalizedText(template: "暂时无法连接设备或外部服务。请稍后重试。", args: []),
-                                                  recovery: [.retry]))
-    let local = AppProblem(id: UUID(), occurredAt: issue.occurredAt.addingTimeInterval(2),
-                           source: issue.source, detail: issue.detail + "\r\nCaused by: configuredBinary=/tmp/synthetic\nCaused by: ENOENT", failureClass: nil, code: nil, phase: nil,
-                           operationID: nil, activityKey: nil)
-    device.problemLog.appendProblems([issue, local])
+    let (problemDevice, problemTransport, journal, issue, local) = problemWindowFixture(output: output)
+    func drainProblems() { drainProblemJournal(journal); settle() }
     let auxiliary = AuxiliaryWindows.shared
-    auxiliary.start(store: device)
+    auxiliary.start(store: problemDevice)
     let problemWindow = auxiliary.showProblems(selection: issue.id)!
     precondition(auxiliary.show(.problems) === problemWindow)
     let settings = auxiliary.showSettings()!
@@ -325,10 +316,10 @@ import VeluneBindings
     precondition(tools.map { $0.accessibilityLabel() } == ["刷新轮次恢复", "清除所有问题记录…"])
     precondition(tools.allSatisfy { $0.imagePosition == .imageOnly && $0.image != nil && $0.toolTip != nil })
     let board = NSPasteboard(name: .init("local.velune.problem-check.\(UUID())"))
-    let problems = ProblemsWindowController(model: device.mergedProblems, selection: auxiliary.problems, pasteboard: board)
+    let problems = ProblemsWindowController(model: problemDevice.mergedProblems, selection: auxiliary.problems, pasteboard: board)
     render("problems", problems, width: 760, height: 480) {
         let table = descendants(problems.view).compactMap { $0 as? ToolTable }.first!
-        precondition(table.selection == [issue.id.uuidString] && device.mergedProblems.unresolvedCount == 2)
+        precondition(table.selection == [issue.id] && problemDevice.mergedProblems.unresolvedCount == 2)
         precondition(table.rows[0].footnote != table.rows[1].footnote, "同一分钟的重复记录应显示到秒")
         let cell = table.view(atColumn: 0, row: 0, makeIfNecessary: true) as! NSTableCellView
         let labels = descendants(cell).compactMap { $0 as? NSTextField }
@@ -337,10 +328,10 @@ import VeluneBindings
             return frame.minY >= 0 && frame.maxY <= cell.bounds.height && frame.height < 22
         }, "多行诊断不能挤掉标题、时间或侵入相邻行")
         precondition(cell.toolTip?.contains(local.detail) == true, "完整诊断应保留换行")
-        let menu = table.contextMenu!(local.id.uuidString)!
+        let menu = table.contextMenu!(local.id)!
         precondition(menu.item(withTitle: "复制操作编号") == nil)
         menu.performActionForItem(at: menu.indexOfItem(withTitle: "复制问题编号"))
-        precondition(board.string(forType: .string) == local.id.uuidString, "右键复制的目标应为点按的行")
+        precondition(board.string(forType: .string) == local.id, "右键复制的目标应为点按的行")
         let open = descendants(problems.view).compactMap { $0 as? NSButton }.first { $0.accessibilityLabel() == "在独立窗口中打开" }!
         open.performClick(nil)
         let shown = ProblemDetailWindows.shared.windowsForCheck.first!
@@ -353,9 +344,9 @@ import VeluneBindings
         precondition(!actions.contains { $0.accessibilityLabel() == "复制操作编号" })
         board.clearContents()
         actions.first { $0.accessibilityLabel() == "复制问题编号" }!.performClick(nil)
-        precondition(board.string(forType: .string) == local.id.uuidString)
+        precondition(board.string(forType: .string) == local.id)
     }
-    let entry = MergedProblem(store: device, device: "这台 Mac", problem: issue)
+    let entry = MergedProblem(store: problemDevice, device: "这台 Mac", problem: issue)
     ProblemDetailWindows.shared.present(entry)
     ProblemDetailWindows.shared.present(entry)
     precondition(ProblemDetailWindows.shared.windowsForCheck.count == 1)
@@ -376,12 +367,12 @@ import VeluneBindings
     let number = descendants(short.view).compactMap { $0 as? NSTextField }.first { $0.stringValue == issue.operationID }!
     precondition(number.isSelectable && number.bounds.height < 22, "窄栏应能单行显示示例编号：\(number.frame)")
     precondition(!descendants(short.view).contains { $0 is ToolTextView }, "短说明不应占用日志框")
-    precondition(issue.diagnosticText.contains("问题编号：" + issue.id.uuidString)
+    precondition(issue.diagnosticText.contains("问题编号：" + issue.id)
                  && issue.diagnosticText.contains("操作编号：" + issue.operationID!)
                  && issue.diagnosticText.contains(issue.detail))
     short.view.layoutSubtreeIfNeeded()
     checkCopyColumn(in: short.view)
-    for (label, expected) in [("复制问题编号", issue.id.uuidString), ("复制操作编号", issue.operationID!),
+    for (label, expected) in [("复制问题编号", issue.id), ("复制操作编号", issue.operationID!),
                               ("复制诊断", "设备：这台 Mac\n" + issue.diagnosticText)] {
         let action = descendants(short.view).compactMap { $0 as? NSButton }.first { $0.accessibilityLabel() == label || $0.title == label }!
         let before = action.convert(action.bounds, to: short.view)
@@ -399,18 +390,21 @@ import VeluneBindings
     }
     board.releaseGlobally()
     button("清除此记录", in: problems)!.performClick(nil)
-    settle()
-    precondition(device.problems.map(\.id) == [issue.id] && device.mergedProblems.unresolvedCount == 1)
-    device.problemLog.clearActivityProblem(issue.activityKey!)
-    settle()
-    precondition(device.mergedProblems.unresolvedCount == 0 && tools.last!.isEnabled, "已恢复记录仍可清除")
-    device.problemLog.clearProblems()
-    settle()
+    drainProblems()
+    precondition(problemDevice.problems.map(\.id) == [issue.id] && problemDevice.mergedProblems.unresolvedCount == 1)
+    let recovery = ProblemWork.beforeSynchronousOperation(transport: problemTransport)!
+    let recoveryEvent = ProblemEvent.recovered(activityId: issue.activityKey!, throughAttempt: recovery.attempt, occurredAtUnixMs: ProblemWork.now)
+    journal.update({ try $0.applyProblemEvent(scope: $1, event: recoveryEvent) })
+    drainProblems()
+    precondition(problemDevice.mergedProblems.unresolvedCount == 0 && tools.last!.isEnabled, "已恢复记录仍可清除")
+    problemDevice.problemLog.clearProblems()
+    drainProblems()
     precondition(!tools.last!.isEnabled && tools.last!.toolTip == "没有可清除的问题记录。")
     print("PASS problem record and operation IDs, private pasteboard, context row, native toolbar and independent detail")
     var resolved = issue
+    resolved.status = .recovered
     resolved.resolvedAt = issue.occurredAt.addingTimeInterval(60)
-    let recovered = ProblemDetailController(entry: MergedProblem(store: device, device: entry.device, problem: resolved))
+    let recovered = ProblemDetailController(entry: MergedProblem(store: problemDevice, device: entry.device, problem: resolved))
     render("problem-recovered", recovered, width: 440, height: 300)
 
     let picker = ScheduledConversationPicker(store: device, dismiss: {}) { _ in

@@ -36,7 +36,7 @@ extension ConversationStore {
                     return snapshot.followUp.editable.first { $0.messageId == confirmed }?.revision
                 }
                 // Receipts arrive before the store installs the corresponding projection.
-                DispatchQueue.main.async { reloaded(revision.map(MessageEdit.Refresh.editable) ?? .unavailable) }
+                ProblemWork.complete { reloaded(revision.map(MessageEdit.Refresh.editable) ?? .unavailable) }
             case .failure(let error): reloaded(.failed(AppProblem.failure(error).localizedDetail))
             }
         }, onRejected: { reloaded(.failed($0.localizedDescription)) }) { [weak self] value in
@@ -54,10 +54,10 @@ extension ConversationStore {
         refreshMessageEditingState(messageID) { [weak self] result in
             guard let self, loadedAddress == expected else { return }
             switch result {
-            case .failed(let issue): recordProblem(issue)
+            case .failed: break
             case .editable where editability(of: messageID)?.revision != nil: ready()
             case .unavailable, .editable:
-                recordProblem(L10n.text("当前无法确认完整的编辑来源，请在本轮结束后重试。"))
+                presentOperationNotice(L10n.text("当前无法确认完整的编辑来源，请在本轮结束后重试。"))
             }
         }
     }

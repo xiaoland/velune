@@ -198,11 +198,12 @@ final class EnvironmentSetupController: EnvironmentSheetController {
             usedTemporaryBearer = token != nil
             Task {
                 defer { pending = nil; rebuild() }
+                let problemWork = await ProblemWork.beginAsync(transport: store.transport)
                 do {
                     let health = try await store.probeAgentRuntimeDraftWithCredential(runtime: review, authToken: token)
                     report = RuntimeProbeReport(hasAuthToken: token != nil, runtimeId: review.id, health: health)
                 } catch {
-                    probeProblem = store.recordProblem(error, source: "probeAgentRuntimeDraftWithCredential")
+                    probeProblem = store.recordProblem(error, source: "probeAgentRuntimeDraftWithCredential", work: problemWork)
                 }
             }
             return
@@ -228,12 +229,13 @@ final class EnvironmentSetupController: EnvironmentSheetController {
             let token = optionalRuntimeSetting(bearer)
             Task {
                 defer { pending = nil; rebuild() }
+                let problemWork = await ProblemWork.beginAsync(transport: store.transport)
                 do {
                     let saved = try await store.saveCloudflareRuntime(review, authToken: token)
                     savedExistingCredential = token != nil
                     finish(saved)
                 } catch {
-                    operationProblem = store.recordProblem(error, source: "upsertAgentRuntime")
+                    operationProblem = store.recordProblem(error, source: "upsertAgentRuntime", work: problemWork)
                 }
             }
             return

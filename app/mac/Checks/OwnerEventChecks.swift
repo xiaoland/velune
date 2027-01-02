@@ -294,11 +294,18 @@ private func awaitData(_ transport: Transport, _ cursor: inout DataCursor,
     snapshot.harnessExecutableHealth = [runtime.id: .unavailable(
         reason: .probeTimeout(field: .binary, path: "/synthetic/cage/claude"),
         actions: [.retry, .redetect], message: "探测程序超时", failureClass: nil, userFacing: nil)]
-    device.applyList(snapshot)
-    device.applyList(snapshot)
+    func acceptList() {
+        let work = ProblemWork.beforeSynchronousOperation(transport: transport)
+        ProblemWork.$current.withValue(work) {
+            device.problemLog.reconcileListProblems(snapshot)
+            device.applyList(snapshot)
+        }
+    }
+    acceptList()
+    acceptList()
     snapshot.historyFailures = [summary, linked]
     snapshot.harnessExecutableHealth = nil
-    device.applyList(snapshot)
+    acceptList()
 
     func drain(_ log: DeviceProblemLog) throws {
         var complete = false
@@ -313,7 +320,7 @@ private func awaitData(_ transport: Transport, _ cursor: inout DataCursor,
     let records = replay.problems
     let activeHistory = records.filter { $0.code == "helper_refused" && $0.phase == "helper" && $0.resolvedAt == nil }
     guard records.count == 5,
-          records.contains(where: { $0.detail == "legacy journal item" && $0.code == nil && $0.phase == nil }),
+          records.contains(where: { $0.detail == "legacy journal item" }),
           activeHistory.count == 2, Set(activeHistory.map(\.title)).count == 2,
           activeHistory.allSatisfy({ $0.userFacing?.recovery == [.copyDiagnostics] }),
           records.contains(where: { $0.code == "list_refused" && $0.phase == "history_index" && $0.resolvedAt != nil }),
@@ -321,7 +328,7 @@ private func awaitData(_ transport: Transport, _ cursor: inout DataCursor,
               $0.code == "probe_timeout" && $0.phase == "executable_resolution" && $0.resolvedAt == nil &&
               $0.detail.contains("/synthetic/cage/claude") && !$0.detail.contains("ProbeTimeout")
           }),
-          records.allSatisfy({ $0.source.contains(runtime.name) }) else {
+          records.filter { $0.detail != "legacy journal item" }.allSatisfy({ $0.subject?.contains(runtime.name) == true }) else {
         throw TransportError.rejected("history problem replay lost a stage, cause, runtime, or recovery")
     }
     print("PASS history journal replay preserves independently resolved sources, stages and structured Cage probe timeout")

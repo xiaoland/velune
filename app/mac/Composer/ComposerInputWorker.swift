@@ -26,6 +26,10 @@ final class ComposerInputWorker: @unchecked Sendable {
     private var checks: Set<String>?
     init(transport: Transport) { self.transport = transport }
 
+    func performProblemWork(_ work: @escaping @Sendable () -> Void) {
+        queue.async { [transport] in ProblemWork.run(transport: transport, work) }
+    }
+
     private func resolveOwner() throws -> String {
         if let executionOwnerID { return executionOwnerID }
         let ownerID = try transport.composerOwnerID()

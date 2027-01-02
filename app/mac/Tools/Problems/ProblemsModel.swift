@@ -6,7 +6,7 @@ struct MergedProblem: Identifiable {
     let store: DeviceStore
     let device: String
     let problem: AppProblem
-    var id: UUID { problem.id }
+    var id: String { problem.id }
 
     var diagnosticText: String {
         let text = problem.diagnosticText
@@ -22,6 +22,8 @@ struct MergedProblem: Identifiable {
     }
 
     @Published private(set) var entries: [MergedProblem] = []
+    @Published private(set) var storageFailures: [MergedProblem] = []
+    @Published private(set) var notices: [MergedProblem] = []
     @Published private(set) var devices: [Device] = []
 
     struct RecoveryStatus {
@@ -49,7 +51,8 @@ struct MergedProblem: Identifiable {
 
     @Published private(set) var attachmentProblems: [String: [ComposerAttachmentProblem]] = [:]
     var unresolvedCount: Int {
-        entries.lazy.filter { $0.problem.resolvedAt == nil }.count
+        entries.lazy.filter { $0.problem.isOpen }.count
+            + storageFailures.count
             + attachmentProblems.values.reduce(0) { $0 + $1.count }
             + recoveryByDevice.values.reduce(0) { $0 + $1.unresolvedCount }
     }
@@ -91,6 +94,8 @@ struct MergedProblem: Identifiable {
             store.problemLog.$problems.receive(on: RunLoop.main).sink { [weak self] _ in
                 self?.merge(store: store, label: label)
             }.store(in: &storeWatches)
+            store.problemLog.$storageFailure.receive(on: RunLoop.main).sink { [weak self] _ in self?.refreshStorageFailures() }.store(in: &storeWatches)
+            store.problemLog.$operationNotice.receive(on: RunLoop.main).sink { [weak self] _ in self?.refreshNotices() }.store(in: &storeWatches)
             merged += store.problems.map { MergedProblem(store: store, device: label, problem: $0) }
             let id = store.peerID ?? ""
             attachmentProblems[id] = store.composerInputs.attachmentProblems
@@ -100,15 +105,38 @@ struct MergedProblem: Identifiable {
                 if self.attachmentProblems[id] != problems { self.attachmentProblems[id] = problems }
             }.store(in: &storeWatches)
         }
-        entries = merged.sorted { $0.problem.occurredAt < $1.problem.occurredAt }
+        refreshStorageFailures()
+        refreshNotices()
+        entries = merged.sorted(by: Self.ordered)
         self.attachmentProblems = attachmentProblems
         if deviceIDsChanged { refreshRecoveries() }
     }
 
+    private func refreshNotices() {
+        notices = stores.compactMap { store in
+            store.problemLog.operationNotice.map { MergedProblem(store: store, device: "", problem: $0) }
+        }
+    }
+
+    private func refreshStorageFailures() {
+        var seen: Set<String> = []
+        storageFailures = stores.compactMap { store in
+            guard let scope = store.transport?.stateDirectory.path, seen.insert(scope).inserted,
+                  let failure = store.problemLog.storageFailure else { return nil }
+            return MergedProblem(store: store, device: "", problem: failure)
+        }
+    }
+
+    private static func ordered(_ left: MergedProblem, _ right: MergedProblem) -> Bool {
+        let lhs = left.problem.lastOccurredAt ?? left.problem.occurredAt
+        let rhs = right.problem.lastOccurredAt ?? right.problem.occurredAt
+        return lhs == rhs ? left.id < right.id : lhs < rhs
+    }
+
     private func merge(store: DeviceStore, label: String) {
-        entries.removeAll { $0.store === store }
-        entries += store.problems.map { MergedProblem(store: store, device: label, problem: $0) }
-        entries.sort { $0.problem.occurredAt < $1.problem.occurredAt }
+        let next = (entries.filter { $0.store !== store } + store.problems.map { MergedProblem(store: store, device: label, problem: $0) })
+            .sorted(by: Self.ordered)
+        if next.map(\.problem) != entries.map(\.problem) { entries = next }
     }
 
     let recoveriesFeedback = ReloadFeedback()

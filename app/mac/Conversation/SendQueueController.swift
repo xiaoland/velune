@@ -217,12 +217,12 @@ import VeluneBindings
     }
     private func move(_ message: QueuedMessage, to index: Int) {
         guard let move = moveReview(message, to: index) else {
-            store.recordProblem(L10n.text("此操作当前不可用"), source: L10n.text("移动排队消息")); return
+            store.presentOperationNotice(L10n.text("此操作当前不可用"), source: L10n.text("移动排队消息")); return
         }
         store.moveQueued(message, move: move)
     }
     private func reportOrderingChanged() {
-        store.recordProblem(L10n.text("队列顺序已变化，请核对最新队列。"), source: L10n.text("移动排队消息"))
+        store.presentOperationNotice(L10n.text("队列顺序已变化，请核对最新队列。"), source: L10n.text("移动排队消息"))
     }
 
     @objc private func editSelected() {

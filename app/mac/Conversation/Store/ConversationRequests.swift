@@ -54,16 +54,16 @@ final class ConversationRequests: ObservableObject {
         else { pending[operation, default: 0] -= 1 }
     }
 
-    fileprivate func schedule(telemetry: ClientTelemetry?, _ work: @escaping @Sendable () -> Void) {
+    fileprivate func schedule(transport: Transport?, telemetry: ClientTelemetry?, _ work: @escaping @Sendable () -> Void) {
         let queuedAt = ProcessInfo.processInfo.systemUptime
         queue.async {
             telemetry?.recordQueueWait(ProcessInfo.processInfo.systemUptime - queuedAt)
-            work()
+            ProblemWork.run(transport: transport, work)
         }
     }
 
-    func runControl(_ work: @escaping @Sendable () -> Void) {
-        controlQueue.async(execute: work)
+    func runControl(transport: Transport? = nil, _ work: @escaping @Sendable () -> Void) {
+        controlQueue.async { ProblemWork.run(transport: transport, work) }
     }
 
     #if VELUNE_DEV_CHECKS
@@ -74,8 +74,19 @@ final class ConversationRequests: ObservableObject {
 }
 
 extension ConversationStore {
+    private func requestProblemKey(_ name: Operation, scope: ProjectionScope) -> String? {
+        let destination = scope.destination ?? scope.conversationID
+        guard let destination else { return nil }
+        let runtime = scope.context ?? scope.source ?? ""
+        switch name {
+        case .open, .refresh, .compact, .resume, .recoverContinuation, .stop, .stopSubAgents:
+            return "request:\(name):\(runtime.utf8.count):\(runtime):\(destination)"
+        default: return nil
+        }
+    }
+
     func performOnQueue(_ work: @escaping @Sendable () -> Void) {
-        requests.schedule(telemetry: try? transport?.telemetryResult.get(), work)
+        requests.schedule(transport: transport, telemetry: try? transport?.telemetryResult.get(), work)
     }
     @discardableResult
     func enqueueSnapshot(_ name: Operation, _ operation: @escaping () throws -> SnapshotResult, scope: ProjectionScope,
@@ -94,23 +105,31 @@ extension ConversationStore {
                                 consumeReceipt: ((Result<SnapshotResult?, Error>) -> Void)? = nil) -> Bool {
         guard checkAdmission(name) else { return false }
         guard requests.claim(key) else {
-            recordProblem(TransportError.rejected(L10n.text("同类控制请求尚未完成")),
-                          source: L10n.text(name.rawValue), presentWindow: false)
+            presentOperationNotice(L10n.text("同类控制请求尚未完成"), source: L10n.text(name.rawValue), presentWindow: false)
             return false
         }
         let scope = projectionScope()
-        requests.runControl { [weak self] in
+        let activityKey = requestProblemKey(name, scope: scope)
+        let device = device
+        requests.runControl(transport: transport) { [weak self] in
             let result = Result { try operation() }
-            DispatchQueue.main.async {
+            ProblemWork.complete {
                 consumeReceipt?(result)
+                let visible = self.map { $0.generation == scope.storeGeneration && !$0.composerTargetClosed } ?? false
+                switch result {
+                case .success: if let activityKey { device.clearActivityProblem(activityKey) }
+                case .failure(let error):
+                    device.recordProblem(error, source: L10n.text(name.rawValue), activityKey: activityKey,
+                                         presentWindow: visible, conversationID: scope.conversationID)
+                }
                 guard let self else { return }
                 self.requests.release(key)
-                guard self.generation == scope.storeGeneration, !self.composerTargetClosed else { return }
+                guard visible else { return }
                 switch result {
                 case .success(let value):
                     if let value { self.applySnapshotResult(value, scope: scope) }
                     else { self.requestProjectionResync() }
-                case .failure(let error): self.recordProblem(error, source: L10n.text(name.rawValue))
+                case .failure: break
                 }
             }
         }
@@ -122,7 +141,7 @@ extension ConversationStore {
         else if composerTargetClosed { reason = L10n.text("会话已关闭") }
         else { return true }
         let error = TransportError.rejected(reason)
-        recordProblem(error, source: L10n.text(name.rawValue), presentWindow: false)
+        presentOperationNotice(reason, source: L10n.text(name.rawValue), presentWindow: false)
         onRejected?(error)
         return false
     }
@@ -139,24 +158,35 @@ extension ConversationStore {
         guard checkAdmission(name, onRejected: onRejected) else { return false }
         prepare()
         let revision = generation
+        let problemScope = projectionScope(destination: pendingConversationID)
+        let activityKey = requestProblemKey(name, scope: problemScope)
+        let device = device
         requests.begin(name)
         performOnQueue { [weak self] in
             let result = Result { try operation() }
-            DispatchQueue.main.async {
+            ProblemWork.complete {
                 self?.requests.end(name)
                 consumeReceipt?(result)
+                let visible = self.map { $0.generation == revision && !$0.composerTargetClosed } ?? false
+                if reportsFailure {
+                    switch result {
+                    case .success: if let activityKey { device.clearActivityProblem(activityKey) }
+                    case .failure(let error) where (error as? TransportError)?.isSubmissionCancelled != true:
+                        device.recordProblem(error, source: L10n.text(name.rawValue), activityKey: activityKey,
+                                             presentWindow: visible && (presentFailure?(error) ?? true),
+                                             conversationID: problemScope.destination ?? problemScope.conversationID)
+                    case .failure: break
+                    }
+                }
                 guard let self else { return }
                 defer {
                     if name == .refresh { self.refreshNextTurn() }
                     self.selectDeferredConversation()
                 }
-                guard revision == self.generation, !self.composerTargetClosed else { return }
+                guard visible else { return }
                 switch result {
                 case .success(let value): apply(value)
                 case .failure(let failure):
-                    if (failure as? TransportError)?.isSubmissionCancelled != true, reportsFailure {
-                        self.recordProblem(failure, source: L10n.text(name.rawValue), presentWindow: presentFailure?(failure))
-                    }
                     onFailure?(failure)
                 }
             }

@@ -60,9 +60,9 @@ import VeluneBindings
 
     // The core picks the actions; the problem window offers those it can perform without the original call site.
     private func recoveryButtons() -> [NSButton] {
-        guard problem.resolvedAt == nil, let recovery = problem.userFacing?.recovery else { return [] }
+        guard problem.isOpen, let recovery = problem.userFacing?.recovery else { return [] }
         let store = entry.store
-        let listRead = problem.activityKey.map { $0.hasPrefix("history:") || $0.hasPrefix("executable:") || $0 == "configuration-list" } ?? false
+        let listRead = problem.activityKey.map { $0.hasPrefix("history:") || $0.hasPrefix("executable:") || $0.hasSuffix(":configuration-list") } ?? false
         var buttons: [NSButton] = []
         var refresh = false
         var conversations: Set<String> = []
@@ -165,7 +165,7 @@ import VeluneBindings
     }
 
     private func makeHeader() -> NSView {
-        let recovered = problem.resolvedAt != nil
+        let recovered = !problem.isOpen
         let icon = NSImageView()
         let symbol = recovered ? "checkmark.circle.fill" : "exclamationmark.triangle.fill"
         icon.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)?
@@ -245,7 +245,7 @@ import VeluneBindings
             rows.append((name, number))
             actions.append(copy)
         }
-        identifier(L10n.text("问题编号"), value: problem.id.uuidString, action: L10n.text("复制问题编号"),
+        identifier(L10n.text("问题编号"), value: problem.id, action: L10n.text("复制问题编号"),
                    hint: L10n.text("标识本机的这条问题记录。"))
         if let id = problem.operationID, !id.isEmpty {
             identifier(L10n.text("操作编号"), value: id, action: L10n.text("复制操作编号"),
@@ -260,7 +260,12 @@ import VeluneBindings
             actions.append(NSGridCell.emptyContentView)
         }
         field(L10n.text("时间"), problem.occurredAt.formatted(date: .numeric, time: .standard))
-        field(L10n.text("恢复时间"), problem.resolvedAt?.formatted(date: .numeric, time: .standard))
+        if problem.occurrences > 1 {
+            field(L10n.text("末次发生"), problem.lastOccurredAt?.formatted(date: .numeric, time: .standard))
+            field(L10n.text("发生次数"), String(problem.occurrences))
+        }
+        field(L10n.text("来源"), problem.subject)
+        field(problem.status == .superseded ? L10n.text("结束时间") : L10n.text("恢复时间"), problem.resolvedAt?.formatted(date: .numeric, time: .standard))
         field(L10n.text("类别"), problem.failureClass.map { String(describing: $0) })
         field(L10n.text("代码"), problem.code)
         field(L10n.text("阶段"), problem.phase)
@@ -278,10 +283,12 @@ import VeluneBindings
         let copy = ProblemCopyButton(L10n.text("复制诊断"), pasteboard: pasteboard) { [entry] in entry.diagnosticText }
         let clear = ToolButton(L10n.text("清除此记录")) { [weak self] in
             guard let self else { return }
-            entry.store.problemLog.clearProblem(problem.id)
+            if problem.coreFailure != nil { entry.store.problemLog.clearProblem(problem) }
+            else if entry.store.problemLog.operationNotice?.id == problem.id { entry.store.problemLog.clearNotice() }
             onClose?()
         }
         clear.hasDestructiveAction = true
+        clear.isHidden = problem.coreFailure == nil && entry.store.problemLog.operationNotice?.id != problem.id
         clear.controlSize = .small
         let footer = ToolUI.row(copy, NSView(), clear)
         if let onClose {

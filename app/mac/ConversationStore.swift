@@ -74,7 +74,6 @@ final class ConversationStore: ObservableObject {
         }
     }
     /// The failed context preparation already reported for this projection.
-    var reportedPreparationFailure: String?
     @Published var historyWindow: HistoryWindow?
     @Published private(set) var latestHistoryRefresh: UInt64 = 0
     @Published private(set) var isForking = false
@@ -429,7 +428,7 @@ final class ConversationStore: ObservableObject {
                   self.initialSelection != nil else { return }
             switch result {
             case .success: self.applyInitialSelectionIfReady()
-            case .failure(let error): self.recordProblem(error, source: L10n.text("读取初始会话列表"), presentWindow: false)
+            case .failure: break // The device configuration read owns its failure.
             }
         }
     }
@@ -608,7 +607,10 @@ final class ConversationStore: ObservableObject {
     #if VELUNE_DEV_CHECKS
     var beforeCreatedIdentityForCheck: ((ConversationSummary) -> Void)?
     #endif
-    func recordProblem(_ error: Error, source: String = L10n.text("操作"), activityKey: String? = nil, presentWindow: Bool? = nil) { device.recordProblem(error, source: source, activityKey: activityKey, presentWindow: presentWindow) }
+    func recordProblem(_ error: Error, source: String = L10n.text("操作"), activityKey: String? = nil, presentWindow: Bool? = nil, work: ProblemWork? = ProblemWork.current) { device.recordProblem(error, source: source, activityKey: activityKey, presentWindow: presentWindow, conversationID: loadedConversationID, work: work) }
+    func presentOperationNotice(_ message: String, source: String = AppProblem.defaultSource, presentWindow: Bool = true) {
+        device.presentOperationNotice(message, source: source, presentWindow: presentWindow)
+    }
     func recordProblem(_ message: String, source: String = L10n.text("操作")) { device.recordProblem(message, source: source) }
 }
 #if VELUNE_DEV_CHECKS

@@ -393,8 +393,7 @@ extension ConversationStore {
             var consumed = false
             failing.checkAccess.enqueue({ () throws -> Bool in throw TransportError.rejected("synthetic settled failure") },
                                         consumeReceipt: { _ in consumed = true }, reportsFailure: reportsFailure) { _ in }
-            expect(wait { !failing.checkAccess.isLoading && consumed } &&
-                   device.problems.count == reported + (reportsFailure ? 1 : 0),
+            expect(wait { !failing.checkAccess.isLoading && consumed && device.problems.count == reported + (reportsFailure ? 1 : 0) },
                 "c: a failure settled by its receipt consumer is not also reported by the request")
         }
 
@@ -415,12 +414,10 @@ extension ConversationStore {
 
         var shutdown: Result<ShutdownReceipt, Error>?
         device.shutdown(mode: .stoppingWork) { shutdown = $0 }
-        let oldProblems = Set(device.problems.map(\.id))
         var appliedDuringShutdown = false
         probe.checkAccess.enqueue({ true }) { _ in appliedDuringShutdown = true }
-        let rejected = device.problems.filter { !oldProblems.contains($0.id) }
         expect(device.isShuttingDown && !appliedDuringShutdown && !probe.checkAccess.isLoading &&
-            rejected.contains { $0.source != L10n.text("操作") && $0.detail.contains(L10n.text("设备正在关闭")) },
+            device.problemLog.operationNotice.map { $0.source != L10n.text("操作") && $0.detail.contains(L10n.text("设备正在关闭")) } == true,
             "control: shutdown rejects the operation and records its name and reason")
         if wait(until: { shutdown != nil }) { _ = try shutdown?.get() }
         else { throw TransportError.rejected("shutdown did not finish") }

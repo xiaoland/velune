@@ -147,59 +147,72 @@ final class SidebarConversationSearch: ObservableObject {
         let holdReply = holdListReply
         #endif
         reader.async { [weak self] in
-            owner?.recordQueueWait(ProcessInfo.processInfo.systemUptime - queuedAt)
-            if retryConnection { source.retryOpen(); transport.retryOpen() }
-            let listing = Result { () -> ConfigurationSnapshot? in
-                if let page { return try transport.loadMoreConversations(group: page) }
-                if updateList, let scope {
-                    let snapshot = try transport.setConversationBrowserPreferences(scope)
-                    if snapshot.showsArchived != archived { return try transport.showArchivedConversations(archived) }
-                    return (retryConnection || openingList) ? try transport.list() : snapshot
+            ProblemWork.run(transport: transport) {
+                owner?.recordQueueWait(ProcessInfo.processInfo.systemUptime - queuedAt)
+                if retryConnection { source.retryOpen(); transport.retryOpen() }
+                var actualList = false
+                let listing = Result { () -> ConfigurationSnapshot? in
+                    if let page { return try transport.loadMoreConversations(group: page) }
+                    if updateList, let scope {
+                        let snapshot = try transport.setConversationBrowserPreferences(scope)
+                        if snapshot.showsArchived != archived { actualList = true; return try transport.showArchivedConversations(archived) }
+                        if retryConnection || openingList { actualList = true; return try transport.list() }
+                        return snapshot
+                    }
+                    return nil
                 }
-                return nil
-            }
-            let search = listing.flatMap { _ in
-                Result { query.isEmpty ? nil : try transport.searchConversations(query) }
-            }
-            #if VELUNE_DEV_CHECKS
-            if updateList, let scope { holdReply?(scope) }
-            #endif
-            DispatchQueue.main.async {
-                guard let self else { return }
-                if let page, self.scopeRevision == revision { self.loadingGroups.remove(page) }
-                if self.scopeRevision == revision, listID == self.listRequest, updateList {
-                    self.scopedList.isLoading = false
-                    switch listing {
-                    case .success(let listing?):
-                        guard sourceRevision == self.device.listRevision else { return }
-                        let rows = listing.conversations.map(BindingMapping.listed)
-                        self.windowRows = rows
-                        self.windowRowsRevision += 1
-                        self.currentList = true
-                        self.scopedList = SearchRead(results: (rows, listing.conversationGroups), failures: listing.listFailures)
-                        if let page { self.pageErrors[page] = nil }
+                let search = listing.flatMap { _ in
+                    Result { query.isEmpty ? nil : try transport.searchConversations(query) }
+                }
+                #if VELUNE_DEV_CHECKS
+                if updateList, let scope { holdReply?(scope) }
+                #endif
+                ProblemWork.complete {
+                    guard let self else { return }
+                    if actualList {
+                        switch listing {
+                        case .success(let snapshot?):
+                            self.device.problemLog.reconcileListProblems(snapshot)
+                            self.device.clearActivityProblem("configuration-list")
+                        case .failure(let error): self.device.recordProblem(error, source: L10n.text("无法更新会话列表"), activityKey: "configuration-list")
+                        default: break
+                        }
+                    }
+                    if let page, self.scopeRevision == revision { self.loadingGroups.remove(page) }
+                    if self.scopeRevision == revision, listID == self.listRequest, updateList {
+                        self.scopedList.isLoading = false
+                        switch listing {
+                        case .success(let listing?):
+                            guard sourceRevision == self.device.listRevision else { return }
+                            let rows = listing.conversations.map(BindingMapping.listed)
+                            self.windowRows = rows
+                            self.windowRowsRevision += 1
+                            self.currentList = true
+                            self.scopedList = SearchRead(results: (rows, listing.conversationGroups), failures: listing.listFailures)
+                            if let page { self.pageErrors[page] = nil }
+                        case .failure(let error):
+                            if let page { self.pageErrors[page] = error.localizedDescription }
+                            else { self.scopedList.failure = error.localizedDescription }
+                        default: break
+                        }
+                    }
+                    guard id == self.request, sourceRevision == self.device.listRevision, !query.isEmpty else { return }
+                    switch search {
+                    case .success(let found?):
+                        self.currentSearch = true
+                        self.searchRowsRevision += 1
+                        self.searchRead = SearchRead(results: (found.conversations.map(BindingMapping.listed), found.groups), coverage: found.coverage)
+                        if followPending && found.coverage.hasPendingHistory {
+                            self.read(updateList: false, followPending: false)
+                        }
                     case .failure(let error):
-                        if let page { self.pageErrors[page] = error.localizedDescription }
-                        else { self.scopedList.failure = error.localizedDescription }
+                        let detail = AppProblem.failure(error, source: L10n.text("搜索会话")).localizedDetail
+                        self.searchRead = SearchRead(results: self.searchRead.results, failure: detail)
+                        self.device.recordProblem(error, source: L10n.text("搜索会话"))
                     default: break
                     }
-                }
-                guard id == self.request, sourceRevision == self.device.listRevision, !query.isEmpty else { return }
-                switch search {
-                case .success(let found?):
-                    self.currentSearch = true
-                    self.searchRowsRevision += 1
-                    self.searchRead = SearchRead(results: (found.conversations.map(BindingMapping.listed), found.groups), coverage: found.coverage)
-                    if followPending && found.coverage.hasPendingHistory {
-                        self.read(updateList: false, followPending: false)
-                    }
-                case .failure(let error):
-                    let detail = AppProblem.failure(error, source: L10n.text("搜索会话")).localizedDetail
-                    self.searchRead = SearchRead(results: self.searchRead.results, failure: detail)
-                    self.device.recordProblem(error, source: L10n.text("搜索会话"))
-                default: break
-                }
             }
+        }
         }
     }
 }

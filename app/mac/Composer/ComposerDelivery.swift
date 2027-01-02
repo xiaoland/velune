@@ -71,7 +71,7 @@ extension ComposerContext {
         if let peer = store.deferredPeer, let hub = DeviceHub.shared, let nextTurn,
            let snapshot = store.snapshot, let id = store.loadedConversationID {
             guard composer.attachments.isEmpty else {
-                store.recordProblem(L10n.text("重新连接后才能发送本机附件"))
+                store.presentOperationNotice(L10n.text("重新连接后才能发送本机附件"))
                 return
             }
             let submitted = composer.captureDraft()

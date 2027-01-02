@@ -2,32 +2,31 @@ import Foundation
 
 final class WindowWorkspaceJournal: @unchecked Sendable {
     private let directory: URL?
+    private let problemTransport: Transport?
     private let report: @Sendable (String) -> Void
     private let queue = DispatchQueue(label: "local.velune.workspace-journal", qos: .utility)
     private let lock = NSLock()
-    private var pending: [String: Data] = [:]
+    private var pending: [String: SavedWindowLayout] = [:]
     private var scheduled = false
     private var writePermission: [String: Bool] = [:]
 
-    init(directory: URL?, report: @escaping @Sendable (String) -> Void) {
+    init(directory: URL?, problemTransport: Transport? = nil, report: @escaping @Sendable (String) -> Void) {
+        self.problemTransport = problemTransport
         self.directory = directory?.appendingPathComponent("mac-window-workspaces", isDirectory: true)
         self.report = report
     }
     func save(_ layout: SavedWindowLayout, id: String, named: Bool = false) {
         guard directory != nil, UUID(uuidString: id) != nil else { return }
         let key = named ? "named-" + id : id
-        do {
-            var layout = layout
-            layout.schemaVersion = 1
-            let data = try JSONEncoder().encode(layout)
-            let start = lock.withLock {
-                pending[key] = data
-                if scheduled { return false }
-                scheduled = true
-                return true
-            }
-            if start { queue.async { [self] in drain() } }
-        } catch { report(error.localizedDescription) }
+        var layout = layout
+        layout.schemaVersion = 1
+        let start = lock.withLock {
+            pending[key] = layout
+            if scheduled { return false }
+            scheduled = true
+            return true
+        }
+        if start { queue.async { [self] in drain() } }
     }
     private func drain() {
         guard let directory else { return }
@@ -39,21 +38,30 @@ final class WindowWorkspaceJournal: @unchecked Sendable {
                 return batch
             }
             if batch.isEmpty { return }
-            do {
-                try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-            } catch {
-                report(error.localizedDescription)
-                continue
-            }
-            for (id, data) in batch {
-                let target = directory.appendingPathComponent(id + ".json")
-                guard prepareForWrite(at: target, id: id) else { continue }
-                do { try data.write(to: target, options: .atomic) }
-                catch { report(L10n.text("无法保存恢复点 {0}：{1}", target.lastPathComponent, error.localizedDescription)) }
+            for (id, layout) in batch {
+                ProblemWork.run(transport: problemTransport) {
+                    write(layout, id: id, directory: directory)
+                }
             }
         }
     }
+
+    private func write(_ layout: SavedWindowLayout, id: String, directory: URL) {
+        let target = directory.appendingPathComponent(id + ".json")
+        do {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+            guard prepareForWrite(at: target, id: id) else { return }
+            try JSONEncoder().encode(layout).write(to: target, options: .atomic)
+        } catch {
+            report(L10n.text("无法保存恢复点 {0}：{1}", target.lastPathComponent, error.localizedDescription))
+        }
+    }
     func flush() { queue.sync {} }
+
+    private func readOperation<T>(_ operation: () -> T) -> T {
+        let attempt = ProblemWork.beforeSynchronousOperation(transport: problemTransport)
+        return queue.sync { ProblemWork.$current.withValue(attempt, operation: operation) }
+    }
 
     enum Lookup {
         case exact(String)
@@ -78,7 +86,7 @@ final class WindowWorkspaceJournal: @unchecked Sendable {
 
     func lookup(_ lookup: Lookup, kind: ConversationWindowKind, device: String?, aggregatingDevices: Bool) -> Recovery? {
         guard let directory else { return nil }
-        return queue.sync {
+        return readOperation {
             let id = lookup.id
             let scope = SavedWindowLayout.ExecutionDevice(device)
             let aggregate = aggregatingDevices && kind == .workspace && device == nil
@@ -106,12 +114,12 @@ final class WindowWorkspaceJournal: @unchecked Sendable {
 
     func namedLayout(_ id: String) -> SavedWindowLayout? {
         guard let directory, UUID(uuidString: id) != nil else { return nil }
-        return queue.sync { readNamedLayout(at: directory.appendingPathComponent("named-" + id + ".json")) }
+        return readOperation { readNamedLayout(at: directory.appendingPathComponent("named-" + id + ".json")) }
     }
 
     func namedWindows() -> [NamedWorkspaceWindow] {
         guard let directory else { return [] }
-        return queue.sync {
+        return readOperation {
             let files = (try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)) ?? []
             return files.compactMap { readNamedLayout(at: $0)?.namedWindow }
                 .sorted { ($0.name, $0.id) < ($1.name, $1.id) }
@@ -121,7 +129,7 @@ final class WindowWorkspaceJournal: @unchecked Sendable {
     func deleteNamedWindow(_ id: String) -> Bool {
         guard let directory, UUID(uuidString: id) != nil else { return false }
         let key = "named-" + id
-        return queue.sync {
+        return readOperation {
             let target = directory.appendingPathComponent(key + ".json")
             guard readNamedLayout(at: target) != nil else { return false }
             return removeSnapshot(at: target, key: key)
@@ -130,7 +138,7 @@ final class WindowWorkspaceJournal: @unchecked Sendable {
 
     func discardWindow(_ id: String) {
         guard let directory, UUID(uuidString: id) != nil else { return }
-        queue.sync {
+        readOperation {
             let target = directory.appendingPathComponent(id + ".json")
             guard FileManager.default.fileExists(atPath: target.path), prepareForWrite(at: target, id: id),
                   FileManager.default.fileExists(atPath: target.path) else { return }

@@ -51,17 +51,19 @@ final class CloudflareDeployment {
         if userInitiated { preflightFeedback.begin() }
         preflightTask = Task { [weak self] in
             guard let self else { return }
+            let problemWork = await ProblemWork.beginAsync(transport: store.transport)
             do {
                 let environment = try await store.inspectCloudflareDeployEnvironment()
                 guard !Task.isCancelled else { return }
+                store.clearActivityProblem("cloudflare-preflight", work: problemWork)
                 preflight = .success(environment)
                 if userInitiated { preflightFeedback.finish(succeeded: true) }
             } catch {
                 guard !Task.isCancelled else { return }
                 preflight = .failure(error)
                 if userInitiated { preflightFeedback.finish(succeeded: false) }
-                preflightProblem = store.recordProblem(error, source: "inspectCloudflareDeployEnvironment",
-                                                      presentWindow: userInitiated)
+                preflightProblem = store.recordProblem(error, source: "inspectCloudflareDeployEnvironment", activityKey: "cloudflare-preflight",
+                                                      presentWindow: userInitiated, work: problemWork)
             }
             preflightTask = nil
             refresh()
@@ -74,18 +76,21 @@ final class CloudflareDeployment {
               let sandbox = optionalRuntimeSetting(sandboxID) else { return }
         let request = CloudflareDeployRequest(workerName: worker, sandboxId: sandbox, instanceType: instanceType,
                                               runtimeName: optionalRuntimeSetting(name), runtimeId: runtimeID)
+        let activity = "cloudflare-deploy:\(runtimeID):\(worker.utf8.count):\(worker):\(sandbox)"
         operationProblem = nil
         deploying = true
         refresh()
         Task { [weak self] in
             guard let self else { return }
+            let problemWork = await ProblemWork.beginAsync(transport: store.transport)
             do {
                 let result = try await store.deployCloudflareSandbox(request: request)
+                store.clearActivityProblem(activity, work: problemWork)
                 deployment = result
                 deploying = false
                 didSave(result.runtime)
             } catch {
-                operationProblem = store.recordProblem(error, source: "deployCloudflareSandbox")
+                operationProblem = store.recordProblem(error, source: "deployCloudflareSandbox", activityKey: activity, presentWindow: true, work: problemWork)
                 deploying = false
                 refresh()
             }
