@@ -20,6 +20,7 @@ fn ws_effect_receipt_keeps_applied_rejected_and_unattempted_read_states() {
             conversation_id: id.into(),
             native_read_state: Some(state),
             displayed_activity_unix_ms: None,
+            displayed_content_version: None,
         }
     });
     let response = core.organize_conversations(
@@ -220,6 +221,7 @@ fn ws_effect_receipt_keeps_native_archive_effect_when_store_and_listing_fail() {
                 conversation_id: archived.into(),
                 native_read_state: None,
                 displayed_activity_unix_ms: None,
+                displayed_content_version: None,
             }],
             crate::ConversationOrganizationChange::Unarchive,
         )
@@ -259,6 +261,7 @@ fn ws_effect_receipt_does_not_infer_read_success_from_a_missing_native_receipt()
                 conversation_id: READ_STATE_ID.into(),
                 native_read_state: row.conversation.native_read_state.clone(),
                 displayed_activity_unix_ms: None,
+                displayed_content_version: None,
             }],
             crate::ConversationOrganizationChange::MarkRead,
         )

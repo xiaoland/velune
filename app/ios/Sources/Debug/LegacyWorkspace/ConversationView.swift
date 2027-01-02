@@ -33,16 +33,12 @@ struct TranscriptPane: View {
         let phase: ScenePhase
         let id: String?
         let cursor: TranscriptCursor?
-        let unread: Bool
         let displayedRead: ConversationReference?
-        let listRevision: Int
     }
 
     private var seenTarget: SeenTarget {
-        let readReceiptListRevision = controller.browser(for: model).map { $0.listRowsRevision &+ $0.searchRowsRevision } ?? 0
         return SeenTarget(phase: phase, id: model.snapshot?.conversation.id, cursor: model.snapshot?.cursor,
-                          unread: listedConversation?.unread == true, displayedRead: displayedRead,
-                          listRevision: readReceiptListRevision)
+                          displayedRead: displayedRead)
     }
 
     var body: some View {
@@ -177,8 +173,7 @@ struct TranscriptPane: View {
         }
         .task(id: seenTarget) {
             guard phase == .active, let browser = controller.browser(for: model),
-                  let page = await model.markSeen(listed: listedConversation, displayed: displayedRead,
-                                                  listRevision: seenTarget.listRevision) else { return }
+                  let page = await model.markSeen(displayed: displayedRead) else { return }
             browser.apply(page)
         }
         .task(id: olderRequest) {

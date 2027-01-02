@@ -5,8 +5,10 @@ from pathlib import Path
 
 def program():
     directory = Path(__file__).with_suffix("")
-    return b"\n\n".join((directory / name).read_bytes() for name in (
-        "launch.py", "supervisor.py", "repository.py", "main.py",
+    return b"\n\n".join((
+        (directory / "launch.py").read_bytes(),
+        b"CLAUDE_WAKEUP_POLICY = " + (directory / "claude_wakeup_policy.json").read_bytes(),
+        *((directory / name).read_bytes() for name in ("supervisor.py", "repository.py", "main.py")),
     ))
 
 

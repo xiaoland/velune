@@ -168,12 +168,16 @@ impl SharedSummary {
         mut self,
         id: &str,
         tail: Option<&Self>,
+        segment_index: usize,
         unlisted_alias: bool,
     ) -> Self {
         let mut logical = self.deref_metadata().clone();
         logical.id = id.to_owned();
         logical.updated_at_unix_ms = tail.and_then(|summary| summary.updated_at_unix_ms);
         logical.native_activity = tail.and_then(|summary| summary.native_activity.clone());
+        logical.content_version = tail
+            .and_then(|summary| summary.content_version.clone())
+            .map(|version| super::continuation::display_content_version(segment_index, version));
         self.logical = Some(Arc::new(logical));
         self.receipt = tail.and_then(|summary| summary.receipt.clone());
         self.unlisted_alias = unlisted_alias;
@@ -341,6 +345,7 @@ fn pi_history_summary(
             .and_then(velune_conversation::ConversationInitiator::from_first_user_text),
         native_read_state: None,
         native_activity: None,
+        content_version: session.content_version,
         can_rename: false,
         can_delete: false,
         id,

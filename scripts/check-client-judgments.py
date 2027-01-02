@@ -22,6 +22,11 @@ SOURCES = {
 }
 SKIPPED_DIRECTORIES = {"Checks", "Debug", "Generated", "build"}
 RULES = {
+    "read-watermark": re.compile(
+        r"\b(?:listedActivityUnixMs|listedActivity|updatedAtUnixMs)\s*(?:==|!=|<=|>=|<|>)\s*[\w?.]*(?:displayedActivityUnixMs|displayedContentVersion)\b"
+        r"|\b(?:displayedActivityUnixMs|displayedContentVersion)\s*(?:==|!=|<=|>=|<|>)\s*[\w?.]*(?:listedActivityUnixMs|listedActivity|updatedAtUnixMs)\b"
+        r"|\bwaitForAlignedList\b"
+    ),
     # Clients have display enums named phase, so phase counts only against a string.
     "failure-code": re.compile(
         r"""\b(?:code|phase)\)?\??\s*(?:==|!=)\s*"
@@ -73,6 +78,7 @@ RULES = {
     "appkit-table-border-collapse": re.compile(r"\bcollapsesBorders\s*=\s*true\b"),
 }
 ADVICE = {
+    "read-watermark": "客户端报告实际展示的内容，水位和未读投影由核心决定。",
     "failure-code": "让核心在结果里给出分类或可用操作，客户端按类型显示。",
     "run-state": "改读核心给出的活动事实或 actions，缺结论时在核心补字段。",
     "model-catalog-policy": "使用宿主 runtimeModelObservation 及 RuntimeModels 通知；新鲜度与失败结算由 Rust 决定。",
@@ -133,6 +139,16 @@ def compare(found, baseline):
 class JudgmentTests(unittest.TestCase):
     def rules(self, source):
         return Counter(rule for rule, _ in find(source))
+
+    def test_client_cannot_gate_read_on_list_activity(self):
+        for source in (
+            "listed.updatedAtUnixMs == displayedRead.displayedActivityUnixMs",
+            "listedActivityUnixMs == displayedActivityUnixMs",
+            "displayedActivityUnixMs != listed.updatedAtUnixMs",
+            "case waitForAlignedList",
+        ):
+            self.assertEqual(self.rules(source), {"read-watermark": 1})
+        self.assertFalse(self.rules("displayedContentVersion != nil"))
 
     def test_client_cannot_supply_a_context_window_when_core_has_none(self):
         for source in ("usage.contextWindow ?? 200_000", "usage.contextWindow = 200000",

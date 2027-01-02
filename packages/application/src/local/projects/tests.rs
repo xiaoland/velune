@@ -31,6 +31,7 @@ fn thread(runtime: &str, thread: &str, cwd: &str) -> organization::ListedSource 
             updated_at_unix_ms: Some(1),
             created_at_unix_ms: Some(1),
             native_activity: None,
+            content_version: None,
             can_rename: false,
             can_delete: false,
             parent_conversation_id: None,

@@ -22,9 +22,7 @@ final class ConversationViewController: UIViewController {
     private struct SeenTarget: Equatable {
         let id: String
         let cursor: TranscriptCursor
-        let unread: Bool
         let displayed: ConversationReference?
-        let listRevision: Int
     }
     private var modelsKey: ComposerModelCatalog.Target?
     private var modelsTask: Task<Void, Never>?
@@ -376,14 +374,11 @@ final class ConversationViewController: UIViewController {
         }
         guard let snapshot = model.snapshot, let browser = controller.browser(for: model) else { return }
         let id = snapshot.conversation.id
-        let listed = browser.listed(id)
-        let readReceiptListRevision = browser.listRowsRevision &+ browser.searchRowsRevision
-        let target = SeenTarget(id: id, cursor: snapshot.cursor, unread: listed?.unread == true,
-                                displayed: displayedRead, listRevision: readReceiptListRevision)
+        let target = SeenTarget(id: id, cursor: snapshot.cursor, displayed: displayedRead)
         guard target != seenTarget, seenTask == nil else { return }
         seenTarget = target
         seenTask = Task { [weak self, model] in
-            let page = await model.markSeen(listed: listed, displayed: target.displayed, listRevision: target.listRevision)
+            let page = await model.markSeen(displayed: target.displayed)
             guard !Task.isCancelled, let self else { return }
             if let page { browser.apply(page) }
             seenTask = nil

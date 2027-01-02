@@ -66,6 +66,19 @@ impl ConversationInitiator {
 }
 
 impl ConversationSummary {
+    pub fn legacy_content_activity(&self) -> Option<i64> {
+        self.native_activity
+            .as_ref()
+            .map_or(self.updated_at_unix_ms, |activity| {
+                activity.content_at_unix_ms.max(
+                    activity
+                        .failure
+                        .as_ref()
+                        .and_then(|failure| failure.occurred_at_unix_ms),
+                )
+            })
+    }
+
     pub fn origin(&self) -> ConversationOrigin {
         ConversationOrigin::from_initiator(self.initiator)
     }
@@ -77,6 +90,25 @@ pub struct NativeReadState {
     pub conversation_id: String,
     pub revision: String,
     pub unread: bool,
+}
+
+/// The last attention-worthy entry of a native journal. Journal positions are
+/// scoped to a conversation; the timestamp is only for migrating old read marks.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, uniffi::Record)]
+#[serde(rename_all = "camelCase")]
+pub struct ContentVersion {
+    pub message_id: String,
+    #[serde(default)]
+    #[uniffi(default = 0)]
+    pub segment: u32,
+    pub sequence: u64,
+    pub legacy_unix_ms: Option<i64>,
+}
+
+impl ContentVersion {
+    pub fn order(&self) -> (u32, u64) {
+        (self.segment, self.sequence)
+    }
 }
 
 /// Activity with a native transcript source. Directory writes alone do not
@@ -102,6 +134,9 @@ pub struct ConversationSummary {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[uniffi(default = None)]
     pub native_activity: Option<NativeConversationActivity>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[uniffi(default = None)]
+    pub content_version: Option<ContentVersion>,
     pub title: ConversationTitle,
     pub updated_at_unix_ms: Option<i64>,
     pub created_at_unix_ms: Option<i64>,

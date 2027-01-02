@@ -6,6 +6,7 @@ mod answers;
 mod background;
 mod compaction;
 mod composed;
+mod diagnostics;
 mod failure;
 mod native_queue;
 mod recovery;
@@ -317,8 +318,7 @@ fn claude_reuses_the_child_with_live_settings_and_settles_the_matching_result() 
     assert!(!f.session.process_ended);
     f.event(json!({"type":"system","subtype":"session_state_changed","state":"idle"}));
     assert!(!f.session.claude.task_notifications.pending());
-    f.session.end_spent_process();
-    assert!(f.session.process_ended);
+    assert!(!f.session.process_ended);
     let frames: Vec<Value> = std::fs::read_to_string(f.root.join("requests.jsonl"))
         .unwrap()
         .lines()
@@ -423,24 +423,30 @@ fn claude_retains_the_child_across_polls_until_a_late_callback() {
     f.event(json!({"type":"system","subtype":"session_state_changed","state":"running"}));
     f.session.poll().unwrap();
     assert!(!f.session.process_ended);
+    f.event(json!({"type":"result","subtype":"success","origin":{"kind":"task-notification","runId":"second"}}));
     f.event(json!({"type":"system","subtype":"session_state_changed","state":"idle"}));
     f.session.poll().unwrap();
-    assert!(f.session.process_ended);
+    assert!(!f.session.process_ended);
+    assert!(!f.session.claude.task_notifications.pending());
 }
 
 #[test]
-fn claude_stopped_background_does_not_wait_for_a_callback() {
+fn claude_host_stopped_background_does_not_wait_for_a_callback() {
     let mut f = Fixture::with_version("2.1.327");
     f.session.claude.bound_session_id = f.session.native_id.clone();
     f.session.settle(RunState::Idle);
     f.event(json!({"type":"system","subtype":"task_started","task_id":"shell","run_id":"stopped","task_type":"local_bash","is_backgrounded":true}));
     f.event(json!({"type":"system","subtype":"task_started","task_id":"inline","run_id":"inline-run","task_type":"local_bash","is_backgrounded":false}));
     f.event(json!({"type":"system","subtype":"task_notification","task_id":"inline","run_id":"inline-run","status":"completed"}));
+    let public = f.session.claude.task_runs["shell"].clone();
+    f.session.claude_mark_task_stopping("stop".into(), &public);
     f.event(json!({"type":"system","subtype":"task_updated","task_id":"shell","run_id":"stopped","patch":{"status":"killed"}}));
     f.event(json!({"type":"system","subtype":"task_notification","task_id":"shell","run_id":"stopped","status":"stopped"}));
+    assert!(f.session.claude.task_notifications.pending());
+    f.event(json!({"type":"control_response","response":{"request_id":"stop","subtype":"success","response":{}}}));
     assert!(!f.session.claude.task_notifications.pending());
     f.session.poll().unwrap();
-    assert!(f.session.process_ended);
+    assert!(!f.session.process_ended);
 }
 
 #[test]
@@ -568,3 +574,5 @@ fn claude_auto_compaction_change_waits_for_the_background_child() {
     assert!(f.session.has_background_work());
     assert!(!f.session.process_ended);
 }
+
+mod wakeups;

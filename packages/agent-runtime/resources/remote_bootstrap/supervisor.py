@@ -1,10 +1,36 @@
-DETACHED_IDLE_SECONDS = 120
+DETACHED_IDLE_SECONDS = CLAUDE_WAKEUP_POLICY["idle_seconds"]
 DETACHED_LINE_BYTES = 128 * 1024 * 1024
 DETACHED_REPLAY_BYTES = 192 * 1024 * 1024
 DETACHED_STDOUT_BYTES = 128 * 1024 * 1024
 DETACHED_RETENTION_SECONDS = 120
 DETACHED_FLUSH_IDLE_SECONDS = 5
 DETACHED_CHUNK = 64 * 1024
+
+
+def claude_other_owner(config, session_id, own_pid):
+    try:
+        entries = os.scandir(os.path.join(config, "sessions"))
+    except OSError:
+        return False
+    with entries:
+        for entry in entries:
+            try:
+                if not entry.name.endswith(".json") or not entry.name[:-5].isdigit():
+                    continue
+                pid = int(entry.name[:-5])
+                if pid == own_pid:
+                    continue
+                with open(entry.path, "rb") as file:
+                    record = json.loads(file.read(64 * 1024))
+                if record.get("pid") != pid or record.get("sessionId") != session_id:
+                    continue
+                with open(f"/proc/{pid}/stat") as file:
+                    start = file.read().rsplit(")", 1)[1].split()[19]
+                if record.get("procStart") == start:
+                    return True
+            except (OSError, ValueError, IndexError, AttributeError):
+                continue
+    return False
 
 
 def detached_status(status, cursor=0, head=0, meta=None):
@@ -178,10 +204,12 @@ def supports_task_followup(version):
 
 
 class DetachedSupervisor:
-    def __init__(self, listener, meta, guard, child_input, outputs, idle_timeout):
+    def __init__(self, listener, meta, guard, child_input, outputs, idle_timeout, config):
         self.listener = listener
         self.meta = meta
         self.idle_timeout = idle_timeout
+        self.config = config
+        self.next_owner_check = time.monotonic()
         self.guard = guard
         self.child_input = child_input
         self.outputs = outputs
@@ -203,6 +231,14 @@ class DetachedSupervisor:
         self.background_followup_capable = False
         self.background_runs = set()
         self.pending_task_notifications = {}
+        self.unscoped_result = False
+        self.stop_requests = {}
+        self.work_probe_capable = False
+        self.scheduled_work = False
+        self.unreported_work = False
+        self.work_probe_deadline = None
+        self.work_probe_seq = 0
+        self.work_probe_fresh = False
         self.controls = set()
         self.host_requests = {}
         self.inputs = set()
@@ -256,6 +292,8 @@ class DetachedSupervisor:
             callback = isinstance(origin, dict) and origin.get("kind") == "task-notification"
             if isinstance(origin, dict) and isinstance(origin.get("runId"), str):
                 self.pending_task_notifications.pop(origin["runId"], None)
+            else:
+                self.unscoped_result = True
             if not callback:
                 self.inputs.discard(None)
             uuid = value.get("user_message_uuid")
@@ -277,7 +315,12 @@ class DetachedSupervisor:
             if isinstance(response, dict) and isinstance(response.get("request_id"), str):
                 method = self.host_requests.pop(response["request_id"], None)
                 payload = response.get("response")
+                stop_run = self.stop_requests.pop(response["request_id"], None)
+                if stop_run and response.get("subtype") == "success":
+                    self.pending_task_notifications.pop(stop_run, None)
+                    self.background_runs.discard(stop_run)
                 if method == "initialize" and response.get("subtype") == "success" and isinstance(payload, dict):
+                    self.observe_work_in_flight(payload)
                     self.session_state = payload.get("session_state", self.session_state)
                     version = payload.get("claude_code_version")
                     if isinstance(version, str):
@@ -286,24 +329,27 @@ class DetachedSupervisor:
             if value.get("subtype") == "session_state_changed":
                 self.session_state = value.get("state")
                 if self.session_state == "running":
+                    self.work_probe_fresh = False
+                    self.unscoped_result = False
                     for run in self.pending_task_notifications:
                         self.pending_task_notifications[run] = True
                 elif self.session_state == "idle":
-                    self.pending_task_notifications = {
-                        run: ran for run, ran in self.pending_task_notifications.items() if not ran
-                    }
+                    if self.unscoped_result:
+                        self.pending_task_notifications = {
+                            run: ran for run, ran in self.pending_task_notifications.items() if not ran
+                        }
+                    self.unscoped_result = False
             else:
                 self.track_background(value)
 
     def track_background(self, value):
-        completed = ("completed", "failed")
-        stopped = ("stopped", "canceled", "cancelled", "killed")
+        terminal = CLAUDE_WAKEUP_POLICY["terminal_statuses"]
         subtype = value.get("subtype")
         if subtype == "background_tasks_changed" and isinstance(value.get("tasks"), list):
             tasks = [
                 task for task in value["tasks"]
                 if isinstance(task, dict) and isinstance(task.get("task_id"), str)
-                and not task.get("ambient") and task.get("status") not in completed + stopped
+                and not task.get("ambient") and task.get("status") not in terminal
             ]
             self.background = {task["task_id"]: task.get("run_id") for task in tasks}
             if self.background_followup_capable:
@@ -318,18 +364,45 @@ class DetachedSupervisor:
         run = value.get("run_id")
         if subtype == "task_started":
             self.background[task_id] = run
-            if self.background_followup_capable and value.get("is_backgrounded") is True and isinstance(run, str) and run:
+            if self.background_followup_capable and (value.get("is_backgrounded") is True or value.get("task_type") == "mcp_task") and isinstance(run, str) and run:
                 self.background_runs.add(run)
         elif subtype in ("task_updated", "task_notification"):
             patch = value.get("patch")
             status = value.get("status") or (patch.get("status") if isinstance(patch, dict) else None)
-            if status in completed + stopped:
+            if status in terminal:
                 if run is None or self.background.get(task_id) == run:
                     self.background.pop(task_id, None)
                 if isinstance(run, str) and run in self.background_runs:
                     self.background_runs.remove(run)
-                    if status in completed:
-                        self.pending_task_notifications[run] = self.session_state == "running"
+                    self.pending_task_notifications[run] = self.session_state == "running"
+
+    def observe_work_in_flight(self, payload):
+        work = payload.get("work_in_flight")
+        if isinstance(work, dict) and isinstance(work.get("session_crons"), int):
+            self.work_probe_capable = True
+            self.scheduled_work = work["session_crons"] > 0
+            self.unreported_work = work.get("background_tasks", 0) > 0
+            self.work_probe_fresh = True
+            self.work_probe_deadline = None
+
+    def probe_idle_work(self, now):
+        if not self.work_probe_capable or self.work_probe_fresh:
+            return False
+        if self.work_probe_deadline is not None:
+            if now < self.work_probe_deadline:
+                return True
+            self.host_requests.pop(f"velune-supervisor-work-{self.work_probe_seq}", None)
+            self.work_probe_deadline = None
+            # The absence of a reply is not evidence of an empty inventory.
+            self.last_activity = now
+            return True
+        self.work_probe_seq += 1
+        request_id = f"velune-supervisor-work-{self.work_probe_seq}"
+        self.writing = json_record({"type": "control_request", "request_id": request_id,
+                                    "request": {"subtype": "initialize"}})
+        self.written = 0
+        self.work_probe_deadline = now + 15
+        return True
 
     def track_stdout(self, data):
         self.last_activity = time.monotonic()
@@ -364,12 +437,16 @@ class DetachedSupervisor:
             request = value.get("request")
             if isinstance(request_id, str) and isinstance(request, dict):
                 self.host_requests[request_id] = request.get("subtype")
+                if request.get("subtype") == "stop_task":
+                    self.stop_requests[request_id] = self.background.get(request.get("task_id"))
         elif value.get("type") == "user":
             uuid = value.get("uuid")
             self.inputs.add(uuid if isinstance(uuid, str) else None)
 
     def persist_exit(self):
         self.stdout_log.close()
+        if self.pending_task_notifications and self.stopping is None:
+            self.meta.setdefault("terminal_reason", "pending_task_notification")
         replace_private("replay.jsonl", self.replay)
         self.meta.update(state="exited", exit_code=self.exit_code, exited_at=time.time(),
                          head=self.head)
@@ -551,10 +628,21 @@ class DetachedSupervisor:
                 self.guard.shutdown(socket.SHUT_WR)
                 self.grace_deadline = None
             if (not finished and self.child_input is not None and self.client is None
+                    and self.session_state == "idle" and now >= self.next_owner_check):
+                self.next_owner_check = now + 5
+                if claude_other_owner(self.config, self.meta["session_id"], self.meta["pid"]):
+                    self.meta["terminal_reason"] = "external_owner"
+                    os.close(self.child_input)
+                    self.child_input = None
+                    self.guard.shutdown(socket.SHUT_WR)
+            if (not finished and self.child_input is not None and self.client is None
                     and self.session_state == "idle"
                     and not (self.controls or self.background or self.pending_task_notifications)
-                    and not (self.writing or self.input_buffer or self.inputs or self.host_requests)
-                    and now - self.last_activity >= self.idle_timeout):
+                    and not (self.writing or self.input_buffer or self.inputs
+                             or any(not key.startswith("velune-supervisor-work-") for key in self.host_requests))
+                    and now - self.last_activity >= self.idle_timeout
+                    and not self.probe_idle_work(now)
+                    and not (self.scheduled_work or self.unreported_work)):
                 os.close(self.child_input)
                 self.child_input = None
                 self.grace_deadline = now + 1

@@ -23,6 +23,7 @@ use velune_application_api::FailureClass;
 mod completion;
 mod deferred;
 mod fork;
+mod read_backoff;
 
 struct PendingHistory {
     view: ClientViewId,
@@ -39,6 +40,7 @@ struct PendingHistory {
     read_generation: Option<u64>,
     source_generation: Option<u64>,
     joined_refreshes: Vec<JoinedRefresh>,
+    retry_identity: Option<crate::local::conversation_history::HistoryReadIdentity>,
 }
 
 struct JoinedRefresh {
@@ -106,6 +108,7 @@ pub(super) struct SubmissionContinuation {
 pub(super) struct HistoryReads {
     pub(super) cohub_writes: std::collections::BTreeSet<String>,
     pending: BTreeMap<u64, PendingHistory>,
+    backoff: read_backoff::ReadBackoff,
     forks: BTreeMap<u64, fork::PendingFork>,
     waiting_forks: BTreeMap<String, VecDeque<fork::WaitingFork>>,
     deferred: deferred::DeferredHistory,
@@ -355,6 +358,44 @@ impl Owner {
         }
     }
 
+    /// Answers a retried composer read from the history page already on screen.
+    fn history_page_retry(
+        &mut self,
+        view: &ClientViewId,
+        remote: bool,
+        id: &str,
+        command: &Command,
+    ) -> Option<Result<ApplicationReply, Failure>> {
+        if !matches!(
+            command,
+            Command::ReadComposerTargetBasis { .. } | Command::ReadComposerTargetIdentity { .. }
+        ) {
+            return None;
+        }
+        let basis =
+            self.with_view(view, remote, |application| {
+                let owner = application.composer.owner_id();
+                application.runtime.serve(
+                    Focus::Conversation(id.to_owned()),
+                    Login::Allows,
+                    |core| match command {
+                        Command::ReadComposerTargetBasis { request, choices } => core
+                            .history_page_composer_basis(request.clone(), owner, choices.clone())
+                            .map(|basis| basis.map(Response::ReadComposerTargetBasis)),
+                        Command::ReadComposerTargetIdentity { request } => core
+                            .history_page_composer_identity(request, owner)
+                            .map(|identity| identity.map(Response::ReadComposerTargetIdentity)),
+                        _ => unreachable!("this retry can use the history page"),
+                    },
+                )
+            });
+        match basis {
+            Ok(None) => None,
+            Ok(Some(response)) => Some(self.response_for(remote, response)),
+            Err(error) => Some(Err(Failure::from(error))),
+        }
+    }
+
     fn start_history_read(&mut self, request: StartHistoryRequest) {
         let StartHistoryRequest {
             view,
@@ -384,42 +425,10 @@ impl Owner {
             return;
         }
         if let HistoryPurpose::Retry(command) = &purpose
-            && matches!(
-                command.as_ref(),
-                Command::ReadComposerTargetBasis { .. }
-                    | Command::ReadComposerTargetIdentity { .. }
-            )
+            && let Some(result) = self.history_page_retry(&view, remote, &id, command)
         {
-            let basis =
-                self.with_view(&view, remote, |application| {
-                    let owner = application.composer.owner_id();
-                    application.runtime.serve(
-                        Focus::Conversation(id.clone()),
-                        Login::Allows,
-                        |core| match command.as_ref() {
-                            Command::ReadComposerTargetBasis { request, choices } => core
-                                .history_page_composer_basis(
-                                    request.clone(),
-                                    owner,
-                                    choices.clone(),
-                                )
-                                .map(|basis| basis.map(Response::ReadComposerTargetBasis)),
-                            Command::ReadComposerTargetIdentity { request } => core
-                                .history_page_composer_identity(request, owner)
-                                .map(|identity| identity.map(Response::ReadComposerTargetIdentity)),
-                            _ => unreachable!("this retry can use the history page"),
-                        },
-                    )
-                });
-            let result = match basis {
-                Ok(None) => None,
-                Ok(Some(response)) => Some(self.response_for(remote, response)),
-                Err(error) => Some(Err(Failure::from(error))),
-            };
-            if let Some(result) = result {
-                reply.send(result);
-                return;
-            }
+            reply.send(result);
+            return;
         }
         let mut read_generation = None;
         let prepared = self.with_view(&view, remote, |application| {
@@ -497,6 +506,25 @@ impl Owner {
                     );
                     return;
                 }
+                let retry_identity = purpose.read_backoff_identity(&request);
+                if let Some(failure) = self.history_reads.backoff.blocked(
+                    &purpose,
+                    &runtime_id,
+                    &id,
+                    retry_identity.as_ref(),
+                    Instant::now(),
+                ) {
+                    if let Some(generation) = source_generation {
+                        self.application.runtime.settle_source_refresh_for(
+                            &runtime_id,
+                            &id,
+                            generation,
+                            SourceRefreshOutcome::Postponed,
+                        );
+                    }
+                    reply.send(Err(failure));
+                    return;
+                }
                 let affected_ids = request.affected_ids();
                 let refresh_read =
                     is_refresh || matches!(purpose, HistoryPurpose::ReadConversation);
@@ -547,6 +575,7 @@ impl Owner {
                         read_generation,
                         source_generation,
                         joined_refreshes: Vec::new(),
+                        retry_identity,
                     },
                 );
             }

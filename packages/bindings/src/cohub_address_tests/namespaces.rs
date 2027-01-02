@@ -280,6 +280,7 @@ fn check_conversation_reads(app: &VeluneApplication, address: &str) {
                 conversation_id: thread(),
                 native_read_state: None,
                 displayed_activity_unix_ms: None,
+                displayed_content_version: None,
             }],
             ConversationOrganizationChange::Pin,
         ),

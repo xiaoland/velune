@@ -141,6 +141,24 @@ pub(super) fn merge_history<'a>(
         |message| &message.id,
         |recent, older| recent.inherit_metadata(older),
     );
+    if let Some(version) = pages
+        .clone()
+        .filter_map(|page| page.conversation.content_version.as_ref())
+        .filter(|version| {
+            recent
+                .messages
+                .iter()
+                .any(|message| message.id == version.message_id)
+        })
+        .max_by_key(|version| version.order())
+        && recent
+            .conversation
+            .content_version
+            .as_ref()
+            .is_none_or(|current| current.order() < version.order())
+    {
+        recent.conversation.content_version = Some(version.clone());
+    }
     overlay_older(
         pages
             .clone()
@@ -289,6 +307,13 @@ mod tests {
             ..Default::default()
         });
         history.messages = vec![row("earlier", None), known, row("next", Some(20))];
+        let version = crate::conversation::ContentVersion {
+            message_id: "next".into(),
+            segment: 0,
+            sequence: 3,
+            legacy_unix_ms: None,
+        };
+        history.conversation.content_version = Some(version.clone());
         let page = HistorySnapshot::from(history);
         let mut overlap = snapshot("pi:time-test");
         overlap.messages = vec![row("earlier", None), row("earlier-known", Some(5))];
@@ -297,6 +322,7 @@ mod tests {
         oldest.messages = vec![row("earlier-known", None)];
         let oldest = HistorySnapshot::from(oldest);
         merge_history(&mut recent, [&oldest, &overlap, &page].into_iter());
+        assert_eq!(recent.conversation.content_version, Some(version));
         assert_eq!(
             recent
                 .messages

@@ -642,6 +642,12 @@ impl StoredRecord {
                 operation_id: r.operation_id.clone(),
                 peer_id: r.activity.peer_id.clone(),
                 activity_key: Some(r.activity.id.clone()),
+                runtime_id: None,
+                logical_conversation_id_sha256: r
+                    .activity
+                    .conversation_id
+                    .as_deref()
+                    .map(crate::diagnostic_id),
                 resolved_at_unix_ms: r.ended_at_unix_ms,
                 failure_class: r.failure.class(),
                 title: Some(copy.title),

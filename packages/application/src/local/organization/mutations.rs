@@ -1,12 +1,12 @@
 use super::*;
 use crate::{ConversationOrganizationChange, ConversationReference};
 use velune_application_api::{
-    DISPLAYED_ACTIVITY_CONFLICT, OrganizationEvidence, OrganizationItemResult,
-    OrganizationItemStatus, OrganizationReceipt,
+    OrganizationEvidence, OrganizationItemResult, OrganizationItemStatus, OrganizationReceipt,
 };
 
 mod cohub_archive;
 mod pins;
+mod read;
 pub(crate) use cohub_archive::OrganizationStep;
 use pins::PinWrite;
 
@@ -42,12 +42,6 @@ pub(in crate::local) struct ArchiveBasis {
     generation: u64,
 }
 
-fn read_activity_conflict(message: &str) -> RuntimeError {
-    let mut failure = crate::Failure::new(crate::FailureClass::Stale, message);
-    failure.code = DISPLAYED_ACTIVITY_CONFLICT.into();
-    RuntimeError::from(failure)
-}
-
 impl CoreRuntime {
     pub(crate) fn organize_conversations(
         &mut self,
@@ -57,8 +51,12 @@ impl CoreRuntime {
         if references.is_empty() {
             return Err(RuntimeError::invalid("没有选择会话"));
         }
-        let targets = self.organization_targets(&references, &change, None)?;
-        let items = self.apply_conversation_organization(&references, &targets, &change)?;
+        let targets = self
+            .organization_targets(&references, &change, None)
+            .inspect_err(|error| self.log_read_rejection(&references, &change, error))?;
+        let items = self
+            .apply_conversation_organization(&references, &targets, &change)
+            .inspect_err(|error| self.log_read_rejection(&references, &change, error))?;
         let listing = if matches!(
             change,
             ConversationOrganizationChange::Archive | ConversationOrganizationChange::Unarchive
@@ -68,10 +66,17 @@ impl CoreRuntime {
             Ok(self.cached_list())
         };
         let listed = self.listed_sources();
-        for (source, _) in &targets {
+        for ((source, _), (reference, item)) in targets.iter().zip(references.iter().zip(&items)) {
             let summary = &source.summary;
             let now = listed.get(&summary.id).map(|source| self.listed(source));
-            tracing::info!(target:"velune_application", event="conversation_organized", change=?change, conversation_id=%summary.id, runtime_id=%summary.runtime_id, marked_activity_unix_ms=?summary.updated_at_unix_ms, seen_activity_unix_ms=?self.marks(&summary.id).and_then(|marks| marks.seen_activity_unix_ms), listed_activity_unix_ms=?now.as_ref().and_then(|item| item.conversation.updated_at_unix_ms), unread=?now.as_ref().map(|item| item.unread));
+            let reason = match &item.status {
+                OrganizationItemStatus::Rejected { failure }
+                | OrganizationItemStatus::Unknown { failure } => Some(failure.code.as_str()),
+                OrganizationItemStatus::Partial { pending, .. } => Some(pending.code.as_str()),
+                OrganizationItemStatus::NotAttempted => Some("not_attempted"),
+                OrganizationItemStatus::Applied { .. } => None,
+            };
+            tracing::info!(target:"velune_application", event="conversation_organized", reason=?reason, change=?change, conversation_id=%summary.id, runtime_id=%summary.runtime_id, displayed_version=?reference.displayed_content_version, seen_version=?self.marks(&summary.id).and_then(|marks| marks.seen_content_version.as_ref()), listed_version=?now.as_ref().and_then(|item| item.conversation.content_version.as_ref()), status=?std::mem::discriminant(&item.status), displayed_native_revision=?reference.native_read_state.as_ref().map(|state| &state.revision), listed_native_revision=?summary.read_state().map(|state| &state.revision), unread=?now.as_ref().map(|item| item.unread));
         }
         let runtimes = targets
             .iter()
@@ -90,34 +95,23 @@ impl CoreRuntime {
     ) -> Result<Vec<(ListedSource, ListedConversation)>, RuntimeError> {
         let mut targets = Vec::new();
         let mut rebuilt_sources = None;
-        // A directory snapshot belongs to one client view, but index updates are shared.
-        let listed_history_is_current =
-            self.last_listed.borrow().history_generation == self.list_index_generation();
         for reference in references {
-            let address = self
-                .conversation_source_address(&reference.runtime_id, &reference.conversation_id)?;
-            let runtime_id = &address.source_runtime_id;
-            let check_local_read = matches!(
+            let local_read = matches!(
                 change,
                 ConversationOrganizationChange::MarkRead
                     | ConversationOrganizationChange::NoteDisplayed { .. }
             ) && reference.native_read_state.is_none();
+            let address = self
+                .conversation_source_address(&reference.runtime_id, &reference.conversation_id)?;
+            let runtime_id = &address.source_runtime_id;
             let previously_listed = self
                 .listed_sources()
                 .get(&reference.conversation_id)
                 .cloned();
-            let awaiting_index = check_local_read
-                && !listed_history_is_current
-                && previously_listed
-                    .as_ref()
-                    .is_some_and(|source| source.summary.runtime_id == *runtime_id);
             let source = supplied
                 .and_then(|sources| sources.get(&reference.conversation_id))
                 .cloned()
                 .or(previously_listed)
-                .filter(|source| {
-                    !check_local_read || (listed_history_is_current && !source.provisional)
-                })
                 .or_else(|| {
                     rebuilt_sources
                         .get_or_insert_with(|| match supplied {
@@ -129,7 +123,7 @@ impl CoreRuntime {
                         .iter()
                         .find(|source| {
                             source.summary.id == reference.conversation_id
-                                && (check_local_read || !source.provisional)
+                                && (local_read || !source.provisional)
                         })
                         .cloned()
                 });
@@ -142,13 +136,7 @@ impl CoreRuntime {
                 )?,
             }
             .filter(|source| source.summary.runtime_id == *runtime_id)
-            .ok_or_else(|| {
-                if awaiting_index {
-                    read_activity_conflict("会话已更新，请查看后重试")
-                } else {
-                    RuntimeError::not_found("会话", &reference.conversation_id)
-                }
-            })?;
+            .ok_or_else(|| RuntimeError::not_found("会话", &reference.conversation_id))?;
             let listed = self.listed(&source);
             targets.push((source, listed));
         }
@@ -166,6 +154,7 @@ impl CoreRuntime {
             conversation_id: source.summary.id.clone(),
             native_read_state: None,
             displayed_activity_unix_ms: None,
+            displayed_content_version: None,
         };
         let items = self.apply_conversation_organization(
             &[reference],
@@ -269,6 +258,9 @@ impl CoreRuntime {
         for ((source, listed), reference) in targets.iter().zip(references) {
             let summary = &source.summary;
             if self.displayed_before_marked_unread(&summary.id, change) {
+                tracing::info!(target: "velune_application", event = "conversation_read_held",
+                    conversation_id = %summary.id, displayed_version = ?reference.displayed_content_version,
+                    listed_version = ?summary.content_version, reason = "marked_unread_during_visit");
                 plans.push(OrganizationPlan {
                     source: source.clone(),
                     local_write: false,
@@ -329,11 +321,18 @@ impl CoreRuntime {
                 ConversationOrganizationChange::MarkRead
                 | ConversationOrganizationChange::NoteDisplayed { .. } => {
                     marks.marked_unread = false;
-                    // The watermark only advances: an older listing cannot make shown content unread.
-                    marks.seen_activity_unix_ms = marks
-                        .seen_activity_unix_ms
-                        .max(reference.displayed_activity_unix_ms);
+                    // Translate the pre-upgrade read evidence once, using the known journal.
+                    if marks.seen_content_version.is_none()
+                        && self.read_covers_summary(summary, Some(&marks))
+                    {
+                        marks.seen_content_version = summary.content_version.clone();
+                    }
+                    marks.advance_seen(
+                        reference.displayed_content_version.as_ref(),
+                        reference.displayed_activity_unix_ms,
+                    );
                     if matches!(change, ConversationOrganizationChange::MarkRead)
+                        && self.read_covers_summary(summary, Some(&marks))
                         && let Some(id) = self.current_failure_id(summary)
                     {
                         marks.dismissed_failures.insert(id);
@@ -488,69 +487,6 @@ impl CoreRuntime {
             }
         }
         items
-    }
-
-    fn organization_read_plan(
-        &self,
-        source: &ListedSource,
-        reference: &ConversationReference,
-        change: &ConversationOrganizationChange,
-    ) -> Result<Option<OrganizationNativeWrite>, RuntimeError> {
-        let summary = &source.summary;
-        let read = matches!(
-            change,
-            ConversationOrganizationChange::MarkRead
-                | ConversationOrganizationChange::NoteDisplayed { .. }
-        );
-        if summary.read_state().is_none() && reference.native_read_state.is_none() {
-            let observed = reference.displayed_activity_unix_ms;
-            // Unread makes no claim about what was seen, so no version can invalidate it.
-            if !read {
-                return Ok(None);
-            }
-            if observed.is_none() {
-                return Err(read_activity_conflict(
-                    "缺少已展示的活动版本，请更新客户端或刷新会话后重试",
-                ));
-            }
-            if observed
-                .is_some_and(|seen| summary.updated_at_unix_ms != Some(seen) || source.provisional)
-            {
-                tracing::info!(target: "velune_application", event = "conversation_read_rejected",
-                    conversation_id = %summary.id, runtime_id = %summary.runtime_id, change = ?change,
-                    displayed_activity_unix_ms = ?observed, listed_activity_unix_ms = ?summary.updated_at_unix_ms,
-                    provisional = source.provisional);
-                return Err(read_activity_conflict("会话已更新，请查看后重试"));
-            }
-            return Ok(None);
-        }
-        let (owner, native) = self.native_segment(summary);
-        let expected_id = format!("{owner}:{native}");
-        let receipt = reference
-            .native_read_state
-            .as_ref()
-            .filter(|receipt| receipt.conversation_id == expected_id)
-            .ok_or_else(|| RuntimeError::invalid("会话已读状态已改变，请刷新后重试"))?;
-        let (runtime_id, _) = receipt
-            .conversation_id
-            .split_once(':')
-            .ok_or_else(|| RuntimeError::invalid("原生会话身份无效"))?;
-        let runtime = self
-            .resolve_runtime_address(runtime_id)
-            .configured_instance()?;
-        if runtime.type_id != RuntimeKind::Codex166 {
-            return Err(RuntimeError::invalid("此运行时没有原生已读状态"));
-        }
-        if summary.id != receipt.conversation_id && summary.read_state().is_none() {
-            self.reach(runtime, &receipt.conversation_id)?
-                .ok_or_else(|| RuntimeError::not_found("会话", &receipt.conversation_id))?;
-        }
-        Ok(Some(OrganizationNativeWrite::Read {
-            config: Box::new(self.history_config(runtime)?),
-            runtime_id: runtime_id.to_owned(),
-            receipt: receipt.clone(),
-            read,
-        }))
     }
 
     fn apply_organization_native(

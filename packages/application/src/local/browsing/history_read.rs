@@ -302,9 +302,14 @@ impl HistoryRead {
         );
         let result = self.load_native(trajectory, for_submission, known_revision);
         if let Err(error) = &result {
+            let code = match error {
+                RuntimeError::History(cause, _) => Some(cause.code()),
+                _ => None,
+            };
             tracing::warn!(target: "velune_application", event = "runtime_history_read_failed",
                 phase = "native_read", runtime_id = %runtime_id, runtime_type = %runtime_type,
-                detail = %error);
+                logical_conversation_id_sha256 = %identity.logical_conversation_id_sha256, native_identity_sha256 = %identity.native_identity_sha256,
+                error.type = error.class().as_str(), code, segment_index, item_count = 0u64, detail = %error);
         }
         tracing::info!(
             target: "velune_application",
@@ -319,6 +324,7 @@ impl HistoryRead {
             segment_index,
             elapsed_ms = started.elapsed().as_millis() as u64,
             success = result.is_ok(),
+            item_count = result.as_ref().ok().and_then(|loaded| loaded.as_ref()).map(|loaded| loaded.snapshot.snapshot.messages.len() as u64),
             unchanged = matches!(&result, Ok(None)),
         );
         result

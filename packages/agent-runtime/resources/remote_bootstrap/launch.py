@@ -323,6 +323,9 @@ def launch_options(request):
             environment.pop(key, None)
         else:
             environment[key] = value
+    if environment.get("CLAUDE_CODE_SDK_READS_SESSION_STATE") == "1":
+        environment.setdefault("BASH_DEFAULT_BACKGROUND_TIMEOUT_MS",
+                               CLAUDE_WAKEUP_POLICY["background_timeout_ms"])
     if request.get("use_guest_default_claude_config"):
         from pathlib import PurePosixPath
 

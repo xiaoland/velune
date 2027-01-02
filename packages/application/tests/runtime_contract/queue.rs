@@ -28,7 +28,17 @@ pub(super) fn c02_idle_send(runtime: &Runtime) {
     peer.signal(Signal::Echo, &turn);
     peer.signal(Signal::Completed, &turn);
     peer.snapshot_when("direct turn ended", first_turn_ended);
-    peer.done();
+    if runtime.kind == velune_conversation::RuntimeKind::ClaudeCode {
+        peer.claude_idle_retained();
+        let next = peer.start_turn("next idle input");
+        assert_eq!(next["pid"], turn["pid"]);
+        assert_eq!(next["session_id"], turn["session_id"]);
+        peer.signal(Signal::Completed, &next);
+        peer.snapshot_when("second turn ended", |s| {
+            s.run_state == RunState::Idle && history::texts(s) == ["direct", "next idle input"]
+        });
+    }
+    peer.done_retained();
 }
 
 pub(super) fn c03_c04_fifo_waits_for_receipt(runtime: &Runtime) {
@@ -43,6 +53,9 @@ pub(super) fn c03_c04_fifo_waits_for_receipt(runtime: &Runtime) {
     // command after each native terminal. In particular, do not read a snapshot.
     peer.signal(Signal::Completed, &first);
     let queued = peer.prompt("head");
+    if runtime.kind == velune_conversation::RuntimeKind::ClaudeCode {
+        assert_eq!(queued["pid"], first["pid"]);
+    }
     peer.foreign_receipt(&queued);
     let pending = peer.snapshot().unwrap();
     assert_eq!(
@@ -64,13 +77,16 @@ pub(super) fn c03_c04_fifo_waits_for_receipt(runtime: &Runtime) {
     peer.signal(Signal::Echo, &queued);
     peer.signal(Signal::Completed, &queued);
     let queued = peer.prompt("tail");
+    if runtime.kind == velune_conversation::RuntimeKind::ClaudeCode {
+        assert_eq!(queued["pid"], first["pid"]);
+    }
     peer.signal(Signal::Accepted, &queued);
     peer.signal(Signal::Echo, &queued);
     peer.signal(Signal::Completed, &queued);
     peer.snapshot_when("FIFO drained after the tail ended", |snapshot| {
         snapshot.follow_up.queue.is_empty() && snapshot.run_state == RunState::Idle
     });
-    peer.done();
+    peer.done_retained();
 }
 
 pub(super) fn c04_rejection(runtime: &Runtime) {
@@ -117,7 +133,7 @@ pub(super) fn c04_rejection(runtime: &Runtime) {
     if runtime.kind == velune_application::conversation::RuntimeKind::Pi {
         assert_eq!(settled.run_state, RunState::Failed);
     }
-    peer.done();
+    peer.done_retained();
 }
 
 pub(super) fn c04_disconnect_leaves_delivery_unknown(runtime: &Runtime) {

@@ -29,6 +29,7 @@ impl Fixture {
                 created_at_unix_ms: None,
                 updated_at_unix_ms: None,
                 native_activity: None,
+                content_version: None,
                 can_rename: false,
                 can_delete: false,
                 parent_conversation_id: None,

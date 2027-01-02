@@ -9,10 +9,12 @@ mod interactions;
 mod launch;
 mod membership;
 mod messages;
+mod ownership;
 mod recovery;
 mod retry;
 mod side;
 mod sub_agents;
+pub(super) mod wakeups;
 
 pub(crate) use blocks::claude_failure_evidence;
 use blocks::{claude_blocks, claude_error_blocks};
@@ -37,7 +39,11 @@ pub(super) struct State {
     pub(super) detached_input_id: Option<String>,
     pub(super) composed_prompt: Option<super::claude_composed::PendingPrompt>,
     pub(super) composed_acceptance: Option<ClaudeComposedAcceptance>,
-    pub(super) release_when_idle: bool,
+    pub(super) ownership: ownership::Ownership,
+    pub(super) idle_since: Option<std::time::Instant>,
+    pub(super) work_probe_capable: bool,
+    pub(super) scheduled_work: bool,
+    pub(super) unreported_work: bool,
     pub(super) task_notifications: super::claude_background::TaskNotifications,
     pub(super) background_followup_capable: bool,
     safety_stopped: bool,
@@ -339,6 +345,7 @@ impl NativeSession {
         {
             return Ok(());
         }
+        self.claude_observe_transcript(&record);
         self.claude_observe_record(&record);
         self.claude_observe_input_record(&record)?;
         match record["type"].as_str() {
@@ -407,7 +414,14 @@ impl NativeSession {
                 self.claude_compaction_status("上下文已压缩".into(), true, record["uuid"].as_str());
             }
             Some("session_state_changed") => {
+                self.claude_observe_native_state(&record["state"]);
                 self.claude_session_state_changed(&record["state"])?;
+                if record["state"] == "idle"
+                    && self.claude.work_probe_capable
+                    && !self.detached.replaying
+                {
+                    self.claude_refresh_background_tasks();
+                }
             }
             Some("task_notification") => {
                 if let Some(id) = record["task_id"].as_str() {

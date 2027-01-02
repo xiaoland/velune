@@ -444,6 +444,7 @@ impl Client {
                 created_at_unix_ms: prior_created,
                 updated_at_unix_ms: None,
                 native_activity: None,
+                content_version: None,
                 can_rename: false,
                 can_delete: self.capabilities.delete_session,
                 parent_conversation_id: None,

@@ -64,6 +64,8 @@ struct Rejection<'a> {
 pub(crate) struct RpcClient {
     pub(crate) readiness: crate::transport::Readiness,
     child: Option<ProcessLifetime>,
+    diagnostic_process_id: String,
+    exit_reported: bool,
     input: Option<crate::transport::PipeWriter>,
     writes: Vec<(&'static str, crate::transport::WriteReceipt)>,
     records: Receiver<Result<ReadRecord>>,
@@ -197,7 +199,15 @@ impl RpcClient {
                 }
             })
         });
+        static NEXT_PROCESS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let sequence = NEXT_PROCESS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let started = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
         Self {
+            diagnostic_process_id: format!("{}-{started}-{sequence}", std::process::id()),
+            exit_reported: false,
             readiness,
             child: Some(child),
             input: Some(input),
@@ -214,6 +224,9 @@ impl RpcClient {
             stderr,
             stderr_eof: None,
         }
+    }
+    pub(super) fn diagnostic_process_id(&self) -> &str {
+        &self.diagnostic_process_id
     }
     fn deliver(&mut self, record: ReadRecord) -> Retained<Value> {
         Retained::from_record(record.value, record.lease)
@@ -246,11 +259,26 @@ impl RpcClient {
             if let Some(child) = &mut self.child {
                 let _ = child.wait_for_exit(Duration::from_millis(500));
                 if let Ok(Some(status)) = child.try_wait() {
+                    self.report_exit(Some(&status));
                     error.detail = format!("{PROCESS_EXITED}（{status}）");
+                } else {
+                    self.report_exit(None);
                 }
             }
         }
         self.with_stderr(error)
+    }
+
+    fn report_exit(&mut self, status: Option<&str>) {
+        if self.exit_reported {
+            return;
+        }
+        self.exit_reported = true;
+        let (exit_code, signal) = diagnostic_exit_status(status);
+        tracing::warn!(target: "velune_agent_runtime", event = "native_process_exit",
+            phase = if status.is_some() { "exited" } else { "exit_unconfirmed" },
+            reason = "stdout_eof", process_id = %self.diagnostic_process_id, exit_code, signal,
+            item_count = 1u64);
     }
 
     pub(crate) fn begin_until(
@@ -601,19 +629,56 @@ impl RpcClient {
             return;
         };
         let read_owner = self.read_account.clone();
+        let dispatch = tracing::dispatcher::get_default(Clone::clone);
+        let process_id = self.diagnostic_process_id.clone();
         crate::reaping::defer(move || {
             let _read_owner = read_owner;
             drop(input);
-            let _ = child.wait_for_exit(grace);
+            let result = child.wait_for_exit(grace);
+            let status = child.try_wait().ok().flatten();
+            tracing::dispatcher::with_default(&dispatch, || {
+                let (exit_code, signal) = diagnostic_exit_status(status.as_deref());
+                tracing::info!(target: "velune_agent_runtime", event = "native_process_exit",
+                    phase = if status.is_some() { "exited" } else { "exit_unconfirmed" },
+                    reason = "requested_eof", process_id, exit_code, signal,
+                    success = result.is_ok() && status.is_some(), item_count = 1u64);
+            });
         });
     }
     pub(crate) fn shutdown(&mut self) {
         if let Some(child) = &mut self.child {
+            let stopping = self.input.is_some();
+            if stopping {
+                tracing::info!(target: "velune_agent_runtime", event = "native_process_lifecycle",
+                    phase = "stop_requested", reason = "rpc_shutdown",
+                    process_id = %self.diagnostic_process_id, item_count = 1u64);
+            }
             child.stop();
+            if stopping && !self.exit_reported {
+                self.exit_reported = true;
+                let status = child.try_wait().ok().flatten();
+                let (exit_code, signal) = diagnostic_exit_status(status.as_deref());
+                tracing::info!(target: "velune_agent_runtime", event = "native_process_exit",
+                    phase = if status.is_some() { "exited" } else { "exit_unconfirmed" },
+                    reason = "requested_stop", process_id = %self.diagnostic_process_id,
+                    exit_code, signal, item_count = 1u64);
+            }
         }
         self.input.take();
         self.writes.clear();
     }
+}
+
+fn diagnostic_exit_status(status: Option<&str>) -> (Option<i32>, Option<i32>) {
+    let status = status.unwrap_or_default();
+    let exit_code = status
+        .strip_prefix("exit status: ")
+        .and_then(|code| code.parse().ok());
+    let signal = status
+        .strip_prefix("signal: ")
+        .and_then(|value| value.split_whitespace().next())
+        .and_then(|value| value.parse().ok());
+    (exit_code, signal)
 }
 
 pub(crate) fn observe_request<T>(method: &str, request: impl FnOnce() -> Result<T>) -> Result<T> {

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { listSpacesAndSessions } from "../../resources/cohub_history.mjs";
+import { cohubContentVersion, listSpacesAndSessions } from "../../resources/cohub_history.mjs";
 
 test("historical Space references keep their groups without an account-wide runtime fanout", async () => {
   const calls = [];
@@ -60,4 +60,24 @@ test("a failed account session request does not retry an auth failure as a legac
   };
   await assert.rejects(listSpacesAndSessions({ runtimeId: "account" }, client));
   assert.equal(calls, 1);
+});
+
+test("Cohub read version is the same native turn content in directory and transcript", async () => {
+  const answer = {id:"answer", sequence:7, status:"completed", userText:"Question", assistantText:"Answer"};
+  const internal = {id:"summary", sequence:8, status:"completed", intent:"compact", assistantText:"Summary"};
+  const queued = {id:"queued", sequence:9, status:"queued", userText:"Queued"};
+  const version = cohubContentVersion([answer, internal, queued]);
+  assert.deepEqual(version, {messageId:"cohub-assistant:answer", sequence:30, legacyUnixMs:null});
+  assert.deepEqual(cohubContentVersion([answer, internal, queued], [
+    {id:"cohub-assistant:answer"}, {id:"cohub-assistant:summary"},
+  ]), version);
+  const failure = {id:"failure", sequence:10, status:"failed", errorMessage:"Synthetic error", completedAt:"2020-01-01T00:00:00Z"};
+  assert.equal(cohubContentVersion([answer, failure]).sequence, 43);
+  const client = {
+    spaces: {list: async () => ({items: []}), getDefault: async () => null},
+    user: {listSessions: async () => ({sessions:[{id:"session", spaceId:"space", lastMessageId:"native-id"}], forks:[]})},
+    space: () => ({session: () => ({turns:{listPaginated: async () => ({turns:[answer, internal, queued], hasMore:false})}})}),
+  };
+  const directory = await listSpacesAndSessions({runtimeId:"cohub"}, client);
+  assert.deepEqual(directory.conversations[0].contentVersion, version);
 });

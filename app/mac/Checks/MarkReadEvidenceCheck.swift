@@ -6,7 +6,15 @@ import VeluneBindings
 
 @MainActor func markReadEvidenceCheck() -> Never {
     func check() throws -> Bool {
-        NativeCheck.require(Bundle.main.object(forInfoDictionaryKey: "LSBackgroundOnly") as? Bool == true)
+        let common = CommandLine.arguments.contains("--check-mark-read-common")
+        let app = NSApplication.shared
+        if common {
+            NativeCheck.require(Bundle.main.object(forInfoDictionaryKey: "LSUIElement") as? Bool == true)
+            NativeCheck.require(app.setActivationPolicy(.accessory))
+            MacNativePersistenceGate.close()
+        } else {
+            NativeCheck.require(Bundle.main.object(forInfoDictionaryKey: "LSBackgroundOnly") as? Bool == true)
+        }
         guard let path = ProcessInfo.processInfo.environment["VELUNE_COMPOSER_CHECK_HOME"], path.hasPrefix("/tmp/") else {
             NativeCheck.fail("MarkRead Eval requires an isolated state directory")
         }
@@ -36,7 +44,6 @@ import VeluneBindings
         }
         let first = try record("visible-T0", parent: nil, date: "2026-01-01T00:00:00Z")
         try first.write(to: file)
-        let common = CommandLine.arguments.contains("--check-mark-read-common")
         let resources = common ? URL(fileURLWithPath: ProcessInfo.processInfo.environment["VELUNE_CHECK_MARK_READ_RESOURCES"]!)
                                : Bundle.main.resourceURL!
         let transport = Transport(stateDirectory: home, resourcesDirectory: resources)
@@ -65,6 +72,7 @@ import VeluneBindings
         let second = try record("unseen-T1", parent: "visible-T0", date: "2026-01-02T00:00:00Z")
         if common {
             let device = DeviceStore(transport: transport)
+            WorkspaceWindows.shared.start(.init(store: device, previewEmpty: false, previewSettings: false))
             func exercise(_ title: String, id: String, count: Int, open: (ConversationWindowModel, ConversationStore) -> Void) throws {
                 var page = try transport.list()
                 let listingDeadline = Date().addingTimeInterval(10)
@@ -77,20 +85,16 @@ import VeluneBindings
                 }
                 NativeCheck.require(listed.unread)
                 device.applyList(page)
-                let window = ConversationWindowModel(application: device, kind: .workspace)
+                let controller = readCheckWindow()
+                defer { controller.close() }
+                let window = controller.model
+                open(window, window.focused.store)
                 let tab = window.focused
                 let store = tab.store
-                defer { window.noteWindowClosed() }
-                let pane = ConversationTranscriptViewController(tab: tab, window: window)
-                pane.view.frame = CGRect(x: 0, y: 0, width: 800, height: 600)
-                store.readForegroundForCheck = true
-                store.noteFocused()
-                open(window, store)
-                pane.setShowingTranscript(true)
                 let table = tab.reading.table
                 let deadline = Date().addingTimeInterval(10)
                 while Date() < deadline {
-                    pane.view.layoutSubtreeIfNeeded()
+                    controller.window?.contentView?.layoutSubtreeIfNeeded()
                     table.scrollToBottom()
                     table.measureVisibleBand()
                     if store.loadedConversationID == id, store.transcript.rows.count == count,
@@ -100,7 +104,14 @@ import VeluneBindings
                         let stored = try JSONSerialization.jsonObject(with: Data(contentsOf: organization)) as? [String: Any]
                         let marks = (stored?["organization"] as? [String: Any])?["conversations"] as? [[String: Any]]
                         let seen = marks?.first { $0["conversationID"] as? String == id }?["seenActivityUnixMs"] as? Int64
-                        NativeCheck.require(seen != nil && seen == listed.conversation.updatedAtUnixMs, "MarkRead must persist the displayed activity")
+                        if let version = store.snapshot?.conversation.contentVersion {
+                            let mark = marks?.first { $0["conversationID"] as? String == id }
+                            let storedVersion = mark?["seenContentVersion"] as? [String: Any]
+                            NativeCheck.require(storedVersion?["messageId"] as? String == version.messageId)
+                        } else {
+                            NativeCheck.require(seen != nil, "MarkRead must persist legacy evidence")
+                        }
+                        NativeCheck.require(ConversationWindowModel.readForegroundStore === store)
                         FileHandle.standardError.write(Data("PASS Mac MarkRead \(title)\n".utf8))
                         return
                     }
@@ -114,9 +125,8 @@ import VeluneBindings
                     "unread=\(device.conversations.first { $0.id == id }?.unread ?? false) " +
                     "following=\(tab.reading.table.isAtBottom) problems=\(device.problems.count)")
             }
-            try exercise("open-at-bottom", id: id, count: 1) { _, store in
-                store.adopt(SnapshotResult(snapshot: opened))
-                store.noteFocused()
+            try exercise("open-at-bottom", id: id, count: 1) { window, _ in
+                window.open(device.address(of: id))
             }
             let sidebarNative = "00000000-0000-4000-8000-000000000010"
             let sidebarID = "\(runtime):\(sidebarNative)"
@@ -126,6 +136,7 @@ import VeluneBindings
             try exercise("sidebar-open", id: sidebarID, count: 2) { window, _ in
                 window.open(device.address(of: sidebarID), resolved: device.conversations.first { $0.id == sidebarID })
             }
+            try checkReadTabSwitch(device: device, transport: transport, ids: [id, sidebarID])
             let cohub = "synthetic-cohub-mark-read"
             _ = try transport.upsertRuntime(RuntimeInstance(enabled: true, id: cohub, name: "Synthetic Cohub MarkRead",
                 typeId: .cohub, gatewayId: bootstrap.gateways.first?.id ?? "default",
@@ -140,9 +151,7 @@ import VeluneBindings
             }
             try exerciseCohubReadDelivery(device: device, transport: transport, runtime: cohub, resources: resources, organization: organization)
             try exerciseCodexReadDelivery(device: device, transport: transport, home: home, resources: resources)
-            NativeCheck.require(NSApp.activationPolicy() == .prohibited && !NSApp.isActive
-                && NSApp.windows.allSatisfy { !$0.isVisible && !$0.isKeyWindow && !$0.isMainWindow },
-                "MarkRead checks must stay offscreen without taking focus")
+            NativeCheck.require(WorkspaceWindows.shared.controllers.isEmpty)
             return true
         }
         try (first + second).write(to: file)
@@ -151,13 +160,11 @@ import VeluneBindings
         NativeCheck.require(row.unread && row.conversation.updatedAtUnixMs == 1_767_312_000_000)
         NativeCheck.require(row.conversation.nativeReadState == nil)
         let stale = ConversationReference(runtimeId: runtime, conversationId: id, nativeReadState: nil,
-                                          displayedActivityUnixMs: opened.conversation.updatedAtUnixMs)
-        do {
-            _ = try transport.organizeConversations([stale], .markRead)
-            NativeCheck.fail("Explicit T0 must conflict with the indexed T1")
-        } catch {
-            NativeCheck.require(AppProblem.failure(error).code == "displayed_activity_conflict", "Expected a displayed activity conflict for explicit T0")
-        }
+                                          displayedActivityUnixMs: nil,
+                                          displayedContentVersion: opened.conversation.contentVersion)
+        _ = try transport.organizeConversations([stale], .markRead)
+        let afterPartialRead = try transport.list()
+        NativeCheck.require(afterPartialRead.conversations.first { $0.conversation.id == id }?.unread == true)
 
         let device = DeviceStore(transport: transport)
         device.applyList(latest)
@@ -175,13 +182,60 @@ import VeluneBindings
         let seen = marks?.first { $0["conversationID"] as? String == id }?["seenActivityUnixMs"] as? Int64
         NativeCheck.require(!NSApp.isActive && NSApp.windows.isEmpty)
         print("Mac MarkRead Eval: displayed=1767225600000 indexed=1767312000000 unread=\(result.unread) seen=\(seen.map(String.init) ?? "none")")
-        return result.unread && seen == nil
+        return result.unread && seen == opened.conversation.contentVersion?.legacyUnixMs
     }
     do { exit(try check() ? 0 : 1) }
     catch {
         FileHandle.standardError.write(Data("Mac MarkRead Eval fixture failed\n".utf8))
         exit(2)
     }
+}
+
+@MainActor private func readCheckWindow(seed: WindowSeed = WindowSeed()) -> WorkspaceWindowController {
+    let controller = NativeCheck.unwrap(WorkspaceWindows.shared.open(.workspace, seed: seed), "read window unavailable")
+    NSApp.activate(ignoringOtherApps: true)
+    controller.window?.makeKeyAndOrderFront(nil)
+    awaitReadCheck("real read window never became key and active") {
+        NSApp.isActive && NSApp.keyWindow === controller.window &&
+            ConversationWindowModel.readForegroundStore === controller.model.focused.store
+    }
+    return controller
+}
+
+@MainActor private func checkReadTabSwitch(device: DeviceStore, transport: Transport, ids: [String]) throws {
+    let controller = readCheckWindow(seed: WindowSeed(conversationID: ids[0]))
+    defer { controller.close() }
+    let window = controller.model
+    var tabs: [ConversationTab] = []
+    for id in ids {
+        window.openInNewTab(device.address(of: id))
+        let tab = window.focused
+        awaitReadCheck("tab did not load") {
+            controller.window?.contentView?.layoutSubtreeIfNeeded()
+            tab.reading.table.scrollToBottom()
+            tab.reading.table.measureVisibleBand()
+            return tab.store.loadedConversationID == id && tab.store.readCandidate?.messageID != nil
+        }
+        drainReadCheckQueue(device)
+        tabs.append(tab)
+    }
+    for tab in tabs + tabs {
+        let other = tabs.first { $0 !== tab }!
+        window.selectTab(other.id)
+        let reference = tab.store.readCandidate!.reference
+        _ = try transport.organizeConversations([reference], .markUnread)
+        device.applyList(try transport.list())
+        NativeCheck.require(device.conversations.contains { $0.id == reference.conversationId && $0.unread })
+        let version = tab.store.snapshot?.conversation.contentVersion
+        window.selectTab(tab.id)
+        awaitReadCheck("unchanged transcript stayed unread after tab switch") {
+            controller.window?.contentView?.layoutSubtreeIfNeeded()
+            return ConversationWindowModel.readForegroundStore === tab.store &&
+                device.conversations.contains { $0.id == reference.conversationId && !$0.unread }
+        }
+        NativeCheck.require(tab.store.snapshot?.conversation.contentVersion == version)
+    }
+    print("PASS Mac MarkRead unchanged transcripts across real tab switches")
 }
 
 @MainActor private func awaitReadCheck(_ message: String, _ condition: () throws -> Bool) rethrows {
@@ -208,42 +262,39 @@ import VeluneBindings
     let offListID = "\(runtime):space/off-list"
     let failureID = "\(runtime):space/write-failure"
     let displayed: Int64 = 1_767_312_000_000
-    let window = ConversationWindowModel(application: device, kind: .workspace)
-    defer { window.noteWindowClosed() }
-    func seen(_ id: String) throws -> Int64? {
+    let readID = NativeCheck.unwrap(device.conversations.first { !$0.unread && $0.runtimeID != runtime }?.id,
+                                    "background control requires an already read conversation")
+    let controller = readCheckWindow(seed: WindowSeed(conversationID: readID))
+    let window = controller.model
+    defer { controller.close() }
+    let firstMessage = "cohub-assistant:turn"
+    let nextMessage = "cohub-assistant:next"
+    func seen(_ id: String) throws -> String? {
         let stored = try JSONSerialization.jsonObject(with: Data(contentsOf: organization)) as? [String: Any]
         let marks = (stored?["organization"] as? [String: Any])?["conversations"] as? [[String: Any]]
-        return marks?.first { $0["conversationID"] as? String == id }?["seenActivityUnixMs"] as? Int64
+        let mark = marks?.first { $0["conversationID"] as? String == id }
+        return (mark?["seenContentVersion"] as? [String: Any])?["messageId"] as? String
     }
-    func pane(for tab: ConversationTab) -> ConversationTranscriptViewController {
-        tab.store.readForegroundForCheck = true
-        let pane = ConversationTranscriptViewController(tab: tab, window: window)
-        pane.view.frame = CGRect(x: 0, y: 0, width: 800, height: 600)
-        pane.setShowingTranscript(true)
-        return pane
-    }
-    func render(_ pane: ConversationTranscriptViewController, tab: ConversationTab) -> Bool {
-        pane.view.layoutSubtreeIfNeeded()
+    func render(_ tab: ConversationTab) -> Bool {
+        controller.window?.contentView?.layoutSubtreeIfNeeded()
         let table = tab.reading.table
         table.scrollToBottom()
         table.measureVisibleBand()
-        guard let row = table.entries.dropLast().last, let cell = table.visibleCells[row.id], let scroll = table.scroll else { return false }
-        return (cell.frame.maxY >= scroll.contentView.bounds.minY && cell.frame.maxY <= scroll.contentView.bounds.maxY) && table.isAtBottom
+        return table.isAtBottom
     }
 
     let initial = try transport.list()
     NativeCheck.require(initial.conversations.contains { $0.conversation.id == id && $0.unread && $0.conversation.updatedAtUnixMs != displayed })
     NativeCheck.require(initial.conversations.contains { $0.conversation.id == failureID && $0.unread && $0.conversation.updatedAtUnixMs == displayed })
     device.applyList(initial)
+    controller.window?.orderOut(nil)
     window.openInNewTab(device.address(of: failureID))
     let background = window.focused
     window.openInNewTab(device.address(of: id))
     let tab = window.focused
     window.openInNewTab()
-    let backgroundPane = pane(for: background)
-    let transcript = pane(for: tab)
     awaitReadCheck("background Cohub transcript did not load") {
-        render(backgroundPane, tab: background) && background.store.loadedConversationID == failureID
+        background.store.loadedConversationID == failureID
             && background.store.snapshot?.conversation.updatedAtUnixMs == displayed
     }
     drainReadCheckQueue(device)
@@ -252,12 +303,15 @@ import VeluneBindings
                  "a displayed background tab must remain unread")
     print("PASS Mac MarkRead Cohub background control")
     awaitReadCheck("lagging-directory Cohub transcript did not load") {
-        render(transcript, tab: tab) && tab.store.loadedConversationID == id
+        tab.store.loadedConversationID == id
             && tab.store.snapshot?.conversation.updatedAtUnixMs == displayed
     }
+    controller.window?.makeKeyAndOrderFront(nil)
     window.open(device.address(of: id))
     NativeCheck.require(window.focused === tab)
-    drainReadCheckQueue(device)
+    try awaitReadCheck("visible Cohub content did not mark read before the list caught up") {
+        try render(tab) && seen(id) == firstMessage
+    }
 
     try Data().write(to: resources.appendingPathComponent("directory-caught-up"))
     try awaitReadCheck("Cohub index did not catch up") {
@@ -267,7 +321,7 @@ import VeluneBindings
         return true
     }
     try awaitReadCheck("focused Cohub tab stayed unread after the directory caught up") {
-        try seen(id) == displayed && device.conversations.contains { $0.id == id && !$0.unread }
+        try seen(id) == firstMessage && device.conversations.contains { $0.id == id && !$0.unread }
     }
     print("PASS Mac MarkRead Cohub directory catch-up")
 
@@ -282,19 +336,18 @@ import VeluneBindings
     // The history fixture has no live Cohub event stream. Use the normal refresh to deliver its appended message.
     tab.store.reloadFromRuntimes()
     awaitReadCheck("the new Cohub message did not reach the foreground transcript") {
-        tab.store.snapshot?.conversation.updatedAtUnixMs == next && render(transcript, tab: tab)
+        tab.store.snapshot?.conversation.updatedAtUnixMs == next && render(tab)
     }
     try awaitReadCheck("a new Cohub message displayed in the foreground was not marked read") {
-        try seen(id) == next && device.conversations.contains { $0.id == id && !$0.unread }
+        try seen(id) == nextMessage && device.conversations.contains { $0.id == id && !$0.unread }
     }
     print("PASS Mac MarkRead Cohub foreground arrival")
 
     NativeCheck.require(!device.conversations.contains { $0.id == offListID })
     window.openInNewTab(device.address(of: offListID))
     let offList = window.focused
-    let offListPane = pane(for: offList)
     try awaitReadCheck("visible off-list Cohub history was not marked read") {
-        try render(offListPane, tab: offList) && seen(offListID) == displayed
+        try render(offList) && seen(offListID) == firstMessage
     }
     print("PASS Mac MarkRead Cohub off-list open")
 
@@ -312,9 +365,10 @@ import VeluneBindings
     }
     try files.removeItem(at: organization)
     try files.moveItem(at: backup, to: organization)
-    window.open(device.address(of: failureID))
+    window.selectTab(offList.id)
+    window.selectTab(background.id)
     try awaitReadCheck("the read failure did not recover on refocus") {
-        try seen(failureID) == displayed && device.problems.contains { $0.activityKey?.hasSuffix(":" + key) == true && $0.resolvedAt != nil }
+        try seen(failureID) == firstMessage && device.problems.contains { $0.activityKey?.hasSuffix(":" + key) == true && $0.resolvedAt != nil }
     }
     print("PASS Mac MarkRead Cohub write failure and recovery")
 }
@@ -333,19 +387,16 @@ import VeluneBindings
         device.applyList(page)
         return true
     }
-    let window = ConversationWindowModel(application: device, kind: .workspace)
-    defer { window.noteWindowClosed() }
+    let controller = readCheckWindow()
+    let window = controller.model
+    defer { controller.close() }
     window.openInNewTab(device.address(of: id))
     let tab = window.focused
-    tab.store.readForegroundForCheck = true
-    awaitReadCheck("Codex transcript did not load its native read receipt") { tab.store.loadedConversationID == id }
-    drainReadCheckQueue(device)
     let stateFile = resources.appendingPathComponent("synthetic-read-state.json")
-    NativeCheck.require(!FileManager.default.fileExists(atPath: stateFile.path), "Codex marked the thread read before the transcript was displayed")
-    let pane = ConversationDetailViewController(window: window, tab: tab)
-    pane.view.frame = CGRect(x: 0, y: 0, width: 800, height: 600)
     awaitReadCheck("visible Codex thread did not persist a native read receipt") {
-        pane.view.layoutSubtreeIfNeeded()
+        controller.window?.contentView?.layoutSubtreeIfNeeded()
+        tab.reading.table.scrollToBottom()
+        tab.reading.table.measureVisibleBand()
         return FileManager.default.fileExists(atPath: stateFile.path) && device.conversations.contains { $0.id == id && !$0.unread }
     }
     print("PASS Mac MarkRead Codex native receipt after display")

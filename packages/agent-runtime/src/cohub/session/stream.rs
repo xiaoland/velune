@@ -276,6 +276,7 @@ impl CohubSession {
                 runtime_id: self.runtime_id.clone(),
                 cwd: None,
                 native_activity: None,
+                content_version: None,
                 can_rename: true,
                 can_delete: false,
                 parent_conversation_id: None,
@@ -288,6 +289,14 @@ impl CohubSession {
             summary.id = format!("{}:{native}", self.runtime_id);
         }
         summary.updated_at_unix_ms = parsed.updated_at_unix_ms.or(summary.updated_at_unix_ms);
+        if let Some(version) = parsed.content_version
+            && summary
+                .content_version
+                .as_ref()
+                .is_none_or(|current| current.order() < version.order())
+        {
+            summary.content_version = Some(version);
+        }
         summary.created_at_unix_ms = parsed.created_at_unix_ms.or(summary.created_at_unix_ms);
         summary.initiator = self
             .draft_initiator

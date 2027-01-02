@@ -297,6 +297,18 @@ impl Owner {
                 source_outcome,
             );
         }
+        if !stale_view
+            && !pending_invalidated
+            && let Some(identity) = pending.retry_identity
+        {
+            self.history_reads.backoff.settle(
+                pending.runtime_id,
+                pending.conversation_id,
+                identity,
+                &result,
+                Instant::now(),
+            );
+        }
         for joined in joined_refreshes {
             if stale_view {
                 self.resume_joined_refresh(joined);

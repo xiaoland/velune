@@ -26,6 +26,7 @@ fn conversations_without_origin_evidence_only_appear_under_all() {
             fork_parent_id: None,
             initiator,
             native_activity: None,
+            content_version: None,
         }
         .into(),
         archived_natively: false,

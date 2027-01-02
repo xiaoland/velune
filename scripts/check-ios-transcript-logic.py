@@ -8,7 +8,6 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 SOURCES = [
-    ROOT / "app/ios/Sources/Conversation/Transcript/ReadReceiptPolicy.swift",
     ROOT / "app/ios/Sources/Conversation/Transcript/TranscriptViewportPositioning.swift",
     ROOT / "app/ios/Sources/Conversation/Transcript/TranscriptTextPresentation.swift",
     ROOT / "app/ios/Sources/Conversation/Transcript/TranscriptTextUpdate.swift",
@@ -27,34 +26,6 @@ func expect(_ condition: Bool, _ message: String) {
         FileHandle.standardError.write(Data("FAIL \(message)\n".utf8))
     }
 }
-
-// A displayed tail at T1 must not be sent while the list still shows T0 or
-// carries a different kind of read state; otherwise the host rightly rejects
-// it as a displayed-activity conflict.
-let stale = ReadReceiptPolicy.localSendDecision(listedConversationID: "conversation", listedUnread: true,
-    listedHasNativeReadState: false, listedActivityUnixMs: 1_000, displayedActivityUnixMs: 2_000, displayedMatches: true)
-expect(stale == .waitForAlignedList, "列表活动仍是旧版本时不应发送已读回执")
-let mismatchedState = ReadReceiptPolicy.localSendDecision(listedConversationID: "conversation", listedUnread: true,
-    listedHasNativeReadState: true, listedActivityUnixMs: 2_000, displayedActivityUnixMs: 2_000, displayedMatches: true)
-expect(mismatchedState == .waitForAlignedList, "列表与正文已读状态种类不一致时不应发送")
-let aligned = ReadReceiptPolicy.localSendDecision(listedConversationID: "conversation", listedUnread: true,
-    listedHasNativeReadState: false, listedActivityUnixMs: 2_000, displayedActivityUnixMs: 2_000, displayedMatches: true)
-expect(aligned == .send, "列表活动与正文末尾一致时应允许发送已读回执")
-
-// A rejection is not a permanent latch, but the unchanged inputs alone must
-// not retry in a loop: exactly one new list revision or refocus unlocks it.
-let identity = ReadReceiptIdentity(runtimeID: "runtime", conversationID: "conversation",
-    nativeConversationID: nil, nativeRevision: nil, displayedActivityUnixMs: 2_000)
-let conflict = ConflictedReadReceipt(identity: identity, listRevision: 7, focusGeneration: 3)
-expect(!ReadReceiptPolicy.mayAttempt(identity: identity, conflict: conflict, listRevision: 7, focusGeneration: 3),
-       "同一列表版本和焦点代次不应循环重试被拒回执")
-expect(ReadReceiptPolicy.mayAttempt(identity: identity, conflict: conflict, listRevision: 8, focusGeneration: 3),
-       "列表刷新后应允许重试被拒回执")
-expect(ReadReceiptPolicy.mayAttempt(identity: identity, conflict: conflict, listRevision: 7, focusGeneration: 4),
-       "重新聚焦或打开后应允许重试被拒回执")
-expect(ReadReceiptPolicy.mayAttempt(identity: ReadReceiptIdentity(runtimeID: "runtime", conversationID: "conversation",
-    nativeConversationID: nil, nativeRevision: nil, displayedActivityUnixMs: 3_000), conflict: conflict,
-    listRevision: 7, focusGeneration: 3), "正文前进后的新证据不应被旧冲突阻挡")
 
 // Width changes reflow rows. Restoring by row identity and distance keeps the
 // same row at the same visual position instead of trusting a transient clamp.

@@ -1,5 +1,7 @@
 use super::*;
 
+mod launch_version;
+
 impl NativeSession {
     pub fn refresh_executables_on_restart(
         &mut self,
@@ -83,69 +85,10 @@ impl NativeSession {
             Self::with_rpc(config, default_cwd, rpc, dsh_history_overlay, tunnel, mcp)?;
         session.detached.host_mcp_requested = host_mcp_requested;
         session.claude_set_version_capabilities(&actual_version);
+        session.diagnostic_process("started", "bootstrap");
         session.initialize()?;
         session.config.gateway = selected_gateway;
         Ok(session)
-    }
-
-    fn launch_version(config: &NativeConfig, observed: Option<String>) -> Result<String> {
-        if let Some(version) = observed {
-            let adapter = crate::version::variant(config.kind.runtime_kind());
-            if adapter.versions.contains(&version) {
-                return Ok(version);
-            }
-            return Err(Error::new("已确认的运行时版本与当前运行时类型不兼容"));
-        }
-        // The `--version` process is a launch of its own. The answer holds until the
-        // executable changes, which a new modification time or an expiry shows.
-        static KNOWN: std::sync::Mutex<
-            Option<std::collections::HashMap<String, (std::time::Instant, String)>>,
-        > = std::sync::Mutex::new(None);
-        const KNOWN_FOR: std::time::Duration = std::time::Duration::from_secs(600);
-        let modified = config
-            .execution
-            .is_local()
-            .then(|| {
-                std::fs::metadata(&config.binary)
-                    .and_then(|meta| meta.modified())
-                    .ok()
-            })
-            .flatten();
-        let key = format!(
-            "{:?}",
-            (
-                config.kind.runtime_kind(),
-                &config.binary,
-                &config.node_binary,
-                &config.execution,
-                &config.os_home,
-                &config.environment_settings,
-                modified,
-            )
-        );
-        if let Some((at, version)) = KNOWN
-            .lock()
-            .expect("version memo")
-            .get_or_insert_default()
-            .get(&key)
-            && at.elapsed() < KNOWN_FOR
-        {
-            return Ok(version.clone());
-        }
-        let version = crate::version::check_version_at(
-            config.kind.runtime_kind(),
-            &config.binary,
-            config.node_binary.as_deref(),
-            &config.execution,
-            config.os_home.as_deref(),
-            &config.environment_settings,
-        )?;
-        KNOWN
-            .lock()
-            .expect("version memo")
-            .get_or_insert_default()
-            .insert(key, (std::time::Instant::now(), version.clone()));
-        Ok(version)
     }
 
     pub(super) fn with_rpc(
@@ -335,7 +278,10 @@ impl NativeSession {
         self.codex.commands.next_generation()?;
         if self.config.kind == NativeKind::ClaudeCode {
             self.claude.result_is_terminal = false;
-            self.claude.release_when_idle = false;
+            self.claude.idle_since = None;
+            self.claude.ownership = Default::default();
+            self.claude.scheduled_work = false;
+            self.claude.unreported_work = false;
             self.claude.task_inventory_settled = false;
             self.claude.task_issue = None;
             self.claude.task_notifications = Default::default();
@@ -343,6 +289,7 @@ impl NativeSession {
             self.claude.session_state = Default::default();
         }
         crate::reaping::ordered(|| {
+            self.diagnostic_process("stop_requested", "restart");
             self.rpc.shutdown();
             self.tunnel = None;
         });
@@ -370,6 +317,7 @@ impl NativeSession {
         } else {
             (self.rpc, self.dsh_history_overlay) = Self::spawn_rpc(&active, Some(&launch), None)?;
         }
+        self.diagnostic_process("started", "resume");
         if self.codex.commands.enabled {
             self.rpc.defer_cleanup();
         }
@@ -465,7 +413,10 @@ impl NativeSession {
                 self.claude_probe_deadline()
                     .or_else(|| self.claude_terminal_deadline()),
                 self.claude.cancel.deadline,
-                None,
+                self.claude_idle_deadline()
+                    .into_iter()
+                    .chain(self.claude_owner_deadline())
+                    .min(),
             ],
             NativeKind::Codex166 => [
                 dependencies,
@@ -557,6 +508,7 @@ impl NativeSession {
                     self.resumed_execution_members.iter().map(String::as_str),
                 );
             }
+            self.claude_check_owner(false)?;
             self.end_spent_process();
             Ok(())
         })();
@@ -570,12 +522,14 @@ impl NativeSession {
     /// `reason` is the concrete cause (exit code or signal, write failure,
     /// protocol error, timeout); it goes into the notice so the record explains itself.
     pub(super) fn fail_connection(&mut self, reason: impl std::fmt::Display) {
+        self.diagnostic_process("connection_failed", "connection_failure");
         let reason = crate::creation::detail(reason);
         if self.config.kind == NativeKind::ClaudeCode {
             self.claude.task_refresh = None;
             self.claude.task_refresh_issue = None;
             self.claude.task_issue = Some(format!("Claude Code 后台任务连接已中断（{reason}）。"));
         }
+        self.claude_pending_wakeup_notice(&reason);
         self.claude_unconfirm_inputs();
         self.deepseek_prompt_confirmation = None;
         let _ = self.codex_harvest_commands();
@@ -651,6 +605,7 @@ impl NativeSession {
     }
 
     pub fn release_override(&mut self) -> Result<()> {
+        self.diagnostic_process("stop_requested", "release_override");
         self.terminate_detached_process()?;
         Dependencies::abort(self, Error::new("运行时连接已关闭"));
         let _ = self.codex_harvest_commands();
@@ -666,6 +621,7 @@ impl NativeSession {
         Ok(())
     }
     pub fn shutdown(&mut self) -> Result<()> {
+        self.diagnostic_process("stop_requested", "shutdown");
         self.terminate_detached_process()?;
         if self.claude_later_pending() {
             self.claude_unconfirm_inputs();
@@ -713,9 +669,7 @@ impl NativeSession {
                 .executions
                 .finish((state == RunState::Failed).then_some(TurnOutcome::Failed));
         }
-        if self.config.kind == NativeKind::ClaudeCode {
-            self.claude.release_when_idle = true;
-        }
+        self.claude_mark_idle(&state);
         self.turn_id = None;
         self.codex.activity.clear_foreground();
         self.codex.live_usage = None;
@@ -771,26 +725,17 @@ impl NativeSession {
         self.codex.cancel_pending = false;
     }
     pub(super) fn end_spent_process(&mut self) {
-        if self.config.kind != NativeKind::ClaudeCode || !self.claude.release_when_idle {
-            return;
-        }
-        if self.process_ended
-            || self.turn_running()
-            || self.claude_later_pending()
-            || self.claude.session_state != claude::SessionState::Idle
-            || self.has_background_work()
-            || self.claude.task_notifications.pending()
-            || self.has_pending_requests()
-            || self.claude.task_refresh.is_some()
-            || self.dependencies.is_some()
-            || self.rpc.has_pending_writes()
-            || self.detached.replaying
+        if self.config.kind != NativeKind::ClaudeCode
+            || self
+                .claude_idle_deadline()
+                .is_none_or(|deadline| deadline > std::time::Instant::now())
         {
             return;
         }
         if self.start_detached_cleanup() {
             return;
         }
+        self.diagnostic_process("stop_requested", "idle_release");
         self.rpc.finish();
         self.tunnel = None;
         self.claude_settle_task_inventory();

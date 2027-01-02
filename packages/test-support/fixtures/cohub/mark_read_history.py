@@ -12,16 +12,24 @@ failed_native = "space/write-failure"
 activity = 1767312000000
 next_activity = activity + 86400000
 root = Path(__file__).resolve().parent
+def version(message_id, sequence, legacy=activity):
+    return {"messageId": message_id, "sequence": sequence, "legacyUnixMs": legacy}
+
+
 summary = {
     "id": f"{runtime}:{native}", "runtimeId": runtime, "initiator": "human",
     "title": {"source": "native", "text": "Synthetic Cohub tool-only turn"},
     "updatedAtUnixMs": activity,
+    "contentVersion": version("cohub-user:turn", 1),
 }
 operation = request["operation"]
 text_summary = {**summary, "id": f"{runtime}:{text_native}",
-                "title": {"source": "native", "text": "Synthetic Cohub text reply"}}
+                "title": {"source": "native", "text": "Synthetic Cohub text reply"},
+                "contentVersion": version("cohub-assistant:turn", 2)}
 history_activity = next_activity if (root / "foreground-next").exists() else activity
-lagging_summary = {**text_summary, "id": f"{runtime}:{lagging_native}", "updatedAtUnixMs": history_activity}
+lagging_summary = {**text_summary, "id": f"{runtime}:{lagging_native}", "updatedAtUnixMs": history_activity,
+                   "contentVersion": version("cohub-assistant:next", 6, next_activity)
+                   if history_activity == next_activity else text_summary["contentVersion"]}
 offlist_summary = {**text_summary, "id": f"{runtime}:{offlist_native}"}
 failed_summary = {**text_summary, "id": f"{runtime}:{failed_native}"}
 summaries = {native: summary, text_native: text_summary, lagging_native: lagging_summary,
@@ -29,7 +37,9 @@ summaries = {native: summary, text_native: text_summary, lagging_native: lagging
 if operation == "list":
     listed_activity = history_activity if (root / "directory-caught-up").exists() else activity - 86400000
     result = {"projects": [], "assignments": {}, "conversations": [summary, text_summary, failed_summary,
-                  {**lagging_summary, "updatedAtUnixMs": listed_activity}]}
+                  {**lagging_summary, "updatedAtUnixMs": listed_activity,
+                   "contentVersion": lagging_summary["contentVersion"] if (root / "directory-caught-up").exists()
+                   else version("cohub-user:turn", 1, listed_activity)}]}
 elif operation == "list_active":
     result = {"activeConversationIds": []}
 elif operation == "models":

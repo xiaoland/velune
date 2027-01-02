@@ -42,6 +42,7 @@ impl NativeSession {
                 initiator: None,
                 native_read_state: None,
                 native_activity: None,
+                content_version: None,
                 can_rename: false,
                 can_delete: false,
                 id: format!("{runtime_id}:{id}"),

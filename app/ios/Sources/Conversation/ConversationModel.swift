@@ -143,8 +143,8 @@ final class ConversationModel: ObservableObject {
     func resumeReading() { receipts.resume() }
     func beginVisit() { receipts.beginVisit() }
 
-    func markSeen(listed: ListedConversation?, displayed: ConversationReference?, listRevision: Int) async -> ConfigurationSnapshot? {
-        await receipts.markSeen(in: self, listed: listed, displayed: displayed, listRevision: listRevision)
+    func markSeen(displayed: ConversationReference?) async -> ConfigurationSnapshot? {
+        await receipts.markSeen(in: self, displayed: displayed)
     }
 
     func open() async {

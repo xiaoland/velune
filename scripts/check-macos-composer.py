@@ -442,7 +442,7 @@ def main():
         output = args.output.resolve()
     print('Evidence:', output, flush=True)
     receipt = {'check': args.check, 'sourceApp': str(app), 'offlineSandbox': args.offline,
-               'realModelCalls': 0, 'backgroundOnly': not (args.list_eval_window or args.check == 'list-keys-capture'), 'startedAt': started_at, 'phases': []}
+               'realModelCalls': 0, 'backgroundOnly': not (args.list_eval_window or args.check in ('list-keys-capture', 'mark-read-common')), 'startedAt': started_at, 'phases': []}
     try:
         run_check(args, app, output, receipt, started)
     except BaseException as error:
@@ -475,7 +475,7 @@ def run_check(args, app, output, receipt, started):
         receipt['runtimeApp'] = str(copied)
         info_path = copied / 'Contents/Info.plist'
         info = plistlib.loads(info_path.read_bytes())
-        shows_fixture = args.list_eval_window or args.check == 'list-keys-capture'
+        shows_fixture = args.list_eval_window or args.check in ('list-keys-capture', 'mark-read-common')
         info['LSUIElement' if shows_fixture else 'LSBackgroundOnly'] = True
         info_path.write_bytes(plistlib.dumps(info))
         signer = signing_identity(os.environ)

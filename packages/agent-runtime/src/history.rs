@@ -231,6 +231,8 @@ struct Summary {
     first_user_text: Option<String>,
     #[serde(default)]
     native_activity: Option<velune_conversation::NativeConversationActivity>,
+    #[serde(default)]
+    content_version: Option<velune_conversation::ContentVersion>,
     /// The client that wrote the session (Claude Code's `entrypoint`).
     #[serde(default)]
     entrypoint: Option<String>,
@@ -247,6 +249,7 @@ impl Summary {
                 }),
             native_read_state: None,
             native_activity: self.native_activity,
+            content_version: self.content_version,
             can_rename: false,
             can_delete: false,
             id: format!("{runtime_id}:{}", self.native_id),

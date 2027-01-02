@@ -95,7 +95,11 @@ pub(super) fn stops(runtime: &Runtime) {
         peer.signal(Signal::Cancelled, &first);
     }
     peer.snapshot_when("parent ended", first_turn_ended);
-    peer.done();
+    if runtime.background.is_some() {
+        peer.done_retained();
+    } else {
+        peer.done();
+    }
 }
 
 fn lease(runtime: &Runtime) {
@@ -157,7 +161,7 @@ fn lease(runtime: &Runtime) {
     peer.snapshot_when("recomputed queue drained", |s| {
         s.follow_up.queue.is_empty() && s.run_state == RunState::Idle
     });
-    peer.done();
+    peer.done_retained();
     assert_eq!(peer.requests(runtime.prompt).len(), 2);
 }
 

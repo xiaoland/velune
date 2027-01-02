@@ -487,6 +487,8 @@ pub struct ConversationMarks {
     pub archived_at_unix_ms: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seen_activity_unix_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seen_content_version: Option<velune_conversation::ContentVersion>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub marked_unread: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -495,11 +497,31 @@ pub struct ConversationMarks {
     pub project: Option<String>,
 }
 impl ConversationMarks {
+    pub(crate) fn advance_seen(
+        &mut self,
+        version: Option<&velune_conversation::ContentVersion>,
+        legacy_at: Option<i64>,
+    ) {
+        if let Some(version) = version
+            && self
+                .seen_content_version
+                .as_ref()
+                .is_none_or(|seen| seen.order() < version.order())
+        {
+            self.seen_content_version = Some(version.clone());
+        }
+        self.seen_activity_unix_ms = self
+            .seen_activity_unix_ms
+            .max(legacy_at)
+            .max(version.and_then(|version| version.legacy_unix_ms));
+    }
+
     pub fn is_empty(&self) -> bool {
         self.initiator.is_none()
             && self.pinned_at_unix_ms.is_none()
             && self.archived_at_unix_ms.is_none()
             && self.seen_activity_unix_ms.is_none()
+            && self.seen_content_version.is_none()
             && !self.marked_unread
             && self.project.is_none()
             && self.resolved_async_questions.is_empty()

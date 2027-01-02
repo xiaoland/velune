@@ -86,10 +86,17 @@ pub(super) enum HistoryResult {
 }
 
 type HistoryContinuation = Box<dyn FnOnce(&mut super::owner::Owner) + Send>;
-type HistoryTask = Box<dyn FnOnce(Result<(), Failure>) -> HistoryContinuation + Send>;
+type HistoryTask = Box<dyn FnOnce(Result<&WorkerContext, Failure>) -> HistoryContinuation + Send>;
 
 impl super::owner::Owner {
-    pub(super) fn schedule_history_task(&mut self, work: HistoryTask) {
+    pub(super) fn schedule_history_task(
+        &mut self,
+        work: Box<dyn FnOnce(Result<(), Failure>) -> HistoryContinuation + Send>,
+    ) {
+        self.schedule_history_read_task(Box::new(move |worker| work(worker.map(|_| ()))));
+    }
+
+    pub(super) fn schedule_history_read_task(&mut self, work: HistoryTask) {
         let job = HistoryJob {
             completion: self.owner_sender.clone(),
             id: self.sequence,
@@ -149,9 +156,10 @@ impl HistoryWorkers {
                         let result = tracing::dispatcher::with_default(&dispatch, || {
                             let _entered = span.enter();
                             match work {
-                                HistoryWork::Task(work) => HistoryResult::Continue(work(Ok(()))),
+                                HistoryWork::Task(work) => HistoryResult::Continue(work(Ok(&worker))),
                                 HistoryWork::Conversation(request) => {
-                                    tracing::info!(target: "velune_application", event = "conversation_history_read", phase = "worker_queue", elapsed_ms = queued_at.elapsed().as_millis() as u64);
+                                    let (runtime_id, conversation_id_sha256) = request.diagnostic_address();
+                                    tracing::info!(target: "velune_application", event = "conversation_history_read", phase = "worker_queue", runtime_id, logical_conversation_id_sha256 = %conversation_id_sha256, elapsed_ms = queued_at.elapsed().as_millis() as u64);
                                     HistoryResult::Conversation(Box::new(request.load()))
                                 }
                                 HistoryWork::Fork(request) => {

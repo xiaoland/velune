@@ -25,6 +25,17 @@ impl NativeSession {
     }
 
     pub(super) fn claude_result_record(&mut self, record: &Value) -> Result<()> {
+        if let Some(run) = record["origin"]["runId"].as_str()
+            && (record["origin"]["kind"] == "task-notification"
+                || self.claude.task_notifications.pending_run(run))
+        {
+            self.diagnostic_task_notification(
+                "reminder_response",
+                "observed",
+                run,
+                "native_result",
+            );
+        }
         self.claude.task_notifications.observe_result(record);
         if !self.claude_result_membership(record)? {
             return Ok(());
@@ -163,6 +174,9 @@ impl NativeSession {
             } else {
                 RunState::Idle
             })?;
+            if outcome == TurnOutcome::Cancelled {
+                self.claude_retire_when_idle();
+            }
         }
         Ok(())
     }

@@ -106,7 +106,7 @@ internal fun Transcript(
     jumpToLatest: (() -> Unit)? = null,
     openOutline: (() -> Unit)? = null,
 ) {
-    AcknowledgeDisplayedTranscript(list, rows, displayedRead, state.transcript.latestReadMessageId, connectionInterrupted, acknowledgeRead)
+    AcknowledgeDisplayedTranscript(list, rows, state.conversation?.id, displayedRead, state.transcript.latestReadMessageId, connectionInterrupted, acknowledgeRead)
     val spacing = LocalAppearance.current.spacingScale
     val latestReplyKey = remember(rows) {
         rows.asSequence().filterIsInstance<TranscriptRow.Message>()

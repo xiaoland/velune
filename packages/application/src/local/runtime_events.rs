@@ -84,6 +84,15 @@ impl CoreRuntime {
         self.register_session_waker(&self.session.active_state);
         let result = self.poll_runtime_events();
         self.advance_runtime_submissions();
+        if matches!(&self.session.active_state, ActiveState::Native(native) if native.claude_yielded_to_external())
+        {
+            self.invalidate_execution()?;
+            self.session.history_requires_reload = true;
+            if let Some(id) = self.session.conversation_id().map(str::to_owned) {
+                self.observed_source_changed(&id);
+            }
+            return result;
+        }
         if self.session.close_side_chat_requested
             && !matches!(self.session.active_state, ActiveState::Pending(_))
             && !self.session.native_controls.pending()

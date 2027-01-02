@@ -82,7 +82,7 @@ internal class ConversationTranscript(
                 entries = entries(),
                 live = next.transcriptTurns.lastOrNull()?.segments?.lastOrNull()?.live,
                 hasRunningSegment = next.transcriptTurns.lastOrNull()?.segments?.lastOrNull()?.isRunning == true,
-                latestReadMessageId = next.messageIds.lastOrNull(),
+                latestReadMessageId = next.conversation.contentVersion?.messageId ?: next.messageIds.lastOrNull(),
                 payloadRequests = state.transcript.payloadRequests.filter { (id, request) ->
                     request.generation == next.cursor.generation && messages[id]?.stamp == request.stamp
                 },

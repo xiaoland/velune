@@ -3,6 +3,7 @@ use super::*;
 impl HistoryRead {
     pub(in crate::local) fn load_history_page(
         self,
+        logical_id: &str,
         request: &history::HistoryPageRequest,
         known_revision: Option<&str>,
     ) -> Result<
@@ -18,15 +19,24 @@ impl HistoryRead {
         }
         let started = std::time::Instant::now();
         let source = self.source.clone();
+        let identity = diagnostic_session_identity(source.kind(), logical_id, &self.native_id);
         let result = self.load_native_page(request, known_revision);
         if let Err(error) = &result {
+            let code = match error {
+                RuntimeError::History(cause, _) => Some(cause.code()),
+                _ => None,
+            };
             tracing::warn!(target: "velune_application", event = "runtime_history_read_failed",
                 phase = "history_page", runtime_id = %source.runtime_id(), runtime_type = %source.kind(),
-                detail = %error);
+                logical_conversation_id_sha256 = %identity.logical_conversation_id_sha256, native_identity_sha256 = %identity.native_identity_sha256,
+                error.type = error.class().as_str(), code, item_count = 0u64, detail = %error);
         }
         tracing::info!(target: "velune_application", event = "runtime_history_read",
             phase = "history_page", runtime_id = %source.runtime_id(), runtime_type = %source.kind(),
+                logical_conversation_id_sha256 = %identity.logical_conversation_id_sha256, native_identity_sha256 = %identity.native_identity_sha256,
             elapsed_ms = started.elapsed().as_millis() as u64, success = result.is_ok(),
+            item_count = match &result { Ok(HistoryPageRead::Loaded(page)) =>
+                page.history.snapshot.snapshot.messages.len() as u64, _ => 0 },
             unchanged = matches!(&result, Ok(HistoryPageRead::Unchanged)));
         result
     }

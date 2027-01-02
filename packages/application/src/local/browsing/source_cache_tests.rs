@@ -72,6 +72,7 @@ fn summary(id: &str) -> ConversationSummary {
         created_at_unix_ms: None,
         cwd: Some("/synthetic/project".into()),
         native_activity: None,
+        content_version: None,
         can_rename: false,
         can_delete: false,
         parent_conversation_id: None,
@@ -529,7 +530,6 @@ fn parked_client_listing_retains_its_source_provenance() {
     let mut client = core.client_state();
     core.enter_client_state(&mut client, false);
     *core.last_listed.borrow_mut() = organization::ListedProjection {
-        history_generation: core.list_index_generation(),
         sources: vec![core.runtime_source_key(&runtime).unwrap()],
         entries: organization::ListedEntries::new(vec![organization::ListedSource {
             summary: summary("synthetic:thread").into(),
@@ -555,7 +555,7 @@ fn parked_client_listing_retains_its_source_provenance() {
 }
 
 #[test]
-fn mark_read_returns_displayed_activity_conflict_when_the_index_loses_a_listed_row() {
+fn mark_read_preserves_evidence_when_the_index_loses_a_listed_row() {
     let (mut app, root) = open();
     let core = &mut app.runtime;
     let mut runtime = runtime(RuntimeKind::ClaudeCode);
@@ -587,10 +587,6 @@ fn mark_read_returns_displayed_activity_conflict_when_the_index_loses_a_listed_r
     );
 
     core.store_test_history_index(source, Vec::new()).unwrap();
-    assert_ne!(
-        core.last_listed.borrow().history_generation,
-        core.list_index_generation()
-    );
     assert!(core.listed_sources().contains_key(id));
     assert!(core.cached_sources().is_empty());
 
@@ -601,19 +597,14 @@ fn mark_read_returns_displayed_activity_conflict_when_the_index_loses_a_listed_r
                 conversation_id: id.into(),
                 native_read_state: None,
                 displayed_activity_unix_ms: Some(activity),
+                displayed_content_version: None,
             }],
             crate::ConversationOrganizationChange::MarkRead,
         )
         .map_err(crate::Failure::from)
-        .unwrap_err()
     };
-    let stale = mark_read(id);
-    assert_eq!(stale.class(), crate::FailureClass::Stale);
-    assert_eq!(
-        stale.code,
-        velune_application_api::DISPLAYED_ACTIVITY_CONFLICT
-    );
-    let unknown = mark_read("synthetic:never-listed");
+    assert!(mark_read(id).is_ok());
+    let unknown = mark_read("synthetic:never-listed").unwrap_err();
     assert_eq!(unknown.class(), crate::FailureClass::NotFound);
     assert_ne!(
         unknown.code,
@@ -623,9 +614,131 @@ fn mark_read_returns_displayed_activity_conflict_when_the_index_loses_a_listed_r
         core.organization
             .conversations
             .iter()
-            .all(|marks| marks.seen_activity_unix_ms.is_none())
+            .any(|marks| marks.conversation_id == id
+                && marks.seen_activity_unix_ms == Some(activity))
     );
     drop(app);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn displayed_content_watermark_survives_pending_index_and_out_of_order_receipts() {
+    use crate::ConversationOrganizationChange::{MarkUnread, NoteDisplayed};
+    use velune_conversation::ContentVersion;
+    let (mut app, root) = open();
+    let core = &mut app.runtime;
+    core.organization.read_baseline_unix_ms = 0;
+    let runtime = runtime(RuntimeKind::ClaudeCode);
+    core.runtime_instances = vec![runtime.clone()];
+    let source = core.runtime_source_key(&runtime).unwrap();
+    let id = "synthetic:thread";
+    let version = |sequence, legacy_unix_ms| ContentVersion {
+        message_id: format!("message-{sequence}"),
+        segment: 0,
+        sequence,
+        legacy_unix_ms,
+    };
+    let first = version(1, Some(100));
+    let second = version(2, None);
+    let third = version(3, Some(90));
+    let indexed = |content: &ContentVersion| {
+        let mut rows = entries();
+        rows[0].state = EntryState::Read(
+            ConversationSummary {
+                content_version: Some(content.clone()),
+                updated_at_unix_ms: Some(999),
+                ..summary(id)
+            }
+            .into(),
+        );
+        rows
+    };
+    let note = |core: &mut CoreRuntime, shown: &ContentVersion, change| {
+        core.organize_conversations(
+            vec![crate::ConversationReference {
+                runtime_id: runtime.id.clone(),
+                conversation_id: id.into(),
+                native_read_state: None,
+                displayed_activity_unix_ms: None,
+                displayed_content_version: Some(shown.clone()),
+            }],
+            change,
+        )
+        .unwrap();
+    };
+    let listed_unread = |core: &CoreRuntime| {
+        core.cached_list()
+            .conversations
+            .iter()
+            .find(|row| row.conversation.id == id)
+            .unwrap()
+            .unread
+    };
+    core.store_test_history_index(source.clone(), indexed(&first))
+        .unwrap();
+    assert!(listed_unread(core));
+    // An existing timestamp-only record is migrated on the first stable receipt.
+    let mut legacy = core.organization.clone();
+    legacy.conversations.push(crate::config::ConversationMarks {
+        conversation_id: id.into(),
+        seen_activity_unix_ms: Some(100),
+        ..Default::default()
+    });
+    core.store_organization(legacy).unwrap();
+    assert!(!listed_unread(core));
+    note(core, &first, NoteDisplayed { viewing_ms: 0 });
+    assert_eq!(
+        core.marks(id).unwrap().seen_content_version.as_ref(),
+        Some(&first)
+    );
+
+    let mut pending = entries();
+    pending[0].identity = "changed-file".into();
+    pending[0].state = EntryState::Unread;
+    core.store_test_history_index(source.clone(), pending)
+        .unwrap();
+    note(core, &second, NoteDisplayed { viewing_ms: 0 });
+    note(core, &first, NoteDisplayed { viewing_ms: 0 });
+    assert_eq!(
+        core.marks(id).unwrap().seen_content_version.as_ref(),
+        Some(&second)
+    );
+
+    core.store_test_history_index(source.clone(), indexed(&first))
+        .unwrap();
+    assert!(
+        !listed_unread(core),
+        "the directory can lag behind the observed content"
+    );
+    core.store_test_history_index(source.clone(), indexed(&second))
+        .unwrap();
+    assert!(!listed_unread(core));
+    core.store_test_history_index(source.clone(), indexed(&third))
+        .unwrap();
+    assert!(
+        listed_unread(core),
+        "a later journal entry with an earlier timestamp is unread"
+    );
+    note(core, &second, NoteDisplayed { viewing_ms: 0 });
+    assert!(listed_unread(core));
+    note(core, &third, NoteDisplayed { viewing_ms: 0 });
+    assert!(!listed_unread(core));
+    note(core, &third, MarkUnread);
+    note(core, &third, NoteDisplayed { viewing_ms: 60_000 });
+    assert!(listed_unread(core));
+    drop(app);
+    let mut reopened = crate::Application::open(crate::Options {
+        home_directory: root.clone(),
+        resources_directory: root.clone(),
+    })
+    .unwrap();
+    let core = &mut reopened.runtime;
+    assert_eq!(
+        core.marks(id).unwrap().seen_content_version.as_ref(),
+        Some(&third)
+    );
+    assert!(core.marks(id).unwrap().marked_unread);
+    drop(reopened);
     fs::remove_dir_all(root).unwrap();
 }
 

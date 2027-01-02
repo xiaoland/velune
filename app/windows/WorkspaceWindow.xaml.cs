@@ -398,21 +398,26 @@ public sealed partial class WorkspaceWindow : Window
         }
     }
 
+    string? readVisitId;
+    long readVisitStarted = System.Diagnostics.Stopwatch.GetTimestamp();
+    ConversationReference? attemptedRead;
+
     internal void NoteSeen()
     {
-        if (!closed && foreground && ShownID is { } id && !Shell.Listings.MarkingRead(Device, id)
-            && Listing.Conversations.FirstOrDefault(listed => listed.Conversation.Id == id) is { Unread: true } listed)
+        var id = ShownID;
+        if (readVisitId != id)
         {
-            if (FocusedView?.Model.Snapshot?.Conversation is { NativeReadState: { } receipt } shown && shown.Id == id) {
-                if (receipt.Unread) Shell.Listings.MarkRead(Device, ConversationRead.Reference(shown, markingRead: true));
-            }
-            else if (listed.Conversation.NativeReadState is null && FocusedView?.DisplayedRead is { } observed
-                && observed.ConversationId == id && FocusedView?.Model.Snapshot?.Conversation is { } body
-                && observed == ConversationRead.Reference(body, markingRead: true))
-            {
-                Shell.Listings.MarkRead(Device, observed);
-            }
+            readVisitId = id;
+            readVisitStarted = System.Diagnostics.Stopwatch.GetTimestamp();
+            attemptedRead = null;
         }
+        if (closed || !foreground || id is null || Shell.Listings.MarkingRead(Device, id)
+            || FocusedView?.DisplayedRead is not { } observed || observed.ConversationId != id
+            || FocusedView?.Model.Snapshot?.Conversation is not { } body
+            || observed != ConversationRead.Reference(body, markingRead: true)
+            || attemptedRead == observed) return;
+        attemptedRead = observed;
+        Shell.Listings.MarkRead(Device, observed, (ulong)System.Diagnostics.Stopwatch.GetElapsedTime(readVisitStarted).TotalMilliseconds);
     }
 
     internal void OpenDraftOnDevice(Device device, string text)

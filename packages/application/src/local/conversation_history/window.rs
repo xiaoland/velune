@@ -384,3 +384,25 @@ impl CoreRuntime {
                     .is_ok_and(|runtime| runtime.type_id == RuntimeKind::Cohub)
     }
 }
+
+impl LoadedHistoryPage {
+    pub(super) fn read_known_usage(&mut self, store: &crate::analytics::AnalyticsStore) {
+        if self.older_cursor.is_none() || self.usage.codex_total.is_some() {
+            return;
+        }
+        let view = &self.history.snapshot;
+        let oldest = view
+            .messages
+            .iter()
+            .find(|message| message.role == crate::conversation::MessageRole::User);
+        if let Some(cutoff) = oldest.and_then(|message| message.timestamp_unix_ms) {
+            let id = crate::local::turn_analytics::sanitize_conversation_id(&view.conversation.id);
+            match store.session_usage_before(&id, &view.conversation.runtime_id, cutoff) {
+                Ok(usage) => self.usage.analytics_prefix = usage,
+                Err(error) => {
+                    tracing::debug!(target: "velune_application", %error, "session analytics unavailable")
+                }
+            }
+        }
+    }
+}

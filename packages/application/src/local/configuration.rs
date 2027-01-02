@@ -170,6 +170,7 @@ impl CoreRuntime {
                                 runtime_id: runtime.id.clone(),
                                 cwd,
                                 native_activity: None,
+                                content_version: None,
                                 can_rename: false,
                                 can_delete: false,
                                 parent_conversation_id: entry.hint.parent_conversation_id.clone(),

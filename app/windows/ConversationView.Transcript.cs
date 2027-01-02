@@ -190,7 +190,7 @@ public sealed partial class ConversationView
             var replies = segments.Values.Select(segment => segment.Reply).OfType<TranscriptBlockRange>()
                 .ToDictionary(reply => reply.Id);
             var read = ConversationRead.Reference(snapshot.Conversation, markingRead: true);
-            var latestMessage = read.DisplayedActivityUnixMs is not null ? snapshot.MessageIds.LastOrDefault() : null;
+            var latestMessage = read.DisplayedContentVersion?.MessageId ?? (read.DisplayedActivityUnixMs is not null || read.NativeReadState is not null ? snapshot.MessageIds.LastOrDefault() : null);
             foreach (var item in snapshot.TranscriptItems)
             {
                 switch (item)

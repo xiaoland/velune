@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import installPiBackgroundWork from "./pi_background_work.mjs";
-import { piDisplaySnapshot, projectPiDisplayHistory } from "./pi_transcript.mjs";
+import { piContentVersion, piDisplaySnapshot, projectPiDisplayHistory } from "./pi_transcript.mjs";
 
 const sdkPackageRoot = process.env.VELUNE_PI_SDK_PACKAGE_ROOT;
 const sessionManagerSdk = sdkPackageRoot
@@ -44,7 +44,7 @@ export default function (pi) {
         sessionFile:manager.getSessionFile() ?? null, sessionId:manager.getSessionId(),
         cwd:manager.getCwd(), name:manager.getSessionName() ?? null,
         createdUnixMs:Date.parse(manager.getHeader()?.timestamp ?? ""), requestId:_args.trim(),
-        snapshotVersion:1, ...snapshot, messageIds:snapshot.messages.map(message => message.id),
+        snapshotVersion:1, contentVersion:piContentVersion(manager, history), ...snapshot, messageIds:snapshot.messages.map(message => message.id),
       }));
     },
   });

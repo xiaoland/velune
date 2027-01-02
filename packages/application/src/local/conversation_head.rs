@@ -40,6 +40,11 @@ impl CoreRuntime {
                     .native_read_state
                     .clone_from(&snapshot.conversation.native_read_state);
             }
+            head.conversation.content_version = snapshot
+                .conversation
+                .content_version
+                .clone()
+                .map(|version| continuation::display_content_version(index, version));
             head.conversation.updated_at_unix_ms = snapshot
                 .conversation
                 .updated_at_unix_ms
@@ -72,6 +77,7 @@ impl CoreRuntime {
                     head.native_can_resume = false;
                     head.latest_user_turn_outcome = None;
                     head.conversation.native_read_state = None;
+                    head.conversation.content_version = None;
                 }
             }
             head

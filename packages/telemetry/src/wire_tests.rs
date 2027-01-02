@@ -4,7 +4,7 @@ fn assert_event_name(record: &opentelemetry_proto::tonic::logs::v1::LogRecord) {
     use opentelemetry_proto::tonic::common::v1::any_value::Value;
     assert!(matches!(
         record.event_name.as_str(),
-        "velune.operation.completed" | "velune.mcp.feedback"
+        "velune.operation.completed" | "velune.operation.summary" | "velune.mcp.feedback"
     ));
     let value = record
         .attributes
@@ -144,13 +144,25 @@ fn unsampled_failures_still_export_logs_and_metrics() {
     for record in &records {
         assert_event_name(record);
     }
-    assert!(
-        records
-            .iter()
-            .all(|r| r.event_name == "velune.operation.completed"
-                && r.trace_id.len() == 16
-                && r.span_id.len() == 8)
-    );
+    use opentelemetry_proto::tonic::common::v1::any_value::Value;
+    let failed = records
+        .iter()
+        .find(|r| {
+            r.event_name == "velune.operation.completed"
+                && r.attributes.iter().any(|a| {
+                    a.key == "velune.operation"
+                        && a.value.as_ref().and_then(|v| v.value.as_ref())
+                            == Some(&Value::StringValue("failure".into()))
+                })
+        })
+        .expect("unsampled failure must remain an individual log");
+    assert_eq!(failed.trace_id.len(), 16);
+    assert_eq!(failed.span_id.len(), 8);
+    assert!(records.iter().all(|r| match r.event_name.as_str() {
+        "velune.operation.completed" => r.trace_id.len() == 16 && r.span_id.len() == 8,
+        "velune.operation.summary" => r.trace_id.is_empty() && r.span_id.is_empty(),
+        _ => false,
+    }));
     assert!(!received.metrics.is_empty());
 }
 
@@ -662,7 +674,9 @@ fn unknown_outcome_keeps_only_the_supplied_error_type_on_the_wire() {
         let records: Vec<_> = logs
             .clone()
             .filter(|log| {
-                log.event_name == "velune.operation.completed" && belongs(&log.attributes)
+                (log.event_name == "velune.operation.completed"
+                    || (outcome == "success" && log.event_name == "velune.operation.summary"))
+                    && belongs(&log.attributes)
             })
             .collect();
         assert_eq!(records.len(), 1, "{name}");
@@ -724,3 +738,5 @@ fn unknown_outcome_keeps_only_the_supplied_error_type_on_the_wire() {
         assert_eq!(durations[0].count, 1, "{name}");
     }
 }
+
+mod diagnostic_contract;

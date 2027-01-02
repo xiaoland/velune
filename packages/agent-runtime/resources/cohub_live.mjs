@@ -1,5 +1,6 @@
 import {
   cohubForkParentId,
+  cohubContentVersion,
   compareTurns,
   formatCohubNativeId,
   listSessionTurns,
@@ -62,6 +63,7 @@ export class LiveProjection {
     this.pollingTurn = false;
     this.historyRefresh = null;
     this.baseMessages = [];
+    this.contentVersion = null;
     this.baseExecutions = { records: [], current: null };
     this.streamingTurnId = null;
     this.streamingTurnStatus = null;
@@ -130,6 +132,7 @@ export class LiveProjection {
       settledTurnCache: this.settledTurnCache,
     });
     this.baseMessages = messages;
+    this.contentVersion = cohubContentVersion(nativeTurns, messages);
     const persisted = new Map(turns.map((turn) => [turn.id, turn]));
     const settled = [...this.ownedTurnIds].findLast(id =>
       persisted.has(id) && !liveTurnStatuses.has(persisted.get(id).status))
@@ -381,6 +384,10 @@ export class LiveProjection {
       startsAtSessionBeginning: start === 0 && !this.resumeBasis?.settledTurnIds?.length, countSessionCost: true, priorCostUsd: priorCost == null ? null : priorCost / 1e6,
       turnErrors: this.turnErrors, settledTurnCache: this.settledTurnCache, readUsageDetails: false,
     });
+    const version = cohubContentVersion([turn], messages);
+    if (version && (!this.contentVersion || version.sequence > this.contentVersion.sequence)) {
+      this.contentVersion = version;
+    }
     const turnCost = turnUsageCostUsd(turn);
     if (turnCost != null) this.observedCosts.set(turn.id, Math.round(turnCost * 1e6));
     const previousCost = this.baseMessages[start]?.turn_usage?.sessionCostMicroUsd ?? priorCost ?? 0;
@@ -620,6 +627,13 @@ export class LiveProjection {
     if (this.streamTimer) this.emitStreamUpdate();
   }
 
+  displayedContentVersion() {
+    const active = this.streamingTurn && this.streamingUserMessage
+      ? cohubContentVersion([this.streamingTurn], [this.streamingUserMessage]) : null;
+    return active && (!this.contentVersion || active.sequence > this.contentVersion.sequence)
+      ? active : this.contentVersion;
+  }
+
   streamUpdate(transientError = null) {
     const turnId = this.turnRunning ? this.streamingTurnId : null;
     const error = turnId && this.turnErrors.get(turnId);
@@ -633,6 +647,7 @@ export class LiveProjection {
       sessionId: this.sessionId,
       title: this.title,
       updatedAtUnixMs: sessionActivityUnixMs(this.session),
+      contentVersion: this.displayedContentVersion(),
       createdAtUnixMs: toUnixMs(this.session?.createdAt),
       initiator: resolveCohubInitiator(this.session),
       forkParentId: cohubForkParentId(this.spaceId, this.sessionId, this.config.runtimeId, this.sessionFork),
@@ -747,6 +762,7 @@ export class LiveProjection {
       sessionId: this.sessionId,
       title: this.title,
       updatedAtUnixMs: sessionActivityUnixMs(this.session),
+      contentVersion: this.displayedContentVersion(),
       createdAtUnixMs: toUnixMs(this.session?.createdAt),
       initiator: resolveCohubInitiator(this.session),
       forkParentId: cohubForkParentId(this.spaceId, this.sessionId, this.config.runtimeId, this.sessionFork),

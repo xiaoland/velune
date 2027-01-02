@@ -98,6 +98,7 @@ fn a_cold_native_failure_stays_attention_when_opened_and_mark_read_survives_rest
                     conversation_id: id.clone(),
                     native_read_state: None,
                     displayed_activity_unix_ms: displayed,
+                    displayed_content_version: None,
                 }],
                 change: ConversationOrganizationChange::MarkRead,
             },

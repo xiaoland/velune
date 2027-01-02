@@ -530,6 +530,7 @@ fn ws_effect_reports_sync_acceptance_and_can_unarchive_after_restart() {
                 conversation_id: WINDOW_CONVERSATION.into(),
                 native_read_state: None,
                 displayed_activity_unix_ms: None,
+                displayed_content_version: None,
             }],
             change: crate::ConversationOrganizationChange::Unarchive,
         },

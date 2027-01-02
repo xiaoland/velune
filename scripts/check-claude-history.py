@@ -201,9 +201,28 @@ class ClaudeHistory(unittest.TestCase):
             data = records + title
             expected = self.read(data)['summary']
             rows = self.read(data, 'summaries', nativeIds=[SESSION])['sessions']
-            expected['nativeActivity'] = dict(contentAtUnixMs=1797811200000, failure=None)
+            self.assertEqual(expected['nativeActivity'], dict(contentAtUnixMs=1797814800000, failure=None))
             self.assertEqual(rows, [expected])
             self.assertEqual(rows[0]['firstUserText'], '\n\n[Velune 协作消息] fixture')
+
+    def test_read_watermark_ignores_internal_records_after_reply(self):
+        records = [
+            message('u', None, 'question', timestamp='2026-12-21T00:00:00Z'),
+            message('a', 'u', [dict(type='text', text='answer')], 'assistant',
+                    timestamp='2026-12-21T01:00:00Z'),
+            dict(type='api-request', timestamp='2026-12-21T02:00:00Z'),
+            dict(type='host-row', timestamp='2026-12-21T03:00:00Z'),
+            message('tool', 'a', [dict(type='tool_result', tool_use_id='call', content='result')],
+                    timestamp='2026-12-21T04:00:00Z'),
+            dict(type='system', subtype='away_summary', timestamp='2026-12-21T05:00:00Z'),
+        ]
+        shown = self.read(records)['summary']
+        listed = self.read(records, 'summaries', nativeIds=[SESSION])['sessions'][0]
+        self.assertEqual(shown.get('nativeActivity'), listed.get('nativeActivity'))
+        self.assertEqual(shown['nativeActivity']['contentAtUnixMs'], 1797814800000)
+        self.assertEqual(shown['contentVersion'], listed['contentVersion'])
+        self.assertEqual(shown['contentVersion']['messageId'], 'a')
+        self.assertEqual(shown['contentVersion']['sequence'], 2)
 
     def test_summary_uses_the_same_input_evidence_as_the_transcript(self):
         command = '<command-name>/compact</command-name>'
@@ -416,6 +435,10 @@ class ClaudeHistory(unittest.TestCase):
         self.assertIn('synthetic safety stop reason', str(history['messages'][-1]['blocks']))
         self.assertEqual(history['executions']['records'][0]['outcome'], 'failed')
         self.assertEqual(len(history['executions']['records']), 1)
+        shown = self.read(records)['summary']['contentVersion']
+        listed = self.read(records, 'summaries', nativeIds=[SESSION])['sessions'][0]['contentVersion']
+        self.assertEqual(shown, listed)
+        self.assertEqual((shown['messageId'], shown['sequence']), ('s', 3))
         records.append(dict(uuid='a2', parentUuid='i', type='assistant', message=dict(content='safe answer', stop_reason='end_turn')))
         self.assertEqual(self.read(records)['history']['executions']['records'][0]['outcome'], 'completed')
 

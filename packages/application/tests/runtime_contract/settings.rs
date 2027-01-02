@@ -130,7 +130,13 @@ pub(super) fn switch(runtime: &Runtime, accept: bool) {
         background(&mut peer, false);
         peer.snapshot_when("background settled", |s| !s.follow_up.can_stop_sub_agents);
     }
-    peer.done();
+    if accept && plan.relaunch.is_some() {
+        // The launch configuration was changed while background work held the
+        // connection. Remove the queued input, but still retire the stale host.
+        peer.done();
+    } else {
+        peer.done_retained();
+    }
     if written {
         assert_eq!(
             peer.requests(runtime.prompt).len(),

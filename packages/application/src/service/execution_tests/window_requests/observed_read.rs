@@ -53,6 +53,7 @@ fn marking_the_displayed_row_read_cannot_hide_a_reply_behind_source_failure_back
             conversation_id: WINDOW_CONVERSATION.into(),
             native_read_state: shown.native_read_state,
             displayed_activity_unix_ms: shown.updated_at_unix_ms,
+            displayed_content_version: None,
         }],
         change: crate::ConversationOrganizationChange::MarkRead,
     });

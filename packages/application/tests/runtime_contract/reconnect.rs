@@ -120,7 +120,11 @@ pub(super) fn reconnect(runtime: &Runtime) {
         );
         assert_eq!(queue_ids(&resumed), [head.as_str()]);
         if reopen {
-            (runtime.finish)(&mut peer);
+            if runtime.kind == velune_conversation::RuntimeKind::ClaudeCode {
+                peer.claude_idle_retained();
+            } else {
+                (runtime.finish)(&mut peer);
+            }
             reopen_with_output(&peer);
         }
     } else {
@@ -136,7 +140,11 @@ pub(super) fn reconnect(runtime: &Runtime) {
         assert_eq!(peer.writes(), before);
         assert_eq!(peer.snapshot().unwrap().message_ids, lost.message_ids);
     }
-    peer.done();
+    if resume.is_some() {
+        peer.done_retained();
+    } else {
+        peer.done();
+    }
     let prompts = peer.requests(runtime.prompt);
     assert_eq!(prompts.len(), 1 + usize::from(resume.is_some()));
 }

@@ -10,6 +10,7 @@ mod mcp;
 pub(crate) use mcp::Handler as LocalHandler;
 mod operations;
 mod routing;
+mod wake_diagnostics;
 pub(crate) use routing::LocalCall;
 mod xurl;
 
@@ -112,6 +113,8 @@ pub(super) struct Broker {
     server: Option<mcp::Server>,
     mcp_bridges: BTreeMap<String, McpBridge>,
     ledger: Option<ledger::Ledger>,
+    wake_diagnostics:
+        BTreeMap<super::execution_workers::ExecutionTicket, wake_diagnostics::WakeDiagnostic>,
     controls: BTreeMap<super::execution_workers::ExecutionTicket, operations::Control>,
     submission_reads: Vec<operations::McpSubmissionRead>,
     resume_read: Option<operations::ResumeRead>,

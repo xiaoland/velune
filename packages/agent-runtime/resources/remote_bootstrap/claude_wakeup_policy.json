@@ -1,0 +1,1 @@
+{"idle_seconds":900,"terminal_statuses":["completed","failed","killed","stopped","canceled","cancelled"],"background_timeout_ms":"7200000"}

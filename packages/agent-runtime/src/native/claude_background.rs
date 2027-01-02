@@ -11,11 +11,17 @@ pub(super) struct TaskRefresh {
 pub(super) struct TaskNotifications {
     background_runs: BTreeSet<String>,
     pending: BTreeMap<String, bool>,
+    unscoped_result: bool,
 }
 
 impl TaskNotifications {
     fn background_run(task: &Value) -> Option<&str> {
-        if task["ambient"] == true || task["is_backgrounded"] == false {
+        if task["ambient"] == true
+            || task["is_backgrounded"] == false
+            || task["status"]
+                .as_str()
+                .is_some_and(claude::wakeups::terminal_status)
+        {
             return None;
         }
         task["run_id"].as_str().filter(|run| !run.is_empty())
@@ -38,22 +44,29 @@ impl TaskNotifications {
     }
 
     fn terminal(&mut self, run: &str, status: &str, state: &claude::SessionState) {
-        match status {
-            "completed" | "failed" if self.background_runs.remove(run) => {
-                self.pending
-                    .insert(run.into(), *state == claude::SessionState::Running);
-            }
-            "stopped" | "killed" | "canceled" | "cancelled" => {
-                self.background_runs.remove(run);
-            }
-            _ => {}
+        if claude::wakeups::terminal_status(status) && self.background_runs.remove(run) {
+            self.pending
+                .insert(run.into(), *state == claude::SessionState::Running);
         }
+    }
+
+    fn acknowledge_stop(&mut self, run: &str) {
+        self.pending.remove(run);
+        self.background_runs.remove(run);
     }
 
     pub(super) fn observe_state(&mut self, state: &claude::SessionState) {
         match state {
-            claude::SessionState::Running => self.pending.values_mut().for_each(|ran| *ran = true),
-            claude::SessionState::Idle => self.pending.retain(|_, ran| !*ran),
+            claude::SessionState::Running => {
+                self.unscoped_result = false;
+                self.pending.values_mut().for_each(|ran| *ran = true);
+            }
+            claude::SessionState::Idle => {
+                if self.unscoped_result {
+                    self.pending.retain(|_, ran| !*ran);
+                }
+                self.unscoped_result = false;
+            }
             _ => {}
         }
     }
@@ -61,7 +74,13 @@ impl TaskNotifications {
     pub(super) fn observe_result(&mut self, record: &Value) {
         if let Some(run) = record["origin"]["runId"].as_str() {
             self.pending.remove(run);
+        } else {
+            self.unscoped_result = true;
         }
+    }
+
+    pub(super) fn pending_run(&self, run: &str) -> bool {
+        self.pending.contains_key(run)
     }
 
     pub(super) fn pending(&self) -> bool {
@@ -121,6 +140,10 @@ impl NativeSession {
         self.claude_expire_task_refresh();
         if record["type"] == "control_response" {
             let response = &record["response"];
+            if response["subtype"] == "success" {
+                self.claude_observe_owner(&response["response"]);
+                self.claude_observe_work_in_flight(&response["response"]);
+            }
             if let Some(refresh) = &mut self.claude.task_refresh
                 && response["request_id"] == refresh.request_id.as_str()
             {
@@ -135,8 +158,20 @@ impl NativeSession {
             if let Some((id, _)) = response["request_id"]
                 .as_str()
                 .and_then(|id| self.claude.task_stops.remove(id))
-                && response["subtype"] != "success"
             {
+                if response["subtype"] == "success" {
+                    if let Some((native, _)) = self
+                        .claude
+                        .task_runs
+                        .iter()
+                        .find(|(_, public)| **public == id)
+                        && let Some(run) =
+                            id.strip_prefix(&format!("{}:{}:{native}", self.epoch, native.len()))
+                    {
+                        self.claude.task_notifications.acknowledge_stop(run);
+                    }
+                    return;
+                }
                 self.claude.task_issue =
                     Some("运行时未接受单项停止请求，任务状态将继续同步。".into());
                 let detail = response["error"]
@@ -256,12 +291,41 @@ impl NativeSession {
             let state = record["status"]
                 .as_str()
                 .or_else(|| record["patch"]["status"].as_str());
+            if subtype == "task_notification" && matches!(state, Some("completed" | "failed")) {
+                let run = record["run_id"].as_str().unwrap_or(&public);
+                self.diagnostic_task_notification(
+                    "reminder_delivery",
+                    "delivered",
+                    run,
+                    if state == Some("completed") {
+                        "task_completed"
+                    } else {
+                        "task_failed"
+                    },
+                );
+            }
             if self.claude.background_followup_capable
                 && let (Some(run), Some(status)) = (record["run_id"].as_str(), state)
             {
+                let was_pending = self.claude.task_notifications.pending_run(run);
                 self.claude
                     .task_notifications
                     .terminal(run, status, &self.claude.session_state);
+                if subtype == "task_updated"
+                    && !was_pending
+                    && self.claude.task_notifications.pending_run(run)
+                {
+                    self.diagnostic_task_notification(
+                        "reminder_delivery",
+                        "delivered",
+                        run,
+                        if status == "completed" {
+                            "task_completed"
+                        } else {
+                            "task_failed"
+                        },
+                    );
+                }
             }
             if let Some(task) = self.claude.task_infos.get_mut(&public) {
                 if let Some(state) = state {

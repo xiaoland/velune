@@ -20,18 +20,33 @@ pub(super) fn replay(
     files: Vec<(PathBuf, std::io::Take<std::fs::File>)>,
 ) -> Result<()> {
     for (file, mut input) in files {
-        let name = file.file_name().unwrap_or_default().to_string_lossy();
+        let logical_path = crate::local_log::logical_log_path(&file);
+        let name = logical_path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy();
         let (mut offset, mut index) = match state.cursor() {
             Some(cursor) if cursor.name.as_str() > name.as_ref() => continue,
             Some(cursor) if cursor.name == name => (cursor.offset, cursor.line_index),
             _ => (0, 0),
         };
-        let length = input.limit();
-        if offset > length {
-            return Err(Error::StorageFormat);
-        }
-        input.get_mut().seek(SeekFrom::Start(offset))?;
-        input.set_limit(length - offset);
+        let input: Box<dyn std::io::Read> = if file != logical_path {
+            let bytes = crate::local_log::read_archive(input.into_inner())?;
+            if offset > bytes.len() as u64 {
+                return Err(Error::StorageFormat);
+            }
+            let mut cursor = std::io::Cursor::new(bytes);
+            cursor.set_position(offset);
+            Box::new(cursor)
+        } else {
+            let length = input.limit();
+            if offset > length {
+                return Err(Error::StorageFormat);
+            }
+            input.get_mut().seek(SeekFrom::Start(offset))?;
+            input.set_limit(length - offset);
+            Box::new(input)
+        };
         let mut input = std::io::BufReader::new(input);
         let mut line = Vec::new();
         loop {
@@ -126,8 +141,14 @@ fn observe(
         phase: field("phase"),
         operation_id: operation_id.clone(),
         peer_id: field("peer_id"),
+        runtime_id: field("runtime_id").or_else(|| span_string("runtime_id").map(str::to_owned)),
+        logical_conversation_id_sha256: field("logical_conversation_id_sha256")
+            .or_else(|| span_string("logical_conversation_id_sha256").map(str::to_owned)),
         activity_key: if field("event").as_deref() == Some("runtime_history_read_failed") {
-            field("runtime_id").map(|id| format!("history:{id}"))
+            field("runtime_id").map(|id| match field("logical_conversation_id_sha256") {
+                Some(session) => format!("history:{id}:{session}"),
+                None => format!("history:{id}"),
+            })
         } else {
             None
         },
@@ -193,6 +214,8 @@ pub(super) fn storage_health(health: crate::LocalLogHealth) -> DiagnosticProblem
         operation_id: None,
         peer_id: None,
         activity_key: Some("local-log-health".into()),
+        runtime_id: None,
+        logical_conversation_id_sha256: None,
         resolved_at_unix_ms: None,
         failure_class: FailureClass::Io,
         title: Some(copy.title),

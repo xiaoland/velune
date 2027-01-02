@@ -22,6 +22,10 @@ pub struct DiagnosticProblem {
     pub operation_id: Option<String>,
     pub peer_id: Option<String>,
     pub activity_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub logical_conversation_id_sha256: Option<String>,
     pub resolved_at_unix_ms: Option<i64>,
     #[serde(default, rename = "class")]
     pub failure_class: FailureClass,
@@ -37,6 +41,13 @@ pub struct DiagnosticProblem {
 
 impl DiagnosticProblem {
     fn inherit_context(&mut self, prior: &Self) {
+        if self.runtime_id.is_none() {
+            self.runtime_id.clone_from(&prior.runtime_id);
+        }
+        if self.logical_conversation_id_sha256.is_none() {
+            self.logical_conversation_id_sha256
+                .clone_from(&prior.logical_conversation_id_sha256);
+        }
         if self.title.is_none() {
             self.title.clone_from(&prior.title);
         }

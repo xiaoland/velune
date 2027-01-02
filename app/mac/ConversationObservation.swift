@@ -21,7 +21,7 @@ import VeluneBindings
                          center.publisher(for: NSWindow.didBecomeKeyNotification))
             .receive(on: DispatchQueue.main).sink { [weak self] _ in
                 guard let store = ConversationWindowModel.readForegroundStore, store.device === self?.device else { return }
-                store.noteSeen(refocused: true)
+                WorkspaceWindows.shared.commandTarget?.visibleConversation?.reading.table.observeDisplayedRead()
             }.store(in: &subscriptions)
     }
     func refresh() {

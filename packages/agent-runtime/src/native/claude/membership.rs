@@ -163,7 +163,7 @@ impl NativeSession {
             for id in inputs.ids() {
                 self.claude.steers.remove(id);
             }
-        } else if callback || !self.turn_running() {
+        } else if !self.turn_running() || (callback && self.claude.foreground.is_some()) {
             return Ok(false);
         }
         if let Some(active) = self

@@ -49,7 +49,7 @@ impl SummaryStore {
         .ok()?;
         let key = format!("{:x}", Sha256::digest(scope));
         Some(Self(
-            home.join("summary-index-v1").join(format!("{key}.sqlite3")),
+            home.join("summary-index-v2").join(format!("{key}.sqlite3")),
         ))
     }
 

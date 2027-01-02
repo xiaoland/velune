@@ -50,6 +50,7 @@ pub(in crate::native) fn summary(
             .as_i64()
             .and_then(|v| v.checked_mul(1000)),
         native_activity: None,
+        content_version: None,
         can_rename: false,
         can_delete: false,
         parent_conversation_id: thread_parent_id(thread)

@@ -4,10 +4,8 @@ static class ConversationRead
 {
     internal static ConversationReference Reference(ConversationSummary summary, bool markingRead) =>
         new(summary.RuntimeId, summary.Id, summary.NativeReadState,
-            markingRead && summary.NativeReadState == null ? summary.UpdatedAtUnixMs : null);
-
-    internal static bool IsDisplayedActivityConflict(Exception failure) => failure is
-        BindingException.Diagnostic { code: "displayed_activity_conflict" };
+            markingRead && summary.NativeReadState == null && summary.ContentVersion == null ? summary.UpdatedAtUnixMs : null,
+            markingRead ? summary.ContentVersion : null);
 
 #if DEBUG
     internal static void Check()

@@ -13,8 +13,6 @@ sealed class Listings(Core core)
         public int Writing;
         public int Written;
         public readonly HashSet<string> MarkingRead = [];
-        public readonly Dictionary<string, (string NativeID, string Revision)> AttemptedReadReceipts = [];
-        public readonly Dictionary<string, ConversationReference> ConflictedDisplayedReads = [];
         public ulong Cursor;
         public bool Read;
     }
@@ -196,39 +194,29 @@ sealed class Listings(Core core)
         FinishWrite(device, feed);
     }
 
-    public async void MarkRead(Device device, ConversationReference reference)
+    public async void MarkRead(Device device, ConversationReference reference, ulong viewingMs)
     {
         var id = reference.ConversationId;
-        if (!feeds.TryGetValue(device, out var feed) || feed.ConflictedDisplayedReads.GetValueOrDefault(id) == reference)
+        if (!feeds.TryGetValue(device, out var feed))
         {
             return;
         }
-        var receipt = reference.NativeReadState;
-        if (receipt is not null && feed.AttemptedReadReceipts.TryGetValue(id, out var attempted)
-            && attempted == (receipt.ConversationId, receipt.Revision)) return;
         if (!feed.MarkingRead.Add(id)) return;
-        if (receipt is not null) feed.AttemptedReadReceipts[id] = (receipt.ConversationId, receipt.Revision);
         feed.Writing++;
-        var displayedActivityConflict = false;
         try
         {
-            var outcome = await core.Call(device, NativeOperation.ConversationWrite, application => application.OrganizeConversations([reference], new ConversationOrganizationChange.MarkRead()));
+            var outcome = await core.Call(device, NativeOperation.ConversationWrite, application => application.OrganizeConversations([reference], new ConversationOrganizationChange.NoteDisplayed(viewingMs)));
             if (outcome.Items.FirstOrDefault() is { } item && ConversationManagementFeedback.ItemFailure(item.Status) is { } problem) throw problem;
             if (outcome.Listing is ConversationListing.Failed(var failure))
                 Problems.Report(L10n.Text("刷新会话列表"), ConversationManagementFeedback.Error(failure), device);
             if (outcome.Listing is ConversationListing.Refreshed(var updated))
                 feed.Listing = Listing.From(updated, [.. feed.Listing.Active.Values], feed.Listing.Configuration.Catalog);
-            feed.ConflictedDisplayedReads.Remove(id);
         }
         catch (Exception failure)
         {
-            displayedActivityConflict = ConversationRead.IsDisplayedActivityConflict(failure);
-            if (displayedActivityConflict) feed.ConflictedDisplayedReads[id] = reference;
-            if (failure is not BindingException.Diagnostic { code: "read_state_conflict" or "runtime_operation_indeterminate" })
-                feed.AttemptedReadReceipts.Remove(id);
-            if (!displayedActivityConflict) Problems.Report(L10n.Text("标为已读"), failure, device);
+            Problems.Report(L10n.Text("标为已读"), failure, device);
         }
-        FinishWrite(device, feed, refresh: !displayedActivityConflict);
+        FinishWrite(device, feed);
         feed.MarkingRead.Remove(id);
         Notify(device);
     }

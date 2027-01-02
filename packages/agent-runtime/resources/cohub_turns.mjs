@@ -198,7 +198,42 @@ export function sessionActivityUnixMs(session) {
   return toUnixMs(session?.lastMessageAt) ?? toUnixMs(session?.updatedAt);
 }
 
-export function summarizeSession(session, runtimeId, fork = null) {
+// Cohub sessions expose a directory preview but only native turns own an
+// ordered transcript. A user prompt, final reply, or terminal failure advances
+// the watermark within a turn; tools, queued inputs and compaction do not.
+export function cohubContentVersion(turns, messages = null) {
+  let version = null;
+  for (const turn of turns) {
+    if (!Number.isSafeInteger(turn.sequence) || turn.sequence < 0 ||
+        !turn.id || turn.status === "queued" || turn.intent === "compact") continue;
+    const note = turn.executionKind === "note";
+    const visible = (blocks, text) => projectContentBlocks(blocks, { fallbackText: text })
+      .some(block => block.kind === "text" && block.text?.trim() || ["image", "file"].includes(block.kind));
+    const failed = !note && projectTurnEnd(turn, [], null).outcome === "failed";
+    const reply = !note && !LIVE_TURN_STATUSES.has(turn.status) &&
+      visible(turn.assistantContent, turn.assistantText);
+    const prompt = visible(turn.userContent, turn.userText);
+    if (!failed && !reply && !prompt) continue;
+    const phase = failed ? 3 : reply ? 2 : 1;
+    const canonical = note ? `${turn.id}:note` :
+      `cohub-${failed ? "error" : reply ? "assistant" : "user"}:${turn.id}`;
+    let messageId = canonical;
+    if (messages && !messages.some(message => message.id === canonical)) {
+      // Archived final responses use their original intermediate-message id.
+      if (!reply || failed) continue;
+      messageId = messages.findLast(message => message.id.startsWith(`cohub-msg:${turn.id}:`) &&
+        message.role === "assistant" && message.completed &&
+        message.blocks.some(block => block.kind === "text" && block.text?.trim() || block.kind === "image"))?.id;
+      if (!messageId) continue;
+    }
+    const sequence = turn.sequence * 4 + phase;
+    const legacyUnixMs = toUnixMs(phase > 1 ? turn.completedAt ?? turn.updatedAt : turn.startedAt ?? turn.createdAt);
+    if (!version || sequence > version.sequence) version = {messageId, sequence, legacyUnixMs};
+  }
+  return version;
+}
+
+export function summarizeSession(session, runtimeId, fork = null, contentVersion = null) {
   const nativeId = formatCohubNativeId(session.spaceId, session.id);
   return {
     id: `${runtimeId}:${nativeId}`,
@@ -211,6 +246,7 @@ export function summarizeSession(session, runtimeId, fork = null) {
     canDelete: false,
     parentConversationId: null,
     nativeReadState: null,
+    contentVersion,
     initiator: resolveCohubInitiator(session),
     forkParentId: cohubForkParentId(session.spaceId, session.id, runtimeId, fork),
   };

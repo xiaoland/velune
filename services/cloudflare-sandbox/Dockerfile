@@ -13,7 +13,7 @@ RUN if [ -n "$CLAUDE_CODE_VERSION" ]; then \
     && claude --version && npm cache clean --force; fi
 
 COPY container/daemon.mjs container/http.mjs container/protocol.mjs \
-     container/replay.mjs container/stream.mjs ./container/
+     container/replay.mjs container/stream.mjs container/claude-wakeups.mjs ./container/
 RUN install -d -o node -g node -m 0755 /workspace
 ENV VELUNE_RUN_AS_UID=1000 VELUNE_RUN_AS_GID=1000 HOME=/home/node
 WORKDIR /workspace

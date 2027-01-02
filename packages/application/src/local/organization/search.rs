@@ -383,7 +383,11 @@ impl CoreRuntime {
             };
             if let Some(source) = sources.iter_mut().find(|source| source.summary.id == *id) {
                 if let Some(head) = head {
-                    source.summary = head.project_link(id, end.as_ref(), false);
+                    let index = self
+                        .conversation_link(id)
+                        .and_then(|link| link.segments.iter().position(|segment| segment == *tail))
+                        .unwrap_or_default();
+                    source.summary = head.project_link(id, end.as_ref(), index, false);
                     source.provisional = false;
                 } else {
                     source.provisional = true;

@@ -113,6 +113,25 @@ impl NativeSession {
             }));
             return false;
         };
+        let reason = if message.blocks.iter().any(|block| {
+            matches!(
+                block,
+                MessageBlock::RuntimeFailure {
+                    failure: RuntimeFailureKind::RateLimited,
+                    ..
+                }
+            )
+        }) {
+            "rate_limited"
+        } else {
+            "server_overloaded"
+        };
+        self.diagnostic_retry(
+            reason,
+            Some(attempt as u64),
+            Some(wait.as_millis() as u64),
+            None,
+        );
         self.codex.retry.attempts = attempt;
         let at_unix_ms = (SystemTime::now() + wait)
             .duration_since(UNIX_EPOCH)

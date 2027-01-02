@@ -87,6 +87,23 @@ pub(super) enum Edit {
 }
 use Edit::*;
 
+fn retain_claude_writer_for_replacement(
+    peer: &mut Peer,
+    stage: &Edit,
+    before: DeliveredSnapshot,
+) -> (DeliveredSnapshot, Option<Value>) {
+    if peer.runtime.kind != velune_conversation::RuntimeKind::ClaudeCode || *stage != Accept {
+        return (before, None);
+    }
+    let request = peer.start_turn("before replacement");
+    peer.signal(Signal::Completed, &request);
+    let live = peer.snapshot_when("old Claude writer idle", |s| {
+        s.run_state == RunState::Idle && s.transcript_turns.len() == 4
+    });
+    peer.claude_idle_retained();
+    (live, Some(request))
+}
+
 pub(super) fn replace(runtime: &Runtime, stage: Edit) {
     let mut peer = Peer::registered_with(runtime, |config| {
         if stage == ObserveHeldClose {
@@ -136,6 +153,7 @@ pub(super) fn replace(runtime: &Runtime, stage: Edit) {
             })
         }
     };
+    let (before, retained) = retain_claude_writer_for_replacement(&mut peer, &stage, before);
     let (before, running) = if matches!(stage, InterruptRunning | ChildStillRunning) {
         let request = peer.start_turn("running");
         peer.fence();
@@ -256,6 +274,9 @@ pub(super) fn replace(runtime: &Runtime, stage: Edit) {
             peer.expect_eof();
         }
     }
+    if retained.is_some() {
+        peer.expect_eof();
+    }
     let old_wire = if stage == ObserveHeldClose {
         peer.wire.take()
     } else {
@@ -278,6 +299,10 @@ pub(super) fn replace(runtime: &Runtime, stage: Edit) {
     });
 
     let request = (history.replacement)(&mut peer, EDIT);
+    if let Some(retained) = retained {
+        assert_ne!(request["pid"], retained["pid"]);
+        assert_eq!(request["session_id"], retained["session_id"]);
+    }
     drop(interrupted_session);
     if let Some((_, close)) = &held_close {
         assert_ne!(request["pid"], close["pid"]);
@@ -363,6 +388,8 @@ pub(super) fn replace(runtime: &Runtime, stage: Edit) {
         peer.expect_eof();
         peer.wire = Some(rebuilt_wire);
         reply.recv_timeout(LIMIT).unwrap().unwrap();
+    } else if runtime.kind == velune_conversation::RuntimeKind::ClaudeCode && stage == Accept {
+        peer.done_retained();
     } else {
         peer.done();
     }

@@ -58,7 +58,9 @@ impl NativeSession {
         let Some(connection) = config.execution.attach_detached(handle, 0)? else {
             return Ok(None);
         };
-        if connection.status.status == DetachedSessionState::Finished {
+        if connection.status.status == DetachedSessionState::Finished
+            && connection.status.terminal_reason.as_deref() != Some("pending_task_notification")
+        {
             return Ok(None);
         }
         let actual_version = crate::version::check_version_at(
@@ -95,6 +97,7 @@ impl NativeSession {
             &snapshot.messages,
         );
         session.snapshot = Some(snapshot);
+        session.diagnostic_process("started", "detached_connection");
         session.install_history_data(retention);
         if let Some(selection) = selection {
             session.select_native_model(selection)?;
@@ -435,6 +438,11 @@ impl NativeSession {
         } else {
             format!("客机 Claude Code 已退出（退出码 {code}）。")
         });
+        if record["terminal_reason"] == "pending_task_notification" {
+            self.claude_wakeup_exit_notice(&format!("退出码 {code}"));
+        } else {
+            self.claude_pending_wakeup_notice(&format!("退出码 {code}"));
+        }
         self.process_ended = true;
         self.rpc.shutdown();
         self.detached.handle = None;

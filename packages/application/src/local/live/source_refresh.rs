@@ -47,6 +47,7 @@ impl CoreRuntime {
     pub(super) fn try_follow_source(&mut self) -> Result<(), RuntimeError> {
         let now = Instant::now();
         if self.session.owns_native_control()
+            || self.session.retains_claude_connection()
             || self.session.native_controls.enabled
             || self.session.native_controls.cleanup_required
             || self.session.logical_projection.is_some()
@@ -173,6 +174,7 @@ impl CoreRuntime {
 
     pub(crate) fn take_source_refresh(&mut self) -> Option<(String, String, u64)> {
         if self.session.owns_native_control()
+            || self.session.retains_claude_connection()
             || self.session.native_controls.enabled
             || self.session.native_controls.cleanup_required
             || self.session.cohub_observation.is_live()
@@ -264,6 +266,7 @@ impl CoreRuntime {
         if stale
             || self.session.executing()
             || self.session.requires_live_connection()
+            || self.session.retains_claude_connection()
             || (loaded.validates_external_source()
                 && self.history_needs_full_view(loaded.runtime_id(), loaded.id())?)
             || self.detached_turns.contains(loaded.id())

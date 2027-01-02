@@ -393,6 +393,7 @@ fn cohub_queue_intent_controls_cold_history_and_keeps_cloud_work_on_close() {
             conversation_id: id.into(),
             native_read_state: None,
             displayed_activity_unix_ms: None,
+            displayed_content_version: None,
         }],
         change: ConversationOrganizationChange::Archive,
     })

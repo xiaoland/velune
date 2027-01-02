@@ -70,6 +70,9 @@ impl NativeSession {
             .env_remove("CLAUDE_CODE_ENTRYPOINT")
             .env("CLAUDE_CODE_SDK_READS_SESSION_STATE", "1")
             .env("CLAUDE_CODE_BG_TASKS_REPORT_RUNNING", "0");
+        if config.execution.is_local() {
+            super::wakeups::configure_background_timeout(&mut command);
+        }
         command.args([
             "--print",
             "--input-format",
@@ -215,6 +218,8 @@ impl NativeSession {
             .rpc
             .claude_control(json!({"subtype":"initialize","hooks":{}}))?;
         self.claude.session_state = SessionState::from_record(&response["session_state"]);
+        self.claude_observe_owner(&response);
+        self.claude_observe_work_in_flight(&response);
         let (models, retention) = response
             .map(|mut value| {
                 value["models"]

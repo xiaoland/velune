@@ -114,6 +114,19 @@ for line in sys.stdin:
         }
         assert!(!core.turn_running());
     };
+    let reload_fixture = |core: &mut CoreRuntime| {
+        // This CLI does not persist accepted edits. A cold reopen restores
+        // the fixture's original journal for the next independent edit.
+        core.invalidate_execution().unwrap();
+        core.open_conversation("claude", &conversation_id).unwrap();
+        assert!(
+            core.current_snapshot()
+                .unwrap()
+                .messages
+                .iter()
+                .any(|m| m.id == edited)
+        );
+    };
 
     edit(core, &revision, EditPlacement::InPlace).unwrap();
     wait_for_turn(core);
@@ -164,7 +177,13 @@ for line in sys.stdin:
         std::fs::read_to_string(root.join("sent")).unwrap(),
         format!("{preserved}\nreplacement")
     );
+    let replaced = core.current_snapshot().unwrap();
+    assert!(replaced.messages.iter().all(|message| message.id != edited));
     core.open_conversation("claude", &conversation_id).unwrap();
+    let reopened = core.current_snapshot().unwrap();
+    assert!(core.session.retains_claude_connection());
+    assert_eq!(core.edit_revision(&reopened), core.edit_revision(&replaced));
+    reload_fixture(core);
     std::fs::remove_file(root.join("sent")).unwrap();
 
     let new_id = "9f8213d8-587d-46c0-a016-f662e5296a46";
@@ -200,7 +219,7 @@ for line in sys.stdin:
             && message.id != new_id));
         assert_eq!(std::fs::read(&source_path).unwrap(), source);
         if placement == EditPlacement::InPlace {
-            core.open_conversation("claude", &conversation_id).unwrap();
+            reload_fixture(core);
             std::fs::remove_file(root.join("sent")).unwrap();
         }
     }

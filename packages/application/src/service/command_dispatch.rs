@@ -1,6 +1,7 @@
 use velune_agent_runtime::probe::ProbeCancellation;
 mod cohub_waiters;
 mod cohub_writes;
+mod lookup;
 mod user_intents;
 
 pub(super) use cohub_waiters::WaitingCohubWrite;
@@ -185,7 +186,12 @@ impl Owner {
         let elapsed_ms = queued.as_millis() as u64;
         let kind = command.kind();
         if elapsed_ms >= 100 || traits.trace_owner_queue {
-            tracing::info!(target: "velune_application", event = "application_command", phase = "owner_queue", command = ?kind, elapsed_ms);
+            let target = traits.diagnostic_target();
+            let conversation = target
+                .and_then(|target| target.conversation_id)
+                .map(velune_telemetry::diagnostic_id);
+            tracing::info!(target: "velune_application", event = "application_command", phase = "owner_queue", command = ?kind,
+                runtime_id = target.map(|target| target.runtime_id), logical_conversation_id_sha256 = conversation.as_deref(), item_count = 1u64, elapsed_ms);
         }
         if let Command::ControlAgentRuntime { runtime_id, action } = &*command
             && *action != RuntimeLifecycleAction::Start
@@ -211,6 +217,10 @@ impl Owner {
                 return;
             }
             self.forget_composer_inputs(delivery, context.clone());
+            return;
+        }
+        if let Command::FindConversation { conversation_id } = &*command {
+            self.start_find_conversation(delivery, conversation_id.clone());
             return;
         }
         match traits.route {

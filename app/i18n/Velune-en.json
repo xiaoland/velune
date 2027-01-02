@@ -9664,6 +9664,8 @@
   "搁置草稿": "Retained Draft",
   "来自 Codex 的草稿": "Draft from Codex",
   "清除草稿": "Clear Draft",
+  "@diagnostic:Claude Code 已收到后台任务通知，但回应尚未完成，连接已中断（{0}）。": "Claude Code received a background task notification, but the connection was interrupted before it finished responding ({0}).",
+  "Claude Code 会话已由其他进程续写，请刷新后重试。": "Another process has continued this Claude Code session. Refresh and try again.",
   "@diagnostic:Claude Code 后台任务连接已中断（{0}）。": "The Claude Code background task connection was interrupted ({0}).",
   "@diagnostic:客机 Claude Code 已退出（退出码 {0}）。": "Claude Code exited on the guest (exit code {0}).",
   "此会话正在其他位置运行，后台任务由那里管理。": "This conversation is running elsewhere. Its background tasks are managed there.",

@@ -146,6 +146,7 @@ impl CoreRuntime {
                         created_at_unix_ms: None,
                         updated_at_unix_ms: None,
                         native_activity: None,
+                        content_version: None,
                         can_rename: false,
                         can_delete: false,
                         parent_conversation_id: None,
@@ -187,6 +188,7 @@ impl CoreRuntime {
             kept.push(Some(summary.project_link(
                 &link.id,
                 tail.as_ref().or(addressed_tail.as_ref()),
+                remaining.len(),
                 unlisted_alias,
             )));
         }

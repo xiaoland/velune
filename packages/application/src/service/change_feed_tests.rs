@@ -146,7 +146,7 @@ fn mark_read_without_displayed_activity_cannot_clear_unseen_claude_message() {
     writeln!(
         fs::OpenOptions::new()
             .append(true)
-            .open(transcript)
+            .open(&transcript)
             .unwrap(),
         "{}",
         record(
@@ -172,7 +172,7 @@ fn mark_read_without_displayed_activity_cannot_clear_unseen_claude_message() {
             .find(|marks| marks.conversation_id == id)
             .and_then(|marks| marks.seen_activity_unix_ms)
     };
-    let mark_read = |displayed_activity_unix_ms| {
+    let mark_read = |displayed_content_version| {
         app.execute(
             reader.clone(),
             Command::OrganizeConversations {
@@ -180,7 +180,8 @@ fn mark_read_without_displayed_activity_cannot_clear_unseen_claude_message() {
                     runtime_id: shown.conversation.runtime_id.clone(),
                     conversation_id: shown.conversation.id.clone(),
                     native_read_state: shown.conversation.native_read_state.clone(),
-                    displayed_activity_unix_ms,
+                    displayed_activity_unix_ms: None,
+                    displayed_content_version,
                 }],
                 change: crate::ConversationOrganizationChange::MarkRead,
             },
@@ -189,10 +190,10 @@ fn mark_read_without_displayed_activity_cannot_clear_unseen_claude_message() {
         .map(|failure| failure.class())
     };
 
-    let stale = mark_read(shown.conversation.updated_at_unix_ms);
-    assert_eq!(stale, Some(crate::FailureClass::Stale));
+    let stale = mark_read(shown.conversation.content_version.clone());
+    assert_eq!(stale, None);
     assert!(directory().unread);
-    assert_eq!(persisted_seen(), None);
+    assert_eq!(persisted_seen(), Some(T0));
 
     let other_native = "00000000-0000-4000-8000-0000000000a2";
     let other_id = format!("claude:{other_native}");
@@ -217,32 +218,31 @@ fn mark_read_without_displayed_activity_cannot_clear_unseen_claude_message() {
                     conversation_id: other_id.clone(),
                     native_read_state: None,
                     displayed_activity_unix_ms: Some(T0),
+                    displayed_content_version: None,
                 },
                 crate::ConversationReference {
                     runtime_id: "claude".into(),
                     conversation_id: id.clone(),
                     native_read_state: None,
                     displayed_activity_unix_ms: Some(T0),
+                    displayed_content_version: None,
                 },
             ],
             change: crate::ConversationOrganizationChange::MarkRead,
         },
     );
-    assert_eq!(
-        batch.err().map(|failure| failure.class()),
-        Some(crate::FailureClass::Stale)
-    );
+    assert_eq!(batch.err().map(|failure| failure.class()), None);
     let Response::ReadConfiguration(after_batch) = app
         .execute(browser.clone(), Command::ReadConfiguration)
         .unwrap()
     else {
-        panic!("expected a directory after the rejected batch");
+        panic!("expected a directory after the batch");
     };
     assert!(
         after_batch
             .conversations
             .iter()
-            .any(|row| row.conversation.id == other_id && row.unread)
+            .any(|row| row.conversation.id == other_id && !row.unread)
     );
     assert!(
         after_batch
@@ -273,14 +273,37 @@ fn mark_read_without_displayed_activity_cannot_clear_unseen_claude_message() {
     };
     assert_eq!(current.conversation.updated_at_unix_ms, Some(T1));
     assert_eq!(current.message_ids.len(), 2);
-    assert_eq!(mark_read(current.conversation.updated_at_unix_ms), None);
+    assert_eq!(
+        mark_read(current.conversation.content_version.clone()),
+        None
+    );
     assert!(!directory().unread);
     assert_eq!(persisted_seen(), Some(T1));
+    for internal in [
+        json!({"type":"api-request","timestamp":"2026-01-03T00:00:00Z"}),
+        json!({"type":"host-row","timestamp":"2026-01-04T00:00:00Z"}),
+        json!({"type":"system","subtype":"away_summary","timestamp":"2026-01-05T00:00:00Z"}),
+    ] {
+        writeln!(
+            fs::OpenOptions::new()
+                .append(true)
+                .open(&transcript)
+                .unwrap(),
+            "{internal}"
+        )
+        .unwrap();
+    }
+    let after_internal = directory();
+    assert_eq!(
+        after_internal.conversation.content_version,
+        current.conversation.content_version
+    );
+    assert!(!after_internal.unread);
 
     app.close(false).unwrap();
     assert_eq!(
         (missing, unread, seen),
-        (Some(crate::FailureClass::Stale), true, None),
+        (Some(crate::FailureClass::Stale), true, Some(T0)),
         "displayed T0={T0}, indexed T1={T1}; explicit T0 returned {stale:?}; \
          without evidence expected (failure kind, directory unread, persisted seen)"
     );

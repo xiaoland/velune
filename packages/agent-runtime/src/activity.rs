@@ -483,6 +483,52 @@ impl SessionStore {
             .collect()
     }
 
+    pub(crate) fn claude_other_owner(&self, native_id: &str, own_pid: u32) -> bool {
+        let Ok(entries) = fs::read_dir(self.agent_dir.join("sessions")) else {
+            return false;
+        };
+        #[cfg(not(target_os = "linux"))]
+        let mut processes = Processes::default();
+        entries.flatten().any(|entry| {
+            let Some(pid) = entry
+                .path()
+                .file_stem()
+                .and_then(|name| name.to_str())
+                .and_then(|name| name.parse::<u32>().ok())
+            else {
+                return false;
+            };
+            if pid == own_pid || entry.path().extension().is_none_or(|ext| ext != "json") {
+                return false;
+            }
+            let Some(record) = fs::read(entry.path())
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+            else {
+                return false;
+            };
+            if record["sessionId"] != native_id || record["pid"].as_u64() != Some(u64::from(pid)) {
+                return false;
+            }
+            #[cfg(target_os = "linux")]
+            {
+                fs::read_to_string(format!("/proc/{pid}/stat"))
+                    .ok()
+                    .and_then(|stat| {
+                        let start = stat.rsplit_once(')')?.1.split_whitespace().nth(19)?;
+                        Some(record["procStart"] == start)
+                    })
+                    .unwrap_or(false)
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                record["procStart"]
+                    .as_str()
+                    .is_some_and(|start| processes.alive(pid, Some(start)))
+            }
+        })
+    }
+
     fn claude_busy(&self, processes: &mut Processes) -> Vec<String> {
         let Ok(entries) = fs::read_dir(self.agent_dir.join("sessions")) else {
             return Vec::new();

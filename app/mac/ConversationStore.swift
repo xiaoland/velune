@@ -120,9 +120,6 @@ final class ConversationStore: ObservableObject {
     var displayedRead: ConversationReference?
     var visit = ConversationVisit()
     private static weak var lastVisited: ConversationStore?
-    #if VELUNE_DEV_CHECKS
-    var readForegroundForCheck = false
-    #endif
     private var subscriptions: Set<AnyCancellable> = []
     private var deviceUpdateScheduled = false
     private var seenListRevision = -1
@@ -472,8 +469,17 @@ final class ConversationStore: ObservableObject {
     func noteFocused() {
         guard !isSideChat else { return }
         // Returning to the app keeps the visit; coming back from another tab starts a new one.
-        if Self.lastVisited !== self { Self.lastVisited = self; visit = ConversationVisit() }
-        device.focusedConversation = self; noteSeen(refocused: true)
+        if Self.lastVisited !== self {
+            Self.lastVisited = self
+            visit = ConversationVisit()
+            displayedRead = nil
+        }
+        device.focusedConversation = self
+        DispatchQueue.main.async { [weak self] in
+            guard let self, let tab = WorkspaceWindows.shared.commandTarget?.visibleConversation,
+                  tab.store === self else { return }
+            tab.reading.table.observeDisplayedRead()
+        }
     }
     @discardableResult
     func createConversation(runtimeID requestedRuntimeID: String? = nil, cwd: String? = nil, project: NewConversationProject? = nil,

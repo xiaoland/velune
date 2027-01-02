@@ -286,7 +286,20 @@ impl CoreRuntime {
                 {
                     break;
                 }
-                let (result, _, _) = self.dispatch_send(|core| {
+                let mut diagnostic = super::super::wake_diagnostics::WakeDiagnostic {
+                    conversation_id_sha256: velune_telemetry::diagnostic_id(&id),
+                    runtime_id: runtime.clone(),
+                    source_id: velune_telemetry::diagnostic_id(&event.turn_ref),
+                    sequence: event.sequence,
+                    turn_operation_id: None,
+                };
+                diagnostic.emit("dispatching", "local_wake");
+                let previous_turn = self
+                    .session
+                    .turn_observation
+                    .as_ref()
+                    .map(|op| op.operation_id.clone());
+                let (result, ticket, _) = self.dispatch_send(|core| {
                     core.send_turn(crate::local::conversations::TurnRequest {
                         question_id: None,
                         submission_id: None,
@@ -304,6 +317,27 @@ impl CoreRuntime {
                         },
                     })
                 });
+                diagnostic.turn_operation_id = self
+                    .session
+                    .turn_observation
+                    .as_ref()
+                    .filter(|op| Some(&op.operation_id) != previous_turn.as_ref())
+                    .map(|op| op.operation_id.clone());
+                if let Some(ticket) = ticket {
+                    diagnostic.emit("pending", "awaiting_submission_receipt");
+                    self.collaboration
+                        .wake_diagnostics
+                        .insert(ticket, diagnostic);
+                } else if result.as_ref().is_ok_and(|result| {
+                    matches!(
+                        result.submission_receipt,
+                        Some(crate::SubmissionReceipt::Queued { .. })
+                    )
+                }) {
+                    diagnostic.emit("queued", "native_queue");
+                } else {
+                    diagnostic.complete(result.as_ref().map(|_| ()));
+                }
                 if result.is_err_and(|error| {
                     matches!(
                         error,

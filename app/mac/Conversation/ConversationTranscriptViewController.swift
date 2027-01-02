@@ -214,7 +214,10 @@ import VeluneTranscriptModel
                                 bottomRequest: reading.bottomRequest, jump: tab.outlineNavigation,
                                 olderHistory: store.olderHistory, latestHistoryRefresh: store.latestHistoryRefresh,
                                 displayedRead: candidate?.reference, displayedReadLocation: location)
-        guard next != lastApplied else { return }
+        guard next != lastApplied else {
+            reading.table.observeDisplayedRead()
+            return
+        }
         if lastApplied?.conversationID != next.conversationID ||
             lastApplied?.revision != next.revision || lastApplied?.outlineCollapsed != next.outlineCollapsed {
             lastContentItems = model.items(for: next.outlineCollapsed ? .outline : .conversation)

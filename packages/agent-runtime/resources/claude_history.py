@@ -435,8 +435,8 @@ def history(path, native_id, runtime_id, sidechain=False, records=None, summary_
             "firstUserText": first_user_text,
             "entrypoint": next((r["entrypoint"] for r in records if isinstance(r.get("entrypoint"), str)), None),
             "createdAtUnixMs": min(dates) if dates else None, "updatedAtUnixMs": max(dates) if dates else None}
+    overview["nativeActivity"], overview["contentVersion"] = native_activity(chain, records)
     if overview_only:
-        overview["nativeActivity"] = native_activity(chain, records)
         summary_state["first_user"] = first_user is not None
     else:
         overview.update(messages=messages, executions={"records": executions, "current": None}, canResume=can_resume)
@@ -770,7 +770,7 @@ def main():
         if revision == request.get("knownRevision"):
             return {"contractVersion": 1, "nativeId": requested, "unchanged": True}
         detail = history(path, requested, runtime_id, sidechain=bool(agent))
-        overview = {key: detail[key] for key in ("nativeId", "title", "cwd", "createdAtUnixMs", "updatedAtUnixMs", "firstUserText", "entrypoint")}
+        overview = {key: detail[key] for key in ("nativeId", "title", "cwd", "createdAtUnixMs", "updatedAtUnixMs", "firstUserText", "entrypoint", "nativeActivity", "contentVersion")}
         if agent:
             overview = subagent_summary(requested, path, {"nativeId": session, "cwd": detail["cwd"]})
         return {"contractVersion": 1, "history": detail, "summary": overview, "revision": revision}

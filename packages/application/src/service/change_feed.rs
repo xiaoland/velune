@@ -7,6 +7,7 @@ use velune_application_api::{
 };
 
 mod activity;
+mod diagnostics;
 mod observation;
 use observation::{ColdCheck, WatchObservation};
 
@@ -403,6 +404,9 @@ impl Owner {
                 .map(|(_, runtime, id)| self.watch_target(&runtime, &id))
                 .collect();
         let control_history_changes = self.control_history_changes();
+        let target_count = targets.len();
+        let wait_count = self.change_waits.len();
+        let runtime_count = stores.len();
         for (key, ((runtime, native_id), view, context)) in targets {
             let id = &key.1;
             let source = (runtime.clone(), native_id.clone());
@@ -482,7 +486,10 @@ impl Owner {
             })
         {
             self.watch_feed.last_slow_pass = Some(started);
+            let targets = self.watch_feed.diagnostic_targets();
             tracing::warn!(target: "velune_application", event = "slow_change_pass",
+                phase = "changes", item_count = target_count as u64, runtime_count = runtime_count as u64, wait_count = wait_count as u64, diagnostic_targets = targets.as_str(),
+                elapsed_ms = started.elapsed().as_millis() as u64,
                 activity_and_stores_ms = activity_and_stores.as_millis() as u64,
                 file_planning_ms = file_planning.as_millis() as u64,
                 source_planning_ms = source_planning.as_millis() as u64,

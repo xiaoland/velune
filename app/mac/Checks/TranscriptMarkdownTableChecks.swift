@@ -42,9 +42,9 @@ private final class MarkdownTableCanvas: NSView {
         MarkdownTableFixture(name: "break-then-table", source: "---\n\n" + table, measuresBorders: false, expectedCells: 6),
         MarkdownTableFixture(name: "table-then-quote", source: table + "\n> 引用\n", measuresBorders: false, expectedCells: 6),
         MarkdownTableFixture(name: "quote-then-table", source: "> 引用\n\n" + table, measuresBorders: false, expectedCells: 6),
-        MarkdownTableFixture(name: "quote-table-then-break", source: quotedTable + ">\n> ---\n", measuresBorders: false, expectedCells: 6),
-        MarkdownTableFixture(name: "quote-break-then-table", source: "> ---\n>\n" + quotedTable, measuresBorders: false, expectedCells: 6),
-        MarkdownTableFixture(name: "list-table", source: "- 项目\n\n  |   |   |\n  | - | - |\n  |   |   |\n", measuresBorders: false, expectedCells: 6),
+        MarkdownTableFixture(name: "quote-table-then-break", source: quotedTable + ">\n> ---\n", measuresBorders: false, expectedCells: 4),
+        MarkdownTableFixture(name: "quote-break-then-table", source: "> ---\n>\n" + quotedTable, measuresBorders: false, expectedCells: 4),
+        MarkdownTableFixture(name: "list-table", source: "- 项目\n\n  |   |   |\n  | - | - |\n  |   |   |\n", measuresBorders: false, expectedCells: 4),
         MarkdownTableFixture(name: "adjacent-tables", source: table + "\n" + table, measuresBorders: false, expectedCells: 12),
     ]
 

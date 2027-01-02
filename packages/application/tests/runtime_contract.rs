@@ -2,6 +2,8 @@
 
 #[path = "runtime_contract/claude_native_queue.rs"]
 mod claude_native_queue;
+#[path = "runtime_contract/claude_wakeups.rs"]
+mod claude_wakeups;
 
 #[path = "runtime_contract/queue.rs"]
 mod queue;
@@ -499,6 +501,7 @@ exec /usr/bin/python3 -S "${{0%/*}}/peer.py" "$@"
         self.wire.take();
     }
 
+    #[track_caller]
     fn expect_eof(&mut self) {
         let mut unexpected = String::new();
         let result = self.wire.take().unwrap().read_line(&mut unexpected);
@@ -507,6 +510,32 @@ exec /usr/bin/python3 -S "${{0%/*}}/peer.py" "$@"
                 || result.is_err_and(|error| error.kind() == std::io::ErrorKind::ConnectionReset),
             "expected native connection to close, received {unexpected}"
         );
+    }
+
+    #[track_caller]
+    fn claude_idle_retained(&mut self) {
+        assert_eq!(self.runtime.name, "claude");
+        let launches = self.requests("initialize");
+        self.native(json!({"type":"system","subtype":"session_state_changed","state":"idle"}));
+        self.fence();
+        let pids = |requests: Vec<Value>| {
+            requests
+                .into_iter()
+                .map(|r| r["pid"].as_u64().unwrap())
+                .collect::<std::collections::BTreeSet<_>>()
+        };
+        assert_eq!(pids(self.requests("initialize")), pids(launches));
+    }
+
+    #[track_caller]
+    fn done_retained(&mut self) {
+        if self.runtime.kind == velune_conversation::RuntimeKind::ClaudeCode {
+            self.claude_idle_retained();
+            self.app.close(false).unwrap();
+            self.expect_eof();
+        } else {
+            self.done();
+        }
     }
 
     fn done(&mut self) {
