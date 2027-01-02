@@ -128,7 +128,11 @@ fn lease(runtime: &Runtime) {
             "C07 relaunch must wait for settlement"
         );
     };
-    waiting(peer.snapshot_when("foreground settled", first_turn_ended));
+    // Finishing the turn can briefly leave its control request outstanding. Wait for
+    // that to clear so the assertion sees the lease, not the transition.
+    waiting(peer.snapshot_when("foreground settled", |s| {
+        first_turn_ended(s) && s.follow_up.waiting != Some(QueueWait::Control)
+    }));
     (work.pending)(&mut peer);
     peer.fence();
     waiting(peer.snapshot().unwrap());

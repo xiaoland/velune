@@ -69,28 +69,28 @@ extension DeviceStore {
         guard case .bound(let id, let home)? = binding ?? existing else {
             return failed(TransportError.rejected(L10n.text("请先选择运行环境，修复代理绑定。")))
         }
-        beginOperation(.saveRuntime)
-        runRequest({ transport in
-            try transport.upsertHarness(saved, environment: EnvironmentConnectionID(id), home: home, launch: launch)
+        request(.saveRuntime, failures: .caller, { transport in
+            let update = try transport.upsertHarness(saved, environment: EnvironmentConnectionID(id), home: home, launch: launch)
+            return (update, Result { try transport.executionCatalog() })
         }) { [self] result in
-            let update: RuntimeUpdate
-            do { update = try result.get() }
-            catch {
-                endOperation(.saveRuntime)
-                return failed(error)
-            }
+            let (update, catalog): (RuntimeUpdate, Result<ExecutionCatalog, Error>)
+            do { (update, catalog) = try result.get() }
+            catch { return failed(error) }
             applyRuntimeUpdate(update)
+            applyCatalogRead(catalog)
             guard let agent = update.runtimeInstances.first(where: { $0.id == saved.id }) else {
-                endOperation(.saveRuntime)
                 return failed(TransportError.rejected(L10n.text("核心未返回保存后的代理。")))
             }
-            let binding = AgentHarnessBindingSummary.bound(runtimeId: id, home: home)
-            applyConfirmedAgent(AgentHarnessSummary(id: agent.id, name: agent.name, enabled: agent.enabled,
-                typeId: agent.typeId, gatewayId: agent.gatewayId, runtimeBinding: binding, settings: agent.settings))
-            refreshExecutionCatalog { [self] warning in
-                endOperation(.saveRuntime)
-                completion?(.success(AgentSaveReceipt(agent: agent, catalogFailure: warning)))
+            let warning: Error?
+            switch catalog {
+            case .success: warning = nil
+            case .failure(let error):
+                warning = error
+                let binding = AgentHarnessBindingSummary.bound(runtimeId: id, home: home)
+                applyConfirmedAgent(AgentHarnessSummary(id: agent.id, name: agent.name, enabled: agent.enabled,
+                    typeId: agent.typeId, gatewayId: agent.gatewayId, runtimeBinding: binding, settings: agent.settings))
             }
+            completion?(.success(AgentSaveReceipt(agent: agent, catalogFailure: warning)))
         }
     }
 

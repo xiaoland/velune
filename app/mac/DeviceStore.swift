@@ -677,7 +677,7 @@ final class DeviceStore: ObservableObject {
         }
     }
 
-    private func applyCatalogRead(_ result: Result<ExecutionCatalog, Error>) {
+    func applyCatalogRead(_ result: Result<ExecutionCatalog, Error>) {
         runtimeCatalogRead.invalidate()
         reportCatalogRead(result)
         switch result {
