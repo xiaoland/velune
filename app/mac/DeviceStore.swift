@@ -677,6 +677,8 @@ final class DeviceStore: ObservableObject {
     // A successful write remains authoritative if the subsequent catalog read fails.
     func applyConfirmedAgent(_ agent: AgentHarnessSummary) {
         guard let catalog = executionCatalog else { return }
+        // A read already in flight may predate this write and must not replace it.
+        runtimeCatalogReadID = nil
         var agents = catalog.agents
         if let index = agents.firstIndex(where: { $0.id == agent.id }) { agents[index] = agent }
         else { agents.append(agent) }

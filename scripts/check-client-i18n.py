@@ -146,7 +146,7 @@ class ClientTranslations(unittest.TestCase):
             for literal in format_call.findall(source):
                 if HAN.search(literal) and field.search(literal):
                     indices = iter(range(len(field.findall(literal))))
-                    templates.add("@diagnostic:" + field.sub(lambda _: "{" + str(next(indices)) + "}", literal))
+                    templates.add("@diagnostic:" + field.sub(lambda _, indices=indices: "{" + str(next(indices)) + "}", literal))
         self.assertTrue(templates)
         for language in ("en", "zh-Hant-TW"):
             self.assertEqual(templates - catalog(language).keys(), set(), language)

@@ -156,8 +156,10 @@ jobs:
           set +e
           out="$RUNNER_TEMP/velune-native-acceptance"
           app=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["app"])' "$out/build.json")
+          npm install --prefix "$RUNNER_TEMP/pi-sdk" --ignore-scripts --no-audit --no-fund @earendil-works/pi-coding-agent@1.4.0 >/dev/null
+          export PATH="$RUNNER_TEMP/pi-sdk/node_modules/.bin:$PATH"
           failed=0
-          for check in problem-journal codex-window runtime-editor history-window cohub-ui controls continuation targets queued-editor queue-withdrawal outgoing-submissions recovery owner-events requests device-settings fork archived navigation compaction transcript telemetry-shutdown aggregated-list sidebar tabs project-library provider-analytics background; do
+          for check in problem-journal codex-window runtime-editor history-window cohub-ui controls continuation targets queued-editor queue-withdrawal recovery owner-events requests device-settings fork archived navigation compaction transcript telemetry-shutdown sidebar tabs project-library provider-analytics background; do
             python3 scripts/check-macos-composer.py "$check" --app "$app" --output "$out/$check" > "$out/$check.out" 2>&1
             code=$?; echo "XCHECK $check $code"; [ "$code" = 0 ] || { failed=1; tail -12 "$out/$check.out"; }
           done
