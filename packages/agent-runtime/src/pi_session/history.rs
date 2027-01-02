@@ -151,6 +151,7 @@ impl PiSession {
                     .and_then(|conversation| conversation.initiator),
                 native_read_state: None,
                 native_activity: None,
+                content_version: None,
                 can_rename: false,
                 can_delete: false,
                 id: id.clone(),

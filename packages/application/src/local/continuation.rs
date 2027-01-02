@@ -239,6 +239,15 @@ pub(super) fn display_id(index: usize, id: &str) -> String {
     format!("segment-{index}:{id}")
 }
 
+pub(super) fn display_content_version(
+    index: usize,
+    mut version: velune_conversation::ContentVersion,
+) -> velune_conversation::ContentVersion {
+    version.segment = index as u32;
+    version.message_id = display_id(index, &version.message_id);
+    version
+}
+
 pub(super) fn namespace_associations(snapshot: &mut ConversationSnapshot, index: usize) {
     snapshot.executions.map_ids(&|id| display_id(index, id));
     for id in &mut snapshot.work_notification_ids {
@@ -531,6 +540,7 @@ mod identity_tests {
             created_at_unix_ms: None,
             updated_at_unix_ms: None,
             native_activity: None,
+            content_version: None,
             can_rename: false,
             can_delete: false,
             parent_conversation_id: None,

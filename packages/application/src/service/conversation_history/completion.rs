@@ -284,6 +284,7 @@ impl Owner {
                     Ok(ApplicationReply {
                         revision: self.revision,
                         response: Response::ReleaseView,
+                        host_clock_unix_ms: None,
                     })
                 }
             }
@@ -294,6 +295,18 @@ impl Owner {
                 &history_id,
                 generation,
                 source_outcome,
+            );
+        }
+        if !stale_view
+            && !pending_invalidated
+            && let Some(identity) = pending.retry_identity
+        {
+            self.history_reads.backoff.settle(
+                pending.runtime_id,
+                pending.conversation_id,
+                identity,
+                &result,
+                Instant::now(),
             );
         }
         for joined in joined_refreshes {

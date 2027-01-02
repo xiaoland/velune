@@ -174,9 +174,11 @@ extension WorkspaceController {
             ) {
                 guard row.browser.isAvailable(), row.browser.sideChats[side.parentConversationId]?.sideChatId == side.sideChatId else { return }
                 Task {
+                    let work = await ProblemStore.shared.begin()
                     do {
                         try await row.browser.client.application(row.peer, operation: .cancel) { try $0.closeSideChat(sideChatId: side.sideChatId) }
-                    } catch { ProblemStore.shared.record(error, source: "结束并删除侧聊") }
+                        ProblemStore.shared.recover(key: "close-side-chat:" + side.sideChatId, origin: .device(row.peer), work: work)
+                    } catch { ProblemStore.shared.record(error, source: "结束并删除侧聊", origin: .device(row.peer), work: work, key: "close-side-chat:" + side.sideChatId) }
                 }
             }
         }

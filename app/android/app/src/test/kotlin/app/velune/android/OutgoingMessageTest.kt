@@ -1,8 +1,11 @@
 package app.velune.android
 
 import app.velune.bindings.application.ComposerInputContent
+import app.velune.bindings.application.ComposerSubmissionStatus
 import app.velune.bindings.application.DeliveredBlock
 import app.velune.bindings.application.DeliveredMessage
+import app.velune.bindings.conversation.ConversationSummary
+import app.velune.bindings.conversation.ConversationTitle
 import app.velune.bindings.conversation.MessageIdentityConfirmation
 import app.velune.bindings.conversation.MessageRole
 import app.velune.bindings.conversation.RunState
@@ -14,6 +17,11 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class OutgoingMessageTest {
+    private val conversation = ConversationSummary(
+        id = "chat", title = ConversationTitle.Native("Chat"), updatedAtUnixMs = null, createdAtUnixMs = null,
+        runtimeId = "runtime", cwd = null, canRename = false, canDelete = false,
+        parentConversationId = null, nativeReadState = null,
+    )
     private val outgoing = OutgoingMessage("submission:test", ComposerInputContent("same prompt", emptyList()), "anchor")
     @Test
     fun pendingSendShowsTheBubbleAndProgressBeforeTheWriteCanRunWithoutInventingAStopTarget() {
@@ -41,6 +49,19 @@ class OutgoingMessageTest {
         assertNull(failed.outgoing)
         assertNull(failed.workStatus(null))
         assertEquals(draft.composer, draft.beginTurnSubmission(null).composer)
+    }
+
+    @Test
+    fun sendWithoutAnAnswerStaysVisibleUntilItsReceiptSettles() {
+        val sent = ConversationState(conversation = conversation).beginTurnSubmission(outgoing)
+        val waiting = sent.markOutgoingUnconfirmed(outgoing.id).finishAction(turnSubmission = true)
+        assertEquals(true, waiting.outgoing?.unconfirmed)
+        assertNull(waiting.submissionProgress)
+        assertFalse(waiting.submittingTurn)
+        assertEquals(waiting.outgoing, waiting.settleOutgoing(outgoing.id, ComposerSubmissionStatus.UNKNOWN).outgoing)
+        assertEquals(outgoing.copy(acknowledged = true),
+            waiting.settleOutgoing(outgoing.id, ComposerSubmissionStatus.ACCEPTED).outgoing)
+        assertNull(waiting.settleOutgoing(outgoing.id, ComposerSubmissionStatus.NOT_SENT).outgoing)
     }
 
     @Test

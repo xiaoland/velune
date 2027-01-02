@@ -231,7 +231,14 @@ impl CoreRuntime {
             }
         }
         snapshot.transcript_turns = projection.turns();
-        self.name_turn_models(&mut snapshot.transcript_turns, projection.requested());
+        let context_runtime_id = snapshot.context_runtime_id.clone();
+        let timestamps = Self::context_window_timestamps(&snapshot.messages);
+        self.name_turn_models(
+            &mut snapshot.transcript_turns,
+            projection.requested(),
+            &context_runtime_id,
+            &timestamps,
+        );
         snapshot.transcript_items = projection.items_with_turns(&snapshot.transcript_turns);
         snapshot.transcript_outline = projection.outline();
         snapshot.transcript_message_identities = projection.message_identities();
@@ -375,5 +382,27 @@ impl CoreRuntime {
                     .resolve_runtime_address(runtime_id)
                     .configured_instance()
                     .is_ok_and(|runtime| runtime.type_id == RuntimeKind::Cohub)
+    }
+}
+
+impl LoadedHistoryPage {
+    pub(super) fn read_known_usage(&mut self, store: &crate::analytics::AnalyticsStore) {
+        if self.older_cursor.is_none() || self.usage.codex_total.is_some() {
+            return;
+        }
+        let view = &self.history.snapshot;
+        let oldest = view
+            .messages
+            .iter()
+            .find(|message| message.role == crate::conversation::MessageRole::User);
+        if let Some(cutoff) = oldest.and_then(|message| message.timestamp_unix_ms) {
+            let id = crate::local::turn_analytics::sanitize_conversation_id(&view.conversation.id);
+            match store.session_usage_before(&id, &view.conversation.runtime_id, cutoff) {
+                Ok(usage) => self.usage.analytics_prefix = usage,
+                Err(error) => {
+                    tracing::debug!(target: "velune_application", %error, "session analytics unavailable")
+                }
+            }
+        }
     }
 }

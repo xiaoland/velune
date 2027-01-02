@@ -777,6 +777,7 @@ internal class ConversationComposerSession(
             }
             state.updateComposer { it.copy(drafts = composerDraftsForContext(directory.drafts, context, draft.input?.id)) }
         }
+        update.submission?.let { receipt -> state.update { it.settleOutgoing(id, receipt.status) } }
         cacheComposer()
         return update.submission
     }

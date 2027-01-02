@@ -171,6 +171,26 @@ fn directory_lock_file(directory: &Path) -> io::Result<File> {
     }
 }
 
+pub(crate) fn logical_log_path(path: &Path) -> PathBuf {
+    if path.extension().is_some_and(|ext| ext == "zlib") {
+        path.with_extension("")
+    } else {
+        path.to_owned()
+    }
+}
+
+pub(crate) fn read_archive(mut file: File) -> io::Result<Vec<u8>> {
+    let mut compressed = Vec::new();
+    Read::by_ref(&mut file)
+        .take(FILE_BYTES + 1)
+        .read_to_end(&mut compressed)?;
+    if compressed.len() as u64 > FILE_BYTES {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(&compressed, FILE_BYTES as usize)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid diagnostic archive"))
+}
+
 pub(crate) fn ordered_logs(directory: &Path) -> io::Result<Vec<PathBuf>> {
     let resolved = resolve_system_root(directory)?;
     let directory = resolved.as_ref();
@@ -180,7 +200,13 @@ pub(crate) fn ordered_logs(directory: &Path) -> io::Result<Vec<PathBuf>> {
         let entry = entry?;
         let name = entry.file_name();
         let name = name.to_string_lossy();
-        if name.starts_with("velune.") && name.ends_with(".jsonl") {
+        if name.starts_with("velune.")
+            && (name.ends_with(".jsonl") || name.ends_with(".jsonl.zlib"))
+        {
+            // A crash between archive publication and raw removal leaves the raw shard authoritative.
+            if name.ends_with(".zlib") && logical_log_path(&entry.path()).exists() {
+                continue;
+            }
             read_log(&entry.path())?;
             files.push(entry.path());
         }
@@ -197,6 +223,7 @@ pub(super) enum JournalStart {
 pub(super) struct LogFiles {
     directory: PathBuf,
     recover: bool,
+    diagnostic: bool,
     retry_at: Option<Instant>,
     #[cfg(test)]
     fail_sync: bool,
@@ -236,10 +263,17 @@ impl LogFiles {
         Self {
             directory,
             recover: true,
+            diagnostic: false,
             retry_at: Some(Instant::now()),
             #[cfg(test)]
             fail_sync: false,
         }
+    }
+
+    pub(super) fn diagnostics(directory: PathBuf) -> io::Result<Self> {
+        let mut files = Self::new(directory)?;
+        files.diagnostic = true;
+        Ok(files)
     }
 
     pub(super) fn new(directory: PathBuf) -> io::Result<Self> {
@@ -279,6 +313,7 @@ impl LogFiles {
         Ok(Self {
             directory,
             recover: false,
+            diagnostic: false,
             retry_at: None,
             #[cfg(test)]
             fail_sync: false,
@@ -347,16 +382,42 @@ impl LogFiles {
         let flush =
             matches!(receipt, Some(Receipt::Durable(_) | Receipt::Flush(_))) || bytes.is_empty();
         let _lock = lock_directory(&self.directory)?;
-        let files = ordered_logs(&self.directory)?;
+        if self.diagnostic {
+            let part = self.directory.join(".velune-log-archive.part");
+            if part.exists() {
+                read_log(&part)?;
+                std::fs::remove_file(part)?;
+            }
+        }
+        let mut files = ordered_logs(&self.directory)?;
+        if self.diagnostic {
+            for raw in files
+                .iter()
+                .filter(|path| path.extension().is_some_and(|ext| ext == "jsonl"))
+            {
+                let duplicate = raw.with_extension("jsonl.zlib");
+                if duplicate.exists() {
+                    read_log(&duplicate)?;
+                    std::fs::remove_file(duplicate)?;
+                }
+            }
+        }
         if bytes.is_empty() {
-            if flush && let Some(path) = files.last() {
+            if flush
+                && let Some(path) = files
+                    .last()
+                    .filter(|path| path.extension().is_some_and(|ext| ext == "jsonl"))
+            {
                 private_open(path, false, options().append(true))?.flush()?;
             }
             return Ok(());
         }
         let now = time::OffsetDateTime::now_utc();
         let mut file = match files.last() {
-            Some(path) => Some(private_open(path, false, options().append(true))?),
+            Some(path) if path.extension().is_some_and(|ext| ext == "jsonl") => {
+                Some(private_open(path, false, options().append(true))?)
+            }
+            Some(_) => None,
             None => None,
         };
         let length = file
@@ -384,14 +445,23 @@ impl LogFiles {
         if rotate {
             let next = Self::next_path(&files, &self.directory, now)?;
             drop(file.take());
-            Self::retain(&files, 1, FILE_BYTES)?;
+            if self.diagnostic {
+                if let Some(path) = files
+                    .last()
+                    .filter(|path| path.extension().is_some_and(|ext| ext == "jsonl"))
+                {
+                    self.archive(path, &files)?;
+                }
+                files = ordered_logs(&self.directory)?;
+            }
+            self.retain(&files, 1, FILE_BYTES)?;
             file = Some(private_open(
                 &next,
                 false,
                 options().append(true).create_new(true),
             )?);
         } else {
-            Self::retain(&files, 0, fence + bytes.len() as u64)?;
+            self.retain(&files, 0, fence + bytes.len() as u64)?;
         }
         let data = file.as_mut().unwrap();
         if !rotate && fence != 0 {
@@ -425,7 +495,39 @@ impl LogFiles {
         self.write(&[], None)
     }
 
-    fn retain(files: &[PathBuf], extra_files: usize, extra_bytes: u64) -> io::Result<()> {
+    fn archive(&self, path: &Path, files: &[PathBuf]) -> io::Result<()> {
+        let mut file = read_log(path)?;
+        let mut bytes = Vec::new();
+        Read::by_ref(&mut file)
+            .take(FILE_BYTES + 1)
+            .read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > FILE_BYTES {
+            return Ok(());
+        }
+        let compressed = miniz_oxide::deflate::compress_to_vec_zlib(&bytes, 3);
+        if compressed.len() >= bytes.len() {
+            return Ok(());
+        }
+        let destination = path.with_extension("jsonl.zlib");
+        // The raw shard is authoritative if interrupted after publication.
+        if destination.exists() {
+            read_log(&destination)?;
+            std::fs::remove_file(&destination)?;
+        }
+        self.retain(files, 0, compressed.len() as u64)?;
+        let part = self.directory.join(".velune-log-archive.part");
+        let mut output = private_open(&part, false, options().write(true).create_new(true))?;
+        output.write_all(&compressed)?;
+        output.sync_all()?;
+        drop(output);
+        std::fs::rename(&part, &destination)?;
+        #[cfg(unix)]
+        private_dir(&self.directory)?.sync_all()?;
+        std::fs::remove_file(path)?;
+        Ok(())
+    }
+
+    fn retain(&self, files: &[PathBuf], extra_files: usize, extra_bytes: u64) -> io::Result<()> {
         let mut sizes = Vec::with_capacity(files.len());
         let mut total = extra_bytes;
         for path in files {
@@ -434,15 +536,16 @@ impl LogFiles {
             sizes.push(size);
         }
         let mut count = files.len() + extra_files;
+        let limit = if self.diagnostic { 128 } else { RETAIN_FILES };
         for (path, size) in files.iter().zip(sizes) {
-            if count <= RETAIN_FILES && total <= RETAIN_BYTES {
+            if count <= limit && total <= RETAIN_BYTES {
                 return Ok(());
             }
             std::fs::remove_file(path)?;
             count -= 1;
             total = total.saturating_sub(size);
         }
-        if count <= RETAIN_FILES && total <= RETAIN_BYTES {
+        if count <= limit && total <= RETAIN_BYTES {
             Ok(())
         } else {
             Err(io::Error::new(

@@ -77,6 +77,7 @@ fn failure_with_other_change(phase: &str) {
         Ok(ApplicationReply {
             revision: owner.revision,
             response: Response::ReadSnapshotUpdate(SnapshotUpdate::Changed { snapshot: updated }),
+            host_clock_unix_ms: None,
         }),
     ];
     // Deliver deterministic worker replies to the real parked wait. This avoids

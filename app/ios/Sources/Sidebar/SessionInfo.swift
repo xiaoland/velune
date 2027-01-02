@@ -15,6 +15,7 @@ struct SessionInfoRowDisplay: Equatable {
         switch row.value {
         case .text(let text): value = text
         case .localized(let text): value = L10n.text(text)
+        case .promptCache(let cache): value = cache.countdown()
         }
         copy = row.copyText
     }
@@ -25,11 +26,13 @@ struct SessionInfoRowDisplay: Equatable {
 @MainActor
 final class SessionInfoModel: ObservableObject {
     @Published private(set) var info: SessionInfo?
+    private let target: ConversationTarget?
     private let fetch: () async throws -> SessionInfo
     /// Waits for the host's next `sessionInfo` announcement after the given cursor; nil when the host is out of reach.
     private let announced: (UInt64) async -> UInt64?
 
-    init(fetch: @escaping () async throws -> SessionInfo, announced: @escaping (UInt64) async -> UInt64? = { _ in nil }) {
+    init(target: ConversationTarget? = nil, fetch: @escaping () async throws -> SessionInfo, announced: @escaping (UInt64) async -> UInt64? = { _ in nil }) {
+        self.target = target
         self.fetch = fetch
         self.announced = announced
     }
@@ -47,20 +50,22 @@ final class SessionInfoModel: ObservableObject {
     }
 
     private func read() async {
+        let work = target == nil ? nil : await ProblemStore.shared.begin()
         do {
             let next = try await fetch()
             guard !Task.isCancelled else { return }
+            if let target { ProblemStore.shared.recover(key: "session-info", origin: .conversation(target), work: work) }
             info = next
         } catch {
             guard !Task.isCancelled else { return }
-            ProblemStore.shared.record(error, source: "会话信息")
+            if let target { ProblemStore.shared.record(error, source: "会话信息", origin: .conversation(target), work: work, key: "session-info") }
         }
     }
 
     static func make(for row: DeviceRow) -> SessionInfoModel {
         let conversation = row.listed.conversation
         let client = row.browser.client, peer = row.peer
-        return SessionInfoModel(fetch: {
+        return SessionInfoModel(target: ConversationTarget(conversation, peer: peer), fetch: {
             try await client.application(peer, operation: .read) {
                 try $0.sessionInfo(runtimeId: conversation.runtimeId, conversationId: conversation.id)
             }
@@ -84,7 +89,13 @@ struct SessionInfoView: View {
             if let info = model.info {
                 ForEach(info.sections, id: \.id) { section in
                     Section(L10n.text(section.title)) {
-                        ForEach(section.rows, id: \.id) { row in line(SessionInfoRowDisplay(row)) }
+                        ForEach(section.rows, id: \.id) { row in
+                            if case .promptCache = row.value {
+                                TimelineView(.periodic(from: .now, by: 1)) { _ in line(SessionInfoRowDisplay(row)) }
+                            } else {
+                                line(SessionInfoRowDisplay(row))
+                            }
+                        }
                     }
                 }
             }

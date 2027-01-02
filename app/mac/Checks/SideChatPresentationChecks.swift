@@ -14,7 +14,7 @@ import VeluneBindings
     let store = ConversationStore(sideChat: target)
     let tab = ConversationTab(activeStore: store)
     tab.sideChatParentID = source.id
-    let conversation = Conversation(id: "side-chat-check", title: "侧聊：让设置页更安静", updatedAtUnixMs: nil,
+    let conversation = Conversation(id: "side-chat-check", title: "让设置页更安静", updatedAtUnixMs: nil,
                                     runtimeID: next.runtimeId, cwd: nil)
     let rows = [
         DeliveredMessage(id: "question", role: .user, blocks: [.text(text: "这项重构从哪里开始？")]),

@@ -27,6 +27,7 @@ final class ComposerDetails: UIViewController, UICollectionViewDelegate {
     private let list = WorkspacePanelList()
     private var observation: AnyCancellable?
     private var scheduled = false
+    private var cacheClock: Task<Void, Never>?
     private var switching = false
     private var draftFailure = false
 
@@ -131,6 +132,22 @@ final class ComposerDetails: UIViewController, UICollectionViewDelegate {
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
         becomeFirstResponder()
+        if page == .status {
+            cacheClock?.cancel()
+            cacheClock = Task { @MainActor [weak self] in
+                while !Task.isCancelled {
+                    try? await Task.sleep(for: .seconds(1))
+                    guard !Task.isCancelled else { return }
+                    if let self, model.snapshot?.usage.promptCache != nil { refresh() }
+                }
+            }
+        }
+    }
+
+    override func viewDidDisappear(_ animated: Bool) {
+        super.viewDidDisappear(animated)
+        cacheClock?.cancel()
+        cacheClock = nil
     }
 
     @objc private func nextRow() { moveSelection(1) }
@@ -210,6 +227,9 @@ final class ComposerDetails: UIViewController, UICollectionViewDelegate {
             rows.append(.init(id: "context", title: L10n.text("上下文用量"), detail: detail, enabled: false))
         } else {
             rows.append(.init(id: "context", title: L10n.text("尚无上下文用量记录"), enabled: false))
+        }
+        if let cache = usage?.promptCache {
+            rows.append(.init(id: "promptCache", title: L10n.text("提示缓存"), detail: cache.countdown(), enabled: false))
         }
         if let usage, let total = conversationTokenDisplay(usage: usage) {
             rows.append(.init(id: "tokens", title: L10n.text("累计 Token"), detail: L10n.text(total.shown), enabled: false))
@@ -489,5 +509,14 @@ enum ComposerQuotaRows {
             formatted = date.formatted(.relative(presentation: .named))
         }
         return L10n.text(LocalizedText(template: value.text.template, args: [formatted]))
+    }
+}
+
+extension PromptCache {
+    func countdown(at now: Date = Date()) -> String {
+        let remaining = max(0, Double(expiresAtUnixMs) / 1000 - now.timeIntervalSince1970)
+        guard remaining > 0 else { return L10n.text("已过期") }
+        let seconds = Int(ceil(remaining))
+        return L10n.text("剩余 {value}", L10n.text("{0} 分 {1} 秒", seconds / 60, seconds % 60))
     }
 }

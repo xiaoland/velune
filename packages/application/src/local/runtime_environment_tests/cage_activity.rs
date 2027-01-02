@@ -551,7 +551,8 @@ fn cage_failure_dismissal_survives_replay_and_restart() {
         runtime_id: runtime.clone(),
         conversation_id: id.clone(),
         native_read_state: None,
-        displayed_activity_unix_ms: initial.conversation.updated_at_unix_ms,
+        displayed_activity_unix_ms: None,
+        displayed_content_version: initial.conversation.content_version.clone(),
     };
     core.organize_conversations(
         vec![reference.clone()],
@@ -643,10 +644,11 @@ fn cage_failure_dismissal_survives_replay_and_restart() {
     assert_eq!(active.run_state, RunState::Elsewhere);
     assert!(active.follow_up.failure_notice.is_none());
     let recovered = row(core);
-    assert!(!recovered.unread && !recovered.failed);
+    assert!(recovered.unread && !recovered.failed);
 
     let reference = ConversationReference {
-        displayed_activity_unix_ms: recovered.conversation.updated_at_unix_ms,
+        displayed_activity_unix_ms: None,
+        displayed_content_version: recovered.conversation.content_version.clone(),
         ..reference
     };
     core.organize_conversations(

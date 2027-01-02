@@ -43,8 +43,10 @@ extension WorkspaceController {
         let otherPeers = native ? [] : lists.browsers.filter { !$0.isPreview && $0.peer != source.peer }
         Task { [weak self, weak presenter] in
             guard let self else { return }
+            let work = await ProblemStore.shared.begin()
             do {
                 let target = try await resolveLinked(id, peer: source.peer, title: child?.title, alternatives: otherPeers)
+                ProblemStore.shared.recover(key: "linked-conversation:" + id, origin: .device(source.peer), work: work)
                 if opening == .window {
                     openInNewWindow(target)
                     return
@@ -62,7 +64,7 @@ extension WorkspaceController {
                     $0.open(target, opening == .tab ? .newTab : .current)
                 }
                 if focusInteraction { interactionFocus = target }
-            } catch { browser(for: source)?.report(error, "打开关联代理") }
+            } catch { browser(for: source)?.report(error, "打开关联代理", work: work, key: "linked-conversation:" + id) }
         }
     }
 
@@ -115,12 +117,14 @@ private final class LinkedPreview: UIViewController {
         read = Task { [weak self, model] in
             defer { model.loading = false }
             guard let address = model.target.address else { return }
+            let work = await ProblemStore.shared.begin()
             do {
                 let snapshot = try await model.client.fullTranscript(address)
                 try Task.checkCancellation()
                 model.merge(snapshot)
+                ProblemStore.shared.recover(key: "preview-conversation", origin: .conversation(model.target), work: work)
                 self?.navigationItem.title = model.title
-            } catch where !Task.isCancelled { model.report(error, source: "预览会话") }
+            } catch where !Task.isCancelled { model.report(error, source: "预览会话", work: work, key: "preview-conversation") }
             catch {}
         }
     }

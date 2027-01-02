@@ -24,16 +24,15 @@ struct WindowListIntent: Codable, Equatable {
     private var pending: DispatchWorkItem?
     private var canWrite = true
 
-    init(home: URL?, problemTransport: Transport? = nil, failed: @escaping (Error) -> Void) {
+    init(home: URL?, problemTransport: Transport? = nil, synchronousFailure: ((Error) -> Void)? = nil, failed: @escaping (Error) -> Void) {
         self.failed = failed
         self.problemTransport = problemTransport
         url = home?.appendingPathComponent("mac-aggregated-list.json")
         guard let url, FileManager.default.fileExists(atPath: url.path) else { return }
-        let attempt = ProblemWork.beforeSynchronousOperation(transport: problemTransport)
         let data = try? Data(contentsOf: url)
         let file = data.flatMap { try? JSONDecoder().decode(WindowListIntent.self, from: $0) }
         guard let file, file.schema == WindowListIntent.schema else {
-            canWrite = ProblemWork.$current.withValue(attempt) { UnreadableStateFile.replaceWithDefaults(url, report: failed) }
+            canWrite = UnreadableStateFile.replaceWithDefaults(url, report: synchronousFailure ?? failed)
             return
         }
         intent = file

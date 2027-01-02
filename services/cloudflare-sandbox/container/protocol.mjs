@@ -90,6 +90,19 @@ export function cursor(value = 0) {
   return value;
 }
 
+export function claudePolicy(request, env) {
+  const policy = request.claude_wakeup_policy;
+  if (env.CLAUDE_CODE_SDK_READS_SESSION_STATE !== "1" || policy == null) return null;
+  if (!Number.isInteger(policy.idle_seconds) || policy.idle_seconds < 1 || policy.idle_seconds > 86400
+    || !Array.isArray(policy.terminal_statuses) || policy.terminal_statuses.length > 16
+    || policy.terminal_statuses.some((status) => typeof status !== "string" || status.length > 32)
+    || typeof policy.background_timeout_ms !== "string" || !/^\d{1,8}$/.test(policy.background_timeout_ms)) {
+    throw new ProtocolError("invalid_claude_wakeup_policy");
+  }
+  env.BASH_DEFAULT_BACKGROUND_TIMEOUT_MS ??= policy.background_timeout_ms;
+  return policy;
+}
+
 export function command(request, childUser) {
   const { argv, cwd, environment } = request;
   if (!Array.isArray(argv) || !argv[0]
@@ -107,7 +120,9 @@ export function command(request, childUser) {
     if (value === null) delete env[name];
     else env[name] = value;
   }
-  return () => launch(argv, { ...childUser, cwd: cwd ?? undefined, env });
+  const policy = claudePolicy(request, env);
+  return () => ({ ...launch(argv, { ...childUser, cwd: cwd ?? undefined, env }),
+    claudeWakeupPolicy: policy, claudeConfig: env.CLAUDE_CONFIG_DIR ?? (env.HOME + "/.claude") });
 }
 
 function launch([program, ...args], options) {

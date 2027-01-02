@@ -83,7 +83,7 @@ fn first_identity_with_close(runtime: &Runtime, lost: bool, close: impl FnOnce(&
         peer.signal(Signal::Echo, &request);
         peer.signal(Signal::Completed, &request);
         let ended = peer.snapshot_when("first completed", first_turn_ended);
-        peer.done();
+        peer.done_retained();
         peer.app = Peer::open(&peer.root);
         let Response::OpenConversation(opened) = peer
             .execute(Command::OpenConversation {
@@ -448,7 +448,11 @@ fn check_input_results(mut peer: Peer, expected: SteerResult) {
         }
     }
     assert!(second.can_fork);
-    peer.done();
+    if expected == SteerResult::SharedAnswer {
+        peer.done_retained();
+    } else {
+        peer.done();
+    }
 }
 
 #[test]

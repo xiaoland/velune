@@ -245,10 +245,12 @@ final class ComposerAttachmentStrip: UICollectionView, UICollectionViewDelegate 
         Task { [weak self] in
             guard let self else { return }
             defer { previewing = false }
+            let work = await ProblemStore.shared.begin()
             do {
                 let preview = try await AttachmentPreviewController.make(name: display.name, data: content(id))
+                ProblemStore.shared.recover(key: "draft-attachment:" + id, origin: .conversation(model.target), work: work)
                 if window != nil { attachmentPresenter?.present(preview, animated: true) }
-            } catch { model.report(error, source: L10n.text("打开附件“{value}”", display.name)) }
+            } catch { model.report(error, source: L10n.text("打开附件“{value}”", display.name), work: work, key: "draft-attachment:" + id) }
         }
     }
 }

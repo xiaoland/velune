@@ -270,6 +270,7 @@ else:
                 conversation_id: id.into(),
                 native_read_state: None,
                 displayed_activity_unix_ms: None,
+                displayed_content_version: None,
             }],
             ConversationOrganizationChange::Unarchive,
         )

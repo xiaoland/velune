@@ -18,6 +18,18 @@ extension ConversationModel {
             return
         }
         let key = message ?? "queue"
+        let activity: String? = switch operation {
+        case .add: nil
+        case .edit: "queue-edit:" + key
+        case .replace: "queue-replace:" + key
+        case .remove: "queue-remove:" + key
+        case .withdraw: "queue-withdraw:" + key
+        case .move: "queue-move:" + key
+        case .resume: "queue-resume"
+        case .steer: "queue-steer:" + key
+        case .retryUnknown(_, let id): "queue-retry:" + key + ":" + id
+        case .discardUnknown(_, let id): "queue-discard:" + key + ":" + id
+        }
         guard beginQueueChange(key) else {
             failure = L10n.text("正在更新排队消息…")
             return
@@ -29,10 +41,11 @@ extension ConversationModel {
                 self.apply(try await self.client.application(self.peer, operation: .conversationWrite) {
                     try $0.sendQueue(runtimeId: current.contextRuntimeId, conversationId: current.conversation.id, operation: operation, submissionId: nil)
                 }, requestedAt: requestedAt)
+                if let activity { ProblemStore.shared.recover(key: activity, origin: .conversation(self.target), work: ProblemWork.current) }
                 onSaved?()
             } catch {
                 self.failQueueChange(key, detail: conversationFailure(error))
-                self.report(error, source: source)
+                self.report(error, source: source, work: ProblemWork.current, key: activity)
             }
         }
     }
@@ -53,11 +66,12 @@ extension ConversationModel {
         let turn = ComposedTurn(text: text, effort: next?.deliveryChoice?.effort, permissionMode: next?.deliveryChoice?.permissionMode, attachments: [])
         let submission = TurnSubmission(current.followUp.canQueue ? .queue : .send, runtime: next?.runtimeId ?? current.contextRuntimeId,
                                         selection: next?.deliveryModel, turn: turn)
-        act("发送消息") {
+        let submissionID = "submission:" + UUID().uuidString.lowercased()
+        act("发送消息", problemKey: submissionID) {
             let requestedAt = self.transcriptVersion
             do {
                 let reply = try await self.client.application(self.peer, operation: .send) {
-                    try submission.submit(in: current, submissionId: "submission:" + UUID().uuidString.lowercased(), via: $0)
+                    try submission.submit(in: current, submissionId: submissionID, via: $0)
                 }
                 self.apply(reply, requestedAt: requestedAt)
             } catch let error as BindingError where error.deliveryAccepted {}
@@ -74,7 +88,7 @@ extension ConversationModel {
     func resume() {
         guard canResume, let current = snapshot, let next = composer.nextTurn else { return }
         let choice = composer.submissionChoice(for: next.runtimeId)
-        act("继续") {
+        act("继续", problemKey: "resume-turn") {
             let requestedAt = self.transcriptVersion
             self.apply(try await self.client.application(self.peer, operation: .send) {
                 try $0.resumeTurn(runtimeId: current.contextRuntimeId, conversationId: current.conversation.id, selection: next.deliveryModel, effort: choice?.effort, permissionMode: choice?.permissionMode)
@@ -84,7 +98,7 @@ extension ConversationModel {
 
     func stopSubAgents() {
         guard let current = snapshot, current.followUp.canStopSubAgents, beginStoppingSubAgents() else { return }
-        act("停止全部后台工作") {
+        act("停止全部后台工作", problemKey: "stop-subagents") {
             defer { self.endStoppingSubAgents() }
             let version = self.transcriptVersion
             let result = try await self.client.application(self.peer, operation: .cancel) {
@@ -99,13 +113,15 @@ extension ConversationModel {
         let selection = composer.selection
         // A stop or interaction reply can release the work blocking compaction.
         Task {
+            let work = await ProblemStore.shared.begin()
             let version = transcriptVersion
             do {
                 let result = try await client.application(peer, operation: .compact) {
                     try $0.compactConversation(runtimeId: current.contextRuntimeId, conversationId: current.conversation.id, selection: selection)
                 }
                 apply(result, requestedAt: version)
-            } catch { report(error, source: "压缩上下文") }
+                ProblemStore.shared.recover(key: "compact", origin: .conversation(target), work: work)
+            } catch { report(error, source: "压缩上下文", work: work, key: "compact") }
         }
     }
 
@@ -117,16 +133,17 @@ extension ConversationModel {
             let id = peer, title = current.conversation.title.localizedText
             Task {
                 defer { if self.pendingStop == target { self.pendingStop = nil } }
+                let work = await ProblemStore.shared.begin()
                 do {
                     _ = try await self.client.service {
                         try $0.enqueueOperation(peerId: id, title: title, command: .cancelObservedTurn(
                             runtimeId: current.contextRuntimeId, conversationId: current.conversation.id, turnId: target))
                     }
-                } catch { self.report(error, source: source) }
+                } catch { self.report(error, source: source, work: work, key: "stop:" + target) }
             }
             return
         }
-        act(source) {
+        act(source, problemKey: "stop:" + target) {
             defer { if self.pendingStop == target { self.pendingStop = nil } }
             let version = self.transcriptVersion
             let result = try await self.client.application(self.peer, operation: .cancel) {
@@ -181,9 +198,10 @@ extension ConversationModel {
                         ownerToken: owner.takeover.ownerToken, method: method)
                 }
                 self.apply(result, requestedAt: version)
+                ProblemStore.shared.recover(key: "takeover", origin: .conversation(self.target), work: ProblemWork.current)
             } catch {
                 self.takeoverFailure = (current.contextRuntimeId, current.conversation.id, owner, conversationFailure(error))
-                ProblemStore.shared.record(error, source: "接管会话", context: self.problemContext, origin: .conversation(self.target))
+                ProblemStore.shared.record(error, source: "接管会话", context: self.problemContext, origin: .conversation(self.target), work: ProblemWork.current, key: "takeover")
             }
         }
     }
@@ -245,15 +263,17 @@ extension ConversationModel {
                 request.finishReply()
                 if !request.sendsMessage { self.settleRequest(request) }
                 self.apply(result, requestedAt: requestedAt)
+                ProblemStore.shared.recover(key: "interaction:" + id, origin: .conversation(self.target), work: ProblemWork.current)
             } catch {
                 if case .Diagnostic(_, let code, _, _, _, let failureClass, _)? = error as? BindingError,
                    !request.sendsMessage && (failureClass == .stale || code == "runtime_operation_completed") {
                     request.finishReply()
                     self.settleRequest(request)
+                    ProblemStore.shared.recover(key: "interaction:" + id, origin: .conversation(self.target), work: ProblemWork.current)
                 } else {
                     request.failReply(conversationFailure(error))
+                    ProblemStore.shared.record(error, source: "回复代理请求", context: self.problemContext, origin: .conversation(self.target), work: ProblemWork.current, key: "interaction:" + id)
                 }
-                ProblemStore.shared.record(error, source: "回复代理请求", context: self.problemContext)
             }
         }
     }

@@ -17,6 +17,7 @@ impl NativeSession {
         if self.side {
             return self.claude_side_send(input);
         }
+        self.claude_check_owner(true)?;
         let id = composed_id
             .map(str::to_owned)
             .map_or_else(claude_uuid, Ok)?;
@@ -29,9 +30,7 @@ impl NativeSession {
                 deadline,
                 crate::transport::writer_policy_limit(),
             )?;
-            if let Some(snapshot) = &mut self.snapshot {
-                snapshot.executions.begin(ExecutionKind::UserTurn, resuming);
-            }
+            self.claude_begin_user_execution(resuming);
             Some((write, deadline))
         } else {
             self.rpc.write(&frame)?;
@@ -104,6 +103,7 @@ impl NativeSession {
         self.claude.failure_message_id = None;
         self.claude.stream_can_prove_progress = false;
         self.claude.context = None;
+        self.claude.cache_write = None;
         self.claude.result_usage = None;
         self.claude.foreground = Some(ForegroundCommand {
             id: id.into(),

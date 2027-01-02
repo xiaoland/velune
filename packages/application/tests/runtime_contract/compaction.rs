@@ -64,6 +64,10 @@ pub(super) fn compact(runtime: &Runtime, end: End) {
     };
     let result = p.begin(command);
     let request = p.read("compact");
+    if runtime.kind == velune_conversation::RuntimeKind::ClaudeCode {
+        assert_eq!(request["pid"], first["pid"]);
+        assert_eq!(request["session_id"], first["session_id"]);
+    }
     if request["pid"] != first["pid"] {
         let model = |r: &Value| {
             r["argv"]
@@ -104,6 +108,10 @@ pub(super) fn compact(runtime: &Runtime, end: End) {
     let settled = if end == End::Success {
         (plan.before_next)(&mut p);
         let next = p.prompt("follow-up");
+        if runtime.kind == velune_conversation::RuntimeKind::ClaudeCode {
+            assert_eq!(next["pid"], first["pid"]);
+            assert_eq!(next["session_id"], first["session_id"]);
+        }
         let maintenance = p.snapshot().unwrap();
         assert!(
             notices(&maintenance)
@@ -184,7 +192,11 @@ pub(super) fn compact(runtime: &Runtime, end: End) {
     } else {
         assert_eq!(history::texts(&settled), ["history"]);
     }
-    p.done();
+    if end == End::Success {
+        p.done_retained();
+    } else {
+        p.done();
+    }
     assert_eq!(
         p.requests(runtime.prompt).len(),
         sent + usize::from(end == End::Success)
@@ -211,7 +223,7 @@ fn automatic(runtime: &Runtime) {
         ended.transcript_turns,
         notices(&ended)
     );
-    p.done();
+    p.done_retained();
 }
 
 macro_rules! outcomes {
@@ -316,7 +328,7 @@ fn boundary(p: &mut Peer, trigger: &str) {
 }
 
 pub(super) const CLAUDE_PLAN: Maintenance = Maintenance {
-    idle: |p| (CLAUDE.finish)(p),
+    idle: |p| p.claude_idle_retained(),
     start: |p, r| {
         assert_eq!(r["method"], "user");
         assert_eq!(r["session_id"], p.id.split_once(':').unwrap().1);
@@ -336,7 +348,7 @@ pub(super) const CLAUDE_PLAN: Maintenance = Maintenance {
             "is_error":end==End::Failure,"terminal_reason":(end==End::Cancel).then_some("aborted_streaming")}));
         p.native(json!({"type":"system","subtype":"session_state_changed","state":"idle"}));
     },
-    before_next: |p| p.expect_eof(),
+    before_next: |_| {},
     stop: &["interrupt"],
     automatic: |p, _| boundary(p, "auto"),
 };

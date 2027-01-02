@@ -163,7 +163,7 @@ fn pagination_damaged_index_does_not_hide_native_history() {
     let app = fixture.open();
     Fixture::read(&app, "mobile");
     app.close(false).unwrap();
-    for path in fs::read_dir(fixture.0.join("summary-index-v1")).unwrap() {
+    for path in fs::read_dir(fixture.0.join("summary-index-v2")).unwrap() {
         fs::write(path.unwrap().path(), "invalid index").unwrap();
     }
     let app = fixture.open();
@@ -249,7 +249,7 @@ fn pagination_claude_append_after_restart_updates_the_title_without_caching_mess
                 && row.conversation.title.display_text() == "new name")
     );
     app.close(false).unwrap();
-    let index = fs::read_dir(fixture.0.join("summary-index-v1"))
+    let index = fs::read_dir(fixture.0.join("summary-index-v2"))
         .unwrap()
         .next()
         .unwrap()

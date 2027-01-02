@@ -135,6 +135,7 @@ internal class ConversationSubmission(private val conversation: ConversationMode
             } catch (error: Exception) {
                 hub.problems.fail(attempt?.withConversation(snapshot?.conversation?.id), error)
                 composer.reportDeliveryFailure(error)
+                conversation.markOutgoingUnconfirmed(destination.submissionId)
                 val receipt = try {
                     composer.querySubmission(destination.submissionId)
                 } catch (cancelled: CancellationException) {

@@ -647,6 +647,7 @@ impl Client {
             "identityConfirmations":confirmations,
             "executionRanges":provenance["executionRanges"].take(),
             "retainedReplyIds":provenance["retainedReplyIds"].take(),
+            "contentVersion":provenance["contentVersion"].take(),
             "nativeSession":{
                 "sessionFile":provenance["sessionFile"],"sessionId":provenance["sessionId"],"cwd":provenance["cwd"],
                 "name":provenance["name"],"createdUnixMs":provenance["createdUnixMs"]

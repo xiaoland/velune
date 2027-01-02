@@ -22,7 +22,9 @@ def detached_daemon(request, boot_fd, record_fd, root_fd, meta, idle_timeout):
             listener.bind("sock")
             os.chmod("sock", 0o600)
             listener.listen(8)
-            supervisor = DetachedSupervisor(listener, meta, control, child_input, outputs, idle_timeout)
+            environment, _ = launch_options(request)
+            config = environment.get("CLAUDE_CONFIG_DIR") or os.path.join(environment.get("HOME", ""), ".claude")
+            supervisor = DetachedSupervisor(listener, meta, control, child_input, outputs, idle_timeout, config)
             try:
                 os.write(boot_fd, b"1")
             except BrokenPipeError:
@@ -375,6 +377,8 @@ def main():
                     os.rmdir(session.path)
                 except OSError:
                     pass
+    elif operation == "claude_other_owner":
+        print(json.dumps(claude_other_owner(absolute(request["path"]), request["session_id"], request["pid"])))
     elif operation == "file_revision":
         try:
             status = os.stat(absolute(request["path"]))

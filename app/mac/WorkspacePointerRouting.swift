@@ -20,7 +20,7 @@ final class WorkspacePointerRouting {
 
     func install() {
         guard mouseMonitor == nil else { return }
-        mouseMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] event in
+        mouseMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown]) { [weak self] event in
             guard let self else { return event }
             return self.handleMouseDown(event)
         }
@@ -48,6 +48,7 @@ final class WorkspacePointerRouting {
 
     func handleMouseDown(_ event: NSEvent) -> NSEvent? {
         guard let model, let window = model.window, let host = event.window, host === window || host.sheetParent === window else { return event }
+        model.closePalette(restoreFocus: false)
         if event.type == .rightMouseDown || (event.type == .leftMouseDown && event.modifierFlags.contains(.control)) {
             return showsToolbarMenu(for: event) ? nil : event
         }

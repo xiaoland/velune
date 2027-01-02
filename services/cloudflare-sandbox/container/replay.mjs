@@ -5,6 +5,7 @@ import {
 } from "node:fs";
 import { join } from "node:path";
 import { chunks, exitReason, ProtocolError } from "./protocol.mjs";
+import { ClaudeWakeups } from "./claude-wakeups.mjs";
 
 const RECORD_LIMIT = 128 * 1024 * 1024;
 const REPLAY_LIMIT = 192 * 1024 * 1024;
@@ -88,6 +89,11 @@ class Session {
       throw error;
     }
     this.started = this.process.started;
+    if (this.process.claudeWakeupPolicy) {
+      this.wakeups = new ClaudeWakeups(this.process.claudeWakeupPolicy,
+        this.process.claudeConfig, this.identity.session_id);
+      this.idleTimer = setInterval(() => this.checkIdle(), 1000).unref();
+    }
     this.wake();
     this.finished = this.run();
   }
@@ -121,6 +127,7 @@ class Session {
         appendFileSync(this.fd, line);
         this.bytes += line.length;
         this.head++;
+        if (stream !== "stderr") this.wakeups?.observe(stream, data);
         this.wake();
         return true;
       } catch {
@@ -145,14 +152,31 @@ class Session {
       });
       const result = await this.process.finished;
       await this.writing;
+      if (!this.reason && this.accepting && this.wakeups?.pending.size) this.reason = "pending_task_notification";
       this.terminal = {
         status: "finished", exit_code: result.exitCode,
         reason: this.reason ? { terminal_reason: this.reason } : exitReason(result.signal),
       };
       this.finishedAt = Date.now();
     } finally {
+      clearInterval(this.idleTimer);
       closeSync(this.fd);
       this.wake();
+    }
+  }
+
+  checkIdle() {
+    if (this.peer || this.terminal || !this.accepting) return;
+    const action = this.wakeups.tick(Date.now(), this.process.child.pid);
+    if (action?.reason) {
+      this.accepting = false;
+      if (action.reason !== "idle") this.reason = action.reason;
+      this.process.child.stdin.end();
+      setTimeout(() => void this.process.stop(), 1000).unref();
+    } else if (action?.frame) {
+      this.writing = this.writing.then(async () => {
+        if (this.append("stdin", action.frame)) await this.process.write(action.frame);
+      }).catch(() => { this.reason ??= "process_io"; void this.process.stop(); });
     }
   }
 

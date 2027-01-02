@@ -1,4 +1,5 @@
 import VeluneBindings
+import VeluneTranscriptModel
 
 /// Layout, measurement and cell reuse share this identity. Delivered rows use
 /// the transcript revision. Pending submissions have a separate lifetime.
@@ -10,7 +11,7 @@ enum TranscriptRowContent: Sendable {
 
     enum Presentation: Equatable, Sendable {
         case delivered(revision: UInt64, expanded: Set<String>, actions: Actions?, live: Bool = false, nested: Bool = false)
-        case submission(sending: Bool)
+        case submission(SubmissionPreview.Status)
 
         var revision: UInt64 {
             if case .delivered(let revision, _, _, _, _) = self { return revision }
@@ -27,7 +28,13 @@ enum TranscriptRowContent: Sendable {
             return nil
         }
 
-        var sending: Bool { self == .submission(sending: true) }
+        var deliveryCaption: String? {
+            switch self {
+            case .submission(.sending): L10n.text("发送中")
+            case .submission(.unconfirmed): L10n.text("未确认是否送达，原文已保留")
+            case .submission(.accepted), .delivered: nil
+            }
+        }
 
         var nested: Bool {
             if case .delivered(_, _, _, _, let nested) = self { return nested }

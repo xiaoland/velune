@@ -1,6 +1,6 @@
 
 import { resolvePiSdk } from "./pi_sdk.mjs";
-import { piMetadataEntries, piDisplaySnapshot, piExecutions, piTurnEnd, projectPiDisplayHistory } from "./pi_transcript.mjs";
+import { piContentVersion, piMetadataEntries, piDisplaySnapshot, piExecutions, piTurnEnd, projectPiDisplayHistory } from "./pi_transcript.mjs";
 import { readSubagentMetadata } from "./pi_subagents.mjs";
 import { lstat, open } from "node:fs/promises";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
@@ -104,14 +104,12 @@ function inspectedSummary(path, source, manager, history) {
   if (header?.id !== source.header.id || header.parentSession !== source.header.parentSession) {
     throw new Error("Pi session identity changed during history read");
   }
-  let firstMessage = "", lastActivity = 0;
+  let firstMessage = "";
+  const contentVersion = piContentVersion(manager, history);
   for (const {sourceEntry:entry, messages} of history.entries) {
     if (entry.type !== "message") continue;
     const message = messages[0];
     if (message?.role !== "user" && message?.role !== "assistant") continue;
-    if (!("content" in message)) continue;
-    const timestamp = typeof message.timestamp === "number" ? message.timestamp : Date.parse(entry.timestamp);
-    if (Number.isFinite(timestamp)) lastActivity = Math.max(lastActivity, timestamp);
     if (!firstMessage && message.role === "user") {
       const content = message.content;
       firstMessage = typeof content === "string" ? content
@@ -123,7 +121,8 @@ function inspectedSummary(path, source, manager, history) {
     path, sessionId: header.id, parentPath: source.parentPath, forkParentPath: forkParentPath(path, header, source.parentPath),
     cwd: manager.getCwd(), name: manager.getSessionName() ?? null,
     createdUnixMs: Number.isFinite(created) ? created : null,
-    modifiedUnixMs: new Date(lastActivity || (Number.isFinite(created) ? created : Number(source.stats.mtimeMs))).getTime(),
+    modifiedUnixMs: contentVersion?.legacyUnixMs ?? (Number.isFinite(created) ? created : null),
+    contentVersion,
     firstMessage: firstMessage || "(no messages)",
   };
 }
@@ -574,6 +573,7 @@ async function inspectSession(path, source, sdk) {
     name: manager.getSessionName() ?? null,
     cwd: manager.getCwd(),
     summary,
+    contentVersion: summary?.contentVersion ?? piContentVersion(manager, history),
     revision: source?.revision,
     subAgents: await readSubagentMetadata(inspectPath, entries),
     messages, executionRanges, retainedReplyIds,

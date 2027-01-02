@@ -71,10 +71,13 @@ let terminationLogger = Logger(subsystem: Bundle.main.bundleIdentifier ?? "Velun
         var system = false
         var resume: (() -> Void)?
         var sheetEndObserver: AnyCancellable?
+        var impactTask: Task<Void, Never>?
         var impactWait: VeluneShutdownImpactWait?
         var editObserver: AnyCancellable?
 
         func stopWaiting() {
+            impactTask?.cancel()
+            impactTask = nil
             impactWait?.cancel()
             impactWait = nil
             editObserver = nil
@@ -243,15 +246,21 @@ let terminationLogger = Logger(subsystem: Bundle.main.bundleIdentifier ?? "Velun
             self.assess(request, intent: intent)
         }
         guard let previous = current.runtime, let transport = store?.transport else { return }
-        let work = ProblemWork.beforeSynchronousOperation(transport: transport)
-        do {
-            guard let wait = try transport.waitForShutdownImpactChange(from: previous) else { return }
-            request.impactWait = wait
-            Task { [weak self, weak request] in
+        request.impactTask = Task { [weak self, weak request] in
+            let work = await ProblemWork.beginAsync(transport: transport)
+            guard let self, let request, self.request === request, request.phase == .waiting,
+                  !Task.isCancelled else { return }
+            do {
+                guard let wait = try transport.waitForShutdownImpactChange(from: previous) else {
+                    request.impactTask = nil
+                    return
+                }
+                request.impactWait = wait
                 let result: Result<ShutdownImpact?, Error>
                 do { result = .success(try await wait.next()) }
                 catch { result = .failure(transport.shutdownImpactFailure(error)) }
-                guard let self, let request, self.request === request, request.impactWait === wait else { return }
+                guard self.request === request, request.impactWait === wait, !Task.isCancelled else { return }
+                request.impactTask = nil
                 request.stopWaiting()
                 switch result {
                 case .success(let impact?):
@@ -261,10 +270,11 @@ let terminationLogger = Logger(subsystem: Bundle.main.bundleIdentifier ?? "Velun
                 case .failure(let error):
                     self.assessmentFailed(error, request: request, work: work)
                 }
+            } catch {
+                request.impactTask = nil
+                request.stopWaiting()
+                self.assessmentFailed(error, request: request, work: work)
             }
-        } catch {
-            request.stopWaiting()
-            assessmentFailed(error, request: request, work: work)
         }
     }
 

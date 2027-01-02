@@ -1,5 +1,6 @@
 use crate::conversation::*;
 use crate::creation::{DataRetention, Retained};
+mod diagnostics;
 mod process_lifecycle;
 mod send_plan;
 use crate::send_plan::{LiveChanges, RelaunchCause, SendHold, SendPlan, SendSettings};
@@ -19,6 +20,9 @@ mod background_tests;
 mod claude;
 #[cfg(test)]
 pub(crate) use claude::spawn_claude_rpc;
+#[cfg(feature = "claude-idle-test-support")]
+#[doc(hidden)]
+pub use claude::wakeups::{ClaudeIdleTimeoutOverride, override_claude_idle_timeout_for_test};
 mod claude_background;
 mod claude_composed;
 mod claude_loaded;

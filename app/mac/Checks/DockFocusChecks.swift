@@ -93,15 +93,23 @@ import AppKit
     for kind in [ToolWindowKind.outline, .agents, .backgroundTasks] {
         let popover = ToolContentFactory.make(kind, window: model, presentation: .popover)
         popover.view.frame = NSRect(origin: .zero, size: popover.preferredContentSize)
-        func named() -> String? {
+        func checkSubject() {
             popover.view.layoutSubtreeIfNeeded(); run()
             let label = descendants(popover.view).first { $0.identifier?.rawValue == "tool-popover-subject" } as? NSTextField
-            return label.flatMap { $0.isHidden || $0.frame.height < 10 ? nil : $0.stringValue }
+            if kind == .outline {
+                require(label == nil, "大纲弹窗只显示列表")
+                require(popover.view.identifier?.rawValue == model.toolTarget.map { "tool-following:\($0.tab.id.uuidString)" },
+                        "大纲弹窗没有跟随当前会话")
+            } else {
+                let named = label.flatMap { $0.isHidden || $0.frame.height < 10 ? nil : $0.stringValue }
+                require(named == model.toolTarget?.subject && named?.isEmpty == false, "\(kind) 弹窗没有标明所属会话")
+            }
         }
-        require(named() == model.toolTarget?.subject && named()?.isEmpty == false, "\(kind) 弹窗没有标明所属会话")
+        checkSubject()
         model.focus(groupA)
         model.focused.store.selectConversation(id: "sample-0")
-        require(named() == model.toolTarget?.subject && model.toolTarget?.tab.id == tabA, "\(kind) 弹窗的会话名没有随聚焦分组更新")
+        checkSubject()
+        require(model.toolTarget?.tab.id == tabA, "\(kind) 弹窗没有随聚焦分组更新")
         if let output = ProcessInfo.processInfo.environment["VELUNE_CHECK_OUTPUT"],
            let bitmap = popover.view.bitmapImageRepForCachingDisplay(in: popover.view.bounds) {
             popover.view.cacheDisplay(in: popover.view.bounds, to: bitmap)
@@ -109,7 +117,7 @@ import AppKit
         }
         model.focus(groupB)
     }
-    note("PASS dock focus: 弹窗标明所属会话")
+    note("PASS dock focus: 弹窗跟随所属会话")
 
     model.closePane(groupB)
     expectFollowing(model.focused.id, "关闭聚焦分组后跟随剩余分组")

@@ -12,6 +12,19 @@
 
 启用 OTLP 导出后，事件和 span 按本地 JSONL 的范围筛选（`velune_*` target，INFO 及以上），并保留埋点字段。按 `velune.operation.id` 查找 `operation_failed`，其中的 `code.file.path`、`code.line.number` 指向已知出错位置，`error.chain` 和 `operation.input` 分别是有界的 JSON 错误链和操作输入摘要。
 
+## 运行日志容量与事件
+
+诊断日志保存在实例的 `logs/` 下。活动分片为 JSONL，按日期或 8 MiB 分片轮转，关闭的分片按 zlib 压缩为 `.jsonl.zlib`。总容量仍为 56 MiB，最多 128 个分片，最旧分片先过期。归档沿用原分片的逻辑编号，问题记录按原始行号关联，兼容旧的未压缩分片。正常使用的容量目标为七天，实际覆盖期以报告为准。
+
+本地和 OTLP 的 `velune.operation.summary` 按操作名每约 60 秒汇总成功的短操作，含 `count`、`window_ms`、`p50_ms`、`p95_ms`、`max_ms` 与 `histogram`（JSON 格式的毫秒桶及次数）。普通操作达到 250 ms、等待变化达到 5 s 时逐条记录；失败、取消、未知结果、MCP 调用和执行轮次保留独立事件。分位数按 10 ms 桶上界估计，最大值精确到毫秒。主动刷新或退出时结算未满的窗口。追踪 span 和指标继续按各自规则导出。JSONL 的 `fields` 优先，`span` 仅保留事件尚未携带的关联字段。
+
+- 操作失败和慢步骤使用 `runtime_id`、`logical_conversation_id_sha256`、`phase`、`item_count`，有批量目标时保留总量和最多八个诊断目标。旧问题记录可缺少定位字段；新增原始问题记录将来源、会话哈希和操作诊断编号保存在现有记录中。
+- 原生进程通过 `process_id` 关联 `native_process_lifecycle`、`native_process_exit`、`native_retry`，含来源哈希、会话哈希、世代、阶段与原因。退出记录只保存结构化退出码或信号；未取得退出状态时为 `exit_unconfirmed`。
+- `reminder_delivery` 的 `delivered` 表示取得提交接纳证据或收到 Claude 后台任务终态通知。协作通知用提醒序号及已知轮次操作号关联，Claude 用任务 run 的哈希及 `reminder_response` 关联原生结果。无法确认关联时仍保留证据供离线复查。
+- 新增的定位字段使用实例标识和哈希，不写通知内容、会话正文、凭据或原生退出自由文本。既有错误链和输入摘要仍遵循原脱敏规则。
+
+按[交付日志检查](../development/validation.md#交付日志检查)读取目录及对比报告。
+
 ## MCP 连接与反馈
 
 调试 Mac 开发实例时，使用[对应工作树的开发包](development.md#mac-实例与签名)，显式传入 `mcp --socket /tmp/velune-mcp-<uid>/<scope>.sock`。省略 `--socket` 会连接日常版。先核对实际连接的实例，再查日志。

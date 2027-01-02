@@ -564,6 +564,7 @@ mod tests {
                 runtime_id: "runtime".into(),
                 cwd: Some("/private/host/project".into()),
                 native_activity: None,
+                content_version: None,
                 can_rename: false,
                 can_delete: false,
                 parent_conversation_id: None,

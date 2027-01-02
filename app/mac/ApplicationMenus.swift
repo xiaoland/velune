@@ -140,6 +140,11 @@ import VeluneBindings
         let context = self.context
         let state = entry.state(context)
         guard state.enabled, !state.hidden, tracking.permits(item, in: context, title: state.title) else { return }
+        if let window = context.window, window.palette != nil,
+           item.identifier.flatMap({ ShortcutCommand(rawValue: $0.rawValue) })?.opensPalette != true {
+            guard window.preparePaletteExecution() else { return }
+            window.closePalette()
+        }
         entry.run(context)
     }
 
@@ -177,7 +182,7 @@ import VeluneBindings
                                             run: ((Context) -> Void)? = nil) -> NSMenuItem {
         let item = add(title ?? command.title, to: menu,
                        state: state ?? { State(enabled: $0.window?.canPerform(command) == true) },
-                       run: run ?? { $0.window?.perform(command) })
+                       run: run ?? { context in context.window?.perform(command, for: context.tab?.store, in: context.key) })
         item.identifier = NSUserInterfaceItemIdentifier(command.rawValue)
         shortcutItems[command] = item
         return item
@@ -244,7 +249,7 @@ import VeluneBindings
             return State(enabled: !blocked, help: blocked ? L10n.text("请先完成或取消当前对话框") : nil)
         }) { context in
             if let edit = MessageEditingSession.owning(window: context.key) { edit.cancel() }
-            else if let window = ConversationWindowModel.owning(window: context.key?.sheetParent ?? context.key) { window.perform(.closeTab) }
+            else if let window = ConversationWindowModel.owning(window: context.key?.sheetParent ?? context.key) { window.perform(.closeTab, for: context.tab?.store, in: context.key) }
             else { context.key?.performClose(nil) }
         }
         command(.closeWindow, in: menu, state: { State(enabled: $0.key != nil) }) { $0.key?.performClose(nil) }
@@ -263,7 +268,7 @@ import VeluneBindings
         command(.find, in: menu, state: {
             State(enabled: $0.window != nil || NSApp.target(forAction: #selector(NSResponder.performTextFinderAction(_:))) != nil)
         }) { context in
-            if let window = context.window { window.find() }
+            if let window = context.window { window.find(in: context.key, tab: context.tab ?? window.commandTab) }
             else {
                 let find = NSMenuItem()
                 find.tag = NSTextFinder.Action.showFindInterface.rawValue
@@ -457,7 +462,7 @@ import VeluneBindings
             let pinning = WindowPinning.shared
             pinning.refresh()
             return State(enabled: pinning.canPin, checked: pinning.keyWindowPinned)
-        }) { _ in WindowPinning.shared.toggle() }
+        }) { context in WindowPinning.shared.toggle(window: context.key) }
         menu.addItem(.separator())
         for kind in [AuxiliaryWindows.Kind.analytics, .resourceLibrary, .problems, .scheduledTasks, .archivedConversations] {
             if kind == .problems {

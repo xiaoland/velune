@@ -197,6 +197,18 @@ def claude_request(record):
             log_request(dict(record, method='--session-id'))
         if '--resume-session-at' in sys.argv:
             return 'gate'
+        if fixture.get('workInFlight'):
+            work = json.loads((root / 'work-in-flight').read_text())
+            native.emit({'type': 'control_response', 'response': {
+                'subtype': 'success', 'request_id': record['request_id'],
+                'response': {'models': [], 'mcpServers': [], 'errors': {}, 'work_in_flight': work}}})
+            for flag in ('--session-id', '--resume'):
+                if flag in sys.argv:
+                    session = sys.argv[sys.argv.index(flag) + 1]
+                    native.emit({'type': 'system', 'subtype': 'background_tasks_changed',
+                                 'session_id': session, 'tasks': []})
+                    break
+            return 'handled'
 
 
 def cohub_request(record):

@@ -74,6 +74,7 @@ fn missing_runtime_reports_the_cause_inputs_and_recovery_to_the_client() {
     for key in ["code.file.path", "code.line.number"] {
         assert_eq!(fields[key], origin[key], "{key}");
     }
+    assert_eq!(fields["runtime_id"], runtime_id);
     let input = fields["operation.input"].as_str().unwrap();
     assert!(
         input.contains(runtime_id) && input.contains("high"),
@@ -774,3 +775,5 @@ fn record_borne_failure_gets_class_copy_and_leaves_the_title_to_the_client() {
         [RecoveryAction::Refresh, RecoveryAction::Retry]
     );
 }
+
+mod history_locator;

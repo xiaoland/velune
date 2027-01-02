@@ -143,6 +143,37 @@ import VeluneBindings
                               isARepeat: false, keyCode: UInt16(kVK_ANSI_2))!
     require(main.performKeyEquivalent(with: key) && first.model.focusedPane.selectedID == first.model.focusedPane.tabs[1].id,
             "numbered tab binding did not work through the native menu")
+    stage("palette child window command routing")
+    let originalTab = first.model.commandTab
+    invoke(command(.commandPalette))
+    let firstPanel = first.window!.childWindows!.compactMap { $0 as? ChildPanel }.first!
+    windows.setKeyWindowForCheck(firstPanel)
+    updateMenus()
+    require(windows.commandKeyWindow === first.window && windows.commandTarget === first.model
+            && first.model.commandTab === originalTab && command(.nextTab).isEnabled,
+            "key palette must retain the original workspace and tab for menu validation")
+    windows.setKeyWindowForCheck(second.window)
+    invoke(command(.commandPalette))
+    let secondPanel = second.window!.childWindows!.compactMap { $0 as? ChildPanel }.first!
+    require(firstPanel.parent === first.window && secondPanel.parent === second.window, "each workspace owns its palette")
+    windows.setKeyWindowForCheck(firstPanel)
+    invoke(command(.commandPalette))
+    require(first.model.palette == nil && firstPanel.parent == nil && second.model.palette == .commands,
+            "the repeated shortcut must close only the key palette")
+    windows.setKeyWindowForCheck(secondPanel)
+    invoke(command(.commandPalette))
+    require(second.model.palette == nil && secondPanel.parent == nil, "second workspace palette did not close")
+    windows.setKeyWindowForCheck(first.window)
+    invoke(command(.commandPalette))
+    let menuPanel = first.window!.childWindows!.compactMap { $0 as? ChildPanel }.first!
+    windows.setKeyWindowForCheck(menuPanel)
+    invoke(command(.selectTab1))
+    require(first.model.palette == nil && menuPanel.parent == nil
+            && first.model.focusedPane.selectedID == first.model.focusedPane.tabs[0].id,
+            "menu command issued while palette is key did not reach the original workspace")
+    windows.setKeyWindowForCheck(first.window)
+    invoke(command(.selectTab2))
+    background()
     stage("outline and toolbar")
     let outline = command(.showOutline)
     let nativeToolbar = first.shell.toolbar.toolbar
@@ -160,6 +191,13 @@ import VeluneBindings
     updateMenus()
     invoke(outline)
     require(!first.model.outlinePopover, "an open outline must remain dismissible after its rows disappear")
+    first.model.focused.store.historyWindow = .ready("older-outline-fixture")
+    first.shell.toolbar.refresh()
+    updateMenus()
+    require(outline.isEnabled && outlineButton?.isEnabled == true
+            && first.model.paletteItems(.commands).first(where: { $0.id == ShortcutCommand.showOutline.rawValue })?.enabled == true,
+            "older history must enable the outline even before any user rows are loaded")
+    first.model.focused.store.historyWindow = nil
     let savedItems = nativeToolbar.itemIdentifiers
     let autosaves = nativeToolbar.autosavesConfiguration
     nativeToolbar.autosavesConfiguration = false

@@ -15,6 +15,27 @@ pub struct CommandTraits<'a> {
     history_invalidation: HistoryInvalidation<'a>,
 }
 
+impl<'a> CommandTraits<'a> {
+    /// The address of a routed observation, including read-only commands that
+    /// do not participate in operation target exclusion.
+    pub fn diagnostic_target(self) -> Option<CommandTarget<'a>> {
+        self.operation_target.or_else(|| match self.route {
+            CommandRoute::ReadHistory(address)
+            | CommandRoute::ReadHistoryPage { address, .. }
+            | CommandRoute::HistoryWithSourceRefresh(HistoryLookup::Refresh(address))
+            | CommandRoute::HistoryWithSourceRefresh(HistoryLookup::Retry(Some(address))) => Some(
+                CommandTarget::conversation(address.runtime_id, address.conversation_id),
+            ),
+            CommandRoute::Live(route) => Some(route.address),
+            CommandRoute::RuntimeCatalog(target) => Some(CommandTarget {
+                runtime_id: target.runtime_id,
+                conversation_id: target.conversation_id,
+            }),
+            _ => None,
+        })
+    }
+}
+
 #[derive(Clone, Copy)]
 pub enum CommandRoute<'a> {
     Owner {

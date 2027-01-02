@@ -46,5 +46,5 @@ libc = "0.2"
 
 [dev-dependencies]
 velune-telemetry = { path = "../telemetry", features = ["test-receiver"] }
-velune-agent-runtime = { path = "../agent-runtime", features = ["receive-budget-test-support"] }
+velune-agent-runtime = { path = "../agent-runtime", features = ["receive-budget-test-support", "claude-idle-test-support"] }
 velune-test-support = { path = "../test-support" }

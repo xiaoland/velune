@@ -15,29 +15,27 @@ struct DisplayedReadReceipts {
     private struct Evidence: Equatable {
         let reference: ConversationReference
         let visit: ConversationVisit
-        let listedActivity: Int64?
     }
-    private enum Status { case writing, finished, retryOnFocus }
+    private enum Status { case writing, finished }
     private struct Attempt {
         let evidence: Evidence
         var status: Status
     }
     private var attempts: [String: Attempt] = [:]
 
-    mutating func begin(_ reference: ConversationReference, visit: ConversationVisit, listedActivity: Int64?,
-                        refocused: Bool) -> Bool {
+    mutating func begin(_ reference: ConversationReference, visit: ConversationVisit) -> Bool {
         let id = reference.conversationId
-        let evidence = Evidence(reference: reference, visit: visit, listedActivity: listedActivity)
+        let evidence = Evidence(reference: reference, visit: visit)
         if let attempt = attempts[id] {
             guard attempt.status != .writing,
-                  attempt.evidence != evidence || (refocused && attempt.status == .retryOnFocus) else { return false }
+                  attempt.evidence != evidence else { return false }
         }
         attempts[id] = Attempt(evidence: evidence, status: .writing)
         return true
     }
 
-    mutating func finish(_ reference: ConversationReference, retryable: Bool) {
-        attempts[reference.conversationId]?.status = retryable ? .retryOnFocus : .finished
+    mutating func finish(_ reference: ConversationReference) {
+        attempts[reference.conversationId]?.status = .finished
     }
 
     mutating func forget(_ id: String) {

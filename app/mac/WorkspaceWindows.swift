@@ -31,9 +31,9 @@ import Combine
 
     var commandKeyWindow: NSWindow? {
         #if VELUNE_DEV_CHECKS
-        if let keyWindowForCheck { return keyWindowForCheck }
+        if let keyWindowForCheck { return ChildPanel.commandWindow(for: keyWindowForCheck) }
         #endif
-        return NSApp.keyWindow
+        return ChildPanel.commandWindow(for: NSApp.keyWindow)
     }
 
     var commandTarget: ConversationWindowModel? {
@@ -70,7 +70,7 @@ import Combine
 
     private func present(_ kind: ConversationWindowKind, launch: WindowLaunch, frame: NSRect?) -> WorkspaceWindowController? {
         guard let controller = make(kind, launch: launch) else { return nil }
-        controller.present(cascadingFrom: NSApp.keyWindow ?? NSApp.mainWindow, frame: frame)
+        controller.present(cascadingFrom: commandKeyWindow ?? NSApp.mainWindow, frame: frame)
         return controller
     }
 
@@ -93,7 +93,7 @@ import Combine
         }
         guard let snapshot = context?.store.windowWorkspaceJournal.namedLayout(id),
               let controller = make(.workspace, launch: .reopen(id: UUID().uuidString), snapshot: snapshot.forNewWindow()) else { return nil }
-        controller.present(cascadingFrom: NSApp.keyWindow, frame: nil)
+        controller.present(cascadingFrom: commandKeyWindow, frame: nil)
         return controller
     }
 

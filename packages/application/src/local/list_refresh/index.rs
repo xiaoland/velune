@@ -1,5 +1,9 @@
 use super::*;
 
+#[cfg(test)]
+pub(crate) static SLOW_LOOKUP: std::sync::Mutex<Option<std::sync::mpsc::Sender<()>>> =
+    std::sync::Mutex::new(None);
+
 impl HistoryIndexRead {
     pub(super) fn with_local_index(mut self, core: &CoreRuntime) -> Self {
         if self.preparation.is_ok()
@@ -66,6 +70,14 @@ impl HistoryIndexRead {
             claude_stamp,
             ..
         } = self;
+        #[cfg(test)]
+        if runtime.id == "owner-stalls-slow" {
+            let entered = SLOW_LOOKUP.lock().unwrap().take();
+            if let Some(entered) = entered {
+                let _ = entered.send(());
+                std::thread::sleep(std::time::Duration::from_secs(2));
+            }
+        }
         let mut acp_capabilities = None;
         let (prepared_resources, index) = match preparation
             .and_then(|preparation| preparation.prepare_with_known_resources(known_resources))

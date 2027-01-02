@@ -338,6 +338,7 @@ fn change_read_state(
             conversation_id: READ_STATE_ID.into(),
             native_read_state: listed.conversation.native_read_state.clone(),
             displayed_activity_unix_ms: listed.conversation.updated_at_unix_ms,
+            displayed_content_version: None,
         }],
         change,
     )
@@ -482,6 +483,7 @@ fn read_state_cache_e1_parked_archive_view_reads_the_committed_revision() {
                 conversation_id: id.into(),
                 native_read_state: Some(old),
                 displayed_activity_unix_ms: None,
+                displayed_content_version: None,
             }],
             crate::ConversationOrganizationChange::MarkRead,
         )
@@ -545,6 +547,7 @@ fn read_state_cache_e1_linked_tail_found_by_address_keeps_the_committed_revision
                 conversation_id: "linked".into(),
                 native_read_state: snapshot.conversation.native_read_state,
                 displayed_activity_unix_ms: None,
+                displayed_content_version: None,
             }],
             crate::ConversationOrganizationChange::MarkRead,
         )

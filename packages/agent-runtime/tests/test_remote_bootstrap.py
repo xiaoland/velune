@@ -335,16 +335,78 @@ sys.stdin.readline()
         self.assertEqual(running.wait(timeout=5), 0)
 
     def test_detached_idle_process_waits_for_delayed_task_callback(self):
-        self.launch_idle_background_terminal("completed")
-        time.sleep(0.4)
+        self.assert_delayed_task_callback("completed")
+
+    def test_detached_idle_process_waits_for_killed_task_callback(self):
+        self.assert_delayed_task_callback("killed")
+
+    def test_detached_idle_process_waits_for_failed_task_callback(self):
+        self.assert_delayed_task_callback("failed")
+
+    def assert_delayed_task_callback(self, status):
+        self.launch_idle_background_terminal(status)
+        time.sleep(1.6)
         self.assertTrue((self.record / "sock").exists(), "the late callback still needs the child")
         Path(self.directory.name, "start-callback").touch()
         self.wait_until(lambda: not (self.record / "sock").exists())
         records = (self.record / "stdout.jsonl").read_text()
         self.assertIn('"runId": "run"', records)
 
-    def test_detached_idle_process_reclaims_after_task_is_killed(self):
-        self.launch_idle_background_terminal("killed")
+    def test_detached_preserves_scheduled_work_and_retains_exit_reason(self):
+        running = self.launch("""
+import json, pathlib, sys, time
+def emit(**record):
+    print(json.dumps(record), flush=True)
+request = json.loads(sys.stdin.readline())
+emit(type="control_response", response=dict(request_id=request["request_id"],
+    subtype="success", response=dict(session_state="idle", claude_code_version="2.1.358",
+    work_in_flight=dict(session_crons=1, background_tasks=0))))
+while not pathlib.Path("fire").exists():
+    time.sleep(0.02)
+emit(type="system", subtype="session_state_changed", state="running")
+emit(type="system", subtype="task_started", task_id="shell", run_id="run",
+    is_backgrounded=True)
+emit(type="system", subtype="task_notification", task_id="shell", run_id="run",
+    status="killed")
+""", idle_timeout_seconds=0.2)
+        self.send(running, b'{"type":"control_request","request_id":"init","request":{"subtype":"initialize"}}\n')
+        self.frame(running)
+        self.frame(running)
+        running.stdin.close()
+        self.assertEqual(running.wait(timeout=5), 0)
+        time.sleep(1.6)
+        self.assertTrue((self.record / "sock").exists())
+        Path(self.directory.name, "fire").touch()
+        self.wait_until(lambda: not (self.record / "sock").exists())
+        inspection, status = self.operation("inspect_detached")
+        self.assertEqual(status["terminal_reason"], "pending_task_notification")
+        self.assertEqual(inspection.wait(timeout=5), 0)
+
+    def test_detached_host_stop_receipt_releases_notification(self):
+        running = self.launch("""
+import json, sys
+def emit(**record):
+    print(json.dumps(record), flush=True)
+request = json.loads(sys.stdin.readline())
+emit(type="control_response", response=dict(request_id=request["request_id"],
+    subtype="success", response=dict(session_state="idle", claude_code_version="2.1.358")))
+emit(type="system", subtype="task_started", task_id="shell", run_id="run",
+    is_backgrounded=True)
+request = json.loads(sys.stdin.readline())
+emit(type="system", subtype="task_notification", task_id="shell", run_id="run", status="stopped")
+emit(type="control_response", response=dict(request_id=request["request_id"], subtype="success", response={}))
+sys.stdin.readline()
+""", idle_timeout_seconds=0.2)
+        self.send(running, b'{"type":"control_request","request_id":"init","request":{"subtype":"initialize"}}\n')
+        observed = self.frame(running)[2]
+        while b'"task_started"' not in observed:
+            observed += self.frame(running)[2]
+        self.send(running, b'{"type":"control_request","request_id":"stop","request":{"subtype":"stop_task","task_id":"shell"}}\n')
+        observed = self.frame(running)[2]
+        while b'"request_id": "stop", "subtype": "success"' not in observed:
+            observed += self.frame(running)[2]
+        running.stdin.close()
+        self.assertEqual(running.wait(timeout=5), 0)
         self.wait_until(lambda: not (self.record / "sock").exists())
 
     def test_detached_legacy_version_does_not_wait_for_task_callbacks(self):

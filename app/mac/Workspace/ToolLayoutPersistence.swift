@@ -9,17 +9,14 @@ import Combine
     }
     @Published private(set) var layout: ToolWindowLayout
     private let url: URL?
-    private let problemTransport: Transport?
     private let failed: (Error) -> Void
     private var pending: DispatchWorkItem?
     private var canWrite = true
 
-    init(home: URL?, problemTransport: Transport? = nil, failed: @escaping (Error) -> Void) {
+    init(home: URL?, failed: @escaping (Error) -> Void) {
         url = home?.appendingPathComponent("mac-tool-layout.json")
         self.failed = failed
-        self.problemTransport = problemTransport
         if let url, FileManager.default.fileExists(atPath: url.path) {
-            let attempt = ProblemWork.beforeSynchronousOperation(transport: problemTransport)
             var data = try? Data(contentsOf: url)
             var migrated = false
             if let original = data, let upgraded = ToolWindowLayout.migratingFloatingTools(in: original) {
@@ -28,7 +25,7 @@ import Combine
                     if !FileManager.default.fileExists(atPath: backup.path) { try original.write(to: backup, options: .atomic) }
                     data = upgraded
                     migrated = true
-                } catch { ProblemWork.$current.withValue(attempt) { failed(error) } }
+                } catch { failed(error) }
             }
             let file = data.flatMap { try? JSONDecoder().decode(File.self, from: $0) }
             if let file, file.schema == File.schema {
@@ -36,7 +33,7 @@ import Combine
                 if migrated { write() }
             } else {
                 layout = ToolWindowLayout()
-                canWrite = ProblemWork.$current.withValue(attempt) { UnreadableStateFile.replaceWithDefaults(url, report: failed) }
+                canWrite = UnreadableStateFile.replaceWithDefaults(url, report: failed)
             }
         } else {
             layout = ToolWindowLayout()
@@ -64,11 +61,10 @@ import Combine
     private func write() {
         pending = nil
         guard canWrite, let url else { return }
-        let attempt = ProblemWork.beforeSynchronousOperation(transport: problemTransport)
         do {
             try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
             try JSONEncoder().encode(File(tools: layout)).write(to: url, options: .atomic)
-        } catch { ProblemWork.$current.withValue(attempt) { failed(error) } }
+        } catch { failed(error) }
     }
 }
 

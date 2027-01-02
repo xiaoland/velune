@@ -9,12 +9,15 @@ pub struct Operation {
     span: tracing::Span,
     dispatch: tracing::Dispatch,
     generation: Option<Arc<Generation>>,
+    summaries: Arc<crate::operation_summary::Summaries>,
     operation: &'static str,
     pub operation_id: String,
     started: Instant,
     completed: bool,
     measured: bool,
     request_id: Option<String>,
+    conversation_id_sha256: Option<String>,
+    runtime_id: Option<String>,
     http_status: Option<u16>,
     transport: Option<&'static str>,
     failure_class: Option<crate::FailureClass>,
@@ -60,6 +63,8 @@ impl Operation {
         self.started = original.started;
         self.started_event = original.started_event;
         self.request_id = original.request_id.clone();
+        self.conversation_id_sha256 = original.conversation_id_sha256.clone();
+        self.runtime_id = original.runtime_id.clone();
         self.failure_class = original.failure_class;
         self.measured = false;
         self.span.record("velune.operation", self.operation);
@@ -74,6 +79,19 @@ impl Operation {
             self.gateway_transport(transport);
         }
     }
+    pub fn session_identity(&mut self, conversation_id: Option<&str>, runtime_id: Option<&str>) {
+        self.conversation_id_sha256 = conversation_id
+            .filter(|id| !id.is_empty())
+            .map(crate::diagnostic_id);
+        self.runtime_id = runtime_id.filter(|id| !id.is_empty()).map(str::to_owned);
+        if let Some(id) = &self.conversation_id_sha256 {
+            self.span.record("logical_conversation_id_sha256", id);
+        }
+        if let Some(id) = &self.runtime_id {
+            self.span.record("runtime_id", id);
+        }
+    }
+
     pub fn execution_started(&mut self) {
         if self.started_event || self.completed {
             return;
@@ -83,7 +101,8 @@ impl Operation {
             tracing::event!(name: "velune.execution.turn.started", target: "velune_telemetry", tracing::Level::INFO,
             velune.event.name = "velune.execution.turn.started",
             velune.operation = self.operation, velune.operation.id = self.operation_id,
-            velune.request.id = self.request_id.as_deref())
+            velune.request.id = self.request_id.as_deref(),
+            logical_conversation_id_sha256 = self.conversation_id_sha256.as_deref(), runtime_id = self.runtime_id.as_deref(), item_count = 1u64)
         });
     }
     pub fn execution_finished(&mut self, outcome: Outcome) {
@@ -225,22 +244,15 @@ impl Operation {
                 .set_status(opentelemetry::trace::Status::error(""));
         }
         let elapsed = self.started.elapsed().as_secs_f64();
-        let quiet = matches!(
-            self.operation,
-            "bindings.snapshot"
-                | "bindings.snapshot_update"
-                | "bindings.authentication_poll"
-                | "bindings.conversation_activity"
-                | "bindings.quota_alerts"
-                | "bindings.composer_quota"
-                | "bindings.manage_composer_inputs"
-                | "remote.query"
-                | "remote.request"
-                | "remote.query_request"
-        );
+        let summarized = !execution
+            && self.mcp.is_none()
+            && matches!(outcome, Outcome::Success)
+            && self
+                .summaries
+                .record(self.operation, self.started.elapsed());
         if let Some(m) = self.mcp {
             self.run(|| self.mcp_events(m, outcome, elapsed));
-        } else if execution || !quiet || !matches!(outcome, Outcome::Success) {
+        } else if !summarized {
             macro_rules! emit {
                 ($name:literal, $level:expr) => {
                     tracing::event!(name: $name, target: "velune_telemetry", $level,
@@ -249,6 +261,7 @@ impl Operation {
                         velune.outcome = outcome.as_str(), error.type = self.failure_class.map(crate::FailureClass::as_str),
                         velune.correlation.gap = self.gap.map(|gap| gap.as_str()),
                         velune.request.id = self.request_id.as_deref(), velune.operation.duration = elapsed,
+                        logical_conversation_id_sha256 = self.conversation_id_sha256.as_deref(), runtime_id = self.runtime_id.as_deref(), item_count = 1u64,
                         http.response.status_code = self.http_status.map(i64::from),
                         velune.gateway.transport = self.transport)
                 };
@@ -375,6 +388,7 @@ impl ClientTelemetry {
             tracing::info_span!(target: "velune_telemetry", parent: None, "client.operation", otel.name = operation, otel.kind = kind,
                 velune.operation = operation, velune.operation.id = operation_id,
                 velune.outcome = tracing::field::Empty, velune.request.id = tracing::field::Empty,
+                logical_conversation_id_sha256 = tracing::field::Empty, runtime_id = tracing::field::Empty,
                 velune.correlation.gap = tracing::field::Empty, error.type = tracing::field::Empty,
                 http.response.status_code = tracing::field::Empty, velune.gateway.transport = tracing::field::Empty,
                 velune.mcp.tool = tracing::field::Empty,
@@ -390,17 +404,24 @@ impl ClientTelemetry {
             let _ = span.set_parent(parent.extract(remote));
         }
         let carrier = TraceCarrier::from_span(&span);
+        let summaries = generation
+            .as_ref()
+            .map(|g| g.summaries.clone())
+            .unwrap_or_else(|| self.summaries.clone());
         let mut observation = Operation {
             mcp: None,
             span,
             dispatch,
             generation,
+            summaries,
             operation,
             operation_id,
             started: Instant::now(),
             completed: false,
             measured: true,
             request_id: None,
+            conversation_id_sha256: None,
+            runtime_id: None,
             http_status: None,
             transport: None,
             failure_class: None,

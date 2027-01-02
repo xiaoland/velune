@@ -215,6 +215,30 @@ export function projectPiDisplayHistory(sessionManager, sessionEntryToContextMes
   return {entries, messages:entries.flatMap(entry => entry.messages)};
 }
 
+// The native append position is stable even for entries without timestamps.
+export function piContentVersion(manager, history) {
+  const positions = new Map(manager.getEntries().map((entry, index) => [entry.id, index + 1]));
+  let version = null, legacyUnixMs = null;
+  for (const {sourceEntry, messages} of history.entries) {
+    if (sourceEntry.type !== "message") continue;
+    for (const [ordinal, message] of messages.entries()) {
+      if (!["user", "assistant"].includes(message.role)) continue;
+      const content = message.content;
+      const visible = (typeof content === "string" && content.trim()) ||
+        (Array.isArray(content) && content.some(block => (block.type === "text" && block.text?.trim()) || block.type === "image")) ||
+        (message.role === "assistant" && message.stopReason === "error");
+      if (!visible) continue;
+      const timestamp = typeof message.timestamp === "number" ? message.timestamp : Date.parse(sourceEntry.timestamp);
+      if (Number.isFinite(timestamp)) legacyUnixMs = Math.max(legacyUnixMs ?? timestamp, timestamp);
+      const sequence = positions.get(sourceEntry.id);
+      if (sequence != null && (!version || sequence >= version.sequence)) {
+        version = {messageId:entryMessageId(manager, sourceEntry, ordinal), sequence, legacyUnixMs};
+      }
+    }
+  }
+  return version;
+}
+
 // Both inspection and RPC synchronization must describe the very same rows.
 // Offsets count SDK messages, including invisible tool results and checkpoints.
 export function piDisplaySnapshot(manager, {entries}, liveMessages) {

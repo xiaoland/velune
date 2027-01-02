@@ -33,6 +33,7 @@ fn cohub_management_intent_waits_for_other_writes_on_its_target() {
                 conversation_id: id.into(),
                 native_read_state: None,
                 displayed_activity_unix_ms: None,
+                displayed_content_version: None,
             }],
             change: ConversationOrganizationChange::Archive,
         },

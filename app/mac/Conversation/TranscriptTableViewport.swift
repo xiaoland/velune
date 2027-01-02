@@ -5,7 +5,7 @@ import VeluneTranscriptRendering
 
 extension TranscriptTableController {
     func loadOlderNearTop() {
-        guard let scroll, let input, let older = input.olderHistory, older.automatic, older.enabled,
+        guard !previousMessagePending, let scroll, let input, let older = input.olderHistory, older.automatic, older.enabled,
               case .olderHistory = entries.first,
               scroll.contentView.bounds.minY <= scroll.contentView.bounds.height, olderLoadRequest == nil else { return }
         let request = UUID()
@@ -15,7 +15,7 @@ extension TranscriptTableController {
             guard let self, self.olderLoadRequest == request else { return }
             self.olderLoadRequest = nil
             let viewport = scroll.contentView.bounds
-            guard let current = self.input, current.conversationID == conversation,
+            guard !self.previousMessagePending, let current = self.input, current.conversationID == conversation,
                   current.olderHistory == older, viewport.minY <= viewport.height else { return }
             current.loadOlderHistory()
         }
@@ -53,7 +53,7 @@ extension TranscriptTableController {
 
     func scrollToBottom() { setOrigin(offsets.last ?? 0) }
 
-    func scrollTo(_ id: String, alignBottom: Bool = false, offset: CGFloat = TranscriptRowLayout.rowInset - 8) {
+    func scrollTo(_ id: String, alignBottom: Bool = false, offset: CGFloat = TranscriptRowLayout.rowInset - 8, bottomFraction: CGFloat = 1) {
         guard let index = indexByID[id], let scroll else { return }
         dockMotionAnchor = nil
         setFollowing(false)
@@ -79,7 +79,7 @@ extension TranscriptTableController {
             if case .bubble(let frame) = element { return frame.maxY }
             return nil
         }.last ?? target.height
-        let origin = alignBottom ? bottom - scroll.contentView.bounds.height : min(offset, max(0, target.height - 1))
+        let origin = alignBottom ? bottom - scroll.contentView.bounds.height * bottomFraction : min(offset, max(0, target.height - 1))
         setOrigin(offsets[index] + origin)
         materializeVisibleRows()
     }
@@ -122,6 +122,7 @@ extension TranscriptTableController {
         finishTransition()
         let origin = scroll.contentView.bounds.minY
         if origin != lastOrigin {
+            previousMessagePending = false
             lastOrigin = origin
             setFollowing(isAtBottom)
         }
@@ -228,6 +229,7 @@ extension TranscriptTableController {
     }
 
     @objc func liveScrollStarted() {
+        previousMessagePending = false
         dockMotionAnchor = nil
         finishTransition()
     }

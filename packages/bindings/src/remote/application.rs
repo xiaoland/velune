@@ -129,7 +129,12 @@ impl RemoteApplication {
         Ok(())
     }
     pub(crate) fn request(&self, command: Command) -> Result<Response, BindingError> {
-        self.request_reply(command).map(|reply| reply.response)
+        self.request_reply(command).map(|mut reply| {
+            if let Some(host_clock) = reply.host_clock_unix_ms {
+                super::cache_clock::translate(&mut reply.response, host_clock);
+            }
+            reply.response
+        })
     }
     fn request_reply(&self, command: Command) -> Result<ApplicationReply, BindingError> {
         let context = self.context()?;

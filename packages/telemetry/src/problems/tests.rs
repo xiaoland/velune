@@ -253,7 +253,8 @@ fn legacy_cleanup_does_not_dismiss_a_later_backfilled_problem() {
     check_survivors();
     {
         let _lock = crate::local_log::lock_directory(&logs).unwrap();
-        std::fs::remove_file(original).unwrap();
+        assert!(!original.exists());
+        std::fs::remove_file(original.with_extension("jsonl.zlib")).unwrap();
     }
     check_survivors();
     client.shutdown().unwrap();
@@ -270,6 +271,8 @@ fn synthetic_problem(id: &str) -> DiagnosticProblem {
         operation_id: None,
         peer_id: None,
         activity_key: None,
+        runtime_id: None,
+        logical_conversation_id_sha256: None,
         resolved_at_unix_ms: None,
         failure_class: FailureClass::Defect,
         title: None,

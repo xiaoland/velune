@@ -367,24 +367,30 @@ impl NativeSession {
                     total.rate_limits = limits;
                 }
             }
-            "error" => {
-                if let Some(turn) = params["turnId"].as_str()
-                    && Some(turn) == self.turn_id.as_deref()
-                {
-                    // 缺失 willRetry 视为终态详情，不让字段漂移使整条记录失败。
-                    let retrying = params["willRetry"].as_bool().unwrap_or(false);
-                    if retrying && self.codex.retry.native_view == Some(RuntimeRetry::Recovered) {
-                        self.codex.retry.native_reconnects += 1;
-                    }
-                    self.codex.retry.native |= retrying;
-                    self.codex.retry.native_view = retrying.then_some(RuntimeRetry::Native);
-                    let error = project_error(turn, &params["error"], retrying, None)?;
-                    self.codex_error_message(error);
-                    self.data.replace(DataOwner::TurnError);
-                    self.codex.turn_error = Some(params["error"].clone());
-                }
-            }
+            "error" => self.codex_receive_error(params)?,
             _ => {}
+        }
+        Ok(())
+    }
+
+    fn codex_receive_error(&mut self, params: &Value) -> Result<()> {
+        if let Some(turn) = params["turnId"].as_str()
+            && Some(turn) == self.turn_id.as_deref()
+        {
+            // 缺失 willRetry 视为终态详情，不让字段漂移使整条记录失败。
+            let retrying = params["willRetry"].as_bool().unwrap_or(false);
+            if retrying && self.codex.retry.native_view == Some(RuntimeRetry::Recovered) {
+                self.codex.retry.native_reconnects += 1;
+            }
+            if retrying {
+                self.diagnostic_retry("codex_native_retry", None, None, None);
+            }
+            self.codex.retry.native |= retrying;
+            self.codex.retry.native_view = retrying.then_some(RuntimeRetry::Native);
+            let error = project_error(turn, &params["error"], retrying, None)?;
+            self.codex_error_message(error);
+            self.data.replace(DataOwner::TurnError);
+            self.codex.turn_error = Some(params["error"].clone());
         }
         Ok(())
     }

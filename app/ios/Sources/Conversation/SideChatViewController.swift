@@ -69,7 +69,7 @@ final class SideChatViewController: UIViewController, UITextViewDelegate {
     private var submission: Task<Void, Never>?
     private var modelObservation: AnyCancellable?
     private var observationFailed = false
-    private var uncheckedQuestion: (id: String, text: String)?
+    private var uncheckedQuestion: (id: String, text: String, work: ProblemWork?)?
     private var openingFailure: String?
     private var scheduled = false
     var close: (() -> Void)?
@@ -257,6 +257,7 @@ final class SideChatViewController: UIViewController, UITextViewDelegate {
         subscription?.cancel()
         subscription = Task { [weak self, model, client, peer] in
             var watch = model.watch
+            var work = await ProblemStore.shared.begin()
             do {
                 if let current = watch {
                     try await client.application(peer, operation: .conversationRead) {
@@ -264,21 +265,23 @@ final class SideChatViewController: UIViewController, UITextViewDelegate {
                     }
                 }
                 while !Task.isCancelled, let current = watch {
+                    work = await ProblemStore.shared.begin()
                     let notice = try await client.application(peer, operation: .conversationRead) {
                         try $0.awaitChangesWithData(list: nil, composer: nil, conversations: [current], topics: [], waitMs: 2_500)
                     }
+                    ProblemStore.shared.recover(key: "side-chat-read", origin: .conversation(model.target), work: work)
                     guard !Task.isCancelled, let self else { return }
                     let change = notice.conversations.first {
                         $0.runtimeId == current.runtimeId && $0.conversationId == current.conversationId && $0.since == current.since
                     }
-                    if submission == nil, let change, let repair = model.applyChange(change.update, for: current, observation: change.observation) {
+                    if submission == nil, let change, let repair = model.applyChange(change.update, for: current, observation: change.observation, work: work) {
                         await repair()
                     }
                     watch = model.watch ?? current
                 }
             } catch where !Task.isCancelled {
                 self?.observationFailed = true
-                model.report(error, source: "更新侧聊")
+                model.report(error, source: "更新侧聊", work: work, key: "side-chat-read")
             } catch {}
         }
         render()
@@ -300,6 +303,9 @@ final class SideChatViewController: UIViewController, UITextViewDelegate {
         let submissionID = composerSubmissionId(nonce: UUID().uuidString.lowercased())
         model.failure = nil
         submission = Task { [weak self, model, client, peer] in
+            var work: ProblemWork?
+            var key = "side-chat-submission:" + submissionID
+            let origin = AppProblem.Origin.conversation(model.target)
             defer {
                 self?.submission = nil
                 self?.render()
@@ -307,28 +313,37 @@ final class SideChatViewController: UIViewController, UITextViewDelegate {
             do {
                 // An earlier question whose outcome never arrived may already have been sent.
                 if let earlier = self?.uncheckedQuestion {
+                    work = earlier.work
+                    key = "side-chat-submission:" + earlier.id
                     let status = try await self?.conclusion(of: earlier.id)
                     if status == .registered || status == .dispatching {
                         throw ContinuationIssue(detail: L10n.text("发送结果待核对；不会自动重发。"))
                     }
                     self?.uncheckedQuestion = nil
-                    if status == .accepted, earlier.text == turn.text {
-                        self?.acceptQuestion()
-                        return
+                    if status == .accepted {
+                        ProblemStore.shared.recover(key: key, origin: origin, work: work)
+                        if earlier.text == turn.text {
+                            self?.acceptQuestion()
+                            return
+                        }
                     }
                 }
+                work = await ProblemStore.shared.begin()
+                key = "side-chat-submission:" + submissionID
                 do {
                     let result = try await client.application(peer, operation: .send) {
                         try $0.sendSideChat(sideChatId: id, targetRuntimeId: runtime, selection: choice.model,
                                             turn: turn, submissionId: submissionID)
                     }
                     if let snapshot = result.snapshot { model.merge(snapshot) }
+                    ProblemStore.shared.recover(key: key, origin: origin, work: work)
                     self?.acceptQuestion()
                 } catch where !Task.isCancelled {
-                    self?.uncheckedQuestion = (submissionID, turn.text)
+                    self?.uncheckedQuestion = (submissionID, turn.text, work)
                     switch try? await self?.conclusion(of: submissionID) {
                     case .accepted:
                         self?.uncheckedQuestion = nil
+                        ProblemStore.shared.recover(key: key, origin: origin, work: work)
                         self?.acceptQuestion()
                         self?.resubscribe()
                     case .notSent:
@@ -341,7 +356,7 @@ final class SideChatViewController: UIViewController, UITextViewDelegate {
                         throw ContinuationIssue(detail: L10n.text("发送结果待核对；不会自动重发。"))
                     }
                 }
-            } catch where !Task.isCancelled { model.report(error, source: "发送侧聊问题") }
+            } catch where !Task.isCancelled { model.report(error, source: "发送侧聊问题", work: work, key: key) }
             catch {}
         }
         render()

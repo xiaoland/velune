@@ -61,7 +61,7 @@ extension ConversationWindowModel {
     }
 
     static func owning(window: NSWindow?) -> ConversationWindowModel? {
-        guard let window else { return nil }
+        guard let window = ChildPanel.commandWindow(for: window) else { return nil }
         return registry.models.first { $0.window === window }
     }
 

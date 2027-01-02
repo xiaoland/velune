@@ -323,7 +323,11 @@ impl CoreRuntime {
         &mut self,
     ) -> BTreeMap<ExecutionTicket, Result<ExecutionSuccess, RuntimeError>> {
         self.harvest_edited_fork_results();
-        std::mem::take(&mut self.execution_results)
+        let results = std::mem::take(&mut self.execution_results);
+        for (ticket, result) in &results {
+            self.record_wake_completion(*ticket, result);
+        }
+        results
     }
 
     pub(crate) fn has_pending_execution(&self) -> bool {

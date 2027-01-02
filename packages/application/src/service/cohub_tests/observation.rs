@@ -53,6 +53,7 @@ fn conversation_reads_and_organization_check_the_four_source_addresses() {
                     conversation_id: thread(),
                     native_read_state: None,
                     displayed_activity_unix_ms: None,
+                    displayed_content_version: None,
                 }],
                 change: crate::ConversationOrganizationChange::Pin,
             },

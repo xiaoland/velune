@@ -45,6 +45,7 @@ fn external_job_pins_cross_page_boundaries_and_native_unpin_is_not_shadowed() {
                             conversation_id: row.conversation.id.clone(),
                             native_read_state: None,
                             displayed_activity_unix_ms: None,
+                            displayed_content_version: None,
                         })
                         .collect(),
                     change,

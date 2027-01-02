@@ -37,7 +37,10 @@ impl NativeSession {
         later: bool,
     ) -> SendPlan {
         use SendPlan::*;
-        if (!later && self.turn_running()) || self.compacting || self.claude_later_pending() {
+        if (!later && self.turn_running() && !self.claude_independent_turn())
+            || self.compacting
+            || self.claude_later_pending()
+        {
             return Hold {
                 reason: SendHold::Foreground,
             };
@@ -249,7 +252,7 @@ impl NativeSession {
                                 }
                             },
                         )?;
-                        session.claude.applied_model = Some(model.clone());
+                        session.claude_confirm_model(&model);
                         session.native_selection = Some(RuntimeModel {
                             provider_id: None,
                             name: model.clone(),
@@ -331,10 +334,8 @@ impl NativeSession {
         {
             return Err(Error::with_code("请先处理当前运行时请求", "send_held"));
         }
-        if composed_id.is_none()
-            && let Some(snapshot) = &mut self.snapshot
-        {
-            snapshot.executions.begin(ExecutionKind::UserTurn, resuming);
+        if composed_id.is_none() {
+            self.claude_begin_user_execution(resuming);
         }
         self.claude_send_input(input, composed_id, resuming)
     }

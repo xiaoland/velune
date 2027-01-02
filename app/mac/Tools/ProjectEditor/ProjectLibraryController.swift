@@ -16,8 +16,10 @@ import VeluneBindings
     private var suggestions: [ObjectIdentifier: [ProjectSuggestion]] = [:]
     private var selected: String?
     private var rows: [Row] = []
+    private var applyingRows = false
     private var populated = false
     private var loading = false
+    private var catalogRead = LatestRead()
     private var reloadPending = false
     private var watches: [AnyCancellable] = []
     private var editing = false
@@ -142,6 +144,7 @@ import VeluneBindings
         guard isViewLoaded else { return }
         guard !loading else { reloadPending = true; return }
         loading = true
+        let ticket = catalogRead.begin()
         let candidates = hosts
         for host in candidates where host.available && !host.store.isPreview && !host.store.hasExecutionCatalog {
             host.store.refreshExecutionCatalog()
@@ -149,13 +152,15 @@ import VeluneBindings
         Task {
             do {
                 let incoming = try await local.readProjectLibrary()
-                if incoming.revision >= (library?.revision ?? 0) {
-                    library = incoming
-                    form?.receive(incoming)
+                let current = catalogRead.finish(ticket)
+                if current || incoming.revision > (library?.revision ?? 0) {
+                    let snapshot = installLibrary(incoming)
+                    form?.receive(snapshot)
                 }
-                failures[ObjectIdentifier(local)] = nil
             } catch {
-                failures[ObjectIdentifier(local)] = L10n.diagnostic(error.localizedDescription)
+                if catalogRead.finish(ticket) {
+                    failures[ObjectIdentifier(local)] = L10n.diagnostic(error.localizedDescription)
+                }
             }
             populated = true
             if form == nil {
@@ -192,9 +197,12 @@ import VeluneBindings
         }
         rows = projects.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }.map { .project($0) }
         if !suggestionRows.isEmpty { rows += [.heading(L10n.text("建议"))] + suggestionRows }
+        // Row indexes belong to the old snapshot until selection is restored by ID.
+        applyingRows = true
         table.reloadData()
         if let row = rows.firstIndex(where: isSelected) { table.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false) }
         else { table.deselectAll(nil) }
+        applyingRows = false
         minus.isEnabled = !editing && form?.project != nil
         plus.isEnabled = !editing && (form?.project != nil || form == nil)
     }
@@ -208,8 +216,18 @@ import VeluneBindings
         selected = library?.projects.first?.id
     }
 
+    /// The core's revision also orders snapshots carried by write receipts and
+    /// conflict recovery, which can resume after another read on the main actor.
+    @discardableResult private func installLibrary(_ incoming: ProjectLibrary) -> ProjectLibrary {
+        if let library, library.revision > incoming.revision { return library }
+        library = incoming
+        failures[ObjectIdentifier(local)] = nil
+        catalogRead.invalidate()
+        return incoming
+    }
+
     private func accept(_ updated: ProjectLibrary, selecting id: String?) {
-        library = updated
+        installLibrary(updated)
         selected = id
         editing = false
         if selected == nil { selectFirstProject() }
@@ -226,8 +244,11 @@ import VeluneBindings
         }
         install(ProjectFormController(hosts: hosts, local: local, project: project, revision: library.revision,
                                       receivedLibrary: { [weak self] updated in
-            self?.library = updated
-            self?.rebuildRows()
+            guard let self else { return updated }
+            let current = installLibrary(updated)
+            rebuildRows()
+            reload()
+            return current
         }) { [weak self] updated, id, _ in
             self?.accept(updated, selecting: id)
         })
@@ -241,9 +262,10 @@ import VeluneBindings
         detail.subviews.forEach { $0.removeFromSuperview() }
         form = next
         if let next {
-            next.busyChanged = { [weak self] busy in
-                guard let self else { return }
+            next.busyChanged = { [weak self, weak next] busy in
+                guard let self, let next, form === next else { return }
                 editing = busy
+                if !busy, let library { next.receive(library) }
                 rebuildRows()
             }
             addChild(next)
@@ -357,7 +379,7 @@ import VeluneBindings
     }
 
     func tableViewSelectionDidChange(_ notification: Notification) {
-        guard rows.indices.contains(table.selectedRow) else { return }
+        guard !applyingRows, !editing, rows.indices.contains(table.selectedRow) else { return }
         switch rows[table.selectedRow] {
         case .heading, .suggestion: break
         case .project(let project):
@@ -390,10 +412,13 @@ import VeluneBindings
                     revision: library.revision)
                 accept(updated, selecting: id)
             } catch {
+                if let fresh = try? await local.readProjectLibrary() {
+                    let snapshot = installLibrary(fresh)
+                    form?.receive(snapshot)
+                }
                 editing = false
-                if let fresh = try? await local.readProjectLibrary() { self.library = fresh }
                 let message = L10n.diagnostic(error.localizedDescription)
-                if let current { current.showFailure(message) }
+                if let form { form.showFailure(message) }
                 else {
                     failures[ObjectIdentifier(local)] = message
                     showEmpty()
@@ -403,3 +428,9 @@ import VeluneBindings
         }
     }
 }
+
+#if VELUNE_DEV_CHECKS
+extension ProjectLibraryController {
+    func installLibraryForCheck(_ snapshot: ProjectLibrary) -> UInt64 { installLibrary(snapshot).revision }
+}
+#endif

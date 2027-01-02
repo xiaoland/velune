@@ -13,6 +13,7 @@ pub struct AppendCursor {
     boundary: String,
     leaf: String,
     custom: bool,
+    record_count: u64,
 }
 
 #[derive(Serialize, Deserialize)]

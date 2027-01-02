@@ -228,6 +228,24 @@ impl ExecutionTarget {
         .map(|_| ())
     }
 
+    pub(crate) fn claude_other_owner(
+        &self,
+        agent_dir: &Path,
+        native_id: &str,
+        own_pid: u32,
+    ) -> Result<bool> {
+        if self.is_local() {
+            let store = crate::activity::SessionStore {
+                format: crate::activity::SessionFormat::ClaudeCode,
+                agent_dir: agent_dir.to_owned(),
+                sessions: agent_dir.join("projects"),
+            };
+            return Ok(store.claude_other_owner(native_id, own_pid));
+        }
+        let reply = self.remote_request(&json!({"operation":"claude_other_owner","path":agent_dir,"session_id":native_id,"pid":own_pid}))?;
+        serde_json::from_slice(&reply).map_err(|error| Error::new(error.to_string()))
+    }
+
     pub(crate) fn remote_file_revision(&self, path: &Path) -> Result<Option<String>> {
         self.validate_path(path)?;
         let reply = self.remote_request(&json!({"operation":"file_revision", "path":path}))?;

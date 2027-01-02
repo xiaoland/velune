@@ -43,7 +43,7 @@ extension ConversationComposerSession {
     }
 
     private func recoverAssociation(_ recovery: AssociationRecovery, runtime: String) {
-        conversation?.act("完成原生副本关联") {
+        conversation?.act("完成原生副本关联", problemKey: "association:" + recovery.recoveryID) {
             _ = try await self.client.application(self.peer, operation: .conversationWrite) {
                 try $0.recoverContinuationAssociation(runtimeId: runtime, conversationId: recovery.conversationID,
                                                       recoveryId: recovery.recoveryID)
@@ -68,9 +68,10 @@ extension ConversationComposerSession {
             submittingDraft = true
             Task {
                 defer { self.submittingDraft = false }
+                let work = await ProblemStore.shared.begin()
                 do {
                     _ = try await self.client.service { try $0.enqueueOperation(peerId: peerID, title: title, command: command) }
-                } catch { conversation.report(error, source: mode.source); return }
+                } catch { conversation.report(error, source: mode.source, work: work); return }
                 guard self.inputForSubmission == input else { return }
                 self.applyingComposer = true
                 self.draft = ""
@@ -97,7 +98,9 @@ extension ConversationComposerSession {
         clearForSubmission(input)
         if mode == .send || mode == .steer { conversation.scrollToLatest() }
         submittingDraft = true
-        conversation.act(mode.source) {
+        conversation.act(mode.source, problemKey: "submission:" + submissionID, problemOrigin: .device(peer)) {
+            self.pendingSubmission?.problemAttempt = ProblemWork.current?.attempt
+            self.changed()
             defer {
                 if let pending = self.pendingSubmission {
                     self.pendingSubmissionChecks.append(pending)
@@ -117,11 +120,11 @@ extension ConversationComposerSession {
                                             confirmed: confirmed, origin: origin, in: conversation)
             if case .success(let value) = result {
                 conversation.apply(value, requestedAt: origin == nil ? conversation.transcriptVersion : requestedAt)
-                if let receipt = value.continuation { self.noteContinuation(receipt) }
+                if let receipt = value.continuation { self.noteContinuation(receipt, submissionID: submissionID) }
             }
             let createdID = origin == nil ? self.snapshot?.conversation.id : nil
             guard case .success(let value) = result else {
-                self.outgoingMessages.removeAll { $0.id == submissionID }
+                self.outgoingMessages.markUnconfirmed(submissionID)
                 if let pending = self.pendingSubmission {
                     self.pendingSubmissionChecks.append(pending)
                     self.pendingSubmission = nil
@@ -149,6 +152,7 @@ extension ConversationComposerSession {
     private func beginOutgoing(_ input: SubmittedInput, id: String, mode: TurnSubmission.Mode) {
         let current = snapshot
         let shows = mode != .queue && current != nil
+        outgoingMessages.removeAll(where: \.unconfirmed)
         outgoingMessages.append(OutgoingMessage(id: id, content: input.content, snapshot: current,
                                                 showsInTranscript: shows, steering: mode == .steer))
     }
@@ -228,9 +232,10 @@ extension ConversationComposerSession {
         catch { return .failure(error) }
     }
 
-    private func noteContinuation(_ receipt: ContinuationReceipt) {
+    private func noteContinuation(_ receipt: ContinuationReceipt, submissionID: String) {
         if case .accepted(let diagnostic?) = receipt.dispatch {
-            report(ContinuationIssue(detail: diagnostic.message), source: "发送消息")
+            ProblemStore.shared.record(diagnostic, source: "发送消息", context: conversation?.problemContext ?? target.title,
+                                       origin: .device(peer), work: ProblemWork.current, key: "continuation:" + submissionID)
         }
         guard continuationInputFailure(receipt: receipt) != nil else { return }
         if case .pending(_, let recoveryID?, _) = receipt.association {
@@ -294,7 +299,11 @@ extension ConversationComposerSession {
         }
         guard let state = update.state, let receipt = update.submission,
               receipt.status != .registered, receipt.status != .dispatching else { return nil }
+        if receipt.status == .accepted, let attempt = pending.problemAttempt {
+            ProblemStore.shared.recover(key: "submission:" + pending.id, origin: .device(peer), work: ProblemWork(attempt: attempt))
+        }
         pendingSubmissionChecks.removeAll { $0.id == pending.id }
+        outgoingMessages.settleUnconfirmed(pending.id, receipt.status)
         if state.revision >= (inputSync.directoryRevision ?? 0) {
             draftDirectoryEntries = state.drafts
             if !inputSync.pendingContent, let context = composerTargetContext,

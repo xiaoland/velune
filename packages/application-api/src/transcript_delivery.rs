@@ -228,6 +228,9 @@ pub struct ConversationUsage {
     pub cost_complete: bool,
     #[uniffi(default = [])]
     pub rate_limits: Vec<RateLimit>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[uniffi(default = None)]
+    pub prompt_cache: Option<velune_conversation::PromptCache>,
 }
 
 impl ConversationUsage {
@@ -238,9 +241,11 @@ impl ConversationUsage {
                 .filter_map(count)
                 .reduce(|a, b| a.saturating_add(b))
         };
-        let latest = recorded()
-            .rev()
-            .find(|usage| usage.context_tokens.is_some() || usage.context_window.is_some());
+        let latest = recorded().rev().find(|usage| {
+            usage.context_model.is_some()
+                || usage.context_tokens.is_some()
+                || usage.context_window.is_some()
+        });
         let input_tokens = total(velune_conversation::TurnUsage::inclusive_input);
         let cache_read_complete = recorded()
             .filter(|usage| usage.input_tokens.is_some() || usage.output_tokens.is_some())
@@ -252,6 +257,7 @@ impl ConversationUsage {
             unrecorded_turns: ended().filter(|turn| turn.usage.is_none()).count() as u32,
             context_tokens: latest.and_then(|usage| usage.context_tokens),
             context_window: latest.and_then(|usage| usage.context_window),
+            prompt_cache: latest.and_then(|usage| usage.prompt_cache),
             input_tokens,
             cache_read_tokens: total(velune_conversation::TurnUsage::known_cache_read),
             output_tokens,

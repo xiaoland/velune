@@ -51,6 +51,8 @@ jobs:
           python3 scripts/ci-inputs.py "$BASE_SHA" "$GITHUB_OUTPUT"
       - name: Check documentation links
         run: python3 -B scripts/check-doc-links.py
+      - name: Check diagnostic log reports
+        run: python3 -B scripts/check-log-report.py
       - name: Check personal configuration leaks
         run: python3 -B scripts/check-personal-config.py
       - name: Check history operation plan boundary
@@ -123,7 +125,7 @@ jobs:
           for check in pi-background-work pi-subagent-metadata runtime-background-tasks; do
             node "scripts/check-$check.mjs"
           done
-          node --test packages/agent-runtime/tests/scripts/cohub-*.test.mjs
+          node --test packages/agent-runtime/tests/scripts/cohub-*.test.mjs packages/agent-runtime/tests/scripts/pi-read-watermark.test.mjs
           python3 -B -m unittest discover -s tests/acceptance -p 'test_*.py'
       - name: Exercise the Pi SDK against isolated sessions and a loopback model
         run: |

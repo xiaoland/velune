@@ -258,7 +258,7 @@ extension ConversationStore {
         guard case .failure(let error) = result else { return }
         let work = ProblemWork.current
         let device = device
-        outgoing.remove(id)
+        if (error as? TransportError)?.isSubmissionCancelled == true { outgoing.remove(id) } else { outgoing.markUnconfirmed(id) }
         completion(.interrupted(createdConversationID: createdID, reason: .receiptPending))
         device.composerInputs.observeSubmission(id, pending: { [weak device] in
             device?.recordProblem(error, source: L10n.text("发送结果未知"), activityKey: "submission:\(id)", presentWindow: false, conversationID: conversationID, work: work)
@@ -268,10 +268,12 @@ extension ConversationStore {
             switch receipt.status {
             case .accepted:
                 onAccepted?()
+                self?.outgoing.confirm(id)
                 self?.requestProjectionResync()
                 self?.recordAcceptance()
                 device.clearActivityProblem("submission:\(id)", work: work)
             case .notSent:
+                self?.outgoing.remove(id)
                 if (error as? TransportError)?.isSubmissionCancelled != true,
                    !(self?.loadedConversationID == destination && onNotSent?(error) == true) {
                     device.recordProblem(error, source: L10n.text("发送消息"), activityKey: "submission:\(id)",

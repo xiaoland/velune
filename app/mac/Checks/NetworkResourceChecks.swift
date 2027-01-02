@@ -1,5 +1,6 @@
 #if VELUNE_DEV_CHECKS
 import AppKit
+import os
 import VeluneBindings
 
 extension Wave4SettingsCheck {
@@ -88,6 +89,41 @@ extension Wave4SettingsCheck {
         print("PASS 资源库逐来源观察：旧项、首次失败、确认空、不支持、部分刷新反馈")
     }
 
+    static func checkResourceDetailReadRecovery(transport: Transport, summary: ResourceTemplateSummary, body: String) {
+        let selection = LibrarySelection.resource(summary.id)
+        let calls = OSAllocatedUnfairLock(initialState: 0)
+        let library = ResourceLibraryModel(transport: transport) { transport, id in
+            let number = calls.withLock { count in count += 1; return count }
+            if number == 1 { throw TransportError.unavailable }
+            return try transport.readResourceTemplate(id)
+        }
+        func wait(_ message: String, until condition: () -> Bool) {
+            let end = Date().addingTimeInterval(12)
+            while Date() < end && !condition() { RunLoop.main.run(until: Date().addingTimeInterval(0.05)) }
+            require(condition(), "\(message) detail=\(library.detailFailure(selection) ?? "-") catalog=\(library.readFailure ?? "-")")
+        }
+        library.open(selection)
+        require(!library.isReadingDetail(selection), "没有目录时不应抢先读取详情")
+        library.settleCatalog(.success(ResourceCatalog(summaries: [summary])))
+        library.refreshOpenResource(selection)
+        library.open(selection)
+        wait("首次详情读取失败应独立保留") { library.detailFailure(selection) != nil && !library.isRefreshing }
+        require(calls.withLock { $0 } == 1, "同一资源的重复打开发起了多次首读")
+        library.failure = "unrelated write error"
+        library.failure = nil
+        require(library.detailFailure(selection) != nil, "其他操作清除了详情读取失败")
+        library.refreshOpenResource(selection)
+        library.open(selection)
+        wait("目录恢复后应重新读取详情") { library.drafts[selection]?.body == body && !library.isRefreshing }
+        require(calls.withLock { $0 } == 2 && library.detailFailure(selection) == nil, "恢复读取重复或保留了旧错误")
+        library.forget(selection)
+        library.open(selection)
+        library.forget(selection)
+        wait("已撤销的读取应结清") { !library.isWorking }
+        require(library.drafts[selection] == nil && library.detailFailure(selection) == nil, "迟到详情恢复了已经撤销的草稿")
+        print("PASS 资源详情读取：目录前等待、重复选择去重、失败后恢复、撤销后丢弃迟到结果")
+    }
+
     /// Both fixture agents are called Codex and both have the local ID "same".
     /// Drive the real table and target controls, then check the two native homes.
     static func checkNetworkResources(homes: [URL], local: DeviceStore, target: NetworkAgentID,
@@ -123,7 +159,11 @@ extension Wave4SettingsCheck {
             while Date() < end && !condition() { settle(window) }
             settle(window)
             let failures = panel.network.nodes.compactMap { $0.issue ?? $0.library.failure }
-            require(condition(), "\(description) \(failures) \(table.rows.map(\.title))")
+            let detail = panel.children.compactMap { $0 as? ResourceDetailController }.first?.detailStateForCheck ?? "none"
+            require(condition(), "\(description) \(failures) \(table.rows.map(\.title)) " +
+                    "selected=\(table.selection) owner=\(String(describing: navigation.owner)) " +
+                    "selection=\(String(describing: navigation.selection)) detail=\(detail) " +
+                    "scopeButton=\(scopeButton() != nil) scopePanel=\(currentSheet() != nil) attachedSheet=\(window.attachedSheet != nil)")
         }
         func currentSheet() -> ResourceScopePanel? {
             panel.children.flatMap(\.children).compactMap { ($0 as? ResourceTargetsController)?.scopePanel }.first
@@ -533,9 +573,15 @@ extension Wave4SettingsCheck {
         let remoteText = "From the remote library"
         let remote = try! transport.saveResourceTemplate(ResourceTemplate(
             id: "", name: "远端约定", content: .instructions(body: remoteText))).summary
-        expect("另一台设备创建的资源应出现在同一目录") { table.rows.contains { $0.title == remote.name } }
-        table.selectRowIndexes(IndexSet(integer: table.rows.firstIndex { $0.title == remote.name }!), byExtendingSelection: false)
-        expect("切换资源后范围表单不应自动打开") { scopeButton() != nil && currentSheet() == nil }
+        let remoteKey = LibraryResourceKey(peer: target.peer, id: remote.id)
+        let remoteRow = remoteKey.rowID
+        expect("另一台设备创建的资源应出现在同一目录") { table.rows.contains { $0.id == remoteRow } }
+        table.selectRowIndexes(IndexSet(integer: table.rows.firstIndex { $0.id == remoteRow }!), byExtendingSelection: false)
+        expect("切换资源后范围表单不应自动打开") {
+            table.selection == [remoteRow] && navigation.owner == remoteKey.peer && navigation.selection == .resource(remote.id)
+                && panel.children.compactMap { $0 as? ResourceDetailController }.first?.showsResourceForCheck(remoteKey, body: remoteText) == true
+                && scopeButton() != nil && currentSheet() == nil && window.attachedSheet == nil
+        }
         nativeCheckClick(scopeButton())
         expect("远端创建的指令也可选择本机同名代理") { scope(localKey)?.isEnabled == true && range(target) == "未启用" }
         nativeCheckClick(scope(localKey))
@@ -549,6 +595,7 @@ extension Wave4SettingsCheck {
         panel.network.resolve(localRow, .remove)
         expect("解除本机启用后应移除测试指令") { body(0)?.contains(remoteText) != true && range(localKey) == "未启用" }
         finishScope()
+        checkResourceDetailReadRecovery(transport: transport, summary: remote, body: remoteText)
         checkScopeListScrolling(output: output)
         checkSessionResources(localNode, file: files[0], template: id, output: output)
         checkRelatedRules(in: panel.network, resource: item.key, navigator: navigation, nativeFile: files[1], window: window, output: output)

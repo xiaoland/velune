@@ -5,6 +5,7 @@ import VeluneBindings
 struct LibraryResourceKey: Hashable {
     let peer: String?
     let id: String
+    var rowID: String { "resource:\(peer ?? ""):\(id)" }
 }
 
 @MainActor struct LibraryNode {

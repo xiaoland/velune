@@ -14,7 +14,7 @@ import urllib.request
 from pathlib import Path
 
 from build_inputs import MOBILE_BINDINGS
-from remote_build_worker import low_free
+from remote_build_worker import APPLE_START_FREE_BYTES, low_free
 
 ZIG_VERSION = "0.15.2"
 ZIG_HASH = "02aa270f183da276e5b5920b1dac44a63f1a49e55050ebde3aecc9eb82f93239"
@@ -25,13 +25,9 @@ TARGETS = {
 }
 
 
-# A cold Apple compile can consume about 11 GiB, so start with at least 20 GiB.
-APPLE_START_FREE_BYTES = 20 * 1024 ** 3
-
-
 def check_start_space(root):
     if shutil.disk_usage(root).free < APPLE_START_FREE_BYTES:
-        raise RuntimeError("远端 Apple 作业启动需要至少 20 GiB 可用空间，请等待空间恢复")
+        raise RuntimeError(f"远端 Apple 作业启动需要至少 {APPLE_START_FREE_BYTES / 1024 ** 3:g} GiB 可用空间，请等待空间恢复")
 
 
 def check_space(root):

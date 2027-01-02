@@ -213,6 +213,7 @@ def history(path, native_id, runtime_id, sidechain=False, records=None, summary_
     prompt, usages, can_resume = None, {}, False
     executions, execution = [], None
     post_compact_tokens = None
+    cache = ClaudePromptCache()
     compaction = None
     safety_stopped = False
     api_failures = []
@@ -222,6 +223,7 @@ def history(path, native_id, runtime_id, sidechain=False, records=None, summary_
             continue
         if role == "system" and entry.get("subtype") == "compact_boundary":
             post_compact_tokens = (entry.get("compactMetadata") or {}).get("postTokens")
+            cache.compact()
             messages.append({"id": entry["uuid"], "role": "system", "completed": True,
                              "timestamp_unix_ms": timestamp(entry.get("timestamp")),
                              "blocks": [{"kind": "contextCompaction", "text": "上下文已压缩"}]})
@@ -340,6 +342,8 @@ def history(path, native_id, runtime_id, sidechain=False, records=None, summary_
             response_id = entry["message"].get("id")
             if not isinstance(response_id, str) or not response_id:
                 response_id = entry["uuid"]
+            if isinstance(model, str) and not sidechain:
+                cache.observe(model, response_id, usage, timestamp(entry.get("timestamp")))
             if isinstance(usage, dict):
                 usages[response_id] = usage
                 post_compact_tokens = None
@@ -393,11 +397,18 @@ def history(path, native_id, runtime_id, sidechain=False, records=None, summary_
             mode = mode if isinstance(mode, str) else modes.get(entry["uuid"])
             turn = message["turn_settings"] = {"permissionMode": mode} if isinstance(mode, str) else {}
             close_turn(prompt, usages)
+            if usages or post_compact_tokens is not None:
+                cache.apply(prompt)
+            if prompt is not None and isinstance(post_compact_tokens, int):
+                prompt.setdefault("turn_usage", {})["contextTokens"] = post_compact_tokens
+            post_compact_tokens = None
             prompt, usages = message, {}
         messages.append(message)
         if execution is not None:
             execution["message_ids"].append(message["id"])
     close_turn(prompt, usages)
+    if usages or post_compact_tokens is not None:
+        cache.apply(prompt)
     if prompt is not None and isinstance(post_compact_tokens, int):
         prompt.setdefault("turn_usage", {})["contextTokens"] = post_compact_tokens
     cost = next((r for r in reversed(records) if r.get("type") == "cost-state"), None)
@@ -424,8 +435,8 @@ def history(path, native_id, runtime_id, sidechain=False, records=None, summary_
             "firstUserText": first_user_text,
             "entrypoint": next((r["entrypoint"] for r in records if isinstance(r.get("entrypoint"), str)), None),
             "createdAtUnixMs": min(dates) if dates else None, "updatedAtUnixMs": max(dates) if dates else None}
+    overview["nativeActivity"], overview["contentVersion"] = native_activity(chain, records)
     if overview_only:
-        overview["nativeActivity"] = native_activity(chain, records)
         summary_state["first_user"] = first_user is not None
     else:
         overview.update(messages=messages, executions={"records": executions, "current": None}, canResume=can_resume)
@@ -759,7 +770,7 @@ def main():
         if revision == request.get("knownRevision"):
             return {"contractVersion": 1, "nativeId": requested, "unchanged": True}
         detail = history(path, requested, runtime_id, sidechain=bool(agent))
-        overview = {key: detail[key] for key in ("nativeId", "title", "cwd", "createdAtUnixMs", "updatedAtUnixMs", "firstUserText", "entrypoint")}
+        overview = {key: detail[key] for key in ("nativeId", "title", "cwd", "createdAtUnixMs", "updatedAtUnixMs", "firstUserText", "entrypoint", "nativeActivity", "contentVersion")}
         if agent:
             overview = subagent_summary(requested, path, {"nativeId": session, "cwd": detail["cwd"]})
         return {"contractVersion": 1, "history": detail, "summary": overview, "revision": revision}

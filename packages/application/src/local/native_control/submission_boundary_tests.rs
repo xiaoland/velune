@@ -12,6 +12,7 @@ fn history_snapshot() -> ConversationSnapshot {
         updated_at_unix_ms: None,
         cwd: None,
         native_activity: None,
+        content_version: None,
         can_rename: false,
         can_delete: false,
         parent_conversation_id: None,

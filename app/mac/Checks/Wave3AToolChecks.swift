@@ -182,7 +182,7 @@ import VeluneBindings
         checkAlignment(end.height < table.rect(ofRow: 0).height && abs((table.enclosingScrollView?.contentSize.height ?? 0) - end.maxY) <= 3)
     }
 
-    let multiline = ToolTable(label: "大纲")
+    let multiline = ToolTable(label: "工具列表")
     multiline.titleLines = 3
     multiline.usesAutomaticRowHeights = true
     multiline.rowHeight = 30
@@ -190,7 +190,7 @@ import VeluneBindings
                      .init(id: "long", title: String(repeating: "这是需要折行显示的长消息", count: 6), symbol: "checkmark")])
     let preview = NSViewController()
     preview.view = multiline.scrollHost()
-    render("outline-wrapping", preview, width: 230, height: 150) {
+    render("tool-table-wrapping", preview, width: 230, height: 150) {
         for row in multiline.rows.indices {
             let cell = multiline.view(atColumn: 0, row: row, makeIfNecessary: true) as! NSTableCellView
             let icon = cell.subviews.compactMap { $0 as? NSImageView }.first!
@@ -199,15 +199,24 @@ import VeluneBindings
         }
         let short = multiline.rect(ofRow: 0).height
         let long = multiline.rect(ofRow: 1).height
-        checkAlignment(short <= 34 && long > short + 20 && long <= 68, "大纲行高不合适 \(short), \(long)")
+        checkAlignment(short <= 34 && long > short + 20 && long <= 68, "多行工具列表行高不合适 \(short), \(long)")
     }
 
     let outline = ToolContentFactory.make(.outline, window: model, presentation: .popover)
     render("outline", outline, width: 360, height: 380) {
         let table = descendants(outline.view).compactMap { $0 as? ToolTable }.first!
         precondition(table.rows.map(\.id) == tab.store.transcript.userRows.map(\.id) && !table.rows.isEmpty)
-        precondition(table.titleLines == 3 && table.rows[0].title == tab.store.transcript.userRows[0].message.text)
+        precondition(table.titleLines == 1 && table.rows[0].title == tab.store.transcript.userRows[0].message.text)
+        precondition(table.singleClickActivates && table.returnActivates && button(L10n.text("前往"), in: outline) == nil)
+        precondition(!descendants(outline.view).contains { $0.identifier?.rawValue == "tool-popover-subject" })
+        let total = L10n.text("{value} 条用户消息", table.rows.count)
+        precondition(!descendants(outline.view).compactMap { $0 as? NSTextField }.contains { $0.stringValue == total })
+        table.selectRowIndexes([0], byExtendingSelection: false)
+        table.keyDown(with: listCheckKey(table.window!, code: 36, text: "\r"))
+        precondition(tab.outlineNavigation?.id == table.rows[0].id, "去掉底栏后回车仍能跳转到选中消息")
     }
+
+    checkDockOutlineCount(model, tab: tab)
 
     var opened: [LinkedConversationOpening?] = []
     var previewed: [String] = []

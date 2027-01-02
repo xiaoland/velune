@@ -201,9 +201,28 @@ class ClaudeHistory(unittest.TestCase):
             data = records + title
             expected = self.read(data)['summary']
             rows = self.read(data, 'summaries', nativeIds=[SESSION])['sessions']
-            expected['nativeActivity'] = dict(contentAtUnixMs=1797811200000, failure=None)
+            self.assertEqual(expected['nativeActivity'], dict(contentAtUnixMs=1797814800000, failure=None))
             self.assertEqual(rows, [expected])
             self.assertEqual(rows[0]['firstUserText'], '\n\n[Velune 协作消息] fixture')
+
+    def test_read_watermark_ignores_internal_records_after_reply(self):
+        records = [
+            message('u', None, 'question', timestamp='2026-12-21T00:00:00Z'),
+            message('a', 'u', [dict(type='text', text='answer')], 'assistant',
+                    timestamp='2026-12-21T01:00:00Z'),
+            dict(type='api-request', timestamp='2026-12-21T02:00:00Z'),
+            dict(type='host-row', timestamp='2026-12-21T03:00:00Z'),
+            message('tool', 'a', [dict(type='tool_result', tool_use_id='call', content='result')],
+                    timestamp='2026-12-21T04:00:00Z'),
+            dict(type='system', subtype='away_summary', timestamp='2026-12-21T05:00:00Z'),
+        ]
+        shown = self.read(records)['summary']
+        listed = self.read(records, 'summaries', nativeIds=[SESSION])['sessions'][0]
+        self.assertEqual(shown.get('nativeActivity'), listed.get('nativeActivity'))
+        self.assertEqual(shown['nativeActivity']['contentAtUnixMs'], 1797814800000)
+        self.assertEqual(shown['contentVersion'], listed['contentVersion'])
+        self.assertEqual(shown['contentVersion']['messageId'], 'a')
+        self.assertEqual(shown['contentVersion']['sequence'], 2)
 
     def test_summary_uses_the_same_input_evidence_as_the_transcript(self):
         command = '<command-name>/compact</command-name>'
@@ -293,6 +312,43 @@ class ClaudeHistory(unittest.TestCase):
             'u2': {'model': 'second-model'},
         })
 
+    def test_context_model_and_prompt_cache_follow_main_responses(self):
+        def reply(id, parent, model, minute, *, read=0, five=0, hour=0, response=None, **extra):
+            return dict(uuid=id, parentUuid=parent, type='assistant',
+                        timestamp=f'2026-01-01T00:{minute:02d}:00Z', **extra,
+                        message=dict(id=response or id, model=model, content='answer',
+                                     stop_reason='end_turn', usage=dict(input_tokens=10,
+                                         output_tokens=4, cache_read_input_tokens=read,
+                                         cache_creation_input_tokens=five+hour,
+                                         cache_creation=dict(ephemeral_5m_input_tokens=five,
+                                                             ephemeral_1h_input_tokens=hour))))
+        model = 'claude-sonnet-4-5-20250929'
+        records = [message('u', None, 'prompt'),
+                   reply('a', 'u', model, 1, five=10, hour=20, response='r'),
+                   reply('a2', 'a', model, 2, five=10, hour=20, response='r'),
+                   reply('child', 'a2', 'child-model', 3, hour=10, isSidechain=True),
+                   message('u2', 'a2', 'prompt'),
+                   reply('b', 'u2', model, 4, read=20)]
+        def usages(records):
+            return [m['turn_usage'] for m in self.read(records)['history']['messages']
+                    if 'turn_usage' in m]
+        del records[2]['message']['usage']['cache_creation']
+        first, second = usages(records)
+        self.assertEqual(first['cacheWriteTokens'], 30)
+        self.assertEqual(second['contextModel'], model)
+        self.assertEqual(first['promptCache']['ttlSeconds'], 300)
+        self.assertEqual(second['promptCache'], dict(ttlSeconds=300, expiresAtUnixMs=1767226140000))
+        reset = dict(uuid='compact', parentUuid='b', type='system', subtype='compact_boundary',
+                     compactMetadata=dict(postTokens=12, trigger='manual'))
+        compacted = usages(records + [reset, message('summary', 'compact', 'summary', isCompactSummary=True)])
+        self.assertEqual(compacted[-1]['contextTokens'], 12)
+        self.assertIsNone(compacted[-1].get('promptCache'))
+        switched = usages(records + [reply('c', 'b', 'other-model', 5, read=20)])
+        self.assertEqual(switched[-1]['contextModel'], 'other-model')
+        self.assertIsNone(switched[-1].get('promptCache'))
+        hour = usages(records[:1] + [reply('hour', 'u', model, 1, hour=10)])
+        self.assertEqual(hour[-1]['promptCache']['ttlSeconds'], 3600)
+
     def test_settled_usage_uses_a_complete_prompt_in_the_native_tail(self):
         records = [
             message('older', None, 'earlier prompt'),
@@ -379,6 +435,10 @@ class ClaudeHistory(unittest.TestCase):
         self.assertIn('synthetic safety stop reason', str(history['messages'][-1]['blocks']))
         self.assertEqual(history['executions']['records'][0]['outcome'], 'failed')
         self.assertEqual(len(history['executions']['records']), 1)
+        shown = self.read(records)['summary']['contentVersion']
+        listed = self.read(records, 'summaries', nativeIds=[SESSION])['sessions'][0]['contentVersion']
+        self.assertEqual(shown, listed)
+        self.assertEqual((shown['messageId'], shown['sequence']), ('s', 3))
         records.append(dict(uuid='a2', parentUuid='i', type='assistant', message=dict(content='safe answer', stop_reason='end_turn')))
         self.assertEqual(self.read(records)['history']['executions']['records'][0]['outcome'], 'completed')
 

@@ -210,6 +210,7 @@ impl Owner {
                     .map(|items| ApplicationReply {
                         revision,
                         response: Response::RedetectRuntimeExecutable(items),
+                        host_clock_unix_ms: None,
                     })
                     .map_err(Failure::from),
             );

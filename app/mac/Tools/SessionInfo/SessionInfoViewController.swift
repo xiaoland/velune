@@ -23,6 +23,28 @@ private final class SessionInfoFlippedView: NSView {
     private var showsIdentity = false
     private var copiedRow: String?
     private var copiedReset: DispatchWorkItem?
+    private var cacheClock: Task<Void, Never>?
+    private var cacheLabel: (PromptCache, NSTextField)?
+
+    override func viewDidAppear() {
+        super.viewDidAppear()
+        cacheClock?.cancel()
+        cacheClock = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                if let (cache, label) = self?.cacheLabel {
+                    label.stringValue = cache.countdown()
+                    label.setAccessibilityLabel(L10n.text("提示缓存") + "：" + label.stringValue)
+                }
+                try? await Task.sleep(for: .seconds(1))
+            }
+        }
+    }
+
+    override func viewDidDisappear() {
+        super.viewDidDisappear()
+        cacheClock?.cancel()
+        cacheClock = nil
+    }
 
     init(store: ConversationStore, conversationID: String? = nil, preferredWidth: CGFloat = 0, pasteboard: NSPasteboard = .general) {
         self.store = store
@@ -161,6 +183,7 @@ private final class SessionInfoFlippedView: NSView {
         }
         copyButtons = [:]
         copied = [:]
+        cacheLabel = nil
     }
 
     private func add(_ row: SessionInfoRow, label: NSTextField, width: CGFloat, to group: NSStackView) {
@@ -171,9 +194,11 @@ private final class SessionInfoFlippedView: NSView {
         switch row.value {
         case .text(let value): text = value
         case .localized(let value): text = L10n.text(value)
+        case .promptCache(let cache): text = cache.countdown()
         }
         let display = row.id == "location.cwd" && row.copyText != nil ? TargetPathDisplay.path(text) : text
         let value = ToolUI.label(display, lines: 0)
+        if case .promptCache(let cache) = row.value { cacheLabel = (cache, value) }
         if display != text { value.toolTip = text }
         value.isSelectable = row.copyText == nil
         value.setAccessibilityLabel(L10n.text(row.label) + "：" + text)

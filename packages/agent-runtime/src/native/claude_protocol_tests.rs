@@ -705,11 +705,13 @@ fn claude_interrupt_that_ends_the_turn_in_time_does_not_fail_the_connection() {
     let mut f = Fixture::new("ordinary");
     f.poll_until(|session| session.has_pending_requests());
     f.session.cancel().unwrap();
-    f.session.claude.cancel.deadline = Some(Instant::now() + Duration::from_millis(50));
     f.emit(json!({"type":"result","subtype":"error_during_execution","is_error":true,"errors":["aborted"]}));
     f.emit(json!({"type":"system","subtype":"session_state_changed","state":"idle"}));
     f.poll_until(|session| !session.turn_running());
-    std::thread::sleep(Duration::from_millis(80));
+    // Expire whatever deadline is left, instead of racing a short one against the host.
+    if let Some(deadline) = &mut f.session.claude.cancel.deadline {
+        *deadline = Instant::now();
+    }
     f.session.poll().unwrap();
     assert!(!f.session.failed);
 }

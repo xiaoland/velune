@@ -215,6 +215,8 @@ fn claude_task_list_distinguishes_idle_release_from_connection_loss() {
     f.event(json!({"type":"system","subtype":"background_tasks_changed","tasks":[]}));
     f.session.settle(RunState::Idle);
     f.session.claude.session_state = claude::SessionState::Idle;
+    f.session.claude.idle_since =
+        Some(std::time::Instant::now() - claude::wakeups::idle_duration());
     f.session.end_spent_process();
     assert!(f.session.process_ended);
     let empty = f.session.background_tasks().unwrap();

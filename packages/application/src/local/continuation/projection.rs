@@ -199,6 +199,7 @@ impl CoreRuntime {
                 created_at_unix_ms: None,
                 updated_at_unix_ms: None,
                 native_activity: None,
+                content_version: None,
                 can_rename: false,
                 can_delete: false,
                 parent_conversation_id: None,
@@ -334,6 +335,7 @@ impl CoreRuntime {
                     created_at_unix_ms: None,
                     updated_at_unix_ms: None,
                     native_activity: None,
+                    content_version: None,
                     can_rename: false,
                     can_delete: false,
                     parent_conversation_id: None,
@@ -425,6 +427,7 @@ impl CoreRuntime {
             .records
             .extend(projection.executions.records.clone());
         let activity = snapshot.conversation.updated_at_unix_ms;
+        let content_version = snapshot.conversation.content_version.take();
         if index == 0 {
             snapshot.conversation.id = projection.link.id.clone();
             if messages.is_err() {
@@ -437,6 +440,11 @@ impl CoreRuntime {
         }
         snapshot.conversation.updated_at_unix_ms =
             activity.or(snapshot.conversation.updated_at_unix_ms);
+        snapshot.conversation.content_version = if messages.is_ok() {
+            content_version.map(|version| super::display_content_version(index, version))
+        } else {
+            None
+        };
         self.set_management_capabilities(&mut snapshot.conversation);
         snapshot.messages = projection.prefix.clone();
         match messages {

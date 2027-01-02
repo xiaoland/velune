@@ -49,10 +49,13 @@ extension Optional where Wrapped == ResourceSyncState {
             // Pairing the same device again creates a new connection. Keep its drafts.
             model.transport = store.transport
             model.editor = nil
-            model.reloadGeneration += 1
+            model.catalogRead.invalidate()
+            model.detailReads.removeAll()
+            model.catalogObservation = UUID()
             model.queuedRead = false
             model.loadedCatalog = nil
             model.isRefreshing = false
+            model.reloadFeedback.reset()
             model.readFailure = nil
             model.failure = nil
         }
@@ -88,9 +91,25 @@ extension Optional where Wrapped == ResourceSyncState {
     private var editVersions: [LibrarySelection: String] = [:]
     private let queue = DispatchQueue(label: "local.velune.resource-library", qos: .userInitiated)
     private var queuedRead = false
-    private var reloadGeneration = 0
+    private var catalogRead = LatestRead()
+    private var catalogObservation = UUID()
+    private struct DetailRead {
+        var request = LatestRead()
+        var observation: UUID?
+        var failure: String?
+        var requestedRecovery = false
+    }
+    @Published private var detailReads: [LibrarySelection: DetailRead] = [:]
 
-    init(transport: Transport?) { self.transport = transport }
+    func detailFailure(_ selection: LibrarySelection) -> String? { detailReads[selection]?.failure }
+    func isReadingDetail(_ selection: LibrarySelection) -> Bool { detailReads[selection]?.request.current != nil }
+
+    private let readTemplate: @Sendable (Transport, String) throws -> ResourceTemplate
+
+    init(transport: Transport?, readTemplate: @escaping @Sendable (Transport, String) throws -> ResourceTemplate = { try $0.readResourceTemplate($1) }) {
+        self.transport = transport
+        self.readTemplate = readTemplate
+    }
 
     /// A rule opened from this catalog must write against the revision that supplied it.
     func makeRuleEditor() -> ResourceAssemblyModel { ResourceAssemblyModel(transport: editor ?? transport) }
@@ -125,15 +144,14 @@ extension Optional where Wrapped == ResourceSyncState {
         queuedRead = false
         guard let transport else { readFailure = L10n.text("本地核心未配置。"); return }
         if manual { reloadFeedback.begin() }
-        reloadGeneration += 1
-        let generation = reloadGeneration
+        let request = catalogRead.begin()
         let editor = transport.resourceEditor()
         isRefreshing = true
         queue.async { [weak self] in
             if manual { transport.retryOpen() }
             let result = Result { try ResourceCatalog.read(from: editor) }
             DispatchQueue.main.async {
-                guard let self, self.reloadGeneration == generation else { return }
+                guard let self, self.catalogRead.finish(request) else { return }
                 self.isRefreshing = false
                 if case .success = result { self.editor = editor }
                 self.settleCatalog(result)
@@ -146,6 +164,7 @@ extension Optional where Wrapped == ResourceSyncState {
     func settleCatalog(_ result: Result<ResourceCatalog, Error>) {
         switch result {
         case .success(let catalog):
+            catalogObservation = UUID()
             loadedCatalog = catalog
             readFailure = nil
             reloadFeedback.finish(succeeded: !catalog.hasFailures)
@@ -185,26 +204,72 @@ extension Optional where Wrapped == ResourceSyncState {
         invalidJSON[selection] != nil || (drafts[selection] != nil && drafts[selection] != saved[selection])
     }
 
-    func open(_ selection: LibrarySelection) {
+    func open(_ selection: LibrarySelection, retry: Bool = false) {
         guard drafts[selection] == nil else { return }
         switch selection {
         case .newResource(let kind):
             let draft = TemplateDraft(kind: kind)
             drafts[selection] = draft; saved[selection] = draft
         case .resource(let id):
-            editVersions[selection] = catalog.summaries.first { $0.id == id }?.version
-            run({ try $0.readResourceTemplate(id) }, done: { [weak self] template in
-                let draft = TemplateDraft(template)
-                self?.drafts[selection] = draft; self?.saved[selection] = draft
-            })
+            guard let version = catalog.summaries.first(where: { $0.id == id })?.version else { return }
+            var read = detailReads[selection] ?? DetailRead()
+            guard read.request.current == nil, retry || read.observation != catalogObservation else { return }
+            read.observation = catalogObservation
+            guard let transport else {
+                read.failure = L10n.text("本地核心未配置")
+                detailReads[selection] = read
+                return
+            }
+            let ticket = read.request.begin()
+            read.failure = nil
+            detailReads[selection] = read
+            let application = editor ?? transport
+            let readTemplate = readTemplate
+            pendingOperations += 1
+            queue.async { [weak self] in
+                let result = Result { try readTemplate(application, id) }
+                DispatchQueue.main.async {
+                    guard let self else { return }
+                    self.pendingOperations -= 1
+                    self.finishDetailRead(selection, id: id, ticket: ticket, version: version, result: result)
+                }
+            }
         case .native: break
+        }
+    }
+
+    private func finishDetailRead(_ selection: LibrarySelection, id: String, ticket: UUID, version: String,
+                                  result: Result<ResourceTemplate, Error>) {
+        guard var read = detailReads[selection], read.request.finish(ticket) else { return }
+        detailReads[selection] = read
+        guard drafts[selection] == nil, !isDirty(selection),
+              catalog.summaries.first(where: { $0.id == id })?.version == version else { return }
+        switch result {
+        case .success(let template):
+            let draft = TemplateDraft(template)
+            editVersions[selection] = version
+            drafts[selection] = draft; saved[selection] = draft
+            detailReads[selection] = nil
+            reload()
+        case .failure(let error):
+            read.failure = ResourceFailure(error).message
+            // A failed first read gets one recovery observation. Further attempts
+            // require another catalog observation or an explicit retry.
+            let recover = !read.requestedRecovery
+            read.requestedRecovery = true
+            detailReads[selection] = read
+            if recover { reload() }
         }
     }
 
     /// Clean editors follow changes made from another window or node. Keep a
     /// modified draft pinned to its original version until the user reverts it.
     func refreshOpenResource(_ selection: LibrarySelection) {
-        guard !isRefreshing, !isWorking, readFailure == nil, drafts[selection] != nil,
+        if drafts[selection] == nil, case .resource = selection {
+            open(selection)
+            return
+        }
+        guard !isRefreshing, !isWorking, readFailure == nil,
               !isDirty(selection), changedElsewhere(selection),
               case .resource(let id) = selection, catalog.summaries.contains(where: { $0.id == id }) else { return }
         forget(selection)
@@ -228,6 +293,7 @@ extension Optional where Wrapped == ResourceSyncState {
     }
 
     func forget(_ selection: LibrarySelection) {
+        detailReads[selection] = nil
         editVersions[selection] = nil
         drafts[selection] = nil
         saved[selection] = nil

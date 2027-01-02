@@ -693,6 +693,12 @@ final class ComposerBarView: UIView, UITextViewDelegate {
 extension ComposerBarView {
     var acceptanceInput: ComposerTextView { textView }
 
+    func acceptanceSend() -> Bool {
+        guard send.isEnabled, !send.isHidden, send.window != nil else { return false }
+        send.sendActions(for: .touchUpInside)
+        return true
+    }
+
     func acceptanceNoticeAlignment() -> (notice: CGFloat, editor: CGFloat) {
         let oldMessage = message.text
         let oldNoticeHidden = notice.isHidden

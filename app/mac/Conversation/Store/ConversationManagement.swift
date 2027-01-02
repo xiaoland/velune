@@ -12,7 +12,8 @@ extension ConversationStore {
         guard canManageConversations, !targets.isEmpty, let transport else { return }
         let references = targets.map { target in
             ConversationReference(runtimeId: target.runtimeID, conversationId: target.id, nativeReadState: target.nativeReadState,
-                                  displayedActivityUnixMs: change == .markRead && target.nativeReadState == nil ? target.updatedAtUnixMs : nil)
+                                  displayedActivityUnixMs: change == .markRead && target.nativeReadState == nil && target.contentVersion == nil ? target.updatedAtUnixMs : nil,
+                                  displayedContentVersion: change == .markRead ? target.contentVersion : nil)
         }
         device.manageConversations(source: L10n.text("整理会话"), ids: Set(targets.map(\.id)), operation: {
             try transport.organizeConversations(references, change)

@@ -401,7 +401,8 @@ impl ClientTelemetry {
             let retained = files
                 .iter()
                 .filter_map(|(path, _)| {
-                    path.file_name()
+                    crate::local_log::logical_log_path(path)
+                        .file_name()
                         .map(|name| name.to_string_lossy().into_owned())
                 })
                 .collect();

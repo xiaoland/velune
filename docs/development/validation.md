@@ -8,7 +8,8 @@
 | 本地配置与开发环境 | `python3 -B scripts/check-personal-config.py` |
 | 自有源码、测试或夹具 | 安装 `ast-grep` 后运行 `python3 -B scripts/check-source-size.py` |
 | [客户端文案与译文](../../CONTRIBUTING.md#客户端翻译) | `python3 -B scripts/check-client-i18n.py`。检查翻译后能否区分资源类别，用户输入、导入内容和已有规则名保留原文 |
-| 客户端显示核心状态或失败 | `python3 -B scripts/check-client-judgments.py`。拦下客户端新增的错误码解读和运行状态判断。已有的登记在 [client-judgments.json](../../scripts/client-judgments.json)，移入核心后同步改小，不增加登记。同一脚本要求 Mac 的 hover 一律用 `HoverTracking`：手写监听区在滚动时会留下 hover 状态 |
+| 客户端显示核心状态或失败 | `python3 -B scripts/check-client-judgments.py`。拦下客户端新增的错误码解读和运行状态判断。已有的登记在 [client-judgments.json](../../scripts/client-judgments.json)，移入核心后同步改小，不增加登记。同一脚本要求 Mac 的 hover 一律用 `HoverTracking`：手写监听区在滚动时会留下 hover 状态；禁止打开 `NSTextTable.collapsesBorders`，边框归各个单元格所有 |
+| 运行日志与故障发现 | [交付日志检查](#交付日志检查) · `python3 -B scripts/check-log-report.py` |
 | Rust、执行流程或依赖 | [Rust 验证](#rust-验证) · [执行边界](#执行边界) · [依赖治理](#依赖治理) |
 | 原生客户端 | [三端验收场景](native-clients.md) · [界面状态](#界面状态) · [图标对齐](#图标对齐) · [iPad 与 iPhone 真机](#ipad-与-iphone-真机验收) |
 | 正文 Markdown | [共享语法、复制与查找](#正文-markdown) |
@@ -17,13 +18,26 @@
 
 合成验证使用隔离状态和虚构凭据。真实账户、支付信息、会话历史、设备和公网联调须有对应授权。只使用必要的数据与请求，证据、提交和公开报告须脱敏。历史编辑在私有副本上验证，关闭后重新打开核对。恢复原件前确认[数据归属与降级条件](../deployment/data-recovery.md)。
 
+## 交付日志检查
+
+每批交付前后，使用获授权实例的相同运行场景和可比较的时间窗口，运行[日志报告](../../scripts/log-report.py)。报告只读日志目录，可读取旧 JSONL 与轮转归档，不输出错误详情或会话正文。例如在工作树的临时目录保存两次报告：
+
+```sh
+python3 -B scripts/log-report.py <首次日志目录> --json > .work/log-before.json
+python3 -B scripts/log-report.py <验收日志目录> --previous .work/log-before.json --json > .work/log-after.json
+```
+
+可用 `--since`、`--until` 指定带时区的 ISO 8601 时间，报告显示实际覆盖时段、磁盘字节数、损坏行/分片、各事件占比、失败分类和重复项、慢步骤、加权耗时分位数、异常退出、重试、提醒响应证据。对比按实际覆盖小时数归一化频次，耗时比较 p95 和最大值。新增或变差的项交付前先定位处理，无法随本批交付解决的登记原因、证据和后续工作。旧版本缺少事件字段或记录不足时，在结论中写清覆盖限制。
+
+默认提醒观测窗口为十分钟，可用 `--response-minutes` 调整。期间观察到精确关联的结果可结算提醒；窗口未结束的计入待观察，出现同会话但无法关联的轮次计入待复查。进程退出、提醒没有回应或缺少日志本身都是排查线索，结合原生状态判断实际故障。诊断事件和容量约定见[运行日志容量与事件](../deployment/diagnostics.md#运行日志容量与事件)。
+
 ## 正文 Markdown
 
 - 三端共用 [Rust 的分隔符规则](../../packages/markdown/src/lib.rs)。Comrak 确定中日韩文字旁配对的星号和删除线；纯 ASCII 原样交给客户端原有的 CommonMark 解析器。客户端仍负责本地解析其他语法、呈现和交互，不应另写分隔符判断。
 - 准备结果只交给渲染解析器。解析后、渲染或提取查找文本前，移除 Rust 返回的临时标记，且只处理普通文本节点。整条复制、存储与同步始终用原文；不得删除原文自带的零宽字符，也不得替换代码和链接地址。iPad 的独立块随其列表与引用层级一起测量和布局。
 - 客户端不自动请求正文 Markdown 里的图片地址，避免把代理输出中的会话信息带到外部。iPad 将替代文字显示为链接；有外层链接时用外层目标，否则才使用图片地址。真实消息附件不受这条正文规则影响。
 - 在[共享样例](../../packages/test-support/fixtures/transcript-markdown.json)增加有唯一 `id` 的 `source`、期望 `text` 和实际出现的 `strong`、`emphasis`、`strike`、`code`、`links` 数组。不要填渲染器内部标记。覆盖一条应生效和一条不应生效的相邻语法；易受影响的代码字面量、链接目标与嵌套块应同时检查。
-- Mac 用 `scripts/admit python3 -B scripts/check-macos-composer.py file-links --offline` 检查隔离开发包的 AppKit 输出。iPad 用 `scripts/admit python3 -B scripts/check-ios-markdown-model.py` 检查真实 Swift 解析和模型，用 `agent-build bash scripts/check-ios-transcript-text.sh` 检查 UIKit 测量与复制。Android 用 `scripts/admit app/android/gradlew -p app/android :app:testDebugUnitTest` 检查 CommonMark JVM 输出和查找文本。iPad 模型和 Android JVM 检查用宿主 Rust 进程取准备结果，不加载面向设备编译的库。
+- Mac 用 `scripts/admit python3 -B scripts/check-macos-composer.py file-links --offline` 检查隔离开发包的 AppKit 输出；用 `scripts/admit python3 -B scripts/check-macos-composer.py markdown-table --offline` 把表格与分隔线、引用、列表及相邻表格的组合真实绘制到位图。iPad 用 `scripts/admit python3 -B scripts/check-ios-markdown-model.py` 检查真实 Swift 解析和模型，用 `agent-build bash scripts/check-ios-transcript-text.sh` 检查 UIKit 测量与复制。Android 用 `scripts/admit app/android/gradlew -p app/android :app:testDebugUnitTest` 检查 CommonMark JVM 输出和查找文本。iPad 模型和 Android JVM 检查用宿主 Rust 进程取准备结果，不加载面向设备编译的库。
 
 ## Rust 验证
 
@@ -37,6 +51,10 @@ scripts/admit cargo test --locked --workspace --doc
 - 单独复现时把 `--workspace` 换成 `-p <包名>`，用 `-E 'test(名称)'` 过滤。只跑忽略的用例时加 `--run-ignored only`，先核对用例需要的环境与授权。超时、并发组和 CI 输出见 [nextest 配置](../../.config/nextest.toml)。
 - Linux 不覆盖 macOS 专属用例。在 Mac 上用 `VELUNE_REMOTE_BUILD_HOST=local scripts/admit cargo test --locked -p <包名> <过滤词>` 补测。
 - 缺少 nextest 时用 `scripts/admit cargo test --locked --workspace --no-fail-fast --lib --tests` 跑库和集成测试，再运行上面的文档测试。
+
+### owner 读取与文件观察
+
+运行 `cargo test -p velune-application --lib owner_stalls_eval -- --nocapture`（遵守宿主构建权限，可通过 `scripts/admit` 远端运行）。Eval 使用隔离的合成会话，注入两秒的慢历史索引读取，检查独立轻命令在 50 ms 内返回。文件事件匹配分别对一个及 32 个目标统计 owner 路径解析次数。冷历史读取连续 100 次超时检查真实 worker 尝试、共用问题记录的归约和源恢复后的读取。此处的文件事件 Eval 只约束路径解析开销，完整的 Changes 投影及交付仍须单独测量。
 
 ## 执行边界
 
@@ -55,6 +73,8 @@ Claude 原生预交的适配器回归运行 `scripts/admit cargo test --locked -
 执行 `scripts/admit cargo test --locked -p velune-application --test runtime_contract`。只复现[追加输入](../../packages/application/tests/runtime_contract/input.rs)时在命令末尾加 `c08_`。接入其他代理时，先用它的原生事件走通支持的场景，再核对[分叉和交接](rust-interfaces.md#执行归属和分叉)。
 
 Claude 后台任务回归运行 `scripts/admit cargo test --locked -p velune-agent-runtime -p velune-application --lib background_tasks` 和 `python3 -B scripts/check-claude-history.py`。实时库存与 JSONL 按 Claude 原生任务 ID 合并；控制仍核对实时运行身份。Monitor 在实时库存里是 `local_bash`，从 `Monitor` 工具回执区分；MCP 的 `mcp_task` 可能靠关联的工具回执与 `<task-notification>` 恢复，不能把普通 MCP 调用当后台任务。停止通知可能缺席：用同一 `TaskStop` 调用指向同一 Shell 的成功回执结算，失败回执不结算。检查重复通知、长历史分批续读（保留旧运行中的任务，修好坏行后清除提示）、进程消失后状态未知，以及输出取末尾完整行且路径不能指向其他会话或越过链接。验收时打开同一会话的后台任务面板和代理面板，核对列表没有重复的任务或子代理。
+
+原生唤醒另运行 `scripts/admit cargo test --locked -p velune-agent-runtime --lib wakeups`、`python3 -B packages/agent-runtime/tests/test_remote_bootstrap.py` 及 `node --test services/cloudflare-sandbox/container/claude-wakeups.test.mjs`。覆盖后台任务不同结束状态、无任务库存的主动新轮次、空闲回收、外部续写、用户环境覆盖、通知未答退出和已登记定时任务。[应用层唤醒契约](../../packages/application/tests/runtime_contract/claude_wakeups.rs) 使用按测试资源目录注入的短空闲期限，核对真实连接复用、到期退出、原会话恢复、取消和失败释放，以及有工作或待答通知与定时提醒时不回收。共享策略位于 `packages/agent-runtime/resources/remote_bootstrap/claude_wakeup_policy.json`；Cloudflare 启动帧携带这份策略，客机 supervisor 内嵌同一文件。
 
 | 操作 | 核对结果 |
 | --- | --- |
@@ -126,6 +146,7 @@ Mac 在[隔离开发包](../deployment/development.md#apple-开发构建)上用 
 | 要复现的故障 | 检查名 | 关键操作和结果 |
 | --- | --- | --- |
 | 文字裁切或阅读位置跳变 | `transcript`、`shell-motion` | 移除再挂载、等高更新、缩小再放大。在同一坐标系比较正文和视口 |
+| 自动已读因目录滞后或切页停滞 | `mark-read-common` | 在真实前台窗口打开两个独立会话，后台标未读再反复切页。核对未变化的正文、目录追赶期间的显示回执以及后来回复的未读状态 |
 | 面板挡住输入或焦点错位 | `palette-ime`、`list-reveal`、`workspace` | 在最小窗口下打开再撤去面板，交替用键盘和鼠标，核对实际编辑器和两侧草稿 |
 | Esc、补全或发送作用于错误窗口 | `composer-controls`、`composer-group-presentation`、`composer-slash` | 切换共享输入区，核对正文、附件、执行目标和[斜杠补全](../prd/composing.md#斜杠补全)的替换范围 |
 | 工具栏和布局不一致 | `appkit-bootstrap`、`sidebar-toolbar`、`shell-motion` | 移动工具、切换编辑区，核对菜单、视图和保存的布局 |
@@ -208,3 +229,13 @@ Android 消息操作用[同一轮的控件树与原始截图](native-clients.md#
 - 用 `enable` 选择启用的配对设备，`group` 切换分组。对照 `ui.sidebarSections`、`listGroups` 和逐设备的 `listActivity` 检查分组、分叉和运行中数量。
 - `attach` 生成测试图片或文件，`attachments` 读取已加载消息中的附件。`find` 定位匹配项。`edit` 和 `fork` 可以直接提交修改或创建会话，只在隔离副本中执行。用 `selftest` 检查合成数据下的转录合并、草稿和布局恢复。
 - 用 `reads` 对比历史页和完整会话的读取耗时，`lists` 对比索引预览和完整列表，`publishes` 统计观察对象的更新次数。比较 Markdown 渲染时，用同一 Debug 构建分别带 `--markdown-lab=swiftui` 和 `--markdown-lab=uikit` 启动，在相同窗口宽度和文字大小下比较首次滚动与后续往返。
+
+### iPad 端到端流程
+
+[独立 macOS CI](../../.github/workflows/e2e-ios.yml) 在目标为 main 的 PR、手动触发和 `ci/e2e-ios` 分支推送时执行。使用真实 Debug iPad App、宿主 Python 绑定和 Codex 0.166.0，本机 Responses 服务回放[独立夹具](../../tests/acceptance/fixtures/ios_flow1.json)。当前夹具的短文本待真实脱敏样本替换。`exchanges` 可保存逐次 Responses SSE 的 `events` 数组，包含多段文本和工具调用；`reply_texts` 记录期望的完整文本块，当前仅有一次模型请求。
+
+CI 的单命令入口为 `python3 -B tests/acceptance/ios_flow1_ci.py --app <Debug 模拟器 App> --bindings <宿主 Python 绑定目录> --codex <真实 Codex 可执行文件> --scratch <私有目录> --output <公开证据目录>`。每个场景使用新模拟器和空宿主 HOME，分别验证完整回复、截断回复和拒不批准配对。公开产物仅包含经过字段筛选的状态、宿主诊断及 App 截图。原始状态、请求文件、邀请码和进程日志均留在私有临时目录。
+
+用 `scripts/ios-acceptance.py launch/run --simulator <UDID>` 选择已经启动的模拟器；真机的 `devices/deploy/launch/run` 调用方式照旧。`send` 步骤通过当前界面的发送按钮触发，`dump.model.transcript` 来自已安装的完整消息缓存，`dump.ui.panes` 记录可见行。通过状态、截图（macOS Vision OCR 核对完整输入与回复）、宿主快照和模型请求次数共同判定。
+
+对已部署并以 `--acceptance` 启动的专用空数据真机，可用 `tests/acceptance/ios_flow1.py --device <UDID> --app-id <独立 Bundle ID> --bind <宿主可达局域网 IP>:0`，另传同样的 `--bindings`、`--codex`、`--scratch` 与 `--output`。Linux 可用 `--binding-controller` 代替设备，验证宿主配对和真实 Codex 链路；该模式不验证 iPad 界面。`--fault partial` 和 `--fault unapproved` 分别要求流程以非零状态退出。

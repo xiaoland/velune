@@ -33,8 +33,11 @@ impl Owner {
         let revision = self.revision;
         let worker_reply = reply.clone();
         let result = self.configuration_worker.schedule(Box::new(move || {
-            let _ =
-                worker_reply.send(read().map(|response| ApplicationReply { revision, response }));
+            let _ = worker_reply.send(read().map(|response| ApplicationReply {
+                revision,
+                response,
+                host_clock_unix_ms: None,
+            }));
         }));
         if let Err(error) = result {
             let _ = reply.send(Err(Failure::new(

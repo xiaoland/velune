@@ -9,15 +9,21 @@ def assistant_activity(entry):
     if (entry.get("isSynthetic") or entry.get("is_synthetic")
             or (isinstance(model, str) and model.startswith("<"))):
         return None
-    if any(block.get("type") == "text" and block.get("text") for block in claude_native_blocks(entry)):
+    content = (entry.get("message") or {}).get("content")
+    if (isinstance(content, str) and content.strip()) or any((block.get("type") == "text" and block.get("text"))
+           or (block.get("type") == "tool_use" and block.get("name") == "AskUserQuestion")
+           for block in claude_native_blocks(entry)):
         return "content"
     if any(block.get("type") in ("thinking", "tool_use") for block in claude_native_blocks(entry)):
         return "progress"
     return None
 
 
-def native_activity(branch, records, previous=None):
+def native_activity(branch, records, previous=None, previous_version=None, offset=0):
     activity = dict(previous or {"contentAtUnixMs": None, "failure": None})
+    positions = {id(row): offset + index for index, row in enumerate(records, 1)}
+    by_uuid = {row["uuid"]: positions[id(row)] for row in records if isinstance(row.get("uuid"), str)}
+    version = previous_version
     for entry, event in claude_events(branch, records):
         if event in ("prompt", "steer"):
             content = (entry.get("message") or {}).get("content")
@@ -25,8 +31,12 @@ def native_activity(branch, records, previous=None):
                     or any(b.get("type") in ("text", "image") for b in claude_native_blocks(entry))):
                 continue
             kind = "content"
-        elif event == "assistant" and entry.get("_activity"):
-            kind = entry["_activity"]
+        elif event == "runtime" and isinstance(entry.get("refusedMessageId"), str):
+            kind = "failure"
+        elif event == "assistant":
+            kind = entry.get("_activity") if "_activity" in entry else assistant_activity(entry)
+            if kind is None:
+                continue
         else:
             continue
         at = timestamp(entry.get("timestamp"))
@@ -34,15 +44,21 @@ def native_activity(branch, records, previous=None):
             activity["failure"] = {"eventId": entry["uuid"], "occurredAtUnixMs": at}
         else:
             activity["failure"] = None
+        if kind in ("content", "failure"):
             if kind == "content" and at is not None:
                 activity["contentAtUnixMs"] = max(activity["contentAtUnixMs"] or at, at)
-    return activity
+            sequence = by_uuid.get(entry.get("_journal_uuid", entry.get("uuid")))
+            if sequence is not None and (version is None or sequence > version["sequence"]):
+                version = dict(messageId=entry["uuid"], sequence=sequence,
+                               legacyUnixMs=max((value for value in (activity["contentAtUnixMs"], at, (version or {}).get("legacyUnixMs")) if value is not None), default=None))
+    return activity, version
 
 
 def summary_records(file):
     # The active branch is known only at EOF. Keep the evidence needed to
     # identify inputs, without retaining tool I/O, reasoning or image data.
-    keys = ("type", "uuid", "parentUuid", "isSidechain", "cwd", "timestamp")
+    keys = ("type", "uuid", "parentUuid", "isSidechain", "cwd", "timestamp",
+            "isMeta", "isCompactSummary", "refusedMessageId", "promptId", "origin")
     for entry in journal_records(file):
         kind = entry.get("type")
         if ((isinstance(kind, str) and kind in TITLE_FIELDS) or entry.get("subtype") == "compact_boundary"
@@ -103,7 +119,7 @@ def latest_title(records, kind):
 
 def extend_summary(path, native_id, records, seed):
     cursor, previous = seed["cursor"], seed["summary"]
-    if previous.get("nativeActivity") is None:
+    if previous.get("nativeActivity") is None or "recordCount" not in cursor:
         return None
     leaf = last_leaf(records) or cursor["leaf"]
     edges = {row["uuid"]: row for row in records
@@ -134,15 +150,17 @@ def extend_summary(path, native_id, records, seed):
     dates = [previous.get("createdAtUnixMs"), previous.get("updatedAtUnixMs")]
     dates.extend(timestamp(row.get("timestamp")) for row in records)
     dates = [date for date in dates if date is not None]
+    activity, version = native_activity(branch[::-1], records, previous.get("nativeActivity"),
+                                        previous.get("contentVersion"), cursor["recordCount"])
     summary = {
         "nativeId": native_id,
         "title": {"source": "native", "text": title} if title else previous["title"],
         "cwd": session_cwd(([{"cwd": cwd}] if cwd else []) + records, os.path.basename(os.path.dirname(path))),
         "createdAtUnixMs": min(dates) if dates else None,
         "updatedAtUnixMs": max(dates) if dates else None,
-        "nativeActivity": native_activity(branch[::-1], records, previous.get("nativeActivity")),
+        "nativeActivity": activity, "contentVersion": version,
     }
-    return summary, leaf, bool(custom or cursor["custom"])
+    return summary, leaf, bool(custom or cursor["custom"]), cursor["recordCount"] + len(records)
 
 
 def through_boundary(file, size):
@@ -170,10 +188,11 @@ def observed_summary(path, native_id, runtime_id, seed=None):
             file.seek(cursor["size"])
             extended = extend_summary(path, native_id, list(summary_records(through_boundary(file, size))), seed)
         if extended:
-            item, leaf, custom = extended
+            item, leaf, custom, record_count = extended
         else:
             file.seek(0)
             records = list(summary_records(through_boundary(file, size)))
+            record_count = len(records)
             state = {}
             item = history(path, native_id, runtime_id, records=records, summary_state=state)
             leaf = last_leaf(records) if state.get("first_user") else None
@@ -186,7 +205,7 @@ def observed_summary(path, native_id, runtime_id, seed=None):
             observation["revision"] = revision
             if boundary:
                 observation["cursor"] = dict(device=device, inode=inode, size=size,
-                                             boundary=boundary, leaf=leaf, custom=custom)
+                                             boundary=boundary, leaf=leaf, custom=custom, recordCount=record_count)
         return item, observation
 
 

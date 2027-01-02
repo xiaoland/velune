@@ -6,9 +6,11 @@
 
 涉及真实账户或历史时遵守[数据与凭据约定](docs/development/validation.md#数据与凭据)。
 
-根目录的 `tasks/`、`.work/`、`.personal/` 和 `tmp/` 仅供本地使用。需要共享的结论写入对应文档，可复用的回归检查放入测试目录。
+个人任务通过 SVC 的项目本地设置管理。先用 `svc local show --json` 查看绑定，再用 `svc local add --json` 从标准输入追加声明。配套脚本放在返回的配置目录中，任务参数用 `@local/` 引用。关联工作树共用配置，任务默认在所选工作树运行。用 `svc run --list --json` 查看任务，自动化使用列表中的 `local:` 全名。
 
-项目规则应当适用于其他贡献者与电脑。个人路径、设备、主机和授权写入被忽略的 `.svc.env.local` 或 `AGENTS.local.md`。旧的 `svc.local.json` 也仅限本地。提交前可运行 `python3 -B scripts/check-personal-config.py`。该检查在 PR 中自动运行，扫描当前工作树，不能替代对暂存差异的审阅。
+项目规则应当适用于其他贡献者与电脑。个人路径、设备、主机和授权写入被忽略的 `.svc.env.local` 或 `AGENTS.local.md`。根目录的 `tasks/`、`.work/` 和 `tmp/` 仅供本地使用。需要共享的结论写入对应文档，可复用的回归检查放入测试目录。
+
+提交前可运行 `python3 -B scripts/check-personal-config.py`。该检查在 PR 中自动运行，扫描当前工作树，不能替代对暂存差异的审阅。
 
 ## 更新文档
 

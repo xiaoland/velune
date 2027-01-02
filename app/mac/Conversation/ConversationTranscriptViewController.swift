@@ -3,14 +3,17 @@ import Combine
 import VeluneBindings
 import VeluneTranscriptModel
 
-@MainActor final class ConversationTranscriptViewController: NSViewController {
+@MainActor final class ConversationTranscriptViewController: NSViewController, NSPopoverDelegate {
     private let tab: ConversationTab
     private weak var windowModel: ConversationWindowModel?
     private let findBar = TranscriptFindBar()
-    private let bottomButton = NSButton()
+    private let navigation = TranscriptNavigationControls(frame: .zero)
+    private var floatingOutline: NSPopover?
+    private var outlineConversation: String?
     private var changes = Set<AnyCancellable>()
     private var transcriptView: NSScrollView?
     private var viewportObservation: AnyCancellable?
+    private var navigationObservation: AnyCancellable?
     private var placeholder: NSView?
     private var bottomTrailing: NSLayoutConstraint?
     private var showsTranscript = false
@@ -58,16 +61,14 @@ import VeluneTranscriptModel
         }
         view = root
 
-        bottomButton.image = NSImage(systemSymbolName: "arrow.down", accessibilityDescription: L10n.text("回到底部"))
-        bottomButton.bezelStyle = .rounded
-        bottomButton.controlSize = .large
-        bottomButton.toolTip = L10n.text("回到底部")
-        bottomButton.setAccessibilityLabel(L10n.text("回到底部"))
-        bottomButton.target = self
-        bottomButton.action = #selector(goToBottom)
-        bottomButton.translatesAutoresizingMaskIntoConstraints = false
-        root.addSubview(bottomButton)
-        let trailing = bottomButton.trailingAnchor.constraint(equalTo: root.trailingAnchor)
+        navigation.bottom.target = self
+        navigation.bottom.action = #selector(performBottomNavigation)
+        navigation.bottom.presentationChanged = { [weak self] in self?.updateNavigation() }
+        navigation.outline.target = self
+        navigation.outline.action = #selector(showOutline)
+        navigation.translatesAutoresizingMaskIntoConstraints = false
+        root.addSubview(navigation)
+        let trailing = navigation.trailingAnchor.constraint(equalTo: root.trailingAnchor)
         bottomTrailing = trailing
 
         findBar.isHidden = true
@@ -75,7 +76,7 @@ import VeluneTranscriptModel
         root.addSubview(findBar)
         NSLayoutConstraint.activate([
             trailing,
-            bottomButton.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: -16),
+            navigation.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: -16),
             findBar.topAnchor.constraint(equalTo: root.topAnchor, constant: 8),
             findBar.centerXAnchor.constraint(equalTo: root.centerXAnchor),
             findBar.widthAnchor.constraint(lessThanOrEqualTo: root.widthAnchor, constant: -16),
@@ -100,11 +101,14 @@ import VeluneTranscriptModel
         tab.$outlineCollapsed.dropFirst().sink { [weak self] _ in self?.scheduleRefresh() }.store(in: &changes)
         tab.$outlineNavigation.dropFirst().sink { [weak self] _ in self?.scheduleRefresh() }.store(in: &changes)
         tab.$scrollRequest.dropFirst().sink { [weak self] _ in self?.scheduleRefresh() }.store(in: &changes)
-        tab.reading.$following.removeDuplicates().sink { [weak self] in self?.showFollowing($0) }.store(in: &changes)
         AppearancePreferences.shared.$values.sink { [weak self] in self?.findBar.apply(appearance: $0) }.store(in: &changes)
         NotificationCenter.default.publisher(for: NSScroller.preferredScrollerStyleDidChangeNotification)
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in self?.updateScrollerInset() }.store(in: &changes)
+
+        NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in self?.updateNavigation() }.store(in: &changes)
 
         updateScrollerInset()
         if let placeholder { mountUnderlays(placeholder) }
@@ -147,23 +151,28 @@ import VeluneTranscriptModel
                     .compactMap { ($0.object as? NSClipView)?.frame.width }
                     .removeDuplicates()
                     .sink { [weak self] _ in self?.parent?.view.needsLayout = true }
+                navigationObservation = NotificationCenter.default.publisher(for: NSView.boundsDidChangeNotification, object: scroll.contentView)
+                    .receive(on: DispatchQueue.main)
+                    .sink { [weak self] _ in self?.updateNavigation() }
                 refreshTranscript()
             }
         } else if let scroll = transcriptView {
             tab.reading.table.viewRemoved()
             if scroll.superview === view { scroll.removeFromSuperview() }
             viewportObservation = nil
+            navigationObservation = nil
+            floatingOutline?.performClose(nil)
             transcriptView = nil
             lastApplied = nil
             lastContentItems = []
         }
-        showFollowing(tab.reading.following)
+        updateNavigation()
     }
 
     private func mountUnderlays(_ content: NSView) {
         content.frame = view.bounds
         content.autoresizingMask = [.width, .height]
-        view.addSubview(content, positioned: .below, relativeTo: bottomButton)
+        view.addSubview(content, positioned: .below, relativeTo: navigation)
     }
 
     private func scheduleRefresh() {
@@ -178,6 +187,7 @@ import VeluneTranscriptModel
     }
 
     private func refreshTranscript() {
+        defer { updateNavigation() }
         guard transcriptView?.superview === view else { return }
         let store = tab.store
         let model = store.transcript
@@ -204,7 +214,10 @@ import VeluneTranscriptModel
                                 bottomRequest: reading.bottomRequest, jump: tab.outlineNavigation,
                                 olderHistory: store.olderHistory, latestHistoryRefresh: store.latestHistoryRefresh,
                                 displayedRead: candidate?.reference, displayedReadLocation: location)
-        guard next != lastApplied else { return }
+        guard next != lastApplied else {
+            reading.table.observeDisplayedRead()
+            return
+        }
         if lastApplied?.conversationID != next.conversationID ||
             lastApplied?.revision != next.revision || lastApplied?.outlineCollapsed != next.outlineCollapsed {
             lastContentItems = model.items(for: next.outlineCollapsed ? .outline : .conversation)
@@ -288,8 +301,20 @@ import VeluneTranscriptModel
         }
     }
 
-    private func showFollowing(_ following: Bool) {
-        bottomButton.isHidden = transcriptView == nil || following
+    private var bottomNavigation: TranscriptBottomNavigation {
+        TranscriptBottomNavigation.state(running: tab.store.tabIsRunning, atBottom: tab.reading.table.isAtBottom,
+            hovered: navigation.bottom.hovered || view.window?.firstResponder === navigation.bottom)
+    }
+
+    private func updateNavigation() {
+        guard isViewLoaded else { return }
+        let store = tab.store
+        navigation.isHidden = transcriptView == nil || store.pendingConversationID != nil
+            || (lastContentItems.isEmpty && store.transcript.previews.isEmpty)
+        if navigation.isHidden || outlineConversation != store.loadedConversationID {
+            floatingOutline?.performClose(nil)
+        }
+        navigation.apply(bottomNavigation, canGoPrevious: tab.reading.table.canGoToPreviousMessage)
     }
 
     private func updateScrollerInset() {
@@ -297,9 +322,44 @@ import VeluneTranscriptModel
         bottomTrailing?.constant = -16 - width
     }
 
-    @objc private func goToBottom() {
-        tab.reading.bottomRequest &+= 1
-        refreshTranscript()
+    @objc private func performBottomNavigation() {
+        switch bottomNavigation.action {
+        case .bottom:
+            tab.reading.bottomRequest &+= 1
+            refreshTranscript()
+        case .previousMessage:
+            tab.reading.table.goToPreviousMessage()
+            updateNavigation()
+        }
+    }
+
+    @objc private func showOutline() {
+        if floatingOutline?.isShown == true { floatingOutline?.performClose(nil); return }
+        guard let windowModel, navigation.window != nil else { return }
+        let popover = NSPopover()
+        popover.behavior = .transient
+        popover.delegate = self
+        popover.animates = !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        let controller = OutlineController(window: windowModel, tab: tab, inPopover: true, sidebar: false) { [weak popover] in
+            popover?.performClose(nil)
+        }
+        controller.preferredContentSize = NSSize(width: 360, height: 320)
+        popover.contentViewController = controller
+        popover.contentSize = controller.preferredContentSize
+        outlineConversation = tab.store.loadedConversationID
+        floatingOutline = popover
+        popover.show(relativeTo: navigation.outline.bounds, of: navigation.outline, preferredEdge: .maxY)
+    }
+
+    func popoverWillClose(_ notification: Notification) {
+        guard let popover = notification.object as? NSPopover, popover === floatingOutline else { return }
+        (popover.contentViewController as? OutlineController)?.stopAutomaticLoading()
+    }
+
+    func popoverDidClose(_ notification: Notification) {
+        guard let popover = notification.object as? NSPopover, popover === floatingOutline else { return }
+        floatingOutline = nil
+        outlineConversation = nil
     }
 
     private func refreshFind() {

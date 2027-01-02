@@ -473,9 +473,11 @@ class ConversationModel(
         }
     }
 
+    internal fun markOutgoingUnconfirmed(id: String) = mutableState.update { it.markOutgoingUnconfirmed(id) }
+
     internal fun acceptOutgoing(result: SnapshotResult?, requestedFrom: DeliveredSnapshot?) {
         val accepted = if (result?.submissionReceipt is SubmissionReceipt.Queued) null else
-            mutableState.value.outgoing?.copy(acknowledged = true, submittedMessageId = result?.submittedMessageId)
+            mutableState.value.outgoing?.copy(acknowledged = true, unconfirmed = false, submittedMessageId = result?.submittedMessageId)
         val incoming = result?.snapshot
         if (incoming != null) {
             merge(incoming, requestedFrom, accepted, justAcknowledged = true)

@@ -67,16 +67,18 @@ import VeluneBindings
         changes.watch(store)
         observation = changes
         save.observeFeedback(saveFeedback)
-        library.open(selection)
+        if isNew { library.open(selection) }
         render()
     }
 
     func reveal(_ agent: NetworkAgentID) {
+        guard navigator.owner == store.peerID, navigator.selection == selection else { return }
         if let targets, form != nil { targets.reveal(agent) }
         else { pendingAgent = agent }
     }
 
     private func render() {
+        guard navigator.owner == store.peerID, navigator.selection == selection else { return }
         library.refreshOpenResource(selection)
         let draft = library.drafts[selection]
         let dirty = library.isDirty(selection)
@@ -96,17 +98,18 @@ import VeluneBindings
         status.stringValue = library.failure ?? (invalid ? L10n.text("请修正 JSON 后再保存。") : isNew && dirty ? consequence : "")
         if let targets, targets.usesScopeSheet { targets.view.isHidden = draft == nil }
         guard let draft else {
-            if rendered != nil || pane.subviews.isEmpty || renderedFailure != library.failure {
-                renderedFailure = library.failure
+            let detailFailure = library.detailFailure(selection)
+            if rendered != nil || pane.subviews.isEmpty || renderedFailure != detailFailure {
+                renderedFailure = detailFailure
                 rendered = nil
                 form?.removeFromParent()
                 form = nil
                 if let targets, !targets.usesScopeSheet, targets.isViewLoaded { targets.view.removeFromSuperview() }
                 let empty: NSView
-                if let failure = library.failure {
-                    empty = ReadFailureView(title: L10n.text("无法读取资源"), detail: failure, retryDisabled: library.isWorking) { [weak self] in
+                if let failure = detailFailure {
+                    empty = ReadFailureView(title: L10n.text("无法读取资源"), detail: failure, retryDisabled: library.isReadingDetail(selection)) { [weak self] in
                         guard let self else { return }
-                        library.open(selection)
+                        library.open(selection, retry: true)
                     }
                 } else {
                     empty = ToolUI.label(L10n.text("正在读取资源…"), secondary: true)
@@ -181,3 +184,20 @@ import VeluneBindings
         }
     }
 }
+
+#if VELUNE_DEV_CHECKS
+extension ResourceDetailController {
+    func showsResourceForCheck(_ key: LibraryResourceKey, body: String) -> Bool {
+        store.peerID == key.peer && selection == .resource(key.id) && form != nil && rendered?.body == body
+    }
+
+    var detailStateForCheck: String {
+        let phase: String
+        if form != nil { phase = "mounted" }
+        else if library.isReadingDetail(selection) { phase = "reading" }
+        else if let failure = library.detailFailure(selection) { phase = "failed(\(failure))" }
+        else { phase = "waiting" }
+        return "peer=\(String(describing: store.peerID)) selection=\(selection) phase=\(phase)"
+    }
+}
+#endif

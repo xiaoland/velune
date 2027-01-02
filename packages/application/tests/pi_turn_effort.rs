@@ -290,6 +290,7 @@ fn real_pi_sdk_native_history_survives_a_cold_core_without_requests() {
                 conversation_id: id.clone(),
                 native_read_state: None,
                 displayed_activity_unix_ms: None,
+                displayed_content_version: None,
             }],
             change: ConversationOrganizationChange::Pin,
         },

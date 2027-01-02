@@ -26,6 +26,7 @@ import app.velune.bindings.application.ConversationStatusGroup
 import app.velune.bindings.application.ConversationActivityStatus
 import app.velune.bindings.application.ListedConversation
 import app.velune.bindings.conversation.ConversationSummary
+import app.velune.bindings.conversation.ContentVersion
 import app.velune.bindings.conversation.ConversationTitle
 import app.velune.bindings.conversation.NativeReadState
 import app.velune.bindings.conversation.MessageRole
@@ -597,14 +598,13 @@ class SessionBrowserTest {
     }
 
     @Test
-    fun marksOnlyAVisibleReceiptAndRetriesFailuresOnTheNextObservation() = runBlocking {
+    fun marksOnlyAVisibleReceiptOncePerVersion() = runBlocking {
         val receipt = NativeReadState("read", "observed-version", true)
         val summary = listed("read").conversation.copy(nativeReadState = receipt)
-        val reference = checkNotNull(displayedReadReference(summary, browsingHistory = true, listedUnread = false))
+        val reference = checkNotNull(displayedReadReference(summary))
         assertEquals(receipt, reference.nativeReadState)
-        assertNull(displayedReadReference(summary.copy(parentConversationId = "parent"), false, true))
-        assertNull(displayedReadReference(summary.copy(nativeReadState = null), true, true))
-        assertEquals(10L, displayedReadReference(summary.copy(nativeReadState = null), false, true)?.displayedActivityUnixMs)
+        assertNull(displayedReadReference(summary.copy(parentConversationId = "parent")))
+        assertEquals(10L, displayedReadReference(summary.copy(nativeReadState = null))?.displayedActivityUnixMs)
         val read = DisplayedConversationRead()
         val attempts = mutableListOf<ConversationReference>()
         val writer: suspend (ConversationReference) -> Failure? = {
@@ -617,7 +617,7 @@ class SessionBrowserTest {
         read.acknowledge(reference, visible = true, writer)
         read.acknowledge(reference, visible = true, writer)
         read.acknowledge(reference, visible = true, writer)
-        assertEquals(listOf(reference, reference), attempts)
+        assertEquals(listOf(reference), attempts)
     }
 
     @Test
@@ -653,19 +653,20 @@ class SessionBrowserTest {
         ))
         val older = row("older")
         val latest = row("latest")
-        assertEquals(setOf(latest.key), displayedReadRows(listOf(older, latest), "latest", native = false))
-        assertTrue(displayedReadRows(listOf(older), "latest", native = false).isEmpty())
-        assertEquals(setOf(latest.key), displayedReadRows(listOf(older, latest), "latest", native = true))
+        assertEquals(setOf(latest.key), displayedReadRows(listOf(older, latest), "latest"))
+        assertTrue(displayedReadRows(listOf(older), "latest").isEmpty())
         val work = TranscriptEntry.Work("work", listOf(latest.value.message), null, false, null)
         val folded = TranscriptRow.WorkHeader(work, open = false)
         val expanded = folded.copy(open = true)
         val step = TranscriptRow.WorkStep(work.key, latest.value.message, first = true)
-        assertEquals(setOf(folded.key), displayedReadRows(listOf(older, folded), "latest", native = false))
-        assertEquals(setOf(step.key), displayedReadRows(listOf(older, expanded, step), "latest", native = false))
-        assertTrue(displayedReadRows(listOf(older, expanded), "latest", native = false).isEmpty())
+        assertEquals(setOf(folded.key), displayedReadRows(listOf(older, folded), "latest"))
+        assertEquals(setOf(step.key), displayedReadRows(listOf(older, expanded, step), "latest"))
+        assertTrue(displayedReadRows(listOf(older, expanded), "latest").isEmpty())
 
-        val reference = checkNotNull(displayedReadReference(listed("read").conversation, false, true))
-        val next = reference.copy(displayedActivityUnixMs = 20L)
+        val version = ContentVersion(messageId = "older", segment = 0u, sequence = 2uL, legacyUnixMs = null)
+        val reference = checkNotNull(displayedReadReference(listed("read").conversation.copy(contentVersion = version)))
+        assertNull(reference.displayedActivityUnixMs)
+        val next = reference.copy(displayedContentVersion = version.copy(messageId = "latest", sequence = 6uL))
         val read = DisplayedConversationRead()
         val attempts = mutableListOf<ConversationReference>()
         val writer: suspend (ConversationReference) -> Failure? = {

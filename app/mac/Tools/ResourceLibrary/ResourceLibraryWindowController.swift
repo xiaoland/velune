@@ -5,6 +5,7 @@ import VeluneBindings
     let network: NetworkResources
     let navigator: ResourceLibraryNavigator
     private var displayedOwner: DeviceStore?
+    private var displayedLibrary: ResourceLibraryModel?
     private let categories = ResourceLibraryWindowController.categoryTable()
     private let split = NSSplitViewController()
     private let detailPane = NSView()
@@ -162,6 +163,7 @@ import VeluneBindings
         categoryItem.minimumThickness = 185
         categoryItem.maximumThickness = 205
         categoryItem.preferredThicknessFraction = 0.18
+        list.userSelected = { [weak self] in self?.pendingReveal = nil }
         let entries = NSSplitViewItem(viewController: list)
         entries.minimumThickness = 210
         entries.maximumThickness = 320
@@ -220,6 +222,7 @@ import VeluneBindings
             GitLibraryController(source: node, dismiss: dismiss) { [weak self] item in
                 guard let self else { return }
                 network.publish(.init(peer: nil, id: item.id))
+                pendingReveal = nil
                 navigator.kind = item.kind
                 list.search.stringValue = ""
                 navigator.select(.resource(item.id), on: nil)
@@ -253,9 +256,7 @@ import VeluneBindings
         let key = LibraryResourceKey(peer: navigator.owner, id: id)
         guard !resources.contains(where: { $0.key == key }) else { return }
         let source = network.node(key.peer)
-        let library = source?.library ?? displayedOwner.flatMap {
-            $0.peerID == key.peer ? ResourceLibraryModel.shared(for: $0) : nil
-        }
+        let library = source?.library ?? (displayedOwner?.peerID == key.peer ? displayedLibrary : nil)
         guard library?.isDirty(.resource(id)) != true else { return }
         let origin = library?.catalog.summaries.first(where: { $0.id == id })?.origin ??
             (source?.node.id ?? key.peer).map { ResourceOrigin(deviceId: $0, templateId: id) }
@@ -296,20 +297,22 @@ import VeluneBindings
         }
         guard let source = network.node(navigator.owner) else {
             if let previous = displayedOwner, previous.peerID == navigator.owner, let displayed,
-               ResourceLibraryModel.shared(for: previous).isDirty(displayed) { return }
+               displayed == navigator.selection, displayedLibrary?.isDirty(displayed) == true { return }
             let empty = NSView()
             ToolUI.center(ToolUI.label(L10n.text("请先连接资源的来源节点。"), secondary: true), in: empty)
             detail?.removeFromParent()
             detail = nil
             displayedOwner = nil
+            displayedLibrary = nil
             ToolUI.replace(detailPane, with: empty)
             return
         }
         let store = source.store
         let library = source.library
         let selection = navigator.selection
-        guard displayedOwner !== store || displayed != selection || detailPane.subviews.isEmpty || (selection == nil && displayedKind != navigator.kind) else { return }
+        guard displayedOwner !== store || displayedLibrary !== library || displayed != selection || detailPane.subviews.isEmpty || (selection == nil && displayedKind != navigator.kind) else { return }
         displayedOwner = store
+        displayedLibrary = library
         displayed = selection
         displayedKind = navigator.kind
         detail?.removeFromParent()

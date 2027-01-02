@@ -1,5 +1,6 @@
 package app.velune.android
 
+import java.util.logging.Logger
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -11,7 +12,6 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.withFrameNanos
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
-import app.velune.bindings.BindingException
 import app.velune.bindings.application.ConversationReference
 import app.velune.bindings.application.Failure
 import app.velune.bindings.conversation.ConversationSummary
@@ -20,12 +20,11 @@ import kotlinx.coroutines.flow.first
 
 internal fun displayedReadReference(
     summary: ConversationSummary?,
-    browsingHistory: Boolean,
-    listedUnread: Boolean,
 ): ConversationReference? {
     if (summary == null || summary.parentConversationId != null) return null
-    val unread = summary.nativeReadState?.unread ?: (!browsingHistory && listedUnread && summary.updatedAtUnixMs != null)
-    return summary.browserReference(observed = true).takeIf { unread }
+    return summary.browserReference(observed = true).takeIf {
+        it.nativeReadState != null || it.displayedContentVersion != null || it.displayedActivityUnixMs != null
+    }
 }
 
 internal data class DisplayedRowFrame(val key: Any, val offset: Int, val size: Int)
@@ -51,27 +50,20 @@ internal class DisplayedConversationRead {
         write: suspend (ConversationReference) -> Failure?,
     ) {
         if (!visible || reference == acknowledged) return
-        val code = try {
+        acknowledged = reference
+        try {
             val failure = write(reference)
-            if (failure == null) {
-                acknowledged = reference
-                return
-            }
-            failure.code
+            if (failure != null) Logger.getLogger("VeluneRead").warning("conversation=${reference.conversationId} version=${reference.displayedContentVersion?.sequence} reason=${failure.code}")
         } catch (error: CancellationException) {
+            if (acknowledged == reference) acknowledged = null
             throw error
-        } catch (error: BindingException.Diagnostic) {
-            error.code
-        } catch (_: Exception) {
-            return
-        }
-        if (code == "displayed_activity_conflict" || code == "read_state_conflict" || code == "runtime_operation_indeterminate") {
-            acknowledged = reference
+        } catch (error: Exception) {
+            Logger.getLogger("VeluneRead").warning("conversation=${reference.conversationId} version=${reference.displayedContentVersion?.sequence} reason=${error.javaClass.simpleName}")
         }
     }
 }
 
-internal fun displayedReadRows(rows: List<TranscriptRow>, latestMessageId: String?, native: Boolean): Set<String> {
+internal fun displayedReadRows(rows: List<TranscriptRow>, latestMessageId: String?): Set<String> {
     val mainRow = rows.filterIsInstance<TranscriptRow.Message>().firstOrNull { it.value.message.id == latestMessageId }
     val key = mainRow?.key ?: rows.firstOrNull { row ->
         when (row) {
@@ -88,6 +80,7 @@ internal fun displayedReadRows(rows: List<TranscriptRow>, latestMessageId: Strin
 internal fun AcknowledgeDisplayedTranscript(
     list: LazyListState,
     rows: List<TranscriptRow>,
+    conversationId: String?,
     reference: ConversationReference?,
     latestMessageId: String?,
     interrupted: Boolean,
@@ -95,10 +88,9 @@ internal fun AcknowledgeDisplayedTranscript(
 ) {
     val lifecycle by LocalLifecycleOwner.current.lifecycle.currentStateFlow.collectAsState()
     val currentWrite by rememberUpdatedState(write)
-    val acknowledged = remember { DisplayedConversationRead() }
+    val acknowledged = remember(conversationId) { DisplayedConversationRead() }
     val resumed = lifecycle.isAtLeast(Lifecycle.State.RESUMED)
-    val native = reference?.nativeReadState != null
-    val rowKeys = remember(rows, latestMessageId, native) { displayedReadRows(rows, latestMessageId, native) }
+    val rowKeys = remember(rows, latestMessageId) { displayedReadRows(rows, latestMessageId) }
     fun bodyVisible(): Boolean = list.layoutInfo.run {
         displayedEndVisible(
             visibleItemsInfo.map { DisplayedRowFrame(it.key, it.offset, it.size) },

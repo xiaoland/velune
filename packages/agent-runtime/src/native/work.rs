@@ -11,7 +11,10 @@ impl NativeSession {
             || self.dependencies.is_some()
             || self.rpc.has_pending_writes()
             || self.codex.commands.pending()
-            || (!self.failed && !self.process_ended && self.claude.task_notifications.pending())
+            || (!self.failed
+                && !self.process_ended
+                && (self.claude.task_notifications.pending()
+                    || self.claude.work_probe_capable && self.claude.task_refresh.is_some()))
     }
 
     pub fn work(&self) -> Result<Retained<Vec<BackgroundTask>>> {
@@ -116,12 +119,14 @@ impl NativeSession {
             NativeKind::ClaudeCode => {
                 !self.failed
                     && !self.process_ended
-                    && self.claude.task_infos.values().any(|task| {
-                        matches!(
-                            task.status,
-                            BackgroundTaskStatus::Running | BackgroundTaskStatus::Stopping
-                        )
-                    })
+                    && (self.claude.scheduled_work
+                        || self.claude.unreported_work
+                        || self.claude.task_infos.values().any(|task| {
+                            matches!(
+                                task.status,
+                                BackgroundTaskStatus::Running | BackgroundTaskStatus::Stopping
+                            )
+                        }))
             }
             NativeKind::DeepSeek => false,
         }

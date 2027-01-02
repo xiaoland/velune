@@ -7,6 +7,7 @@ struct PendingComposerSubmission: Codable {
     var ownerID: String
     var conversationID: String?
     var original: ComposerInput
+    var problemAttempt: UInt64? = nil
 
     var registration: ComposerSubmissionRegistration {
         .init(submissionId: id, context: conversationID.map { .conversation(ownerId: ownerID, conversationId: $0) } ?? .newConversation,
@@ -207,6 +208,10 @@ struct WindowRestoration {
         if let peer = route.peer { recent.filter = peer }
         initial.listIntent = route.inheritedList.flatMap { try? JSONDecoder().decode(WindowListIntent.self, from: $0) }
             ?? recent
+        func finish(_ error: Error? = nil) {
+            guard route.peer != "preview" else { return }
+            ProblemStore.shared.finishSynchronous(key: "window-restore:" + route.id, source: "恢复窗口", context: route.id, error: error)
+        }
         do {
             let restoration = Self(defaults: defaults, key: key)
             if let value = defaults.object(forKey: key) {
@@ -216,14 +221,17 @@ struct WindowRestoration {
                     record.listIntent = recent
                 }
                 if let entry = record.namedWindow { record.namedWindow = restoration.namedRecord(entry.id)?.namedWindow }
+                finish()
                 return (record, restoration)
             }
             if let id = route.namedWindow, let record = restoration.namedRecord(id) {
+                finish()
                 return (record, restoration)
             }
             if let move = handoff() {
                 try restoration.save(move.record)
                 move.detachFromSource()
+                finish()
                 return (move.record, restoration)
             }
             return (initial, restoration)
@@ -231,8 +239,7 @@ struct WindowRestoration {
             // Keep the unreadable bytes aside and go on saving, so one bad record
             // costs one restore instead of every later one.
             defaults.set(defaults.object(forKey: key), forKey: "workspace.unreadable." + route.id)
-            ProblemStore.shared.record(L10n.text("上次的窗口内容无法读取，已另存备份。这次从空窗口开始，之后会照常保存。{value}", error.localizedDescription),
-                                       source: "恢复窗口", context: route.id)
+            finish(MobileError.rejected(L10n.text("上次的窗口内容无法读取，已另存备份。这次从空窗口开始，之后会照常保存。{value}", error.localizedDescription)))
             return (initial, Self(defaults: defaults, key: key))
         }
     }

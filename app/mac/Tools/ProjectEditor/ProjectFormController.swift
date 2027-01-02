@@ -11,7 +11,7 @@ import VeluneBindings
     private let hosts: [ProjectHost]
     private let seed: ProjectLocationSeed?
     private let preferred: DeviceStore?
-    private let receivedLibrary: ((ProjectLibrary) -> Void)?
+    private let receivedLibrary: ((ProjectLibrary) -> ProjectLibrary)?
     private let saved: Saved
 
     private let name = NSTextField()
@@ -44,7 +44,7 @@ import VeluneBindings
     }
 
     init(hosts: [ProjectHost], local: DeviceStore, project: UserProject, revision: UInt64,
-         receivedLibrary: @escaping (ProjectLibrary) -> Void, saved: @escaping Saved) {
+         receivedLibrary: @escaping (ProjectLibrary) -> ProjectLibrary, saved: @escaping Saved) {
         self.hosts = hosts
         self.local = local
         self.project = project
@@ -154,10 +154,16 @@ import VeluneBindings
     }
 
     func receive(_ snapshot: ProjectLibrary) {
-        guard !busy, let project, let revision, snapshot.revision > revision else { return }
+        guard !busy, let project, let revision,
+              snapshot.revision > max(revision, changedProject?.revision ?? 0) else { return }
         let updated = snapshot.projects.first { $0.id == project.id }
         guard updated != project else {
             self.revision = snapshot.revision
+            if changedProject != nil {
+                changedProject = nil
+                failure.isHidden = true
+                updateControls()
+            }
             return
         }
         let dirty = trimmedName != project.name || (match.state == .on) != project.matchClues
@@ -347,12 +353,12 @@ import VeluneBindings
                 showFailure(L10n.diagnostic(error.localizedDescription))
                 if let attemptedRevision, let fresh = try? await local.readProjectLibrary(),
                    fresh.revision != attemptedRevision {
-                    receivedLibrary?(fresh)
-                    if let project, fresh.projects.first(where: { $0.id == project.id }) != project {
-                        changedProject = fresh
+                    let latest = receivedLibrary?(fresh) ?? fresh
+                    if let project, latest.projects.first(where: { $0.id == project.id }) != project {
+                        changedProject = latest
                         showFailure(L10n.text("项目已在别处更新。载入最新版本后再编辑。"))
                     } else {
-                        revision = fresh.revision
+                        revision = latest.revision
                     }
                 }
             }

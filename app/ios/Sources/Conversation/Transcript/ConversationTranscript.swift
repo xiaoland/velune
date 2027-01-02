@@ -3,7 +3,8 @@ import Foundation
 extension ConversationSummary {
     func organizationReference(markingRead: Bool) -> ConversationReference {
         ConversationReference(runtimeId: runtimeId, conversationId: id, nativeReadState: nativeReadState,
-                              displayedActivityUnixMs: markingRead && nativeReadState == nil ? updatedAtUnixMs : nil)
+                              displayedActivityUnixMs: markingRead && nativeReadState == nil && contentVersion == nil ? updatedAtUnixMs : nil,
+                              displayedContentVersion: markingRead ? contentVersion : nil)
     }
 }
 
@@ -15,8 +16,8 @@ struct TranscriptReadPresentation: Equatable {
 
 extension DeliveredSnapshot {
     var localReadPresentation: TranscriptReadPresentation? {
-        guard conversation.updatedAtUnixMs != nil,
-              let newest = messageIds.last else { return nil }
+        guard conversation.contentVersion != nil || conversation.updatedAtUnixMs != nil || conversation.nativeReadState != nil,
+              let newest = conversation.contentVersion?.messageId ?? messageIds.last else { return nil }
         let reference = conversation.organizationReference(markingRead: true)
         for item in transcriptItems.reversed() {
             switch item {

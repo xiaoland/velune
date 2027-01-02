@@ -11,6 +11,7 @@ struct OutgoingMessage: Equatable, Hashable {
     let showsInTranscript: Bool
     let steering: Bool
     var receiptSettled = false
+    var unconfirmed = false
     var submittedMessageId: String?
     var echoVisible = false
     var pendingQueueId: String?
@@ -62,6 +63,7 @@ struct OutgoingMessage: Equatable, Hashable {
         }
         next.echoVisible = next.hasEcho(in: snapshot, message: message)
         let running = snapshot.runState == .running || snapshot.runState == .stopping
+        if next.unconfirmed, next.echoVisible || next.queueObserved { return nil }
         if next.receiptSettled,
            next.echoVisible || next.queueObserved || (!justAcknowledged && !running) {
             return nil
@@ -92,6 +94,24 @@ struct OutgoingMessage: Equatable, Hashable {
 
 extension Array where Element == OutgoingMessage {
     var previews: [OutgoingMessage] { filter(\.showsPreview) }
+
+    /// The call ended without an answer. Keep the message in place until its receipt settles.
+    mutating func markUnconfirmed(_ id: String) {
+        guard let index = firstIndex(where: { $0.id == id }) else { return }
+        if self[index].showsInTranscript, self[index].visible { self[index].unconfirmed = true }
+        else { remove(at: index) }
+    }
+
+    mutating func settleUnconfirmed(_ id: String, _ status: ComposerSubmissionStatus) {
+        guard let index = firstIndex(where: { $0.id == id && $0.unconfirmed }) else { return }
+        switch status {
+        case .accepted:
+            self[index].unconfirmed = false
+            self[index].receiptSettled = true
+        case .notSent: remove(at: index)
+        case .unknown, .registered, .dispatching: break
+        }
+    }
     var pendingQueuedMessages: [QueuedMessage] { compactMap(\.queuedMessage) }
 
     mutating func reconcile(in snapshot: DeliveredSnapshot, justAcknowledged: Bool,

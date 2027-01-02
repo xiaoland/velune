@@ -563,6 +563,13 @@ impl CoreRuntime {
                     operation_id: None,
                     peer_id: None,
                     activity_key: None,
+                    runtime_id: self
+                        .session
+                        .projected()
+                        .map(|view| view.conversation.runtime_id.clone()),
+                    logical_conversation_id_sha256: Some(velune_telemetry::diagnostic_id(
+                        conversation_id,
+                    )),
                     resolved_at_unix_ms: None,
                     failure_class: failure.class(),
                     title: None,

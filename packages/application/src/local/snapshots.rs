@@ -176,6 +176,25 @@ impl CoreRuntime {
                 physical_anchor.as_deref(),
             );
         }
+        // The native directory may learn the journal position after a live
+        // projection has rendered the corresponding message. Only attach an
+        // observation for a message already present in this transcript.
+        if let Some(version) = self
+            .listed_sources()
+            .get(&snapshot.conversation.id)
+            .and_then(|source| source.summary.content_version.as_ref())
+            && snapshot
+                .messages
+                .iter()
+                .any(|message| message.id == version.message_id)
+            && snapshot
+                .conversation
+                .content_version
+                .as_ref()
+                .is_none_or(|seen| seen.order() < version.order())
+        {
+            snapshot.conversation.content_version = Some(version.clone());
+        }
         snapshot.pending_interactions.retain(|interaction| {
             self.interaction_is_visible(&snapshot.conversation.id, interaction)
         });
@@ -262,9 +281,12 @@ impl CoreRuntime {
     ) -> crate::conversation::ConversationSnapshot {
         snapshot.conversation.initiator = self.conversation_initiator(&snapshot.conversation);
         snapshot.transcript_turns = self.session.transcript_projection.turns();
+        let timestamps = Self::context_window_timestamps(&snapshot.messages);
         self.name_turn_models(
             &mut snapshot.transcript_turns,
             self.session.transcript_projection.requested(),
+            &snapshot.context_runtime_id,
+            &timestamps,
         );
         self.stamp_forkable_turns(&mut snapshot);
         snapshot.transcript_items = self

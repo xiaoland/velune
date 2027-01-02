@@ -133,6 +133,7 @@ import VeluneTranscriptRendering
     var clipSize: NSSize = .zero
     var lastBottomRequest: UInt64?
     var olderLoadRequest: UUID?
+    var previousMessagePending = false
     var lastHistoryRefresh: UInt64 = 0
     var lastJumpToken: UInt64?
     var lastReflow: CFTimeInterval = 0
@@ -193,6 +194,7 @@ import VeluneTranscriptRendering
             measureToken?.cancel()
             settleWork?.cancel()
             olderLoadRequest = nil
+            previousMessagePending = false
         }
     }
 
@@ -220,7 +222,10 @@ import VeluneTranscriptRendering
         let outlineChanged = next.outlineCollapsed != outlineCollapsed
         let newestHistory = next.latestHistoryRefresh != lastHistoryRefresh
         let scrollRequested = newestHistory || lastBottomRequest != next.bottomRequest || next.jump?.token != lastJumpToken
-        if scrollRequested || outlineChanged || next.conversationID != conversationID { dockMotionAnchor = nil }
+        if scrollRequested || outlineChanged || next.conversationID != conversationID {
+            dockMotionAnchor = nil
+            previousMessagePending = false
+        }
         if contentChanged || outlineChanged || scrollRequested || needsEntryRebuild { finishTransition() }
         let prependAnchor = next.conversationID == conversationID && next.revision != revision
             ? captureHistoryAnchor() : nil
@@ -277,6 +282,7 @@ import VeluneTranscriptRendering
         if let restored, !restored.following, let anchor = restored.anchor { scrollTo(anchor.id, offset: anchor.offset) }
         if contentChanged || attaching { requestFindPayloads() }
         if attaching { scheduleBackgroundMeasure() }
+        if contentChanged { continuePreviousMessage() }
         loadOlderNearTop()
     }
 

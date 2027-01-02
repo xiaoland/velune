@@ -12,6 +12,19 @@ impl NativeSession {
                 .unwrap_or_default()
         };
         let (attempt, maximum) = (count("attempt"), count("max_retries"));
+        self.diagnostic_retry(
+            "claude_api_retry",
+            Some(u64::from(attempt)),
+            Some(
+                record["retry_delay_ms"]
+                    .as_f64()
+                    .unwrap_or_default()
+                    .max(0.0) as u64,
+            ),
+            record["error_status"]
+                .as_u64()
+                .filter(|status| (100..=599).contains(status)),
+        );
         let mut details = Vec::new();
         match record["error_status"].as_u64() {
             Some(status) => details.push(format!("HTTP {status}")),

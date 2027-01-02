@@ -45,7 +45,10 @@ impl CoreRuntime {
         }
     }
     pub(super) fn started_turn_observation(&mut self) {
+        let conversation = self.session.conversation_id().map(str::to_owned);
+        let runtime = self.session.execution_runtime_id().map(str::to_owned);
         if let Some(observation) = &mut self.session.turn_observation {
+            observation.session_identity(conversation.as_deref(), runtime.as_deref());
             observation.execution_started();
         }
         self.mark_turn_analytics_dispatched();

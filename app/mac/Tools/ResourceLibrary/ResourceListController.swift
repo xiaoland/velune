@@ -6,6 +6,7 @@ import VeluneBindings
     private let navigator: ResourceLibraryNavigator
     private let table = ToolTable(label: L10n.text("资源"))
     let search = NSSearchField()
+    var userSelected: (() -> Void)?
     private let status = ToolUI.label(secondary: true)
     private let failure = NSView()
     private let create = WorkspaceActionButton(symbol: "plus", label: L10n.text("新建资源"))
@@ -31,6 +32,7 @@ import VeluneBindings
         create.perform = { [weak self] in
             guard let self else { return }
             search.stringValue = ""
+            userSelected?()
             navigator.select(.newResource(navigator.kind), on: nil)
         }
         let tools = ToolUI.row(search, create, spacing: 6)
@@ -45,6 +47,7 @@ import VeluneBindings
         table.setAccessibilityIdentifier("library-resources")
         table.selectionChanged = { [weak self] in
             guard let self, let id = table.selection.first, let (source, selected) = selections[id] else { return }
+            userSelected?()
             navigator.select(selected, on: source.peer)
         }
         table.customCell = { [weak self] row in
@@ -111,7 +114,7 @@ import VeluneBindings
         for resource in resources {
             let source = resource.owner
             let item = resource.item
-            let id = "resource:\(source.peer ?? ""):\(item.id)"
+            let id = resource.key.rowID
             selections[id] = (source, .resource(item.id))
             let dirty = source.library.isDirty(.resource(item.id))
             let trailing = item.isVeluneMCP ? L10n.text("内置") : dirty ? L10n.text("已修改") : nil

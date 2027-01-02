@@ -318,6 +318,11 @@ impl Session {
             && !self.requires_live_connection()
     }
 
+    pub(super) fn retains_claude_connection(&self) -> bool {
+        !self.history_requires_reload
+            && matches!(&self.active_state, ActiveState::Native(native) if native.retains_claude_connection())
+    }
+
     pub(super) fn requires_live_connection(&self) -> bool {
         self.active_state
             .live()

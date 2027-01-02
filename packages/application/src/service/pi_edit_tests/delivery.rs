@@ -306,27 +306,33 @@ fn pi_live_model_switch_preserves_background_work_and_send_acceptance() {
             assert!(wire.iter().all(|request| request["message"] != next
                 && request["message"] != "direct input must not be written"));
         }
-        let Response::ReadBackgroundTasks(work) = service
-            .execute(
-                ClientViewId("edit".into()),
-                Command::ReadBackgroundTasks {
-                    runtime_id: "pi".into(),
-                    conversation_id: id,
-                    manual: false,
-                },
-            )
-            .unwrap()
-        else {
-            panic!("expected live Pi background tasks");
-        };
-        assert!(
-            work.live
+        // Pi asks for its tasks again between turns, and they are not live until it answers.
+        let deadline = Instant::now() + Duration::from_secs(9);
+        loop {
+            let Response::ReadBackgroundTasks(work) = service
+                .execute(
+                    ClientViewId("edit".into()),
+                    Command::ReadBackgroundTasks {
+                        runtime_id: "pi".into(),
+                        conversation_id: id.clone(),
+                        manual: false,
+                    },
+                )
+                .unwrap()
+            else {
+                panic!("expected live Pi background tasks");
+            };
+            if work.live
                 && work.tasks.iter().any(|task| {
                     task.id == "one"
                         && task.status == crate::conversation::BackgroundTaskStatus::Running
-                }),
-            "{mode}: {work:?}"
-        );
+                })
+            {
+                break;
+            }
+            assert!(Instant::now() < deadline, "{mode}: {work:?}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
         close_after_cleanup(&service);
     }
 }

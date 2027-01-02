@@ -55,6 +55,7 @@ pub(super) fn launch_request(
         argv,
         environment,
         cwd,
+        ..
     } = RemoteCommand::new(command, settings)?;
     Ok(json!({
         "operation": "launch",
@@ -86,6 +87,8 @@ pub(super) struct RemoteCommand<'a> {
     pub(super) argv: Vec<&'a str>,
     pub(super) environment: BTreeMap<&'a str, Option<&'a str>>,
     pub(super) cwd: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    claude_wakeup_policy: Option<Value>,
 }
 
 impl<'a> RemoteCommand<'a> {
@@ -111,10 +114,19 @@ impl<'a> RemoteCommand<'a> {
                 utf8(path.as_os_str())
             })
             .transpose()?;
+        let claude_wakeup_policy = (environment.get("CLAUDE_CODE_SDK_READS_SESSION_STATE")
+            == Some(&Some("1")))
+        .then(|| {
+            serde_json::from_str(include_str!(
+                "../../resources/remote_bootstrap/claude_wakeup_policy.json"
+            ))
+            .expect("valid Claude wakeup policy")
+        });
         Ok(Self {
             argv,
             environment,
             cwd,
+            claude_wakeup_policy,
         })
     }
 }

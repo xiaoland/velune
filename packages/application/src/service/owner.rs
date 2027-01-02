@@ -51,24 +51,46 @@ struct OwnerStep {
     job: &'static str,
     command: Option<velune_application_api::CommandKind>,
     event: Option<OwnerEvent>,
+    runtime_id: Option<String>,
+    conversation_id_sha256: Option<String>,
+    item_count: usize,
+    wait_count: Option<usize>,
     #[cfg(all(test, unix))]
     eval_kind: Option<&'static str>,
 }
 
 impl OwnerStep {
-    fn start(job: &Job) -> Self {
+    fn start(job: &Job, owner: &Owner) -> Self {
         #[cfg(all(test, unix))]
         let eval_kind = tests::eval_step_kind(job);
         let mut command = None;
         let mut event = None;
+        let mut runtime_id = None;
+        let mut conversation_id_sha256 = None;
+        let mut item_count = 1;
+        let mut wait_count = None;
         let (phase, job) = match job {
             Job::Execute(request) => {
                 command = Some(request.command.kind());
+                if let Some(target) = request.command.traits().diagnostic_target() {
+                    runtime_id = Some(target.runtime_id.to_owned());
+                    conversation_id_sha256 =
+                        target.conversation_id.map(velune_telemetry::diagnostic_id);
+                }
                 ("owner_execute", "execute")
             }
             Job::SettleSubmission(_) => ("owner_execute", "settle_submission"),
             Job::Progress(progress) => {
                 event = Some(*progress);
+                if *progress == OwnerEvent::Changes {
+                    let (count, single) = owner.watch_feed.diagnostic_work();
+                    item_count = count;
+                    wait_count = Some(owner.change_waits.len());
+                    if let Some((runtime, id)) = single {
+                        runtime_id = Some(runtime.to_owned());
+                        conversation_id_sha256 = Some(velune_telemetry::diagnostic_id(id));
+                    }
+                }
                 ("owner_event", "progress")
             }
             Job::CollaborationWake => ("owner_event", "collaboration_wake"),
@@ -81,12 +103,27 @@ impl OwnerStep {
             Job::AttachRemoteConfig { .. } => ("owner_execute", "attach_remote_config"),
             Job::BindMcpDevice { .. } => ("owner_execute", "bind_mcp_device"),
             Job::ListProjection(_) => ("owner_completion", "list_projection"),
-            Job::HistoryFinished(_) => ("owner_completion", "history"),
+            Job::HistoryFinished(history) => {
+                if let super::history_workers::HistoryResult::Conversation(loaded) = &history.result
+                {
+                    runtime_id = Some(loaded.runtime_id().to_owned());
+                    conversation_id_sha256 = Some(velune_telemetry::diagnostic_id(loaded.id()));
+                }
+                ("owner_completion", "history")
+            }
             Job::StorageFinished(_) => ("owner_completion", "storage"),
             Job::CatalogFinished(_) => ("owner_completion", "catalog"),
             Job::CloudflareFinished(_) => ("owner_completion", "cloudflare"),
             Job::WorkspaceFinished(_) => ("owner_completion", "workspace"),
-            Job::NativeConversationLaunch { .. } => ("owner_execute", "native_conversation_launch"),
+            Job::NativeConversationLaunch {
+                runtime_id: runtime,
+                conversation_id,
+                ..
+            } => {
+                runtime_id = Some(runtime.clone());
+                conversation_id_sha256 = Some(velune_telemetry::diagnostic_id(conversation_id));
+                ("owner_execute", "native_conversation_launch")
+            }
             Job::ShutdownImpact(_) => ("owner_execute", "shutdown_impact"),
             Job::WatchShutdownImpact(_) => ("owner_event", "watch_shutdown_impact"),
             Job::Close { .. } => ("owner_shutdown", "close"),
@@ -98,6 +135,10 @@ impl OwnerStep {
             job,
             command,
             event,
+            runtime_id,
+            conversation_id_sha256,
+            item_count,
+            wait_count,
             #[cfg(all(test, unix))]
             eval_kind,
         }
@@ -116,7 +157,8 @@ impl Drop for OwnerStep {
         }
         tracing::warn!(target: "velune_application", event = "slow_owner_step",
             phase = self.phase, job = self.job, command = ?self.command,
-            owner_event = ?self.event, elapsed_ms = elapsed.as_millis() as u64);
+            owner_event = ?self.event, runtime_id = self.runtime_id.as_deref(), logical_conversation_id_sha256 = self.conversation_id_sha256.as_deref(),
+            item_count = self.item_count as u64, wait_count = self.wait_count.map(|count| count as u64), elapsed_ms = elapsed.as_millis() as u64);
     }
 }
 
@@ -335,6 +377,7 @@ impl Owner {
             return Ok(ApplicationReply {
                 revision: self.revision,
                 response,
+                host_clock_unix_ms: None,
             });
         }
         let traits = command.traits();
@@ -346,6 +389,7 @@ impl Owner {
             return Ok(ApplicationReply {
                 revision: self.revision,
                 response: Response::ReleaseView,
+                host_clock_unix_ms: None,
             });
         }
         if let Command::SetObservedConversations { conversations } = command {
@@ -380,6 +424,7 @@ impl Owner {
         result.map(|response| ApplicationReply {
             revision: self.revision,
             response,
+            host_clock_unix_ms: None,
         })
     }
 
@@ -408,6 +453,7 @@ impl Owner {
         Ok(ApplicationReply {
             revision: self.revision,
             response,
+            host_clock_unix_ms: None,
         })
     }
 
@@ -448,7 +494,7 @@ impl Owner {
             #[cfg(test)]
             self.receives.fetch_add(1, Ordering::Relaxed);
             let handled_job = job.is_ok();
-            let _step = job.as_ref().ok().map(OwnerStep::start);
+            let _step = job.as_ref().ok().map(|job| OwnerStep::start(job, self));
             let shutdown = matches!(job, Ok(Job::Close { .. } | Job::CloseForRestart(_)));
             let capture = (!shutdown).then(velune_agent_runtime::reaping::Capture::start);
             let mut exit = false;

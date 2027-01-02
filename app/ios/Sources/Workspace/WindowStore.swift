@@ -287,6 +287,10 @@ final class WindowStore: ObservableObject {
 
     func persist() {
         guard !client.isClosed, !discarded else { return }
+        func finish(_ error: Error? = nil) {
+            guard filter != "preview" else { return }
+            ProblemStore.shared.finishSynchronous(key: "window-save:" + id, source: "保存窗口", context: filterTitle, error: error)
+        }
         do {
             var record = inputs.record(filter: filter, layout: workspace)
             record.listIntent = listIntent
@@ -295,7 +299,8 @@ final class WindowStore: ObservableObject {
             record.namedWindow = namedWindow
             record.interface = interface
             try restoration.save(record)
-        } catch { ProblemStore.shared.record(error, source: "保存窗口", context: filterTitle) }
+            finish()
+        } catch { finish(error) }
     }
 
     private static func executionKey(_ runtime: String, peer: String) -> String {
@@ -355,8 +360,11 @@ final class WindowStore: ObservableObject {
         if let session = UIApplication.shared.openSessions.first(where: {
             WindowRestoration.namedWindow(inScene: $0.persistentIdentifier, defaults: defaults) == id
         }) {
-            UIApplication.shared.requestSceneSessionActivation(session, userActivity: nil, options: nil) { error in
-                Task { @MainActor in ProblemStore.shared.record(error, source: "打开窗口", context: id) }
+            Task {
+                let work = await ProblemStore.shared.begin()
+                UIApplication.shared.requestSceneSessionActivation(session, userActivity: nil, options: nil) { error in
+                    Task { @MainActor in ProblemStore.shared.record(error, source: "打开窗口", context: id, work: work, key: "open-window:" + id) }
+                }
             }
         } else {
             let route = Self.pendingNamedRoutes[id] ?? WindowRoute(namedWindow: id)
@@ -389,10 +397,15 @@ final class WindowStore: ObservableObject {
         directory.activity(window: client.viewID, active: foreground)
         activityTask?.cancel()
         let context = filterTitle
+        let windowID = id
         activityTask = Task { [client] in
-            do { try await client.activity(peers: next.peers, foreground: foreground) }
+            let work = await ProblemStore.shared.begin()
+            do {
+                try await client.activity(peers: next.peers, foreground: foreground)
+                ProblemStore.shared.recover(key: "window-activity:" + windowID, work: work)
+            }
             catch is CancellationError {}
-            catch { ProblemStore.shared.record(error, source: "设备活动", context: context) }
+            catch { ProblemStore.shared.record(error, source: "设备活动", context: context, work: work, key: "window-activity:" + windowID) }
         }
     }
 
@@ -407,8 +420,9 @@ final class WindowStore: ObservableObject {
     }
     func perform(_ action: @escaping (RemoteClient) async throws -> Void) {
         Task {
+            let work = await ProblemStore.shared.begin()
             do { try await action(client); await directory.refresh() }
-            catch { ProblemStore.shared.record(error, source: "设备操作", context: filterTitle) }
+            catch { ProblemStore.shared.record(error, source: "设备操作", context: filterTitle, work: work) }
         }
     }
     deinit {

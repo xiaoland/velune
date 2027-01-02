@@ -27,23 +27,6 @@ struct ProblemWork: Sendable {
         }
     }
 
-    /// Bootstrap must finish before the AppKit application is installed. Keep the
-    /// journal allocation on a worker even during this synchronous startup.
-    static func beforeSynchronousOperation(transport: Transport?) -> ProblemWork? {
-        guard let transport else { return nil }
-        final class Reply: @unchecked Sendable {
-            var value: ProblemWork?
-            let ready = DispatchSemaphore(value: 0)
-        }
-        let reply = Reply()
-        DispatchQueue.global(qos: .userInitiated).async {
-            reply.value = begin(transport: transport)
-            reply.ready.signal()
-        }
-        reply.ready.wait()
-        return reply.value
-    }
-
     static func beginAsync(transport: Transport?) async -> ProblemWork? {
         await Task.detached { begin(transport: transport) }.value
     }
@@ -91,17 +74,45 @@ struct ProblemWork: Sendable {
     func update(source: String = L10n.text("保存问题记录"),
                 _ operation: @escaping (VeluneTelemetry, String) throws -> ProblemSnapshot,
                 completion: ((ProblemSnapshot, ProblemSnapshot?) -> Void)? = nil) {
+        enqueue(source: source, { transport in
+            (try operation(transport.telemetryResult.get().binding, transport.stateDirectory.path), ())
+        }) { snapshot, previous, _ in
+            completion?(snapshot, previous)
+        }
+    }
+
+    /// Allocate and apply the completed result in one serial queue item.
+    func finishSynchronous(_ event: @escaping (UInt64) -> ProblemEvent,
+                           allocationFailed: @escaping () -> Void,
+                           completion: @escaping (ProblemSnapshot, ProblemSnapshot?, UInt64) -> Void) {
+        enqueue(source: L10n.text("保存问题记录"), { transport in
+            let owner: VeluneTelemetry
+            let attempt: UInt64
+            let scope = transport.stateDirectory.path
+            do {
+                owner = try transport.telemetryResult.get().binding
+                attempt = try owner.beginProblemAttempt(scope: scope)
+            } catch {
+                DispatchQueue.main.async { allocationFailed() }
+                throw error
+            }
+            return (try owner.applyProblemEvent(scope: scope, event: event(attempt)), attempt)
+        }, completion: completion)
+    }
+
+    private func enqueue<T>(source: String, _ operation: @escaping (Transport) throws -> (ProblemSnapshot, T),
+                            completion: @escaping (ProblemSnapshot, ProblemSnapshot?, T) -> Void) {
         let transport = transport
         queue.async { [weak self] in
-            let result = Result { try operation(transport.telemetryResult.get().binding, transport.stateDirectory.path) }
+            let result = Result { try operation(transport) }
             DispatchQueue.main.async {
                 guard let self else { return }
                 switch result {
-                case .success(let snapshot):
+                case .success(let (snapshot, receipt)):
                     let previous = self.snapshot
                     self.install(snapshot)
                     if self.storageFailure != nil { self.storageFailure = nil }
-                    completion?(snapshot, previous)
+                    completion(snapshot, previous, receipt)
                 case .failure(let error):
                     self.storageFailure = .failure(error, source: source)
                 }
@@ -174,6 +185,39 @@ struct ProblemWork: Sendable {
         return record(value, activityKey: activityKey, presentWindow: presentWindow ?? (activityKey == nil), conversationID: conversationID, work: work)
     }
 
+    /// Report a completed short synchronous operation. No allocation runs on its caller.
+    func recordSynchronousProblem(_ error: Error, source: String = AppProblem.defaultSource,
+                                  presentWindow: Bool = true, conversationID: String? = nil) {
+        if case .operation(_, .quitting) = error as? TransportError { return }
+        let value = AppProblem.failure(error, source: source)
+        guard let journal else {
+            if presentWindow { store?.presentProblem(value) }
+            else { showNotice(value) }
+            return
+        }
+        let template = activity("attempt:", source: value.source, conversationID: conversationID)
+        let now = ProblemWork.now
+        journal.finishSynchronous({ attempt in
+            var activity = template
+            activity.id += String(attempt)
+            return .failed(activity: activity, attempt: attempt, failure: value.failure,
+                           occurredAtUnixMs: now, operationId: value.operationID, userFacing: value.userFacing)
+        }, allocationFailed: { [weak self] in
+            if presentWindow { self?.store?.presentProblem(value) }
+            else { self?.showNotice(value) }
+        }) { [weak self] snapshot, previous, attempt in
+            guard presentWindow else { return }
+            self?.presentCommitted(snapshot, previous: previous, activityID: template.id + String(attempt), attempt: attempt)
+        }
+    }
+
+    private func presentCommitted(_ snapshot: ProblemSnapshot, previous: ProblemSnapshot?, activityID: String, attempt: UInt64) {
+        guard let record = snapshot.records.first(where: { $0.activity.id == activityID && $0.attempt == attempt }),
+              let latest = problems.first(where: { $0.id == record.id }), latest.isOpen, latest.attempt == record.attempt,
+              previous?.records.first(where: { $0.id == record.id })?.attempt != record.attempt else { return }
+        store?.presentProblem(latest)
+    }
+
     @discardableResult
     private func record(_ value: AppProblem, activityKey: String?, presentWindow: Bool, conversationID: String? = nil, work: ProblemWork? = ProblemWork.current) -> AppProblem {
         guard let work, let journal, work.scope == journal.scope else {
@@ -185,11 +229,8 @@ struct ProblemWork: Sendable {
         let event = ProblemEvent.failed(activity: activity, attempt: work.attempt, failure: value.failure,
                                         occurredAtUnixMs: ProblemWork.now, operationId: value.operationID, userFacing: value.userFacing)
         journal.update({ try $0.applyProblemEvent(scope: $1, event: event) }) { [weak self] snapshot, previous in
-            guard presentWindow, let self,
-                  let record = snapshot.records.first(where: { $0.activity.id == activity.id && $0.attempt == work.attempt }),
-                  let latest = self.problems.first(where: { $0.id == record.id }), latest.isOpen, latest.attempt == record.attempt,
-                  previous?.records.first(where: { $0.id == record.id })?.attempt != record.attempt else { return }
-            self.store?.presentProblem(latest)
+            guard presentWindow else { return }
+            self?.presentCommitted(snapshot, previous: previous, activityID: activity.id, attempt: work.attempt)
         }
         return value.referencing(activityID: activity.id, attempt: work.attempt)
     }

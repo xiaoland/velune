@@ -64,6 +64,10 @@ impl CoreRuntime {
                 summary: source.summary.clone().project_link(
                     &link.id,
                     tail_source.as_ref().map(|source| &source.summary),
+                    link.segments
+                        .iter()
+                        .position(|segment| segment == tail)
+                        .unwrap_or_default(),
                     false,
                 ),
                 archived_natively: false,
@@ -75,26 +79,31 @@ impl CoreRuntime {
                 .is_some_and(|suffix| suffix.starts_with(':'))
         });
         if !owner.is_some_and(archives_natively)
-            && let Some(source) = self
-                .listed_sources()
-                .get(id)
-                .filter(|source| !source.provisional)
+            && let Some(source) = self.cached_lookup(id)
         {
-            return Ok(Some(source.clone()));
-        }
-        let live = std::iter::once(&self.session)
-            .chain(&self.parked)
-            .filter_map(|session| session.projected())
-            .find(|snapshot| snapshot.conversation.id == id);
-        if let Some(snapshot) = live.filter(|_| !owner.is_some_and(archives_natively)) {
-            return Ok(Some(ListedSource {
-                summary: snapshot.conversation.clone().into(),
-                archived_natively: false,
-                provisional: false,
-            }));
+            return Ok(Some(source));
         }
         let Some(owner) = owner else { return Ok(None) };
         self.resolve_native_conversation(owner, id)
+    }
+
+    pub(in crate::local) fn cached_lookup(&self, id: &str) -> Option<ListedSource> {
+        if let Some(source) = self
+            .listed_sources()
+            .get(id)
+            .filter(|source| !source.provisional)
+        {
+            return Some(source.clone());
+        }
+        std::iter::once(&self.session)
+            .chain(&self.parked)
+            .filter_map(|session| session.projected())
+            .find(|snapshot| snapshot.conversation.id == id)
+            .map(|snapshot| ListedSource {
+                summary: snapshot.conversation.clone().into(),
+                archived_natively: false,
+                provisional: false,
+            })
     }
 
     fn resolve_native_conversation(
@@ -228,7 +237,11 @@ impl CoreRuntime {
     }
 }
 
-fn lookup_failure(error: RuntimeError, runtime: &str, id: &str) -> RuntimeError {
+pub(in crate::local) fn lookup_failure(
+    error: RuntimeError,
+    runtime: &str,
+    id: &str,
+) -> RuntimeError {
     let failure = error.history_failure(runtime.into(), HistoryReadStage::Lookup, Some(id.into()));
     tracing::warn!(target: "velune_application", event = "runtime_history_read_failed",
         runtime_id = %runtime, phase = %failure.failure.phase, code = %failure.failure.code);

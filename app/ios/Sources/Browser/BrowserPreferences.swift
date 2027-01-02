@@ -72,8 +72,10 @@ extension ConversationBrowserModel {
         let previous = viewWrite
         viewWrite = Task {
             await previous?.value
+            let work = await ProblemStore.shared.begin()
             do {
                 let snapshot = try await client.application(peer, operation: .configurationWrite, body)
+                ProblemStore.shared.recover(key: "browser-preferences:" + client.viewID, origin: .device(peer), work: work)
                 guard revision == viewRevision else { return }
                 viewWrite = nil
                 pendingIntent = nil
@@ -82,7 +84,7 @@ extension ConversationBrowserModel {
             } catch {
                 guard revision == viewRevision else { return }
                 viewWrite = nil
-                report(error, source)
+                report(error, source, work: work, key: "browser-preferences:" + client.viewID)
                 requestRefresh()
             }
         }

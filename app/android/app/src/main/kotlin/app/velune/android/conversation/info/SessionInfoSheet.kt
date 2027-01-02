@@ -31,6 +31,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import app.velune.bindings.application.SessionInfo
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 
@@ -101,12 +102,21 @@ internal fun SessionInfoPage(
 
 @Composable
 private fun SessionInfoRowItem(row: SessionInfoRowModel, copy: () -> Unit) {
+    var value by remember(row.cache) { mutableStateOf(row.value) }
+    LaunchedEffect(row.cache) {
+        val cache = row.cache ?: return@LaunchedEffect
+        while (true) {
+            value = cache.countdown()
+            if (cache.expiresAtUnixMs <= System.currentTimeMillis()) break
+            delay(1000)
+        }
+    }
     if (row.copyText == null) {
         ListItem(
             overlineContent = { Text(row.label) },
             headlineContent = {
                 Text(
-                    row.value, maxLines = 4, overflow = TextOverflow.Ellipsis,
+                    if (row.cache == null) row.value else value, maxLines = 4, overflow = TextOverflow.Ellipsis,
                 )
             },
             colors = ListItemDefaults.colors(containerColor = Color.Transparent),

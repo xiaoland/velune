@@ -189,7 +189,7 @@ package struct MarkdownAttributedRenderer {
         let columns = max(table.maxColumnCount, 1)
         let textTable = NSTextTable()
         textTable.numberOfColumns = columns
-        textTable.collapsesBorders = true
+        textTable.collapsesBorders = false
         textTable.layoutAlgorithm = .automaticLayoutAlgorithm
         textTable.setWidth(context.indent, type: .absoluteValueType, for: .margin, edge: .minX)
         let rows: [[Markdown.Table.Cell]] = [Array(table.head.cells)] + table.body.rows.map { Array($0.cells) }
@@ -200,7 +200,10 @@ package struct MarkdownAttributedRenderer {
                 let span = max(Int(cell.colspan), 1)
                 guard cell.rowspan > 0 else { column += span; continue }
                 let cellBlock = NSTextTableBlock(table: textTable, startingRow: rowIndex, rowSpan: max(Int(cell.rowspan), 1), startingColumn: column, columnSpan: min(span, columns - column))
-                cellBlock.setWidth(0.5, type: .absoluteValueType, for: .border)
+                cellBlock.setWidth(0.5, type: .absoluteValueType, for: .border, edge: .maxX)
+                cellBlock.setWidth(0.5, type: .absoluteValueType, for: .border, edge: .maxY)
+                if column == 0 { cellBlock.setWidth(0.5, type: .absoluteValueType, for: .border, edge: .minX) }
+                if rowIndex == 0 { cellBlock.setWidth(0.5, type: .absoluteValueType, for: .border, edge: .minY) }
                 cellBlock.setBorderColor(.separatorColor)
                 cellBlock.setWidth(6, type: .absoluteValueType, for: .padding)
                 if rowIndex == 0 { cellBlock.backgroundColor = .quaternarySystemFill }

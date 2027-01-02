@@ -5,8 +5,15 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, uniffi::Enum)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum SessionInfoValue {
-    Text { text: String },
-    Localized { text: LocalizedText },
+    Text {
+        text: String,
+    },
+    Localized {
+        text: LocalizedText,
+    },
+    PromptCache {
+        cache: velune_conversation::PromptCache,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, uniffi::Record)]
@@ -175,6 +182,14 @@ fn usage_rows(rows: &mut Rows, usage: &ConversationUsage) {
             None => compact_tokens(used),
         };
         rows.shown("context", "上下文占用", context, used.to_string());
+    }
+    if let Some(cache) = usage.prompt_cache {
+        rows.put(
+            "promptCache",
+            "提示缓存",
+            SessionInfoValue::PromptCache { cache },
+            None,
+        );
     }
     if let Some(cost) = usage.session_cost_micro_usd {
         rows.shown("cost", "费用", format_cost(cost), cost.to_string());

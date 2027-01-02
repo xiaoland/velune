@@ -1,6 +1,7 @@
 package app.velune.android
 
 import app.velune.bindings.application.ComposerInputContent
+import app.velune.bindings.application.ComposerSubmissionStatus
 import app.velune.bindings.application.DeliveredBlock
 import app.velune.bindings.application.DeliveredImageSource
 import app.velune.bindings.application.DeliveredMessage
@@ -18,7 +19,15 @@ data class OutgoingMessage(
     val acknowledged: Boolean = false,
     val submittedMessageId: String? = null,
     val previousUserCount: Int? = null,
+    /** The call ended without an answer. The message stays in place until its receipt settles. */
+    val unconfirmed: Boolean = false,
 ) {
+    internal fun settled(status: ComposerSubmissionStatus): OutgoingMessage? = when (status) {
+        ComposerSubmissionStatus.ACCEPTED -> copy(acknowledged = true, unconfirmed = false)
+        ComposerSubmissionStatus.NOT_SENT -> null
+        else -> this
+    }
+
     val blocks: List<DeliveredBlock> get() = buildList {
         if (content.text.isNotBlank()) add(DeliveredBlock.Text(content.text))
         content.attachments.forEach { file -> add(attachment(file.name)) }
@@ -31,7 +40,9 @@ data class OutgoingMessage(
         echo: SubmissionEcho = CoreSubmissionEcho,
     ): OutgoingMessage? {
         if (snapshot.followUp.queue.any { it.submissionId == id }) return null
-        if (!acknowledged) return this
+        if (!acknowledged) return takeUnless {
+            unconfirmed && hasEcho(snapshot.transcriptOutline, snapshot.messageIdentityConfirmations, messages, echo)
+        }
         val running = snapshot.runState == RunState.RUNNING || snapshot.runState == RunState.STOPPING
         val outline = snapshot.transcriptOutline
         if (hasEcho(outline, snapshot.messageIdentityConfirmations, messages, echo)) return null

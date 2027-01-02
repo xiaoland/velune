@@ -78,9 +78,8 @@ final class RuntimeEditorController: SettingsSheetController {
         feedback.isSelectable = true
         updateFooter()
         if let instance {
-            let work = ProblemWork.beforeSynchronousOperation(transport: store.transport)
             do { draft.restoreNewConversation(try store.newConversationChoice(for: instance.id)) }
-            catch { store.recordProblem(error, source: "读取代理的新会话策略", work: work) }
+            catch { store.problemLog.recordSynchronousProblem(error, source: "读取代理的新会话策略") }
         }
         loadExecution()
     }

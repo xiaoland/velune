@@ -627,6 +627,7 @@ pub(super) fn new_pi_projection(id: String, runtime_id: &str, cwd: Option<&Path>
         initiator: None,
         native_read_state: None,
         native_activity: None,
+        content_version: None,
         can_rename: false,
         can_delete: false,
         id,

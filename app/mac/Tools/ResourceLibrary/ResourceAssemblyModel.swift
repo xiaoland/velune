@@ -13,20 +13,19 @@ import VeluneBindings
     @Published var failure: String?
     private let transport: Transport?
     private let queue = DispatchQueue(label: "local.velune.resource-assembly", qos: .userInitiated)
-    private var generation = 0
+    private var catalogRead = LatestRead()
     private var modelChanges: Task<Void, Never>?
     private var pendingModels = Set<String>()
     private var pendingModelModes: [String: RuntimeModelReadMode] = [:]
-    private var previewGeneration = 0
+    private var previewRead = LatestRead()
 
     func preview(_ context: AssemblyContext, done: @escaping ([AssemblyDecision]) -> Void) {
         guard let transport else { return }
-        previewGeneration += 1
-        let request = previewGeneration
+        let request = previewRead.begin()
         queue.async { [weak self] in
             let result = Result { try transport.previewAssembly(context) }
             DispatchQueue.main.async {
-                guard let self, request == self.previewGeneration else { return }
+                guard let self, self.previewRead.finish(request) else { return }
                 switch result {
                 case .success(let decisions): done(decisions)
                 case .failure(let error): self.failure = ResourceFailure(error).message
@@ -51,12 +50,11 @@ import VeluneBindings
 
     func reload() {
         guard let transport else { return }
-        generation += 1
-        let current = generation
+        let current = catalogRead.begin()
         queue.async { [weak self] in
             let result = Result { (try transport.assemblyRules(), try transport.loadedResources()) }
             DispatchQueue.main.async {
-                guard let self, self.generation == current else { return }
+                guard let self, self.catalogRead.finish(current) else { return }
                 switch result {
                 case .success(let (rules, loaded)):
                     self.rules = rules

@@ -18,6 +18,7 @@ fn listed(runtime: &str, native: &str) -> ListedConversation {
             fork_parent_id: None,
             initiator: None,
             native_activity: None,
+            content_version: None,
         },
         native_id: native.into(),
         agents_uri: Some(format!("agents://{runtime}/{native}")),

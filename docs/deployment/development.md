@@ -12,6 +12,8 @@
 
 ## Apple 外部构建器
 
+项目提供可选的 [iPad 构建器](../../scripts/ipad_builder/README.md)。可先用独立 Swift 模块验证设备和 SDK，再将 Velune 的 Swift 编译与链接交给 iPad，Mac 负责打包签名。
+
 `svc run build-macos`、`svc run build-macos-release`、`svc run build-ios-device` 和两个平台的日常版构建可以共用外部构建器。真机入口只构建，不安装。原有 `svc run build-ios` 仍以模拟器为目标。未配置时沿用内置构建流程。
 
 在任一工作树执行 `git config --local velune.appleBuilder /绝对路径/构建器`，此检出的所有关联工作树共享设置。用 `git config --local --unset velune.appleBuilder` 取消。单次覆盖用环境变量 `VELUNE_APPLE_BUILDER`，空值选择内置流程。CI、模拟器、仅原生库和自定义命令不转交。配置错误或外部构建失败会直接报错。
@@ -91,7 +93,7 @@ Mac 开发版和 Apple Silicon 上的 iOS 模拟器 Debug 包使用 Clang 缓存
 
 ## Linux 远端构建
 
-在主检出的 `.svc.env.local` 按优先顺序设置逗号分隔的 SSH 别名，例如 `VELUNE_REMOTE_BUILD_HOST=builder-a,builder-b`，也可只填一台。关联工作树继承该值，可用工作树自己的 `.svc.env.local` 或同名环境变量覆盖。每个别名都必须能通过 `ssh -o BatchMode=yes <别名> true` 免交互连接。Apple 作业启动需要 20 GiB 可用空间，空间不足的主机会被跳过。
+在主检出的 `.svc.env.local` 按优先顺序设置逗号分隔的 SSH 别名，例如 `VELUNE_REMOTE_BUILD_HOST=builder-a,builder-b`，也可只填一台。关联工作树继承该值，可用工作树自己的 `.svc.env.local` 或同名环境变量覆盖。每个别名都必须能通过 `ssh -o BatchMode=yes <别名> true` 免交互连接。Apple 作业启动需要 20 GiB 可用空间。优先选已有足够空间的主机。如果可达主机都不足，按配置顺序请求回收闲置缓存，每台回收后重新探测一次，仍不满足时才报告空间不足。
 
 构建选择第一台可达且构建锁空闲的主机。可达的主机都忙时，在其中优先级最高的主机上排队。相同配置下，连续构建优先复用第一台主机的缓存。探测每台最多等 8 秒，作业仍以该主机的构建锁串行化。全部不可达时报错停止，不会改在 Mac 上编译。Mac 的内存留给 Swift 编译和日常使用。远端作业开始后 SSH 中断会使作业失败。必须在 macOS 上运行的测试用 `VELUNE_REMOTE_BUILD_HOST=local` 单次补测，照常排队等待本机资源。
 
@@ -106,15 +108,17 @@ Mac 开发版和 Apple Silicon 上的 iOS 模拟器 Debug 包使用 Clang 缓存
 
 ### 排队与缓存回收
 
-Cargo 和 Android 在每台主机共用 `~/velune-remote/build.lock`，按登记顺序执行。取消或断线后跳过退出的等待者。构建以 nice 10 运行，有 systemd 用户会话时使用 `app-build.slice`。编译与测试并发受可用内存和核数限制，具体计算见[远端执行器](../../scripts/remote_build_worker.py)。Cargo 临时目录优先用至少有 4 GiB 空闲的可写 `/dev/shm`，否则使用远端磁盘。作业退出后清理临时目录。
+Cargo、Android 和 Apple 交叉编译在每台主机共用 `~/velune-remote/build.lock`，按登记顺序执行。取消或断线后跳过退出的等待者。构建以 nice 10 运行，有 systemd 用户会话时使用 `app-build.slice`。编译与测试并发受可用内存和核数限制，具体计算见[远端执行器](../../scripts/remote_build_worker.py)。Cargo 临时目录优先用至少有 4 GiB 空闲的可写 `/dev/shm`，否则使用远端磁盘。作业退出后清理临时目录。
 
 每个工作树按 Mac、绝对路径和远端别名隔离源码、Cargo `target` 和 Android 项目缓存。Mac 在 `build-output/remote-source/<key>` 复用独立副本。每次同步重新筛选 Git 已跟踪和未忽略的文件，排除本机配置、签名、凭据目录和构建输出。仅更新内容或权限变化的文件，移除已删除或新排除的路径。需要保留临时检出的缓存时，可在主检出用 `VELUNE_REMOTE_CACHE_IDENTITIES` 配置逗号分隔的点号开头的相对标识。
 
 - 工作树仍在时用[项目回收入口](#构建产物与缓存)。已删除时，在原 Mac 沿用原 SSH 别名，执行 `python3 -B scripts/remote_build.py reclaim /原工作树的绝对路径`。
-- `python3 -B scripts/remote_build.py prune --preview` 只读预览配置的各主机。原有 `prune` 命令执行回收，准备源码时也自动尝试回收，沿用远端原有行为。
-- 远端可用空间下限默认为 8 GiB，可在 `~/velune-remote/min-free-gib` 中按 GiB 设置。正常空间保护最近两天使用的镜像，磁盘紧张时保护最近 30 分钟。每次准备源码或手动 prune 时使用非空的本机存活列表，超过保护期的明确无主镜像整体回收；存活列表缺失或为空时只按闲置期限和空间压力处理编译缓存。本地配置的额外缓存标识也计入存活列表。
-- 每组 `-p` 参数会让 Cargo 链接一整套新的测试程序，旧的从不删除。每次构建后和每次自动回收时，同名测试程序只保留最新一份和最近 2 小时的版本，空间低于下限时只留最新一份。再次用到旧组合时只需重新链接。
-- 本机工作树已删除的镜像没有收取方，超过保护期后连同其中的 APK 整体删除。存活镜像保留源码和 APK，只回收闲置 14 天的编译缓存，磁盘紧张时依最近使用时间先回收 Rust 增量再清其他编译目录。共享 Cargo/Go/Gradle 依赖、配置、签名保留。逐个镜像持锁、低优先级执行，其他镜像正在构建时照常回收，检查 Cargo 锁、进程、目录身份和路径链接；Cargo/Android 结束后若低于空间下限，可在持有主机及镜像锁时回收本次增量。显式单工作树 `reclaim` 仍用于用户确认后回收整个镜像。
+- `python3 -B scripts/remote_build.py prune --preview` 只读预览配置的各主机。去掉 `--preview` 执行回收。预览和实际回收使用相同的触发条件，实际回收按磁盘剩余空间决定何时停止。
+- 准备源码时清理过期缓存。准备源码、取得构建锁和作业结束时都检查可用空间，无定时扫描。默认低于 32 GiB 时提前回收，目标为 48 GiB。触发值取主机安全下限和作业启动要求（至少 20 GiB）中较大者，再加 12 GiB 冷编译余量。回收目标比触发值多 16 GiB，以免每个作业都清理。回收请求串行执行，取得回收锁后重新检查。没有足够的闲置缓存时保留受保护的数据。
+- 每台 Linux 主机在 `~/velune-remote/` 下独立配置。纯文本文件 `min-free-gib` 设置编译期间的安全下限（默认 8），`build-headroom-gib` 设置提前回收的余量（默认 12），`reclaim-batch-gib` 设置回收目标高于触发值的空间（默认 16）。每个文件只写一个非负 GiB 数值，可带小数。缺失或无效的单项使用默认值。下次检查生效，不改变 Apple 作业的 20 GiB 启动要求。
+- 正常空间保护最近两天使用的镜像，磁盘紧张时保护最近 30 分钟。每次准备源码或手动 prune 时使用非空的本机存活列表，超过保护期的明确无主镜像整体回收；存活列表缺失或为空时只按闲置期限和空间压力处理编译缓存。本地配置的额外缓存标识也计入存活列表。
+- 每组 `-p` 参数会让 Cargo 链接一整套新的测试程序，旧的从不删除。每次构建后和每次自动回收时，同名测试程序只保留最新一份和最近 2 小时的版本，磁盘紧张时只留最新一份。再次用到旧组合时只需重新链接。
+- 本机工作树已删除的镜像没有收取方，超过保护期后连同其中的 APK 整体删除。存活镜像保留源码和 APK，只回收闲置 14 天的编译缓存，磁盘紧张时依最近使用时间先回收 Rust 增量再清其他编译目录。共享 Cargo/Go/Gradle 依赖、配置、签名保留。逐个镜像持锁、低优先级执行，其他镜像正在构建时照常回收，检查 Cargo 锁、进程、目录身份和路径链接；作业结束后，若回收其他缓存仍不足 20 GiB 或主机安全下限，可在持有镜像锁时回收本次增量。显式单工作树 `reclaim` 仍用于用户确认后回收整个镜像。
 
 ### Cargo 路由
 

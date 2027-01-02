@@ -33,6 +33,7 @@ struct Conversation: Codable, Sendable, Identifiable, Equatable {
     var canDelete = true
     var parentConversationID: String? = nil
     var nativeReadState: NativeReadState? = nil
+    var contentVersion: ContentVersion? = nil
     var forkParentID: String? = nil
     var initiator: ConversationInitiator? = nil
     var nativeID = ""

@@ -311,6 +311,10 @@ impl PiProjection {
         snapshot
             .work_notification_ids
             .retain(|id| !self.previous_ids.contains(id));
+        if let Some(version) = response.get("contentVersion") {
+            snapshot.conversation.content_version =
+                serde_json::from_value(version.clone()).unwrap_or_default();
+        }
         refresh_title(&mut snapshot);
         snapshot.revision = snapshot.revision.saturating_add(1);
         self.snapshot = Some(snapshot);

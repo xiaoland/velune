@@ -265,6 +265,7 @@ impl Client {
                         created_at_unix_ms: created_at,
                         updated_at_unix_ms: value.updated_at.as_deref().and_then(timestamp),
                         native_activity: None,
+                        content_version: None,
                         can_rename: false,
                         can_delete: self.capabilities.delete_session,
                         parent_conversation_id: None,

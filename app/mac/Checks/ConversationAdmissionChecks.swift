@@ -124,7 +124,7 @@ extension ConversationStore {
         let racing = store.checkAccess.outgoing.begin(text: "忙闲竞态：核心将这次发送实际接纳为排队。", attachments: [], sendingFrom: store.checkAccess.snapshot)
         let racingDelivery = PendingDelivery(.send(VeluneSendCancellation()))
         store.beginDelivery(racingDelivery)
-        precondition(store.transcript.previews.first?.id == racing && store.transcript.previews.first?.sending == true)
+        precondition(store.transcript.previews.first?.id == racing && store.transcript.previews.first?.status == .sending)
         assertTranscript([history])
         let find = TranscriptFind()
         find.query = "忙闲竞态"
@@ -203,12 +203,26 @@ extension ConversationStore {
             store.finishDelivery(interruptedDelivery)
         }
         precondition(store.checkAccess.snapshot?.runState == .running && store.transcript.previews.first?.id == interrupted
-                     && store.transcript.previews.first?.sending == false)
+                     && store.transcript.previews.first?.status == .accepted)
         inspect(window, "accepted-without-native-message")
         apply(snapshot(12, sent: [immediateNative], runState: .idle))
         assertTranscript([history, immediateNative])
         precondition(store.transcript.previews.isEmpty && store.followUp.queue.isEmpty && store.pendingQueuedMessages.isEmpty)
         inspect(window, "stopped-without-native-message")
+
+        // A send that ended without an answer stays in place, marked, until its receipt settles.
+        for delivered in [true, false] {
+            let unanswered = store.checkAccess.outgoing.begin(text: "连接中断，等待核对。", attachments: [], sendingFrom: store.checkAccess.snapshot)
+            store.checkAccess.outgoing.markUnconfirmed(unanswered)
+            precondition(store.transcript.previews.map(\.id) == [unanswered] && store.transcript.previews.first?.status == .unconfirmed)
+            if delivered {
+                inspect(window, "unconfirmed-message")
+                store.checkAccess.outgoing.confirm(unanswered)
+                precondition(store.transcript.previews.first?.status == .accepted)
+            }
+            store.checkAccess.outgoing.remove(unanswered)
+            precondition(store.transcript.previews.isEmpty)
+        }
 
         try! FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
         let rejectedAttachment = home.appendingPathComponent("notes.txt")
@@ -218,7 +232,7 @@ extension ConversationStore {
         let rejected = store.checkAccess.outgoing.begin(text: rejectedText, attachments: [rejectedAttachment.path], sendingFrom: store.checkAccess.snapshot)
         let rejectedDraft = queueInput.captureDraft()
         rejectedDraft.clearIfUnchanged()
-        precondition(store.transcript.previews.first?.id == rejected && store.transcript.previews.first?.sending == true
+        precondition(store.transcript.previews.first?.id == rejected && store.transcript.previews.first?.status == .sending
                      && store.transcript.previews.first?.blocks.contains(.file(path: rejectedAttachment.path)) == true
                      && store.transcript.userRows.count == 2)
         inspect(window, "sending-with-attachment")

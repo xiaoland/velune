@@ -71,6 +71,5 @@ fn normalized_uuid(token: &str) -> Option<String> {
 }
 
 pub(super) fn identity_digest(identity: &str) -> String {
-    use sha2::Digest;
-    format!("{:x}", sha2::Sha256::digest(identity.as_bytes()))
+    velune_telemetry::diagnostic_id(identity)
 }

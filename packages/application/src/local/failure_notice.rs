@@ -569,6 +569,10 @@ impl CoreRuntime {
                 operation_id: None,
                 peer_id: None,
                 activity_key: Some(format!("execution:{conversation_id}:{}", state.id)),
+                runtime_id: Some(runtime_id.to_owned()),
+                logical_conversation_id_sha256: Some(velune_telemetry::diagnostic_id(
+                    conversation_id,
+                )),
                 resolved_at_unix_ms: (!state.decision.visible()).then(crate::scheduled_tasks::now),
                 failure_class: failure
                     .map_or(crate::FailureClass::Unavailable, |failure| failure.class()),
@@ -598,6 +602,26 @@ impl CoreRuntime {
         if self.failure_dismissed(conversation_id, failure_id) {
             return Ok(());
         }
+        let version = self
+            .listed_sources()
+            .get(conversation_id)
+            .and_then(|source| source.summary.content_version.clone())
+            .into_iter()
+            .chain(
+                std::iter::once(&self.session)
+                    .chain(&self.parked)
+                    .filter_map(|session| session.projected())
+                    .filter(|snapshot| snapshot.conversation.id == conversation_id)
+                    .filter_map(|snapshot| snapshot.conversation.content_version.clone()),
+            )
+            .find(|version| self::failure_id(conversation_id, &version.message_id) == failure_id);
+        let legacy_at = self
+            .failure_notices
+            .borrow()
+            .observed
+            .get(conversation_id)
+            .filter(|state| state.id == failure_id)
+            .and_then(|state| state.occurred_at);
         let mut next = self.organization.clone();
         let index = next
             .conversations
@@ -613,6 +637,7 @@ impl CoreRuntime {
             next.conversations.last_mut().expect("new marks")
         };
         marks.dismissed_failures.insert(failure_id.to_owned());
+        marks.advance_seen(version.as_ref(), legacy_at);
         if let Err(error) = self.store_organization(next) {
             tracing::warn!(target: "velune_application", event = "conversation_failure_dismissal",
                 %runtime_id, %conversation_id, %failure_id, reason = "persist_failed");
@@ -623,6 +648,7 @@ impl CoreRuntime {
             .borrow_mut()
             .observed
             .get_mut(conversation_id)
+            .filter(|state| state.id == failure_id)
         {
             state.decision = Decision::Dismissed;
             self.failure_transition(conversation_id, runtime_id, state, "dismiss_command");

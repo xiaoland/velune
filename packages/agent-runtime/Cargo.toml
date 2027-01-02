@@ -6,6 +6,7 @@ publish = false
 
 [features]
 receive-budget-test-support = []
+claude-idle-test-support = []
 
 [dependencies]
 crossbeam-channel = "0.5"
@@ -43,5 +44,6 @@ velune-telemetry = { path = "../telemetry" }
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Threading", "Win32_Storage_FileSystem", "Win32_System_IO"] }
 
 [dev-dependencies]
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "json", "registry"] }
 tokio-websockets = { version = "0.13", features = ["server"] }
 velune-test-support = { path = "../test-support" }

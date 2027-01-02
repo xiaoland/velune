@@ -49,7 +49,6 @@ fun ConversationScreen(
     if (state.conversation != null) LaunchedEffect(workspace) { workspace.ensureCatalog() }
     val target = model.target
     val existingTarget = target as? ConversationTarget.Existing
-    val unreadAtOpen = remember(model) { existingTarget?.listedUnread == true }
     val conversationId = state.conversation?.id ?: existingTarget?.conversationId
     val listed = listing.conversations.firstOrNull { it.conversation.id == conversationId }
     val contacts = remote?.contacts.orEmpty()
@@ -213,7 +212,6 @@ fun ConversationScreen(
         existing = target is ConversationTarget.Existing,
         listing = listing,
         collaborationWorkspace = workspace,
-        listedUnread = listed?.unread ?: unreadAtOpen,
         acknowledgeRead = { workspace.acknowledgeDisplayedRead(it, visitStarted) },
         sessionMenu = sessionMenu,
         menuOwner = ConversationMenuOwner(peer, runtime, conversationId),

@@ -11,7 +11,7 @@ use velune_application_api::{
     FailureClass, FailureDetails, LocalizedText, RecoveryAction, UserFacing,
 };
 
-#[derive(Clone, Debug, Serialize, Deserialize, uniffi::Record)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DiagnosticProblem {
     pub id: String,
     pub occurred_at_unix_ms: i64,
@@ -22,25 +22,32 @@ pub struct DiagnosticProblem {
     pub operation_id: Option<String>,
     pub peer_id: Option<String>,
     pub activity_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub logical_conversation_id_sha256: Option<String>,
     pub resolved_at_unix_ms: Option<i64>,
     #[serde(default, rename = "class")]
     pub failure_class: FailureClass,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[uniffi(default = None)]
     pub title: Option<LocalizedText>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[uniffi(default = None)]
     pub explanation: Option<LocalizedText>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[uniffi(default = None)]
     pub recovery: Option<Vec<RecoveryAction>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    #[uniffi(default = [])]
     pub shutdown_work_ids: Vec<String>,
 }
 
 impl DiagnosticProblem {
     fn inherit_context(&mut self, prior: &Self) {
+        if self.runtime_id.is_none() {
+            self.runtime_id.clone_from(&prior.runtime_id);
+        }
+        if self.logical_conversation_id_sha256.is_none() {
+            self.logical_conversation_id_sha256
+                .clone_from(&prior.logical_conversation_id_sha256);
+        }
         if self.title.is_none() {
             self.title.clone_from(&prior.title);
         }
@@ -152,7 +159,7 @@ impl ClientTelemetry {
         self.problem_transaction(scope, |_| Ok(()))
     }
 
-    // Transitional APIs. Remove after 7b moves all three clients to ProblemEvent.
+    // Legacy host observations and compatibility readers. Native clients use ProblemEvent.
     pub fn record_problem(&self, scope: &str, problem: DiagnosticProblem) -> Result<()> {
         if problem.id.trim().is_empty() || problem.source.trim().is_empty() {
             return Err(Error::InvalidProblemEvent);

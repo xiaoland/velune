@@ -76,7 +76,6 @@ internal fun ConversationContent(
     listing: DeviceListing = DeviceListing(),
     quota: ConversationQuotaSource? = null,
     collaborationWorkspace: DeviceWorkspace? = null,
-    listedUnread: Boolean = false,
     acknowledgeRead: (suspend (ConversationReference) -> Failure?)? = null,
     sessionMenu: SessionPageCommands? = null,
     menuOwner: ConversationMenuOwner = ConversationMenuOwner(null, state.contextRuntimeId, header.conversationId),
@@ -482,7 +481,7 @@ internal fun ConversationContent(
                         onEdit = { message -> openAfterKeyboardDismissal { editing = message } },
                         onFork = { userMessageId -> forking = userMessageId },
                         displayedRead = if (state.loading || acknowledgeRead == null) null else displayedReadReference(
-                            state.conversation, false, listedUnread,
+                            state.conversation,
                         ),
                         acknowledgeRead = acknowledgeRead,
                         jumpToLatest = {

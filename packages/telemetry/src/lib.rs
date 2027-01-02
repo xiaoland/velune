@@ -1,9 +1,11 @@
 mod config;
 mod context;
+mod diagnostic_format;
 mod health;
 mod local_log;
 mod mcp;
 mod operation;
+mod operation_summary;
 pub use local_log::{JournalError, LocalJournal, LocalLogHealth};
 pub use mcp::*;
 pub use operation::{CorrelationGap, Operation, Outcome, TraceParent};
@@ -181,6 +183,7 @@ pub struct ClientTelemetry {
     state: Mutex<State>,
     writer: Option<LocalWriter>,
     local_dispatch: tracing::Dispatch,
+    summaries: Arc<operation_summary::Summaries>,
     runtime: RuntimeOwner,
     status_write_failed: std::sync::atomic::AtomicBool,
     status_writer: Mutex<()>,
@@ -331,6 +334,7 @@ impl ClientTelemetry {
             }),
             writer,
             local_dispatch,
+            summaries: Arc::default(),
             runtime: RuntimeOwner(Some(
                 tokio::runtime::Builder::new_multi_thread()
                     .worker_threads(2)
@@ -359,6 +363,7 @@ impl ClientTelemetry {
                 if owner.lock().is_ok_and(|state| state.status == "stopped") {
                     break;
                 }
+                owner.flush_summaries(false);
                 owner.write_status();
             }
         });
@@ -467,7 +472,20 @@ impl ClientTelemetry {
             .ok()
             .and_then(|current| current.as_ref().map(|g| g.revision))
     }
+    fn flush_summaries(&self, force: bool) {
+        self.summaries.flush(&self.local_dispatch, force);
+        if let Some(generation) = self
+            .current
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+        {
+            generation.summaries.flush(&generation.dispatch, force);
+        }
+    }
+
     pub fn flush(&self) -> bool {
+        self.flush_summaries(true);
         let sdk = self
             .lock()
             .ok()
@@ -480,6 +498,7 @@ impl ClientTelemetry {
         sdk && local
     }
     pub fn shutdown(&self) -> Result<()> {
+        self.flush_summaries(true);
         let mut state = self.lock()?;
         self.current
             .lock()
@@ -621,3 +640,9 @@ impl Drop for ClientTelemetry {
 
 #[cfg(test)]
 mod tests;
+
+/// Correlate opaque session identifiers without publishing paths or native input.
+pub fn diagnostic_id(identity: &str) -> String {
+    use sha2::Digest;
+    format!("{:x}", sha2::Sha256::digest(identity.as_bytes()))
+}

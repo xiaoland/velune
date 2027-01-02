@@ -40,13 +40,17 @@ extension ConversationModel {
                                                  messageId: deletion.messageID, truncate: truncate, expectedRevision: deletion.revision)
                     }
                     self.apply(result, requestedAt: requestedAt)
+                    ProblemStore.shared.recover(key: "delete-history:" + deletion.messageID, origin: .conversation(self.target), work: ProblemWork.current)
                 } catch BindingError.Diagnostic(_, _, _, _, _, .stale, _) {
                     try await self.readFullTranscript(current, requestedAt: self.transcriptVersion)
-                    throw MobileError.rejected(L10n.text("历史已变化，请重新选择删除范围"))
+                    let detail = L10n.text("历史已变化，请重新选择删除范围")
+                    self.failHistoryDeletion(HistoryDeletionFailure(deletion: deletion, scope: scope, detail: detail))
+                    self.failure = detail
+                    return
                 }
             } catch {
                 self.failHistoryDeletion(HistoryDeletionFailure(deletion: deletion, scope: scope, detail: conversationFailure(error)))
-                self.report(error, source: "删除消息")
+                self.report(error, source: "删除消息", work: ProblemWork.current, key: "delete-history:" + deletion.messageID)
             }
         }
     }
@@ -103,8 +107,9 @@ extension ConversationModel {
             } catch BindingError.Diagnostic(_, _, _, _, _, .stale, _) {
                 try await self.readFullTranscript(current, requestedAt: self.transcriptVersion)
                 guard let eligibility = self.editability(edit.message.id), let revision = eligibility.revision else {
-                    throw MobileError.rejected(self.snapshot?.followUp.editUnavailableReason.map(L10n.diagnostic)
-                        ?? L10n.text("暂时无法确认原消息的编辑状态；编辑副本仍保留。"))
+                    self.failure = self.snapshot?.followUp.editUnavailableReason.map(L10n.diagnostic)
+                        ?? L10n.text("暂时无法确认原消息的编辑状态；编辑副本仍保留。")
+                    return
                 }
                 self.editing?.revision = revision
                 self.editing?.historyChanged = true

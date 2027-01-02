@@ -30,6 +30,7 @@ pub(crate) struct Generation {
     pub mcp_feedback: Counter<u64>,
     pub mcp_recording_failures: Counter<u64>,
     pub duration: Histogram<f64>,
+    pub(crate) summaries: Arc<crate::operation_summary::Summaries>,
     drop_diagnostics: tracing::Dispatch,
     _execution_gauges: (
         opentelemetry::metrics::ObservableGauge<u64>,
@@ -50,6 +51,7 @@ fn local_layer(writer: LocalWriter) -> impl Layer<tracing_subscriber::Registry> 
     tracing_subscriber::fmt::layer()
         .json()
         .with_ansi(false)
+        .event_format(crate::diagnostic_format::DiagnosticFormat)
         .with_writer(move || writer.record())
         .with_filter(tracing_subscriber::filter::filter_fn(diagnostic_metadata))
 }
@@ -238,6 +240,7 @@ impl Generation {
             mcp_recording_failures: meter.u64_counter("velune.mcp.recording.failures").build(),
             operations,
             duration,
+            summaries: Arc::default(),
             health,
             drop_diagnostics: owner.sdk_diagnostics.dispatch(revision),
             _execution_gauges: (active_turns, owner_available, observation_age),
@@ -250,12 +253,14 @@ impl Generation {
         self.permission.revoke();
     }
     pub fn flush(&self) -> bool {
+        self.summaries.flush(&self.dispatch, true);
         let traces = self.traces.force_flush().is_ok();
         let logs = self.logs.force_flush().is_ok();
         let metrics = self.metrics.force_flush().is_ok();
         traces && logs && metrics
     }
     pub fn shutdown(&self) {
+        self.summaries.close(&self.dispatch);
         self.revoke();
         tracing::dispatcher::with_default(&self.drop_diagnostics, || {
             let _ = self.traces.shutdown_with_timeout(Duration::from_secs(2));

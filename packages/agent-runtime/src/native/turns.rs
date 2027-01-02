@@ -181,7 +181,14 @@ impl NativeSession {
             TurnStart::ClaudeComposed { message_id, .. } => Some(message_id),
             _ => None,
         };
-        self.ensure_idle()?;
+        if self.claude_independent_turn() && matches!(plan, SendPlan::Write { .. }) {
+            self.ensure_no_pending_commands()?;
+            if self.dependencies.is_some() || self.claude_later_pending() {
+                return Err(Error::with_code("运行时正在确认设置", "operation_pending"));
+            }
+        } else {
+            self.ensure_idle()?;
+        }
         if !resuming && input.text.trim().is_empty() && input.images.is_empty() {
             return Err(Error::new("消息内容为空"));
         }
@@ -198,6 +205,7 @@ impl NativeSession {
             return Err(Error::new("DeepSeek 运行时不接受图片"));
         }
         if self.config.kind == NativeKind::ClaudeCode {
+            self.claude_check_owner(true)?;
             if input
                 .effort
                 .as_deref()

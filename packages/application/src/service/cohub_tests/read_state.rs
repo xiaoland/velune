@@ -93,6 +93,7 @@ impl ReadFixture {
                 conversation_id: ID.into(),
                 native_read_state: None,
                 displayed_activity_unix_ms: displayed,
+                displayed_content_version: None,
             }],
             change: crate::ConversationOrganizationChange::MarkRead,
         };
@@ -185,8 +186,8 @@ fn cohub_read_stays_read_when_a_directory_refresh_reports_activity_it_already_sh
     assert!(fixture.unread(), "new activity after the read is unread");
     assert_eq!(
         fixture.mark_read(Some(shown)),
-        Err(crate::FailureClass::Stale),
-        "evidence of the older content cannot mark the new reply read"
+        Ok(()),
+        "evidence of the older content is accepted without marking the new reply read"
     );
     assert!(fixture.unread());
     assert_eq!(fixture.shown_activity(), Some(reply));

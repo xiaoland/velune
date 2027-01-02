@@ -73,6 +73,7 @@ fn reference(row: usize) -> ConversationReference {
         conversation_id: format!("synthetic:row-{row}"),
         native_read_state: None,
         displayed_activity_unix_ms: None,
+        displayed_content_version: None,
     }
 }
 fn ids(snapshot: &ConfigurationSnapshot) -> Vec<String> {
@@ -141,6 +142,7 @@ fn mark_read_returns_native_conflict_in_receipt_and_suppresses_expected_displaye
             conversation_id: "synthetic-codex:thread-0".into(),
             native_read_state: Some(receipt),
             displayed_activity_unix_ms: None,
+            displayed_content_version: None,
         }],
         ConversationOrganizationChange::MarkRead,
     );
@@ -516,6 +518,7 @@ for line in sys.stdin:
                 conversation_id: "synthetic:restore".into(),
                 native_read_state: None,
                 displayed_activity_unix_ms: None,
+                displayed_content_version: None,
             }],
             ConversationOrganizationChange::Unarchive,
         )

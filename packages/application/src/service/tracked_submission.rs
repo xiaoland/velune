@@ -510,6 +510,7 @@ mod tests {
             let reply = Ok(ApplicationReply {
                 revision: crate::Revision(0),
                 response: Response::SendTurn(result(receipt)),
+                host_clock_unix_ms: None,
             });
             assert_eq!(queue_evidence(&reply), expected);
         }

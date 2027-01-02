@@ -293,5 +293,6 @@ internal fun DeviceListing.sessionRow(peer: String, device: String, listed: List
 }
 
 internal fun ConversationSummary.browserReference(observed: Boolean = false) = ConversationReference(
-    runtimeId, id, nativeReadState, displayedActivityUnixMs = updatedAtUnixMs.takeIf { observed && nativeReadState == null },
+    runtimeId, id, nativeReadState, displayedActivityUnixMs = updatedAtUnixMs.takeIf { observed && nativeReadState == null && contentVersion == null },
+    displayedContentVersion = contentVersion.takeIf { observed },
 )

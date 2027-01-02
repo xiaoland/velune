@@ -7,6 +7,7 @@ import { mergeTargetId } from "./cohub_executions.mjs";
 import {
   LIVE_TURN_STATUSES,
   compareTurns,
+  cohubContentVersion,
   controlTurn,
   encodeCohubModelKey,
   formatCohubNativeId,
@@ -29,6 +30,7 @@ import {
 } from "./cohub_archive.mjs";
 
 export {
+  cohubContentVersion,
   LIVE_TURN_STATUSES,
   MODEL_KEY_PREFIX,
   cohubFileReferenceBlock,
@@ -223,6 +225,20 @@ async function listAccountSpaces(client, home) {
   return { spaces, defaultSpaceId, bindings };
 }
 
+async function latestContentVersion(client, session) {
+  if (!session.lastMessageId && !session.lastMessageAt && !session.activeTurn && !session.lastTurnIssue) return null;
+  const turns = client.space?.(session.spaceId)?.session?.(session.id)?.turns;
+  if (!turns?.listPaginated) return null;
+  let cursor;
+  do {
+    const page = await turns.listPaginated({ cursor, limit: 4, direction: "older" });
+    const version = cohubContentVersion(page.turns);
+    if (version) return version;
+    if (!page.hasMore || page.nextCursor == null || page.nextCursor === cursor) return null;
+    cursor = page.nextCursor;
+  } while (true);
+}
+
 export async function listSpacesAndSessions(request, clientOverride = null, home = null) {
   const { client } = clientOverride ? { client: clientOverride } : await createAuthedCohubClient(request);
   const archived = request.archived === true ? "only" : "exclude";
@@ -270,9 +286,10 @@ export async function listSpacesAndSessions(request, clientOverride = null, home
   const assignments = {};
   const conversations = [];
   const activeConversationIds = [];
-  for (const session of sessions) {
+  const versions = await mapBounded(sessions, SPACE_RUNTIME_READS, (session) => latestContentVersion(client, session));
+  for (const [index, session] of sessions.entries()) {
     const summary = summarizeSession(session, request.runtimeId,
-      forks.get(formatCohubNativeId(session.spaceId, session.id)));
+      forks.get(formatCohubNativeId(session.spaceId, session.id)), versions[index]);
     conversations.push(summary);
     if (session.spaceId) {
       assignments[summary.id] = session.spaceId;
@@ -347,7 +364,7 @@ async function projectSessionHistory(inputs, runtimeId, settledTurnCache, archiv
   const { messages, executions, head, queued, archivesPending } = await projectTurnsToHistory({
     ...inputs, runtimeId, settledTurnCache, fork: inputs.fork ?? null, archiveBudgetMs,
   });
-  const response = sessionHistoryResponse(inputs.session, runtimeId, messages, executions, inputs.fork, head, queued);
+  const response = sessionHistoryResponse(inputs.session, runtimeId, messages, executions, inputs.fork, head, queued, inputs.turns);
   response.history.resumeBasis = turnResumeBasis(inputs.turns, inputs.spaceRuntimeId, head);
   response.history.archivesPending = archivesPending;
   return response;
@@ -385,7 +402,7 @@ export async function readSessionHistoryPage(request, clientOverride = null, set
     priorCostUsd: basis?.olderCostUsd,
     countSessionCost: first || !page.hasMore,
   });
-  const response = sessionHistoryResponse(session, request.runtimeId, messages, executions, inputs.fork, head, queued);
+  const response = sessionHistoryResponse(session, request.runtimeId, messages, executions, inputs.fork, head, queued, page.turns);
   if (basis) {
     let priorCost = Math.round((basis.olderCostUsd ?? 0) * 1e6);
     for (const message of messages) {
@@ -488,9 +505,9 @@ function appendSettledTurns(basis, turns) {
   }
 }
 
-function sessionHistoryResponse(session, runtimeId, messages, executions, fork, head = null, queued = []) {
+function sessionHistoryResponse(session, runtimeId, messages, executions, fork, head = null, queued = [], turns = []) {
   const canonicalId = formatCohubNativeId(session.spaceId, session.id);
-  const summary = summarizeSession(session, runtimeId, fork);
+  const summary = summarizeSession(session, runtimeId, fork, cohubContentVersion(turns, messages));
 
   return {
     contractVersion: 1,

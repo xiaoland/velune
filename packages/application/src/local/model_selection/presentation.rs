@@ -161,12 +161,13 @@ impl CoreRuntime {
         &self,
         turns: &mut [crate::conversation::TranscriptTurn],
         requests: &BTreeMap<String, TurnSettings>,
+        context_runtime_id: &str,
+        timestamps: &BTreeMap<String, i64>,
     ) {
         for turn in turns.iter_mut() {
             if let Some(settings) = &mut turn.settings
-                && let Some(runtime_id) = &settings.runtime_id
                 && let Some(named) = self.named_turn_settings(
-                    runtime_id,
+                    settings.runtime_id.as_deref().unwrap_or(context_runtime_id),
                     settings,
                     requests.get(&turn.user_message_id),
                 )
@@ -174,15 +175,7 @@ impl CoreRuntime {
                 *settings = named;
             }
         }
-        for turn in turns.iter_mut() {
-            if let (Some(settings), Some(usage)) = (&turn.settings, turn.usage.as_mut())
-                && usage.context_tokens.is_some()
-                && let Some(window) =
-                    self.managed_context_window(settings, usage.context_window.is_some())
-            {
-                usage.context_window = Some(window);
-            }
-        }
+        self.resolve_context_windows(turns, requests, context_runtime_id, timestamps);
     }
 
     fn pi_binding_model_key(&self, gateway: &GatewayConfig, alias: &str) -> Option<String> {
@@ -239,17 +232,5 @@ impl CoreRuntime {
             .model()
             .context_window
             .map(u64::from)
-    }
-
-    fn managed_context_window(
-        &self,
-        settings: &crate::conversation::TurnSettings,
-        _reported: bool,
-    ) -> Option<u64> {
-        let ModelSelection::Managed { model_record_key } = settings.model_selection.as_ref()?
-        else {
-            return None;
-        };
-        self.configured_model_context_window(settings.runtime_id.as_deref()?, model_record_key)
     }
 }

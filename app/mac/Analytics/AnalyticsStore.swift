@@ -85,11 +85,11 @@ final class AnalyticsStore {
 
 /// A page can have multiple independent reads. Only the latest result of each can update it.
 @MainActor final class LatestAnalyticsRead {
-    private var generation = 0
+    private var latest = LatestRead()
     private var onSuperseded: (() -> Void)?
 
     func invalidate() {
-        generation += 1
+        latest.invalidate()
         onSuperseded?()
         onSuperseded = nil
     }
@@ -97,13 +97,13 @@ final class AnalyticsStore {
     func load<Query, Value>(_ query: Query, using read: AnalyticsStore.Read<Query, Value>,
                             receive: @escaping (Result<Value, Error>) -> Void) {
         invalidate()
-        let request = generation
+        let request = latest.begin()
         let batch = AnalyticsRefreshBatch.current
         batch?.beginRead()
         onSuperseded = { batch?.endRead(succeeded: false) }
         read(query) { [weak self] result in
             guard let self else { batch?.endRead(succeeded: false); return }
-            guard generation == request else { return }
+            guard latest.finish(request) else { return }
             onSuperseded = nil
             if let batch {
                 batch.collect { receive(result) }

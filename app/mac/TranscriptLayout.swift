@@ -1,5 +1,6 @@
 import AppKit
 import VeluneBindings
+import VeluneTranscriptModel
 import VeluneTranscriptRendering
 
 struct TranscriptRowLayout: @unchecked Sendable {
@@ -150,8 +151,9 @@ struct TranscriptRowLayout: @unchecked Sendable {
                 elements += texts
                 y += bubbleHeight
                 }
-                if presentation.sending {
-                    let caption = TranscriptTypography.current.plain(L10n.text("发送中"), font: TranscriptTypography.current.caption, color: .secondaryLabelColor)
+                if let text = presentation.deliveryCaption {
+                    let caption = TranscriptTypography.current.plain(text, font: TranscriptTypography.current.caption,
+                                                                     color: presentation == .submission(.unconfirmed) ? .systemOrange : .secondaryLabelColor)
                     let size = measurer.size(of: caption, width: column.width)
                     let width = ceil(size.width) + 1
                     y += 4
@@ -263,7 +265,7 @@ struct TranscriptRowLayout: @unchecked Sendable {
                 }
             }
             let copied = presentation.actions != nil && message.role != .system && !message.text.isEmpty
-            return topInset(content) + max(height, lineHeight) + (message.role == .user || message.role == .client ? bubblePadding * 2 : 0) + (copied || presentation.sending ? actionGap + actionSize : 0)
+            return topInset(content) + max(height, lineHeight) + (message.role == .user || message.role == .client ? bubblePadding * 2 : 0) + (copied || presentation.deliveryCaption != nil ? actionGap + actionSize : 0)
         }
     }
 }

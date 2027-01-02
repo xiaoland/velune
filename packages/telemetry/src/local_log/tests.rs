@@ -201,7 +201,7 @@ fn timed_out_persistence_is_written_once_without_replay() {
 fn rotation_and_retention_share_one_sequence_across_threads() {
     use std::sync::Barrier;
     let home = tempfile::tempdir().unwrap();
-    let anchor = LocalWriter::new(home.path().into()).unwrap();
+    let anchor = LocalWriter::spawn(LogFiles::new(home.path().into()).unwrap()).unwrap();
     anchor.persist(b"anchor\n".to_vec()).unwrap();
     let original = log_paths(home.path()).pop().unwrap();
     let writers: Vec<_> = (0..RETAIN_FILES + 1)
@@ -288,5 +288,36 @@ fn shard_sequence_survives_clock_rollback_and_partial_tails_are_fenced() {
     assert_eq!(
         std::fs::read(latest).unwrap(),
         b"first\n{\"partial\":true}\0\n{\"confirmed\":true}\n"
+    );
+}
+
+#[test]
+fn diagnostic_rotation_keeps_eight_days_within_the_same_byte_budget() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path();
+    let raw = br#"{"event":"synthetic_fixture","count":1}
+"#
+    .repeat(200);
+    for day in 1..=8 {
+        let previous = dir.join(format!("velune.~{day:020}.2026-01-{day:02}.jsonl"));
+        std::fs::write(&previous, &raw).unwrap();
+        let mut logger = LogFiles::diagnostics(dir.into()).unwrap();
+        logger.append(b"{}\n", None).unwrap();
+        let archive = previous.with_extension("jsonl.zlib");
+        assert!(!previous.exists());
+        assert_eq!(read_archive(read_log(&archive).unwrap()).unwrap(), raw);
+        // Remove the current shard so the next fixture can simulate the next date.
+        let current = ordered_logs(dir).unwrap().pop().unwrap();
+        assert_eq!(std::fs::read(&current).unwrap(), b"{}\n");
+        std::fs::remove_file(current).unwrap();
+    }
+    let shards = ordered_logs(dir).unwrap();
+    assert_eq!(shards.len(), 8);
+    assert!(
+        shards
+            .iter()
+            .map(|path| path.metadata().unwrap().len())
+            .sum::<u64>()
+            <= RETAIN_BYTES
     );
 }

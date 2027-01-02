@@ -174,7 +174,7 @@ impl CoreRuntime {
         let item = BrowseRow {
             source,
             conversation: &source.summary,
-            unread: self.browse_unread(&source.summary, &row),
+            unread: row.unread,
             row: &row,
         };
         self.render_browse_row(&item)
@@ -187,11 +187,6 @@ impl CoreRuntime {
         let marks = self.marks(&summary.id);
         let archived =
             source.archived_natively || marks.is_some_and(|m| m.archived_at_unix_ms.is_some());
-        let seen = marks
-            .and_then(|m| m.seen_activity_unix_ms)
-            .map_or(self.organization.read_baseline_unix_ms, |seen| {
-                seen.max(self.organization.read_baseline_unix_ms)
-            });
         let (membership, facts) = self.session_project(summary);
         let positions = self.projects.positions(
             &summary.runtime_id,
@@ -219,13 +214,7 @@ impl CoreRuntime {
                     && summary.read_state().map_or_else(
                         || {
                             marks.is_some_and(|m| m.marked_unread)
-                                || summary
-                                    .native_activity
-                                    .as_ref()
-                                    .map_or(summary.updated_at_unix_ms, |activity| {
-                                        activity.content_at_unix_ms
-                                    })
-                                    .is_some_and(|at| at > seen)
+                                || !self.read_covers_summary(summary, marks)
                         },
                         |receipt| receipt.unread,
                     ),
@@ -235,25 +224,33 @@ impl CoreRuntime {
         )
     }
 
-    fn browse_unread(&self, summary: &ConversationSummary, row: &ProjectedRow) -> bool {
-        let Some(failure) = summary
-            .native_activity
-            .as_ref()
-            .and_then(|activity| activity.failure.as_ref())
-        else {
-            return row.unread;
-        };
-        if row.archived || summary.native_read_state.is_some() {
-            return row.unread;
+    pub(super) fn read_covers_summary(
+        &self,
+        summary: &ConversationSummary,
+        marks: Option<&ConversationMarks>,
+    ) -> bool {
+        if let Some(version) = &summary.content_version {
+            if let Some(seen) = marks.and_then(|marks| marks.seen_content_version.as_ref()) {
+                return seen.order() >= version.order();
+            }
+            return version.legacy_unix_ms.is_some_and(|at| {
+                at <= marks
+                    .and_then(|marks| marks.seen_activity_unix_ms)
+                    .unwrap_or_default()
+                    .max(self.organization.read_baseline_unix_ms)
+            });
         }
-        let seen = self
-            .marks(&summary.id)
-            .and_then(|marks| marks.seen_activity_unix_ms)
-            .unwrap_or_default()
-            .max(self.organization.read_baseline_unix_ms);
-        row.unread
-            || (failure.occurred_at_unix_ms.is_some_and(|at| at > seen)
-                && self.listed_failure_is_current(summary) == Some(true))
+        // An unresolved/provisional directory cannot replace a confirmed
+        // journal watermark with a file time.
+        if marks.is_some_and(|marks| marks.seen_content_version.is_some()) {
+            return true;
+        }
+        summary.legacy_content_activity().is_none_or(|at| {
+            at <= marks
+                .and_then(|marks| marks.seen_activity_unix_ms)
+                .unwrap_or_default()
+                .max(self.organization.read_baseline_unix_ms)
+        })
     }
 
     fn render_browse_row(&self, row: &BrowseRow<'_>) -> ListedConversation {
@@ -470,7 +467,7 @@ impl CoreRuntime {
             .map(|(source, slot)| BrowseRow {
                 source,
                 conversation: &source.summary,
-                unread: self.browse_unread(&source.summary, cache.row(slot)),
+                unread: cache.row(slot).unread,
                 row: cache.row(slot),
             })
             .collect();
@@ -604,7 +601,6 @@ impl CoreRuntime {
         drop(cache);
         self.note_superseded_reads(&self.last_listed.borrow().entries, &sources);
         *self.last_listed.borrow_mut() = ListedProjection {
-            history_generation: self.list_index_generation(),
             entries: sources,
             sources: self
                 .runtime_instances

@@ -368,6 +368,15 @@ extension PreviewData {
         }
         precondition(reconcile(in: snapshot, justAcknowledged: false) == outgoing,
                      "An unacknowledged send must stay visible instead of waiting for the network response")
+        var unanswered = [outgoing]
+        unanswered.markUnconfirmed(outgoing.id)
+        unanswered.settleUnconfirmed(outgoing.id, .unknown)
+        precondition(unanswered.previews.first?.unconfirmed == true, "A send without an answer must stay visible and marked")
+        var refused = unanswered
+        refused.settleUnconfirmed(outgoing.id, .notSent)
+        precondition(refused.isEmpty, "A send proved undelivered must leave the transcript")
+        unanswered.settleUnconfirmed(outgoing.id, .accepted)
+        precondition(unanswered.first?.acknowledged == true, "A confirmed send must wait for its echo")
         outgoing.receiptSettled = true
         precondition(reconcile(in: snapshot, justAcknowledged: true) == outgoing,
                      "A just-accepted send may wait for its echo while the runtime catches up")

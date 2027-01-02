@@ -25,6 +25,9 @@ import AppKit
     var contextMenu: ((String?) -> NSMenu?)?
     var toggleDisclosure: ((String) -> Void)?
     var returnActivates = false
+    var singleClickActivates = false {
+        didSet { action = singleClickActivates ? #selector(singleClick) : nil }
+    }
     var inlineDetail = false
     var trailingWidthFraction: CGFloat = 0.45
     var reservesCheckmark = false
@@ -249,7 +252,15 @@ import AppKit
         }
     }
 
+    @objc private func singleClick() {
+        if singleClickActivates { activateClickedRow() }
+    }
+
     @objc private func doubleClick() {
+        if !singleClickActivates { activateClickedRow() }
+    }
+
+    private func activateClickedRow() {
         guard rows.indices.contains(clickedRow), !rows[clickedRow].group else { return }
         activate?(rows[clickedRow].id)
     }

@@ -7,7 +7,7 @@ enum BindingMapping {
         let title = value.title == .untitled ? L10n.text("未命名会话") : value.title.displayText()
         var mapped = Conversation(id: value.id, title: title, updatedAtUnixMs: value.updatedAtUnixMs, createdAtUnixMs: value.createdAtUnixMs,
                      runtimeID: value.runtimeId, cwd: value.cwd, canRename: value.canRename, canDelete: value.canDelete,
-                     parentConversationID: value.parentConversationId, nativeReadState: value.nativeReadState,
+                     parentConversationID: value.parentConversationId, nativeReadState: value.nativeReadState, contentVersion: value.contentVersion,
                      forkParentID: value.forkParentId, initiator: value.initiator)
         mapped.nativeID = mapped.resolvedNativeID
         return mapped

@@ -84,7 +84,7 @@ final class DeviceStore: ObservableObject {
 
     @Published private(set) var executionCatalog: ExecutionCatalog?
     @Published private(set) var runtimeCatalogError: String?
-    private var runtimeCatalogReadID: UUID?
+    private var runtimeCatalogRead = LatestRead()
     @Published private(set) var executableHealth: [String: HarnessExecutableHealth] = [:]
     @Published private(set) var historyFailures: [HistoryFailure] = []
     private(set) var listFailures: [ConversationListFailure] = []
@@ -126,7 +126,10 @@ final class DeviceStore: ObservableObject {
         return model
     }
 
-    private(set) lazy var windowWorkspaceJournal = WindowWorkspaceJournal(directory: isPreview || !MacNativePersistenceGate.isEnabled ? nil : transport?.stateDirectory, problemTransport: transport) { [weak self] message in
+    private(set) lazy var windowWorkspaceJournal = WindowWorkspaceJournal(directory: isPreview || !MacNativePersistenceGate.isEnabled ? nil : transport?.stateDirectory,
+        problemTransport: transport, synchronousReport: { [weak self] message in
+            self?.problemLog.recordSynchronousProblem(TransportError.rejected(message), source: L10n.text("保存输入与窗口恢复点"), presentWindow: false)
+        }) { [weak self] message in
         ProblemWork.complete { self?.recordProblem(message, source: L10n.text("保存输入与窗口恢复点"), presentWindow: false) }
     }
 
@@ -135,11 +138,14 @@ final class DeviceStore: ObservableObject {
     let transport: Transport?
     var isPreview: Bool { transport == nil }
     let peerID: String?
-    private(set) lazy var rememberedList = AggregatedListPersistence(home: isPreview || !MacNativePersistenceGate.isEnabled ? nil : transport?.stateDirectory, problemTransport: transport) { [weak self] in
+    private(set) lazy var rememberedList = AggregatedListPersistence(home: isPreview || !MacNativePersistenceGate.isEnabled ? nil : transport?.stateDirectory,
+        problemTransport: transport, synchronousFailure: { [weak self] in
+            self?.problemLog.recordSynchronousProblem($0, source: L10n.text("保存聚合列表设置"))
+        }) { [weak self] in
         self?.recordProblem($0, source: L10n.text("保存聚合列表设置"))
     }
-    private(set) lazy var rememberedToolLayout = RememberedToolLayout(home: isPreview || !MacNativePersistenceGate.isEnabled ? nil : transport?.stateDirectory, problemTransport: transport) { [weak self] in
-        self?.recordProblem($0, source: L10n.text("保存布局"), presentWindow: false)
+    private(set) lazy var rememberedToolLayout = RememberedToolLayout(home: isPreview || !MacNativePersistenceGate.isEnabled ? nil : transport?.stateDirectory) { [weak self] in
+        self?.problemLog.recordSynchronousProblem($0, source: L10n.text("保存布局"), presentWindow: false)
     }
     private var subscriptions: Set<AnyCancellable> = []
     private lazy var conversationObservation = ConversationObservation(device: self)
@@ -453,18 +459,29 @@ final class DeviceStore: ObservableObject {
         }
     }
 
-    func refreshExecutionCatalog(retryOpen: Bool = false) {
-        guard !isPreview, !isShuttingDown, let transport else { return }
-        let readID = UUID()
-        runtimeCatalogReadID = readID
+    func refreshExecutionCatalog(retryOpen: Bool = false, completion: ((Error?) -> Void)? = nil) {
+        guard !isPreview, !isShuttingDown, let transport else {
+            completion?(TransportError.unavailable)
+            return
+        }
+        let readID = runtimeCatalogRead.begin()
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             ProblemWork.run(transport: transport) {
                 if retryOpen { transport.retryOpen() }
                 let catalog = Result { try transport.executionCatalog() }
                 ProblemWork.complete {
-                    guard let self else { return }
-                    if self.runtimeCatalogReadID == readID, !self.isShuttingDown { self.applyCatalogRead(catalog) }
-                    else { self.reportCatalogRead(catalog) }
+                    guard let self, !self.isShuttingDown else {
+                        completion?(TransportError.unavailable)
+                        return
+                    }
+                    guard self.runtimeCatalogRead.finish(readID) else {
+                        // The newer request owns recovery and any visible failure.
+                        completion?(nil)
+                        return
+                    }
+                    self.applyCatalogRead(catalog)
+                    if case .failure(let error) = catalog { completion?(error) }
+                    else { completion?(nil) }
                 }
             }
         }
@@ -667,6 +684,7 @@ final class DeviceStore: ObservableObject {
     }
 
     func applyCatalogRead(_ result: Result<ExecutionCatalog, Error>) {
+        runtimeCatalogRead.invalidate()
         reportCatalogRead(result)
         switch result {
         case .success(let catalog): applyCatalog(catalog)
@@ -676,9 +694,9 @@ final class DeviceStore: ObservableObject {
 
     // A successful write remains authoritative if the subsequent catalog read fails.
     func applyConfirmedAgent(_ agent: AgentHarnessSummary) {
-        guard let catalog = executionCatalog else { return }
         // A read already in flight may predate this write and must not replace it.
-        runtimeCatalogReadID = nil
+        runtimeCatalogRead.invalidate()
+        guard let catalog = executionCatalog else { return }
         var agents = catalog.agents
         if let index = agents.firstIndex(where: { $0.id == agent.id }) { agents[index] = agent }
         else { agents.append(agent) }
@@ -688,7 +706,7 @@ final class DeviceStore: ObservableObject {
     }
 
     func applyCatalog(_ catalog: ExecutionCatalog) {
-        runtimeCatalogReadID = nil
+        runtimeCatalogRead.invalidate()
         runtimeCatalogError = nil
         if executionEnvironments != catalog.environments || agentSummaries != catalog.agents {
             configurationRevision &+= 1

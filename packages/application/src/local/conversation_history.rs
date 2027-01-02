@@ -5,6 +5,10 @@ use crate::{SnapshotResult, config::ConversationLink};
 use browsing::{HistoryRead, HistorySnapshot, LoadedHistory, history_read_changed};
 use history::{HistoryPageRead, HistoryPageRequest};
 
+mod read_identity;
+pub(crate) use read_identity::HistoryReadIdentity;
+#[cfg(test)]
+pub(crate) use read_identity::{STALL_TIMEOUT_ATTEMPTS, STALL_TIMEOUT_ENABLED};
 mod source;
 #[cfg(test)]
 mod tests;
@@ -61,28 +65,11 @@ pub(super) struct LoadedHistoryPage {
     pub(super) legacy_requests: Vec<(composer_choices::TurnKey, composer_choices::TurnKey)>,
 }
 
-impl LoadedHistoryPage {
-    fn read_known_usage(&mut self, store: &crate::analytics::AnalyticsStore) {
-        if self.older_cursor.is_none() || self.usage.codex_total.is_some() {
-            return;
-        }
-        let view = &self.history.snapshot;
-        let oldest = view
-            .messages
-            .iter()
-            .find(|message| message.role == crate::conversation::MessageRole::User);
-        if let Some(cutoff) = oldest.and_then(|message| message.timestamp_unix_ms) {
-            let id = super::turn_analytics::sanitize_conversation_id(&view.conversation.id);
-            match store.session_usage_before(&id, &view.conversation.runtime_id, cutoff) {
-                Ok(usage) => self.usage.analytics_prefix = usage,
-                Err(error) => {
-                    tracing::debug!(target: "velune_application", %error, "session analytics unavailable")
-                }
-            }
-        }
-    }
-}
 impl ConversationHistoryRequest {
+    pub(crate) fn diagnostic_address(&self) -> (&str, String) {
+        (&self.runtime_id, velune_telemetry::diagnostic_id(&self.id))
+    }
+
     pub(crate) fn reads_codex_page(&self) -> bool {
         matches!(&self.parts, HistoryParts::Page((reader, _))
             if reader.source().kind() == RuntimeKind::Codex166)
@@ -112,6 +99,12 @@ impl ConversationHistoryRequest {
             analytics,
             legacy_requests,
         } = self;
+        #[cfg(test)]
+        if let Some(timeout) =
+            read_identity::synthetic_timeout(&runtime_id, &id, generation, reopens_projection)
+        {
+            return timeout;
+        }
         let mut sources = Vec::new();
         let mut load = |part: Result<HistoryRead, RuntimeError>, segment_index, for_submission| {
             let read = part?;
@@ -126,7 +119,7 @@ impl ConversationHistoryRequest {
             (HistoryParts::Native(Ok(read)), revision) if submission => {
                 match read
                     .clone()
-                    .load_history_page(&HistoryPageRequest::Submission, revision)
+                    .load_history_page(&id, &HistoryPageRequest::Submission, revision)
                 {
                     Ok(HistoryPageRead::Unavailable) => {
                         HistoryParts::Native(load(Ok(read), 0, true))
@@ -164,7 +157,7 @@ impl ConversationHistoryRequest {
             }
             (HistoryParts::Page((reader, request)), revision) => {
                 sources.push(reader.source().clone());
-                match reader.clone().load_history_page(&request, revision) {
+                match reader.clone().load_history_page(&id, &request, revision) {
                     Ok(HistoryPageRead::Unchanged) => HistoryParts::Unchanged,
                     Ok(HistoryPageRead::Unavailable) => HistoryParts::Page(Ok(None)),
                     Ok(HistoryPageRead::Loaded(page)) => HistoryParts::Page(
@@ -392,6 +385,7 @@ impl CoreRuntime {
         self.require_detached_turn_connection(id, true)?;
         if self.session.executing()
             || self.session.requires_live_connection()
+            || self.session.retains_claude_connection()
             || self.session.cohub_observation.is_live()
             || self.session.pending_native_fork.is_some()
             || self.session.unsubmitted_draft.is_some()
@@ -636,6 +630,7 @@ impl CoreRuntime {
         loaded.verify_source(self)?;
         if self.session.executing()
             || self.session.requires_live_connection()
+            || self.session.retains_claude_connection()
             || self.session.cohub_observation.is_live()
             || (loaded.validates_external_source()
                 && self.history_needs_full_view(loaded.runtime_id(), loaded.id())?)

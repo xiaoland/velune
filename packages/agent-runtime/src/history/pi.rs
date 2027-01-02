@@ -56,6 +56,8 @@ pub struct PiSessionSummary {
     pub name: Option<String>,
     pub created_unix_ms: Option<i64>,
     pub modified_unix_ms: Option<i64>,
+    #[serde(default)]
+    pub content_version: Option<velune_conversation::ContentVersion>,
     pub first_message: Option<String>,
 }
 #[derive(Debug, Deserialize)]

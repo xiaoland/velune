@@ -44,9 +44,6 @@ extension PreviewData {
         defaults.set(try! JSONSerialization.data(withJSONObject: retired), forKey: key)
         let updated = WindowStore(route: route, directory: DeviceDirectory(), defaults: defaults)
         assert(updated.currentModel?.composer.draft == draft.composer.draft, "A retired field or unreadable list view must not cost the window its drafts")
-        if let problem = ProblemStore.shared.items.first(where: { $0.source == "恢复窗口" && $0.context == route.id }) {
-            ProblemStore.shared.clear(problem.id)
-        }
         let json = { (layout: WorkspaceLayout) in try! JSONSerialization.jsonObject(with: encoder.encode(layout)) }
         let multi = try! JSONSerialization.data(withJSONObject: [
             "peer": "device-a", "composers": [:], "drafts": [:],

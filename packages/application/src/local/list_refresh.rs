@@ -14,6 +14,10 @@ use velune_application_api::HistoryReadStage;
 
 mod claude_stamp;
 mod index;
+mod lookup;
+#[cfg(test)]
+pub(crate) use index::SLOW_LOOKUP;
+pub(crate) use lookup::LookupStep;
 mod ownership;
 mod preview;
 mod progress;

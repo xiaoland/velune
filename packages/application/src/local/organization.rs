@@ -7,6 +7,7 @@ use crate::{
 use std::collections::{BTreeSet, HashMap};
 
 mod lookup;
+pub(in crate::local) use lookup::lookup_failure;
 mod mutations;
 pub(crate) use mutations::OrganizationStep;
 mod projection;
@@ -191,7 +192,6 @@ impl ListedEntries {
 pub(super) struct ListedProjection {
     pub(super) entries: ListedEntries,
     pub(super) sources: Vec<runtime_source::RuntimeSourceKey>,
-    pub(super) history_generation: u64,
 }
 
 pub(super) struct Page {
@@ -408,25 +408,19 @@ impl CoreRuntime {
             let Some(marks) = self.marks(&summary.id) else {
                 continue;
             };
-            let (Some(seen), Some(listed)) =
-                (marks.seen_activity_unix_ms, summary.updated_at_unix_ms)
-            else {
-                continue;
-            };
             let Some(before) = previous.get(&summary.id) else {
                 continue;
             };
-            let was_read = before
-                .summary
-                .updated_at_unix_ms
-                .is_some_and(|at| at <= seen);
-            if marks.marked_unread || summary.read_state().is_some() || !was_read || listed <= seen
+            if marks.marked_unread
+                || summary.read_state().is_some()
+                || !self.read_covers_summary(&before.summary, Some(marks))
+                || self.read_covers_summary(summary, Some(marks))
             {
                 continue;
             }
             tracing::info!(target: "velune_application", event = "conversation_read_superseded",
-                conversation_id = %summary.id, runtime_id = %summary.runtime_id, by = "directory_activity",
-                seen_activity_unix_ms = seen, listed_activity_unix_ms = listed);
+                conversation_id = %summary.id, runtime_id = %summary.runtime_id,
+                seen_version = ?marks.seen_content_version, listed_version = ?summary.content_version);
         }
     }
 

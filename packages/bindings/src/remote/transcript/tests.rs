@@ -230,6 +230,58 @@ fn observation_transitions_round_trip_without_transcript_changes() {
 }
 
 #[test]
+fn journal_watermark_reaches_remote_reader_when_message_body_is_unchanged() {
+    use velune_application_api::conversation::ContentVersion;
+    use velune_application_api::{ConversationOrganizationChange, ConversationReference};
+
+    let mut initial = snapshot(cursor(1, 1), 2);
+    let first = ContentVersion {
+        message_id: initial.message_ids[0].clone(),
+        segment: 0,
+        sequence: 4,
+        legacy_unix_ms: Some(123),
+    };
+    initial.conversation.content_version = Some(first);
+    let (mut host, mut controller) = (Cache::default(), Cache::default());
+    seed(&mut host, &mut controller, &initial);
+    let (peer, owner, _) = request(&host, &controller, initial.cursor);
+    let mut updated = initial.clone();
+    updated.base = Some(initial.cursor);
+    updated.cursor.sequence += 1;
+    updated.messages.clear();
+    let latest = ContentVersion {
+        message_id: initial.message_ids[1].clone(),
+        segment: 0,
+        sequence: 5,
+        legacy_unix_ms: None,
+    };
+    updated.conversation.content_version = Some(latest.clone());
+    let wire = delivery(&mut host, owner, updated);
+    let SnapshotUpdate::Changed { snapshot } = received(&mut controller, peer, wire).update else {
+        panic!("missing watermark-only change")
+    };
+    assert!(snapshot.messages.is_empty());
+    assert_eq!(snapshot.conversation.content_version, Some(latest.clone()));
+
+    let command = Command::OrganizeConversations {
+        conversations: vec![ConversationReference {
+            runtime_id: snapshot.conversation.runtime_id,
+            conversation_id: snapshot.conversation.id,
+            native_read_state: None,
+            displayed_activity_unix_ms: None,
+            displayed_content_version: snapshot.conversation.content_version,
+        }],
+        change: ConversationOrganizationChange::NoteDisplayed { viewing_ms: 0 },
+    };
+    let received: Command = serde_json::from_slice(&serde_json::to_vec(&command).unwrap()).unwrap();
+    let Command::OrganizeConversations { conversations, .. } = received else {
+        panic!("missing displayed receipt")
+    };
+    assert_eq!(conversations[0].displayed_content_version, Some(latest));
+    assert_eq!(conversations[0].displayed_activity_unix_ms, None);
+}
+
+#[test]
 fn streamed_changes_round_trip_all_fields_and_stay_small_as_history_and_output_grow() {
     for entries in [2, 96] {
         let mut first = snapshot(cursor(1, 1), entries);

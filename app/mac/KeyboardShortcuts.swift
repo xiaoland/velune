@@ -127,19 +127,16 @@ enum SendMode: String, Codable, CaseIterable, Identifiable {
     @Published private(set) var changed: [ShortcutCommand: Shortcut?] = [:]
     @Published private(set) var sendMode = SendMode.returnSends
     private var url: URL?
-    private var problemTransport: Transport?
     private var failed: ((Error) -> Void)?
     private var canWrite = true
 
-    func load(home: URL?, problemTransport: Transport? = nil, failed: @escaping (Error) -> Void) {
+    func load(home: URL?, failed: @escaping (Error) -> Void) {
         url = home?.appendingPathComponent("mac-shortcuts.json")
         self.failed = failed
-        self.problemTransport = problemTransport
         guard let url, FileManager.default.fileExists(atPath: url.path) else { canWrite = true; return }
-        let attempt = ProblemWork.beforeSynchronousOperation(transport: problemTransport)
         guard let data = try? Data(contentsOf: url),
               let file = try? JSONDecoder().decode(File.self, from: data), file.schema == File.schema else {
-            canWrite = ProblemWork.$current.withValue(attempt) { UnreadableStateFile.replaceWithDefaults(url, report: failed) }
+            canWrite = UnreadableStateFile.replaceWithDefaults(url, report: failed)
             return
         }
         sendMode = file.sendMode ?? .returnSends
@@ -202,13 +199,12 @@ enum SendMode: String, Codable, CaseIterable, Identifiable {
 
     private func write() {
         guard canWrite, let url else { return }
-        let attempt = ProblemWork.beforeSynchronousOperation(transport: problemTransport)
         do {
             try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
             let file = File(shortcuts: Dictionary(uniqueKeysWithValues: changed.map { ($0.key.rawValue, $0.value) }), sendMode: sendMode)
             let encoder = JSONEncoder()
             encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
             try encoder.encode(file).write(to: url, options: .atomic)
-        } catch { ProblemWork.$current.withValue(attempt) { failed?(error) } }
+        } catch { failed?(error) }
     }
 }

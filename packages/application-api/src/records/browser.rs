@@ -182,6 +182,9 @@ pub struct ConversationReference {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[uniffi(default = None)]
     pub displayed_activity_unix_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[uniffi(default = None)]
+    pub displayed_content_version: Option<velune_conversation::ContentVersion>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, uniffi::Enum)]
 #[serde(rename_all = "camelCase", tag = "operation")]

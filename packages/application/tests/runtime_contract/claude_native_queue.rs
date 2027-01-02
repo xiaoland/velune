@@ -72,6 +72,7 @@ fn claude_native_queue_before_foreground_completed() {
     let (mut peer, first) = running();
     let (id, request) = queued(&mut peer);
     receipt(&mut peer, &id, &request, 1);
+    assert_eq!(request["pid"], first["pid"]);
     let tail = peer.queue("native tail");
     peer.fence();
     assert_eq!(
@@ -94,6 +95,7 @@ fn claude_native_queue_before_foreground_completed() {
         1
     );
     let next = peer.prompt("native tail");
+    assert_eq!(next["pid"], first["pid"]);
     lifecycle(&mut peer, &next, "queued");
     lifecycle(&mut peer, &request, "started");
     peer.fence();
@@ -102,7 +104,7 @@ fn claude_native_queue_before_foreground_completed() {
     lifecycle(&mut peer, &next, "started");
     peer.signal(Signal::Completed, &next);
     peer.snapshot_when("queue drained", |s| s.follow_up.queue.is_empty());
-    peer.done();
+    peer.done_retained();
 }
 
 #[test]
@@ -152,7 +154,7 @@ fn claude_native_queue_withdraw_removes_without_resending() {
     peer.signal(Signal::Completed, &first);
     peer.snapshot_when("withdrawn queue", |s| s.follow_up.queue.is_empty());
     assert_eq!(peer.requests("user").len(), 2);
-    peer.done();
+    peer.done_retained();
 }
 
 #[test]
@@ -390,7 +392,7 @@ fn claude_native_queue_pending_handoff_can_stop() {
     });
     assert_eq!(queue_ids(&snapshot), [id.as_str()]);
     assert_eq!(peer.requests("user").len(), 2);
-    peer.done();
+    peer.done_retained();
 }
 
 #[test]
@@ -520,6 +522,7 @@ fn claude_native_queue_persist_failure_falls_back_without_retrying_prequeue() {
     }
     peer.signal(Signal::Completed, &first);
     let next = peer.prompt("local fallback");
+    assert_eq!(next["pid"], first["pid"]);
     // Ordinary Claude submission also uses priority "later". Its queued receipt
     // settles the local item immediately, even before the command starts.
     lifecycle(&mut peer, &next, "queued");
@@ -529,5 +532,5 @@ fn claude_native_queue_persist_failure_falls_back_without_retrying_prequeue() {
     peer.signal(Signal::Completed, &next);
     peer.snapshot_when("fallback executed", |s| s.follow_up.queue.is_empty());
     assert_eq!(peer.requests("user").len(), 2);
-    peer.done();
+    peer.done_retained();
 }

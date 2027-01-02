@@ -2,6 +2,7 @@ package app.velune.android
 
 import app.velune.bindings.application.SessionInfo
 import app.velune.bindings.application.SessionInfoValue
+import app.velune.bindings.conversation.PromptCache
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.combine
@@ -13,6 +14,7 @@ internal data class SessionInfoRowModel(
     val label: String,
     val value: String,
     val copyText: String?,
+    val cache: PromptCache? = null,
 )
 
 internal data class SessionInfoSectionModel(val id: String, val title: String, val rows: List<SessionInfoRowModel>)
@@ -23,10 +25,12 @@ internal fun SessionInfo.render(): List<SessionInfoSectionModel> = sections.map 
         val value = when (val shown = row.value) {
             is SessionInfoValue.Text -> shown.text
             is SessionInfoValue.Localized -> L10n.text(shown.text)
+            is SessionInfoValue.PromptCache -> shown.cache.countdown()
         }
         SessionInfoRowModel(
             row.id, L10n.text(row.label), value,
             copyText = row.copyText?.takeIf { it.isNotEmpty() },
+            cache = (row.value as? SessionInfoValue.PromptCache)?.cache,
         )
     })
 }
@@ -58,4 +62,11 @@ internal suspend fun observeSessionInfo(
         panel = if (info == null) panel.copy(failed = true) else SessionInfoPanel(info.render())
         publish(panel)
     }
+}
+
+internal fun PromptCache.countdown(now: Long = System.currentTimeMillis()): String {
+    val remaining = expiresAtUnixMs - now
+    if (remaining <= 0) return L10n.text("已过期")
+    val seconds = (remaining + 999) / 1000
+    return L10n.text("剩余 {value}", L10n.text("{0} 分 {1} 秒", seconds / 60, seconds % 60))
 }

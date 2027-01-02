@@ -77,6 +77,7 @@ fn status_groups_keep_independent_pages_and_filter_initiators_before_counting() 
             runtime_id: "synthetic".into(),
             cwd: None,
             native_activity: None,
+            content_version: None,
             can_rename: true,
             can_delete: true,
             parent_conversation_id: None,
@@ -216,6 +217,7 @@ fn a_pre_upgrade_failure_is_not_attention_in_the_host_or_client_facts() {
             created_at_unix_ms: Some(100),
             runtime_id: "synthetic".into(),
             cwd: None,
+            content_version: None,
             native_activity: Some(NativeConversationActivity {
                 content_at_unix_ms: Some(100),
                 failure: Some(NativeFailureActivity {
@@ -273,6 +275,7 @@ fn cached_rows_follow_their_summary_and_the_organization() {
             runtime_id: "synthetic".into(),
             cwd: None,
             native_activity: None,
+            content_version: None,
             can_rename: true,
             can_delete: true,
             parent_conversation_id: None,
@@ -392,6 +395,7 @@ fn attention_precedes_pins_and_survives_a_folded_project() {
         conversation_id: summary.id.clone(),
         native_read_state: None,
         displayed_activity_unix_ms: observed,
+        displayed_content_version: None,
     };
     let organize = |target, change| {
         app.execute(
@@ -483,7 +487,7 @@ fn attention_precedes_pins_and_survives_a_folded_project() {
             reference(&row.conversation, Some(at - 1)),
             ConversationOrganizationChange::MarkRead
         )
-        .is_err()
+        .is_ok()
     );
     let Response::OrganizeConversations(displayed) = organize(
         reference(&row.conversation, Some(at)),
@@ -686,6 +690,7 @@ fn an_open_read_conversation_keeps_its_status_group_until_the_user_switches_away
                     conversation_id: id.clone(),
                     native_read_state: None,
                     displayed_activity_unix_ms: opened.conversation.updated_at_unix_ms,
+                    displayed_content_version: None,
                 }],
                 change: ConversationOrganizationChange::NoteDisplayed { viewing_ms: 0 },
             },

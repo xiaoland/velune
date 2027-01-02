@@ -271,12 +271,9 @@ extension DeviceStore {
         directory.showsArchived = archived
         browse({ try transport.showArchivedConversations(archived) }, source: L10n.text("切换已归档会话"), actualList: true)
     }
-    func noteListedRead(_ id: String) { directory.reads.forget(id) }
-
-    func markRead(_ reference: ConversationReference, visit: ConversationVisit, listedActivity: Int64? = nil,
-                  refocused: Bool = false) {
+    func markRead(_ reference: ConversationReference, visit: ConversationVisit) {
         guard !isPreview, !isShuttingDown, let transport,
-              directory.reads.begin(reference, visit: visit, listedActivity: listedActivity, refocused: refocused) else { return }
+              directory.reads.begin(reference, visit: visit) else { return }
         performOnQueue { [weak self] in
             let result = Result {
                 let receipt = try transport.organizeConversations([reference], .noteDisplayed(viewingMs: visit.milliseconds))
@@ -288,25 +285,15 @@ extension DeviceStore {
                 let problemKey = "mark-read:" + reference.conversationId
                 switch result {
                 case .success(let listing):
-                    self.directory.reads.finish(reference, retryable: false)
+                    self.directory.reads.finish(reference)
                     self.clearActivityProblem(problemKey)
                     if let snapshot = listing.managementSnapshot { self.applyList(snapshot) }
                     if listing.managementProblem != nil { self.refreshConversations() }
                 case .failure(let error):
-                    let failure = AppProblem.failure(error, source: L10n.text("标为已读"))
-                    let retryable = reference.nativeReadState == nil || (failure.code != "read_state_conflict" && failure.code != "runtime_operation_indeterminate")
-                    self.directory.reads.finish(reference, retryable: retryable)
-                    if failure.code != "displayed_activity_conflict" {
-                        self.recordProblem(error, source: L10n.text("标为已读"), activityKey: problemKey)
-                    }
-                    if failure.code == "runtime_operation_indeterminate" { self.refreshConversations() }
+                    self.directory.reads.finish(reference)
+                    self.recordProblem(error, source: L10n.text("标为已读"), activityKey: problemKey)
                 }
-                var foreground = ConversationWindowModel.readForegroundStore
-                #if VELUNE_DEV_CHECKS
-                if foreground == nil, self.focusedConversation?.readForegroundForCheck == true {
-                    foreground = self.focusedConversation
-                }
-                #endif
+                let foreground = ConversationWindowModel.readForegroundStore
                 if foreground?.device === self { foreground?.noteSeen() }
             }
         }

@@ -122,6 +122,8 @@ struct StreamUpdate {
     session_id: Option<String>,
     title: Option<String>,
     updated_at_unix_ms: Option<i64>,
+    #[serde(default)]
+    content_version: Option<velune_conversation::ContentVersion>,
     created_at_unix_ms: Option<i64>,
     #[serde(default)]
     fork_parent_id: Option<String>,

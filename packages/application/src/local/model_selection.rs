@@ -7,6 +7,7 @@ use velune_application_api::{CohubAgent, PermissionOptions};
 use velune_conversation::NativeModelProvider;
 
 mod cache;
+mod context_windows;
 pub(super) use cache::ModelCatalogs;
 use cache::{CatalogKey, Identity};
 use velune_application_api::{RuntimeModelCatalog, RuntimeModelReadMode};

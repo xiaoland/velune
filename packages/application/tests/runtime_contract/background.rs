@@ -95,7 +95,11 @@ pub(super) fn stops(runtime: &Runtime) {
         peer.signal(Signal::Cancelled, &first);
     }
     peer.snapshot_when("parent ended", first_turn_ended);
-    peer.done();
+    if runtime.background.is_some() {
+        peer.done_retained();
+    } else {
+        peer.done();
+    }
 }
 
 fn lease(runtime: &Runtime) {
@@ -128,10 +132,15 @@ fn lease(runtime: &Runtime) {
             "C07 relaunch must wait for settlement"
         );
     };
-    waiting(peer.snapshot_when("foreground settled", first_turn_ended));
+    // A frame is readable here before its writer records completion, and Claude reports
+    // Control for that moment. Both samples wait it out so they see the lease.
+    let settled = |s: &DeliveredSnapshot| {
+        first_turn_ended(s) && s.follow_up.waiting != Some(QueueWait::Control)
+    };
+    waiting(peer.snapshot_when("foreground settled", settled));
     (work.pending)(&mut peer);
     peer.fence();
-    waiting(peer.snapshot().unwrap());
+    waiting(peer.snapshot_when("partial background settlement", settled));
     assert_eq!(peer.requests(runtime.prompt).len(), 1);
     (work.release)(&mut peer);
     peer.expect_eof();
@@ -152,7 +161,7 @@ fn lease(runtime: &Runtime) {
     peer.snapshot_when("recomputed queue drained", |s| {
         s.follow_up.queue.is_empty() && s.run_state == RunState::Idle
     });
-    peer.done();
+    peer.done_retained();
     assert_eq!(peer.requests(runtime.prompt).len(), 2);
 }
 

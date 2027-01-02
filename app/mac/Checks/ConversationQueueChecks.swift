@@ -154,7 +154,7 @@ extension ConversationStore {
         let firstSubmission = pinned.submission()
         let firstIssue = ComposerContext(tab: tab, model: composer).inputIssue
         pinned.send()
-        guard composer.isEmpty, store.transcript.previews.first?.sending == true else {
+        guard composer.isEmpty, store.transcript.previews.first?.status == .sending else {
             throw TransportError.rejected("clicking Send must stage the draft; action=\(firstSubmission.action), enabled=\(firstSubmission.enabled), issue=\(firstIssue ?? "none")")
         }
         wait { !store.checkAccess.isLoading && composer.submission == rejected }
@@ -168,7 +168,7 @@ extension ConversationStore {
         wait { pinned.submission().canSubmitDraft }
         let retryIssue = ComposerContext(tab: tab, model: composer).inputIssue
         pinned.send()
-        guard store.transcript.previews.first?.sending == true else {
+        guard store.transcript.previews.first?.status == .sending else {
             throw TransportError.rejected("retry must stage the retained input; issue=\(retryIssue ?? "none")")
         }
         composer.restoreSavedDraft(.init(text: "new draft while sending", attachments: []))
@@ -216,7 +216,7 @@ extension ConversationStore {
         }
         composerContext.send()
         guard let staged = store.transcript.previews.first, staged.id.hasPrefix("submission:"),
-              staged.blocks == [.text(text: prompt)], staged.sending, composer.isEmpty else {
+              staged.blocks == [.text(text: prompt)], staged.status == .sending, composer.isEmpty else {
             throw TransportError.rejected("send must synchronously show its own in-flight message")
         }
         wait { store.acceptedSubmissions == 1 && !store.checkAccess.isLoading }
@@ -227,8 +227,8 @@ extension ConversationStore {
         RunLoop.main.run(until: Date().addingTimeInterval(0.5))
         guard store.acceptedSubmissions == 1, store.transcript.previews.first?.id == staged.id,
               !store.transcript.rows.contains(where: { $0.message.copiedText == prompt }),
-              store.transcript.previews.first?.sending == false, store.isGenerating else {
-            let previews = store.transcript.previews.map { "\($0.id == staged.id ? "staged" : $0.id):\($0.sending)" }
+              store.transcript.previews.first?.status == .accepted, store.isGenerating else {
+            let previews = store.transcript.previews.map { "\($0.id == staged.id ? "staged" : $0.id):\($0.status)" }
             let echoed = store.transcript.rows.contains { $0.message.copiedText == prompt }
             throw TransportError.rejected("ACK must remove the sending badge without hiding the bubble while waiting for native history; accepted=\(store.acceptedSubmissions), previews=\(previews), echoed=\(echoed), generating=\(store.isGenerating), problems=\(store.device.problems.suffix(3).map { $0.source + ": " + $0.detail })")
         }

@@ -67,3 +67,31 @@ fn claude_parallel_tools_keep_work_in_tool_phase_until_the_final_result() {
         Some(TranscriptLive::ToolCalls)
     );
 }
+
+#[test]
+fn claude_context_and_cache_are_available_before_the_first_result() {
+    let mut fixture = Fixture::new("parallel");
+    fixture.poll_until(|session| session.has_pending_requests());
+    fixture.emit(json!({
+        "type":"assistant","uuid":"reply","timestamp":"2026-01-01T00:00:00Z",
+        "message":{"id":"response","model":"claude-sonnet-4-5-20250929",
+        "content":[{"type":"text","text":"synthetic"}],
+        "usage":{"input_tokens":10,"cache_creation_input_tokens":20,
+          "cache_read_input_tokens":30,"output_tokens":4,
+          "cache_creation":{"ephemeral_1h_input_tokens":20,"ephemeral_5m_input_tokens":0}}}
+    }));
+    fixture.fence();
+    let snapshot = fixture.session.snapshot().unwrap();
+    let usage = snapshot
+        .messages
+        .iter()
+        .find_map(|message| message.turn_usage.as_ref())
+        .unwrap();
+    assert_eq!(usage.context_tokens, Some(64));
+    assert_eq!(
+        usage.context_model.as_deref(),
+        Some("claude-sonnet-4-5-20250929")
+    );
+    assert_eq!(usage.prompt_cache.unwrap().ttl_seconds, 3600);
+    assert!(fixture.session.turn_running());
+}

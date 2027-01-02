@@ -65,7 +65,7 @@ class RemoteBuildTests(unittest.TestCase):
                 patch.object(remote_build, "check_connection", side_effect=probe):
             self.assertEqual(remote_build.reachable_host(), "small.example")
             self.assertEqual(remote_build.reachable_host(required_free=20), "large.example")
-            with self.assertRaises(remote_build.HostFull):
+            with patch.object(remote_build, "worker", return_value=0), self.assertRaises(remote_build.HostFull):
                 remote_build.reachable_host(required_free=60)
 
     def test_reclaim_targets_each_hosts_own_cache(self):
@@ -537,9 +537,9 @@ with build_slot(Path(sys.argv[1]), None):
                         patch.object(sys, "argv", ["worker", "android", key, "test"]):
                     self.assertEqual(worker.main(), 0)
 
-            build(5 * worker.GIB)
+            build(worker.APPLE_START_FREE_BYTES)
             self.assertTrue(cache.exists())
-            build(4 * worker.GIB)
+            build(worker.APPLE_START_FREE_BYTES - 1)
             self.assertFalse(cache.exists())
             self.assertEqual(apk.read_bytes(), b"built")
 

@@ -8,7 +8,13 @@ fn raw_operation_correlation_is_removed_after_its_shard_rolls() {
     let raw = json!({"level":"ERROR","target":"velune_application","fields":{
         "velune.operation.id":"rolled-operation", "velune.operation":"read", "detail":"failed"
     }});
-    writer.persist(format!("{raw}\n").into_bytes()).unwrap();
+    // An old dated shard lets us exercise archive publication without filling disk.
+    let logs = home.path().join("logs");
+    std::fs::write(
+        logs.join("velune.~00000000000000000001.2026-01-01.jsonl"),
+        format!("{raw}\n").repeat(100),
+    )
+    .unwrap();
     let original = crate::local_log::ordered_logs(&home.path().join("logs"))
         .unwrap()
         .pop()
@@ -33,16 +39,25 @@ fn raw_operation_correlation_is_removed_after_its_shard_rolls() {
     let open_raw = json!({"level":"ERROR","target":"velune_application","fields":{
         "velune.operation.id":"open-operation", "velune.operation":"read", "detail":"failed"
     }});
-    writer
-        .persist(format!("{open_raw}\n").into_bytes())
+    use std::io::Write;
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(&original)
+        .unwrap()
+        .write_all(format!("{open_raw}\n").as_bytes())
         .unwrap();
     let open_record = owner.problem_records("test").unwrap().records.remove(0);
-    let mut filler = vec![b'x'; 256 * 1024];
-    *filler.last_mut().unwrap() = b'\n';
-    for _ in 0..(7 * 32) {
-        writer.persist(filler.clone()).unwrap();
-    }
+    writer.persist(b"{}\n".to_vec()).unwrap();
+    let archive = original.with_extension("jsonl.zlib");
+    assert!(archive.exists());
     assert!(!original.exists());
+    assert_eq!(
+        owner.problem_records("test").unwrap().records[0].id,
+        open_record.id
+    );
+    // Expiring the archive must retire operation correlation, without
+    // changing the still-open record or replaying a dismissed observation.
+    std::fs::remove_file(archive).unwrap();
     let remaining = owner.problem_records("test").unwrap().records;
     assert_eq!(remaining.len(), 1);
     assert_eq!(remaining[0].id, open_record.id);

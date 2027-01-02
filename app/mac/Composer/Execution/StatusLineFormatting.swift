@@ -39,3 +39,12 @@ enum StatusFormat {
 extension UInt64 {
     func subtractingClamped(_ used: UInt64) -> UInt64 { used >= self ? 0 : self - used }
 }
+
+extension PromptCache {
+    func countdown(at now: Date = Date()) -> String {
+        let remaining = max(0, Double(expiresAtUnixMs) / 1000 - now.timeIntervalSince1970)
+        guard remaining > 0 else { return L10n.text("已过期") }
+        let seconds = Int(ceil(remaining))
+        return L10n.text("剩余 {value}", L10n.text("{0} 分 {1} 秒", seconds / 60, seconds % 60))
+    }
+}

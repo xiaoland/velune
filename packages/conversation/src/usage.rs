@@ -21,6 +21,13 @@ pub struct TurnUsage {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     #[uniffi(default = false)]
     pub split_input: bool,
+    /// The model of the latest context sample, which can differ from the turn's first model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[uniffi(default = None)]
+    pub context_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[uniffi(default = None)]
+    pub prompt_cache: Option<PromptCache>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, uniffi::Record)]
@@ -29,6 +36,46 @@ pub struct RateLimit {
     pub window_minutes: Option<u64>,
     pub used_percent: u32,
     pub resets_at_unix_ms: Option<i64>,
+}
+
+/// A main-session cache access with a reported lifetime. Times use the execution host's clock.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, uniffi::Record)]
+#[serde(rename_all = "camelCase")]
+pub struct PromptCache {
+    pub expires_at_unix_ms: i64,
+    pub ttl_seconds: u32,
+}
+
+impl PromptCache {
+    pub fn observe(previous: Option<Self>, usage: &serde_json::Value, at_ms: i64) -> Option<Self> {
+        let count = |key: &str| usage[key].as_u64().unwrap_or_default();
+        let ttl_seconds = if count("cache_creation_input_tokens") > 0 {
+            let creation = &usage["cache_creation"];
+            if creation["ephemeral_5m_input_tokens"]
+                .as_u64()
+                .unwrap_or_default()
+                > 0
+            {
+                300
+            } else if creation["ephemeral_1h_input_tokens"]
+                .as_u64()
+                .unwrap_or_default()
+                > 0
+            {
+                3600
+            } else {
+                return None;
+            }
+        } else if count("cache_read_input_tokens") > 0 {
+            previous?.ttl_seconds
+        } else {
+            return previous;
+        };
+        Some(Self {
+            expires_at_unix_ms: at_ms.checked_add(i64::from(ttl_seconds) * 1000)?,
+            ttl_seconds,
+        })
+    }
 }
 
 impl TurnUsage {
@@ -59,6 +106,11 @@ impl TurnUsage {
         sum(&mut self.cache_write_tokens, later.cache_write_tokens);
         sum(&mut self.output_tokens, later.output_tokens);
         sum(&mut self.reasoning_tokens, later.reasoning_tokens);
+        if later.context_model.is_some() {
+            self.context_model = later.context_model.clone();
+            self.context_window = later.context_window;
+            self.prompt_cache = later.prompt_cache;
+        }
         if later.context_tokens.is_some() {
             self.context_tokens = later.context_tokens;
         }

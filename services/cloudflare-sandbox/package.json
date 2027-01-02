@@ -3,7 +3,7 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "test": "node --test container/test_daemon.mjs src/sandbox.test.mjs",
+    "test": "node --test container/test_daemon.mjs container/claude-wakeups.test.mjs src/sandbox.test.mjs",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {

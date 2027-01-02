@@ -109,6 +109,7 @@ fn codex_snapshot_and_activity_follow_the_external_turn() {
         initiator: None,
         native_read_state: None,
         native_activity: None,
+        content_version: None,
         can_rename: false,
         can_delete: false,
         parent_conversation_id: None,

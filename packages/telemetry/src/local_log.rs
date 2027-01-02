@@ -1,6 +1,6 @@
 mod files;
 use files::{JournalStart, LogFiles};
-pub(crate) use files::{lock_directory, ordered_logs, read_log};
+pub(crate) use files::{lock_directory, logical_log_path, ordered_logs, read_archive, read_log};
 
 use std::{
     borrow::Cow,
@@ -133,7 +133,7 @@ pub(crate) struct LocalWriter(Arc<Inner>);
 
 impl LocalWriter {
     pub(crate) fn new(directory: PathBuf) -> io::Result<Self> {
-        Self::spawn(LogFiles::new(directory)?)
+        Self::spawn(LogFiles::diagnostics(directory)?)
     }
 
     fn spawn(files: LogFiles) -> io::Result<Self> {
