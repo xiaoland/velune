@@ -105,7 +105,11 @@ extension ConversationWindowModel {
             }
         case .effort:
             let input = composerContext()
-            return input.reasoningEffortOptions.map { level in
+            let defaults = input.nextTurn?.choice.effort != nil
+                ? [PaletteItem(id: "default", title: L10n.text("沿用会话 / 代理默认")) { [weak self] _ in
+                    self?.returnToComposer().selectEffort(nil)
+                }] : []
+            return defaults + input.reasoningEffortOptions.map { level in
                 PaletteItem(id: level, title: level, checked: input.nextTurnEffort == level) { [weak self] _ in
                     self?.returnToComposer().selectEffort(level)
                 }

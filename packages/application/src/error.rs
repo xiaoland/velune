@@ -318,6 +318,10 @@ impl Error {
                 AgentError::ChildExited | AgentError::Timeout(_) | AgentError::Transport(_) => {
                     Class::Unavailable
                 }
+                AgentError::CommandFailed(_) => Class::Unavailable,
+                AgentError::CommandRejected(_) => {
+                    return (Class::RejectedInput, Some("输入".into()));
+                }
                 AgentError::ScopeTransitionBusy | AgentError::NotStarted => Class::Busy,
                 AgentError::Io(_) => Class::Io,
                 AgentError::Execution(error) => Self::execution_class(error),
@@ -391,7 +395,7 @@ impl Error {
         "运行时操作结果不确定，请先查看会话，不要重复提交",
     );
     const COMPLETED: (FailureClass, &str, &str) = (
-        FailureClass::Unavailable,
+        FailureClass::Stale,
         "runtime_operation_completed",
         "运行时操作已完成，但刷新结果失败；请先查看会话，不要重复提交",
     );
@@ -401,10 +405,43 @@ impl Error {
         (class, code, message): (FailureClass, &str, &str),
         (detail, diagnostics): (String, FailureDiagnostics),
     ) -> Self {
-        let mut failure = Failure::new(class, format!("{message}：{detail}"));
+        let visible = if class == FailureClass::OutcomeUnknown {
+            message.to_owned()
+        } else {
+            format!("{message}：{detail}")
+        };
+        let mut failure = Failure::new(class, visible);
         failure.code = code.into();
         failure.diagnostics = diagnostics.context(message, &detail);
         Self::Contract(failure)
+    }
+
+    #[track_caller]
+    pub(crate) fn native_copy_failure(error: velune_agent_runtime::native::Error) -> Self {
+        let code = error.code();
+        if error.rewind_safe_to_rebuild() {
+            return Self::native_history("会话分叉", error);
+        }
+        if code == "fork_created" {
+            return Self::copy_created(error);
+        }
+        let message = "无法确认是否已创建分叉，请先查看会话列表，不要重复分叉";
+        Self::outcome_failure(
+            (FailureClass::OutcomeUnknown, code, message),
+            Self::cause_parts(error),
+        )
+    }
+
+    #[track_caller]
+    pub(crate) fn copy_created(cause: impl Display + 'static) -> Self {
+        Self::outcome_failure(
+            (
+                FailureClass::OutcomeUnknown,
+                "fork_created",
+                "原生副本已创建，但操作未能完成，请从会话列表查找副本",
+            ),
+            Self::cause_parts(cause),
+        )
     }
 
     #[track_caller]
@@ -584,150 +621,7 @@ impl From<&Error> for Failure {
 }
 
 #[cfg(test)]
-mod failure_tests {
-    use super::*;
-
-    #[test]
-    fn failure_taxonomy_snapshot() {
-        use velune_agent_runtime::{
-            execution, history, management, provider_source, version::RuntimeKind,
-        };
-
-        let json = || serde_json::from_str::<String>("{").unwrap_err();
-        let history = history::index(&history::HistoryConfig {
-            kind: RuntimeKind::Pi,
-            execution: Default::default(),
-            environment_settings: Default::default(),
-            os_home: None,
-            binary: Default::default(),
-            node_binary: Default::default(),
-            resources_directory: Default::default(),
-            root: Default::default(),
-            home: Default::default(),
-        })
-        .expect_err("Pi does not use this history index");
-        let source = provider_source::validate_source(&provider_source::Source {
-            kind: "invalid".into(),
-            harness_type_id: "invalid".into(),
-            source_instance_id: None,
-            provider_id: None,
-            settings: Default::default(),
-        })
-        .unwrap_err();
-        let management = management::read(
-            &management::Config {
-                runtime: RuntimeKind::Pi,
-                execution: Default::default(),
-                os_home: None,
-                agent_dir: None,
-                cwd: None,
-            },
-            &management::ResourceKey {
-                kind: management::ResourceKind::NativeAgentDefinitions,
-                scope: management::ResourceScope::User,
-                path: "fixture".into(),
-            },
-        )
-        .expect_err("Pi does not support this resource");
-        let execution = Error::context("执行工作区命令", execution::Error::UnsupportedHostLoopback);
-        let cases = [
-            (Error::invalid("内部参数无效"), "invalid", "defect"),
-            (
-                Error::rejected_input("会话名称", "名称为空"),
-                "invalid",
-                "rejected_input",
-            ),
-            (Error::not_found("会话", "fixture"), "invalid", "not_found"),
-            (
-                Error::unsupported("不支持此操作".into()),
-                "unsupported",
-                "unsupported",
-            ),
-            (Error::busy(), "busy", "busy"),
-            (Error::outstanding_work(), "outstanding_work", "busy"),
-            (std::io::Error::other("fixture").into(), "io", "io"),
-            (json().into(), "contract", "defect"),
-            (history.into(), "unsupported_provider", "unsupported"),
-            (source.into(), "invalid_source", "defect"),
-            (management.into(), "unsupported", "unsupported"),
-            (execution, "invalid", "unsupported"),
-            (
-                Error::executable(HarnessExecutableHealth::unknown("fixture")),
-                "unknown",
-                "defect",
-            ),
-            (
-                Error::after_delivery("fixture"),
-                "message_delivery_accepted",
-                "unavailable",
-            ),
-            (
-                Error::operation_indeterminate("fixture"),
-                "runtime_operation_indeterminate",
-                "outcome_unknown",
-            ),
-            (
-                Error::operation_completed("fixture"),
-                "runtime_operation_completed",
-                "unavailable",
-            ),
-        ];
-        for (error, code, class) in cases {
-            let failure = Failure::from(error);
-            assert_eq!(
-                (failure.code.as_str(), failure.class().as_str()),
-                (code, class)
-            );
-        }
-        assert_eq!(
-            Failure::from(Error::context(
-                "保存会话",
-                Error::rejected_input("会话名称", "名称为空")
-            ))
-            .rejected_field
-            .as_deref(),
-            Some("会话名称")
-        );
-    }
-
-    #[test]
-    fn diagnostic_question_mark_and_context_preserve_origin_and_layers() {
-        fn read(expected: &mut u32) -> Result<(), Error> {
-            *expected = line!() + 1;
-            Err(std::io::Error::other("synthetic read failure"))?;
-            Ok(())
-        }
-
-        let mut line = 0;
-        let cause = read(&mut line).unwrap_err();
-        let inner = Error::context("read settings", cause);
-        let failure = Failure::from(Error::context("open workspace", inner));
-        let origin = failure.diagnostics.origin().unwrap();
-        assert_eq!((origin.file(), origin.line()), (file!(), line));
-        let chain: serde_json::Value =
-            serde_json::from_str(&failure.diagnostics.chain_json(&failure.message)).unwrap();
-        assert_eq!(chain[0]["message"], "open workspace");
-        assert_eq!(chain[1]["message"], "read settings");
-        assert_eq!(chain[2]["code.line.number"], line);
-        assert!(
-            chain[2]["message"]
-                .as_str()
-                .unwrap()
-                .contains("synthetic read failure")
-        );
-    }
-
-    #[test]
-    fn busy_preserves_its_code_instead_of_generic_invalid() {
-        let busy = Failure::from(Error::busy());
-        assert_eq!(busy.class(), FailureClass::Busy);
-        assert_eq!(busy.code, "busy");
-        assert_eq!(
-            Failure::from(Error::invalid("local validation")).code,
-            "invalid"
-        );
-    }
-}
+mod failure_tests;
 
 #[cfg(test)]
 #[test]

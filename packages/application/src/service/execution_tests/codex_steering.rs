@@ -11,6 +11,7 @@ fn codex_prepared_steer_keeps_snapshot_and_reply_live_before_its_ack() {
         &app,
         "control-view",
         Command::SteerTurn {
+            submission_id: None,
             runtime_id: "synthetic".into(),
             conversation_id: id.clone(),
             target_runtime_id: None,
@@ -79,6 +80,7 @@ fn codex_steer_preserves_the_running_execution_configuration() {
 
     let steer =
         |target: Option<&str>, effort: Option<&str>, mode: Option<&str>| Command::SteerTurn {
+            submission_id: None,
             runtime_id: "synthetic".into(),
             conversation_id: id.clone(),
             target_runtime_id: target.map(str::to_owned),

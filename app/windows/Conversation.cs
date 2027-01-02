@@ -35,7 +35,7 @@ sealed record Target
     public TabState Save(string title) => new(RuntimeID, ConversationID, title, DraftId, Project, DraftDirectory, DraftDirectoryEnvironment, DraftDirectoryRuntime);
 }
 
-sealed record Catalog(RuntimeModel[] Models, bool Loading, string Failure)
+sealed record Catalog(RuntimeModel[] Models, bool Loading, string Failure, RuntimeModelCatalog? Observation = null)
 {
     public static readonly Catalog Reading = new([], true, "");
 }
@@ -626,7 +626,7 @@ sealed partial class Conversation
         Configuration.Runtime(Next) is { } runtime
             ? VeluneBindingsMethods.RuntimeNewConversationChoice(runtime)
             : new NewConversationChoice.LastChosen(),
-        Catalog: NextCatalog is { Loading: false, Failure: "" } read ? read.Models : null,
+        Catalog: NextCatalog?.Observation,
         TurnSettings: Snapshot?.TranscriptTurns.Select(turn => turn.Settings).OfType<TurnSettings>().ToArray() ?? [],
         ConversationRuntimeId: Snapshot?.Conversation.RuntimeId,
         ModelRecordKey: Snapshot?.ModelRecordKey,
@@ -702,7 +702,9 @@ sealed partial class Conversation
         Notify();
         try
         {
-            catalogs[runtimeID] = new Catalog(await Call(NativeOperation.ConfigurationRead, application => application.RuntimeModels(runtimeID)), false, "");
+            var observed = await Call(NativeOperation.ConfigurationRead, application => application.RuntimeModelObservation(
+                runtimeID, null, null, null, again ? RuntimeModelReadMode.Refresh : RuntimeModelReadMode.Automatic));
+            catalogs[runtimeID] = new Catalog(observed.LastGood?.Models ?? [], false, observed.Failure?.Cause.Message ?? "", observed);
         }
         catch (Exception failure)
         {

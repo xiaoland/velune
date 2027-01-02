@@ -117,9 +117,15 @@ impl ContinuationReceipt {
                 (failure.clone(), "会话关联已保存，输入派发失败")
             }
             ContinuationDispatch::Unknown { failure } => {
-                (failure.clone(), "会话关联已保存，派发结果待确认，请先核对")
+                let mut failure = failure.clone();
+                failure.failure_class = crate::FailureClass::OutcomeUnknown;
+                (failure, "会话关联已保存，派发结果待确认，请先核对")
             }
-            ContinuationDispatch::NotAttempted | ContinuationDispatch::AwaitingReceipt => (
+            ContinuationDispatch::AwaitingReceipt => (
+                crate::Failure::new(crate::FailureClass::OutcomeUnknown, "请先核对会话结果"),
+                "会话关联已保存，输入尚未确认接纳",
+            ),
+            ContinuationDispatch::NotAttempted => (
                 crate::Failure::new(crate::FailureClass::Unavailable, "可在已关联的会话中继续"),
                 "会话关联已保存，输入尚未确认接纳",
             ),
@@ -146,6 +152,23 @@ pub enum SubmissionReceipt {
 #[cfg(test)]
 mod submission_contract_tests {
     use super::*;
+
+    #[test]
+    fn awaiting_continuation_receipt_is_not_a_rejection() {
+        let receipt = ContinuationReceipt {
+            conversation_id: "conversation".into(),
+            target: ContinuationTarget::Prepared {
+                runtime_id: "runtime".into(),
+                native_conversation_id: "native".into(),
+            },
+            association: ContinuationAssociation::Committed,
+            dispatch: ContinuationDispatch::AwaitingReceipt,
+        };
+        assert_eq!(
+            receipt.input_failure().unwrap().class(),
+            crate::FailureClass::OutcomeUnknown,
+        );
+    }
 
     #[test]
     fn submission_metadata_is_optional_and_does_not_change_composed_input() {

@@ -85,6 +85,7 @@ impl Client {
                 snapshot.conversation.created_at_unix_ms = Some(created_at);
             }
             self.options = config::project(response.config_options.unwrap_or_default())?;
+            self.options_observed_at_ms = Some(crate::creation::unix_ms_now());
             self.config_unconfirmed = false;
             for record in self.initial_updates.drain() {
                 let ownership = self
@@ -115,10 +116,12 @@ impl Client {
         }
         self.prepare_session(cwd, false)?;
         self.replace_snapshot(native_id, cwd, runtime_id);
+        self.replaying_history = true;
         let response = self.request::<wire::LoadSessionResponse>(
             "session/load",
             &json!({"sessionId":native_id,"cwd":cwd,"mcpServers":self.mcp_servers}),
         );
+        self.replaying_history = false;
         let outcome = response.and_then(|response| {
             let (response, ownership) = response.into_parts();
             self._session_data = Some(crate::creation::Retained::from_parts((), ownership));
@@ -128,6 +131,7 @@ impl Client {
                 snapshot.conversation.created_at_unix_ms = Some(created_at);
             }
             self.options = config::project(response.config_options.unwrap_or_default())?;
+            self.options_observed_at_ms = Some(crate::creation::unix_ms_now());
             self.config_unconfirmed = false;
             self.complete_messages();
             self.owned_snapshot()
@@ -154,10 +158,12 @@ impl Client {
         self.prepare_session(cwd, false)?;
         self.replace_snapshot(native_id, cwd, runtime_id);
         self.message_sequence = last_message_position;
+        self.replaying_history = true;
         let response = self.request::<wire::ResumeSessionResponse>(
             "session/resume",
             &json!({"sessionId":native_id,"cwd":cwd,"mcpServers":self.mcp_servers}),
         );
+        self.replaying_history = false;
         let outcome = response.and_then(|response| {
             let (response, ownership) = response.into_parts();
             self._session_data = Some(crate::creation::Retained::from_parts((), ownership));
@@ -167,6 +173,7 @@ impl Client {
                 snapshot.conversation.created_at_unix_ms = Some(created_at);
             }
             self.options = config::project(response.config_options.unwrap_or_default())?;
+            self.options_observed_at_ms = Some(crate::creation::unix_ms_now());
             self.config_unconfirmed = false;
             self.owned_snapshot()
         });
@@ -306,6 +313,10 @@ impl Client {
         Ok(())
     }
 
+    pub fn model_options_observed_at_ms(&self) -> Option<i64> {
+        self.options_observed_at_ms
+    }
+
     pub fn models(&self) -> Result<Vec<crate::native::ModelOption>> {
         let effort = self.config.adapter.effort(&self.options);
         let current = self.current_model_id();
@@ -323,10 +334,13 @@ impl Client {
                 },
                 reasoning_efforts: effort
                     .filter(|_| current == Some(choice.value.as_str()))
-                    .into_iter()
-                    .flat_map(|option| &option.choices)
-                    .map(|level| level.value.clone())
-                    .collect(),
+                    .map(|option| {
+                        option
+                            .choices
+                            .iter()
+                            .map(|level| level.value.clone())
+                            .collect()
+                    }),
                 is_default: false,
             })
             .collect())
@@ -433,6 +447,7 @@ impl Client {
         self.native_id = None;
         self.snapshot = None;
         self.options.clear();
+        self.options_observed_at_ms = None;
         self.auto_compaction = None;
         self.stream = None;
         self.initial_updates.drain();

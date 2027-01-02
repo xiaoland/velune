@@ -354,7 +354,7 @@ final class ConversationQueueController: DeviceSettingsListController {
 private extension ConversationModel {
     func queuedChoice(_ context: QueuedMessageEditContext) -> String {
         let name: String
-        if let model = composer.catalog.models(for: context.runtimeId)?.first(where: { $0.selection == context.selection }) {
+        if let model = runtimeModelEntry(selection: context.selection, models: composer.catalog.models(for: context.runtimeId) ?? []) {
             name = model.name
         } else if case .native(_, let id) = context.selection { name = id }
         else { name = L10n.text("原排队模型") }

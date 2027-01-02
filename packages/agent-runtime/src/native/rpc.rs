@@ -69,6 +69,7 @@ pub(crate) struct RpcClient {
     records: Receiver<Result<ReadRecord>>,
     read_account: Arc<ReadAccount>,
     deferred_permits: VecDeque<ReadLease>,
+    deferred_history: usize,
     queued: crate::transport::DeferredRecords,
     next: u64,
     claude_request_prefix: String,
@@ -204,6 +205,7 @@ impl RpcClient {
             records,
             read_account,
             deferred_permits: VecDeque::new(),
+            deferred_history: 0,
             queued: Default::default(),
             next: 1,
             claude_request_prefix,
@@ -452,13 +454,27 @@ impl RpcClient {
             }
         }
     }
+    /// Notifications buffered before a successful history resume are replay records.
+    pub(super) fn mark_deferred_history(&mut self) {
+        self.deferred_history = self.deferred_permits.len();
+    }
+
+    fn retained_deferred(&mut self, record: Value) -> Retained<Value> {
+        let permit = self
+            .deferred_permits
+            .pop_front()
+            .expect("deferred record permit");
+        let mut retained = Retained::from_record(record, permit);
+        if self.deferred_history > 0 {
+            self.deferred_history -= 1;
+            retained.mark_historical();
+        }
+        retained
+    }
+
     pub(crate) fn receive(&mut self, method: &str, deadline: Instant) -> Result<Retained<Value>> {
         if let Some(record) = self.queued.pop() {
-            let permit = self
-                .deferred_permits
-                .pop_front()
-                .expect("deferred record permit");
-            return Ok(Retained::from_record(record, permit));
+            return Ok(self.retained_deferred(record));
         }
         self.wait_for_record(method, deadline)
     }
@@ -515,23 +531,21 @@ impl RpcClient {
     }
 
     pub(crate) fn poll(&mut self) -> Result<Vec<Retained<Value>>> {
+        self.poll_limit(64)
+    }
+
+    pub(super) fn poll_limit(&mut self, limit: usize) -> Result<Vec<Retained<Value>>> {
         if let Some(error) = self.failed.take() {
             return Err(error);
         }
         let write_error = self.reap_writes().err();
         let mut values = self
             .queued
-            .drain_batch(64)
+            .drain_batch(limit)
             .into_iter()
-            .map(|record| {
-                let permit = self
-                    .deferred_permits
-                    .pop_front()
-                    .expect("deferred record permit");
-                Retained::from_record(record, permit)
-            })
+            .map(|record| self.retained_deferred(record))
             .collect::<Vec<_>>();
-        for _ in values.len()..64 {
+        for _ in values.len()..limit {
             let error = match self.records.try_recv() {
                 Ok(Ok(record)) => {
                     values.push(self.deliver(record));
@@ -558,7 +572,7 @@ impl RpcClient {
             }
             self.failed = Some(error);
         }
-        if values.len() == 64 || self.failed.is_some() {
+        if values.len() == limit || self.failed.is_some() {
             self.readiness.notify();
         }
         Ok(values)

@@ -4,6 +4,11 @@ import android.content.Context
 import android.content.pm.ApplicationInfo
 import android.os.Build
 import android.provider.Settings
+import app.velune.bindings.application.ComposerContextKey
+import app.velune.bindings.application.ComposerInputOperation
+import app.velune.bindings.application.ComposerTarget
+import app.velune.bindings.application.ComposerTargetChoices
+import app.velune.bindings.application.normalizeComposerTargetChoices
 import app.velune.bindings.application.FailureClass
 import app.velune.bindings.remote.DiscoveryConfig
 import app.velune.bindings.BindingException
@@ -46,6 +51,8 @@ import java.io.File
 internal fun PairingStatus.currentIn(outgoing: List<PairingStatus>): PairingStatus? =
     outgoing.firstOrNull { it.peerId == peerId && it.attemptId == attemptId }
 
+internal data class PendingEditedTarget(val target: EditedTarget, val problem: ProblemAttempt?, var staged: Boolean = false)
+
 internal data class ConversationConnectionId(val endpoint: Long, val epoch: ULong)
 
 internal fun DeviceHub.conversationConnectionId(peer: String): ConversationConnectionId? {
@@ -61,8 +68,59 @@ class DeviceHub(private val context: Context) {
     internal val drafts = ComposerPreferences(context)
     fun telemetry(): ClientTelemetry = checkNotNull(telemetryOwner) { L10n.text("遥测设置尚未就绪") }
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    val problems = AndroidProblems(scope)
-    internal val pendingEditedTargets = mutableMapOf<Pair<String, String>, EditedTarget>()
+    val problems = AndroidProblems(scope) { peer ->
+        state.value?.conversationContacts()?.firstOrNull { it.peerId == peer }?.name?.takeIf(String::isNotBlank) ?: peer
+    }
+    internal val pendingEditedTargets = mutableMapOf<Pair<String, String>, PendingEditedTarget>()
+    internal fun stageEditedTarget(peer: String, conversation: String?, owner: String): EditedTarget? {
+        val pending = pendingEditedTargets[peer to (conversation ?: return null)] ?: return null
+        if (pending.staged || pending.target.choices.runtimeOwnerId != owner) return null
+        pending.staged = true
+        return pending.target
+    }
+
+    internal suspend fun settleEditedTarget(peer: String, conversation: String?, observed: ComposerTarget) {
+        val key = peer to (conversation ?: return)
+        val pending = pendingEditedTargets[key] ?: return
+        settleEditedTarget(key, pending, observed)
+    }
+
+    private suspend fun settleEditedTarget(key: Pair<String, String>, pending: PendingEditedTarget, observed: ComposerTarget) {
+        if (normalizeComposerTargetChoices(observed.choices) != normalizeComposerTargetChoices(pending.target.choices)) return
+        pendingEditedTargets.remove(key, pending)
+        problems.recover(pending.problem)
+    }
+
+    internal suspend fun saveComposerTarget(
+        peer: String, conversation: String?, context: ComposerContextKey, baseline: ULong?, choices: ComposerTargetChoices,
+    ): ComposerTarget {
+        val key = conversation?.let { peer to it }
+        val prior = key?.let(pendingEditedTargets::get)?.takeIf {
+            normalizeComposerTargetChoices(choices) == normalizeComposerTargetChoices(it.target.choices)
+        }
+        val operation = ComposerInputOperation.SaveTarget(context, baseline, choices)
+        if (key == null || prior == null) {
+            return requests.call(peer, NativeOperation.CONVERSATION_WRITE, conversation) {
+                it.manageComposerInputs(operation)
+            }.state?.targets?.firstOrNull { it.context == context } ?: error(L10n.text("设备没有返回目标配置"))
+        }
+        val retry = problems.retry(prior.problem)
+        val pending = prior.copy(problem = retry)
+        if (pendingEditedTargets[key] === prior) pendingEditedTargets[key] = pending
+        try {
+            val saved = requests.callOwned(peer, NativeOperation.CONVERSATION_WRITE, conversation) {
+                it.manageComposerInputs(operation)
+            }.state?.targets?.firstOrNull { it.context == context } ?: error(L10n.text("设备没有返回目标配置"))
+            settleEditedTarget(key, pending, saved)
+            return saved
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: Exception) {
+            problems.fail(retry, error)
+            throw error
+        }
+    }
+
     private val _state = MutableStateFlow<RemoteServiceSnapshot?>(null)
     val state: StateFlow<RemoteServiceSnapshot?> = _state.asStateFlow()
     private val _failure = MutableStateFlow<String?>(null)
@@ -83,22 +141,31 @@ class DeviceHub(private val context: Context) {
     internal val requests = DeviceRequests(scope, offline, visibleEndpoint, problems, ::telemetry, ::opened)
 
     internal fun startForwardingService() {
-        try {
-            PortForwardService.start(context)
-        } catch (error: RuntimeException) {
-            problems.record("ui.device.portForward", null, error)
+        scope.launch {
+            val attempt = problems.begin("ui.device.portForward", "启动端口转发", key = "port-forward-service")
+            try {
+                withContext(Dispatchers.Main) { PortForwardService.start(context) }
+                problems.recover(attempt)
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: RuntimeException) {
+                problems.fail(attempt, error)
+            }
         }
     }
 
     fun start() {
         scope.launch {
+            var startup: ProblemAttempt? = null
             try {
                 val directory = File(context.noBackupFilesDir, "remote").apply { mkdirs() }
                 val app = context.applicationContext as VeluneAndroid
                 val telemetry = ClientTelemetry(context.noBackupFilesDir, app.telemetryProfile, app.telemetryRunId)
                 telemetryOwner = telemetry
                 problems.attach(telemetry.binding)
+                startup = problems.begin("ui.device.start", "启动远程控制服务", key = "telemetry-start")
                 telemetry.start()
+                problems.recover(startup)
                 launch(Dispatchers.Main) {
                     combine(activity, state, forwardingService) { visible, snapshot, running ->
                         visible.foreground && !snapshot?.portForwards.isNullOrEmpty() && !running
@@ -107,24 +174,28 @@ class DeviceHub(private val context: Context) {
                     }
                 }
                 runRemoteForeground(endpointActivity(activity.map { it.foreground }, forwardingService)) {
+                    var attempt = problems.begin("ui.device.start", "启动远程控制服务", key = "remote-endpoint")
                     try {
                         _failure.value = null
-                        runEndpoint(directory, telemetry)
+                        runEndpoint(directory, telemetry) {
+                            problems.recover(attempt)
+                            attempt = problems.begin("ui.device.start", "启动远程控制服务", key = "remote-endpoint")
+                        }
                     } catch (error: CancellationException) {
                         throw error
                     } catch (error: Exception) {
-                        reportEndpointFailure(error)
+                        reportEndpointFailure(error, attempt)
                     }
                 }
             } catch (error: CancellationException) {
                 throw error
             } catch (error: Exception) {
-                reportEndpointFailure(error)
+                reportEndpointFailure(error, startup)
             }
         }
     }
 
-    private suspend fun runEndpoint(directory: File, telemetry: ClientTelemetry): Unit = coroutineScope {
+    private suspend fun runEndpoint(directory: File, telemetry: ClientTelemetry, ready: suspend () -> Unit): Unit = coroutineScope {
         logLoad("remote_endpoint_start")
         val opened = VeluneRemoteEndpoint.openWithTelemetry(
             BindingRemoteOptions(
@@ -148,6 +219,7 @@ class DeviceHub(private val context: Context) {
             _state.value = opened.readState()
             withContext(Dispatchers.Main) { this@coroutineScope.startNetwork(opened) }
             endpoint.value = DeviceRequests.ConnectionScope(opened, ++generation, scope)
+            ready()
             logLoad("remote_contacts_available")
             val reports = launch { reportActivity(opened) }
             val observations = launch {
@@ -183,9 +255,9 @@ class DeviceHub(private val context: Context) {
         }
     }
 
-    private fun reportEndpointFailure(error: Exception) {
+    private suspend fun reportEndpointFailure(error: Exception, attempt: ProblemAttempt?) {
         _failure.value = L10n.text("远程控制服务无法启动：{value}", error.describe())
-        problems.record("ui.device.start", null, error)
+        problems.fail(attempt, error)
     }
 
     private fun CoroutineScope.startNetwork(opened: VeluneRemoteEndpoint) {
@@ -230,6 +302,7 @@ class DeviceHub(private val context: Context) {
 
     suspend fun <T> perform(body: (VeluneRemoteEndpoint) -> T): T = withContext(Dispatchers.IO) {
         val connection = opened()
+        val attempt = problems.begin("ui.device.settings", "设备设置")
         try {
             body(connection.endpoint).also {
                 if (endpoint.value === connection) publish(connection.endpoint, connection.endpoint.readState())
@@ -237,7 +310,7 @@ class DeviceHub(private val context: Context) {
         } catch (error: CancellationException) {
             throw error
         } catch (error: Exception) {
-            problems.record("ui.device.settings", null, error)
+            problems.fail(attempt, error)
             throw error
         }
     }
@@ -289,7 +362,10 @@ class DeviceHub(private val context: Context) {
 
     private suspend fun reportActivity(opened: VeluneRemoteEndpoint) {
         var submitted = emptySet<String>()
-        activity.collect { target ->
+        combine(activity, state) { visible, remote ->
+            val queued = remote?.outbox.orEmpty().filterNot { it.needsAttention }.map { it.peerId }
+            visible.copy(peers = visible.peers + queued)
+        }.distinctUntilChanged().collect { target ->
             (submitted - target.peers).forEach { runCatching { opened.setControllerActivity(it, false, false) } }
             target.peers.forEach { runCatching { opened.setControllerActivity(it, true, target.foreground) } }
             submitted = target.peers

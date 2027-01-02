@@ -156,8 +156,28 @@ impl Owner {
         first_turn_composer: Option<DeferredCohubComposer>,
         queued: std::time::Duration,
     ) {
+        if delivery.context.is_some()
+            && matches!(
+                &*command,
+                Command::ManageComposerInputs {
+                    operation: velune_application_api::ComposerInputOperation::BeginSubmission { .. }
+                        | velune_application_api::ComposerInputOperation::ResolveSubmission { .. }
+                }
+            )
+        {
+            let _ = delivery
+                .reply
+                .send(Err(Failure::invalid("发送结论由宿主确定")));
+            return;
+        }
         if self.user_intent_blocked(&command) {
             self.wait_for_user_intent(delivery, command, cancellation, first_turn_composer, queued);
+            return;
+        }
+        let mut delivery = delivery;
+        if let Some(id) = super::tracked_submission::tracked_id(&command)
+            && !self.track_submission(&mut delivery, &command, id.to_owned())
+        {
             return;
         }
         let traits = command.traits();

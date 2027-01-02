@@ -59,6 +59,7 @@ impl Fixture {
             state: PreparationState::Running,
             dispatching: false,
             request_bound: false,
+            failure: None,
         });
         Self { root, application }
     }
@@ -619,4 +620,52 @@ fn discarding_unknown_prepared_send_keeps_the_tail_stopped() {
     assert_eq!(follow_up.paused, Some(QueuePause::TurnStopped));
     assert_eq!(follow_up.queue.len(), 1);
     assert_eq!(follow_up.queue[0].text, "tail");
+}
+
+#[test]
+fn native_queue_not_written_releases_the_original_head_without_reordering() {
+    use velune_agent_runtime::native::ClaudeLaterState;
+    let mut fixture = Fixture::new();
+    let core = &mut fixture.application.runtime;
+    core.session.send_queue.preparation = None;
+    core.session.send_queue.turns[0].delivery = QueueDelivery::Native {
+        operation_id: "native-attempt".into(),
+        state: ClaudeLaterState::Unknown,
+    };
+    core.apply_native_later_fact("native-attempt", ClaudeLaterState::Unknown)
+        .unwrap();
+    assert!(core.session.send_queue.delivery_locked());
+    core.apply_native_later_fact("native-attempt", ClaudeLaterState::NotWritten)
+        .unwrap();
+    let queue = &core.session.send_queue;
+    assert_eq!(
+        queue
+            .turns
+            .iter()
+            .map(|turn| turn.id.as_str())
+            .collect::<Vec<_>>(),
+        ["head", "tail"]
+    );
+    assert!(matches!(queue.turns[0].delivery, QueueDelivery::Ready));
+    assert!(!queue.delivery_locked());
+    assert_eq!(queue.turns[0].request.turn.text, "first");
+}
+
+#[test]
+fn native_queue_replayed_cancellation_keeps_queue_paused() {
+    use velune_agent_runtime::native::ClaudeLaterState;
+    let mut fixture = Fixture::new();
+    let core = &mut fixture.application.runtime;
+    core.session.send_queue.preparation = None;
+    core.session.send_queue.paused = Some(QueuePause::DeliveryUnknown);
+    core.session.send_queue.turns[0].delivery = QueueDelivery::Native {
+        operation_id: "native-attempt".into(),
+        state: ClaudeLaterState::Unknown,
+    };
+    core.apply_native_later_fact("native-attempt", ClaudeLaterState::Cancelled)
+        .unwrap();
+    let queue = &core.session.send_queue;
+    assert_eq!(queue.paused, Some(QueuePause::TurnStopped));
+    assert!(matches!(queue.turns[0].delivery, QueueDelivery::Ready));
+    assert_eq!(queue.turns.len(), 2);
 }

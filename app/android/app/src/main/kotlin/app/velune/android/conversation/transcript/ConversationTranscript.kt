@@ -11,6 +11,7 @@ internal class ConversationTranscript(
     private val classify: (
         TranscriptDeliveryPosition?, TranscriptDeliveryPosition, TranscriptCursor?, Boolean,
     ) -> TranscriptDeliveryDisposition = ::classifyTranscriptDelivery,
+    private val echo: SubmissionEcho = CoreSubmissionEcho,
 ) {
     var snapshot: DeliveredSnapshot? = null
         private set
@@ -63,7 +64,7 @@ internal class ConversationTranscript(
 
     fun reconcile(outgoing: OutgoingMessage?, justAcknowledged: Boolean): OutgoingMessage? {
         val current = snapshot ?: return outgoing
-        return outgoing?.reconcile(current, messages, justAcknowledged)
+        return outgoing?.reconcile(current, messages, justAcknowledged, echo)
     }
 
     fun project(

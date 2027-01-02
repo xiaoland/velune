@@ -143,6 +143,8 @@ def fake_toolchain(root, *, ld_project="ld-1"):
     executable(shim / "go", f'#!/bin/sh\nif [ "$1" = "version" ]; then printf "go version go1.0 test/host\\n"; elif [ "$1" = "env" ]; then printf "%s\\n" "{goroot}"; fi\n')
     executable(shim / "clang", "#!/bin/sh\nprintf 'fake clang 1.0\\n'\n")
     executable(shim / "ld", f"#!/bin/sh\nprintf '@(#)PROGRAM:ld PROJECT:{ld_project}\\n'\n")
+    executable(shim / "xcrun", "#!/bin/sh\nprintf 'test-sdk\\n'\n")
+    executable(shim / "xcodebuild", "#!/bin/sh\nprintf 'Xcode test\\n'\n")
     return shim
 
 
@@ -265,6 +267,20 @@ class NativeCacheChecks(NativeCacheFixture):
                 environment=self.environment, cache=self.cache,
             )
             self.assertEqual(result["status"], "skipped")
+
+    def test_configured_shared_cache_uses_worktree_settings(self):
+        from bindgen_cache import cache_root as bindgen_root
+
+        settings = self.root / ".svc.env.local"
+        settings.write_text(f"VELUNE_BUILD_VOLUME={self.base}\n")
+        with patch.object(macos_native_cache.os.path, "ismount", return_value=True):
+            self.assertEqual(macos_native_cache.cache_root({}, root=self.root),
+                             self.base / ".dev-cache/velune-macos-native")
+            self.assertEqual(bindgen_root({}, root=self.root), self.base / ".dev-cache/velune-bindgen")
+        with patch.object(macos_native_cache.os.path, "ismount", return_value=False):
+            self.assertIsNone(bindgen_root({}, root=self.root))
+        self.assertEqual(bindgen_root({"VELUNE_BINDGEN_CACHE": str(self.cache)}, root=self.root), self.cache)
+        self.assertIsNone(bindgen_root({"VELUNE_BINDGEN_CACHE": "relative"}, root=self.root))
 
     def test_default_budget_is_ten_gib(self):
         self.assertEqual(macos_native_cache.DEFAULT_BUDGET_GIB, 10.0)

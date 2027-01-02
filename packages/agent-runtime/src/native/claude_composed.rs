@@ -125,6 +125,7 @@ impl NativeSession {
             });
         }
         let mut message = prompt.message;
+        message.set_native_time(crate::activity::record_unix_ms(record));
         if state == "queued" {
             self.claude_track_input(&message, false);
             message.delivery = MessageDelivery::Written;
@@ -155,7 +156,10 @@ impl NativeSession {
                 self.settle(RunState::Idle);
                 return;
             }
-            Some(WriteOutcome::Written(_)) => prompt.write = None,
+            Some(WriteOutcome::Written(_)) => {
+                prompt.message.observe_time(crate::creation::unix_ms_now());
+                prompt.write = None;
+            }
             Some(WriteOutcome::Indeterminate(error)) => {
                 prompt.write = None;
                 self.claude_report_indeterminate_composed_send(error.to_string());

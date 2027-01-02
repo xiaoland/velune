@@ -695,7 +695,7 @@ import VeluneBindings
     let locator = DeviceLocator(relayUrls: [], directAddresses: [], lookupUrls: [])
     let sampleContacts = [
         DeviceContact(peerId: "49adbdb0selfpeer", name: "My Mac", locator: locator, confirmation: .confirmed(attemptId: "a0"), paused: false, locatorSource: .authenticatedPeer, hostsSessions: true),
-        DeviceContact(peerId: "76cfed6fwinpc001", name: "Test PC", locator: locator, confirmation: .confirmed(attemptId: "a1"), paused: false, locatorSource: .authenticatedPeer, hostsSessions: true),
+        DeviceContact(peerId: "76cfed6fwinpc001", name: "Windows PC", locator: locator, confirmation: .confirmed(attemptId: "a1"), paused: false, locatorSource: .authenticatedPeer, hostsSessions: true),
         DeviceContact(peerId: "8fcc7d58samehost", name: "My Mac", locator: locator, confirmation: .confirmed(attemptId: "a2"), paused: false, locatorSource: .authenticatedPeer, hostsSessions: true),
         DeviceContact(peerId: "8fcc7d58samehost", name: "My Mac", locator: locator, confirmation: .confirmed(attemptId: "a2"), paused: false, locatorSource: .authenticatedPeer, hostsSessions: true),
         DeviceContact(peerId: "99999999pending1", name: "Pending Host", locator: locator, confirmation: .pending(attemptId: "a3"), paused: false, locatorSource: .pairingOffer, hostsSessions: true),
@@ -705,7 +705,7 @@ import VeluneBindings
     ]
     let resolvedPeers = DeviceWindowSelectionModel.resolvePeers(from: sampleContacts, localDeviceID: "49adbdb0selfpeer")
     precondition(resolvedPeers.map(\.id) == ["76cfed6fwinpc001", "8fcc7d58samehost", "11111111duppeer1", "22222222duppeer2"])
-    precondition(resolvedPeers.map(\.name) == ["Test PC", "My Mac", "Build Box", "Build Box"])
+    precondition(resolvedPeers.map(\.name) == ["Windows PC", "My Mac", "Build Box", "Build Box"])
 
     let offlinePeer = "76cfed6fwinpc001"
     let offlineTransport = Transport(stateDirectory: home.appendingPathComponent("offline-peer"),

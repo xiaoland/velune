@@ -17,6 +17,8 @@ mod drafts;
 use drafts::DraftRecords;
 pub(crate) use drafts::NativeDraftObservation;
 mod migration;
+mod scope;
+mod submission;
 mod validation;
 pub(crate) use migration::prepare_migration;
 use validation::{validate_choices, validate_context, validate_id, validate_name, validate_state};
@@ -267,13 +269,17 @@ impl ComposerInputs {
                 revision: self.stored.state.revision,
                 state: None,
                 atomic_creation: true,
+                submission: None,
             });
         }
+        let submission_id = submission::operation_id(&operation).map(str::to_owned);
         let state = self.operate_as(operation, view)?;
+        let submission = submission_id.and_then(|id| self.stored.submission_receipt(&id));
         Ok(ComposerInputUpdate {
             revision: state.revision,
             state: Some(state),
             atomic_creation: true,
+            submission,
         })
     }
     pub(crate) fn open(home: &Path) -> Result<Self, Error> {
@@ -281,9 +287,10 @@ impl ComposerInputs {
         let stored = match fs::read(&path) {
             Ok(bytes) => {
                 let mut stored = decode_stored(serde_json::from_slice(&bytes)?)?;
-                let previous = stored.drafts.clone();
+                let previous = stored.clone();
+                stored.recover_submissions()?;
                 stored.prune_draft_records();
-                if previous != stored.drafts {
+                if previous.drafts != stored.drafts || previous.state != stored.state {
                     commit(&path, &serde_json::to_vec_pretty(&stored)?)?;
                 }
                 stored
@@ -368,6 +375,7 @@ impl ComposerInputs {
                     .any(|binding| binding.context == context)
                 {
                     self.resolve_content_attachments(&mut seed)?;
+                    next.check_draft_binding(&input_id, &context, false)?;
                     if !next.state.inputs.iter().any(|input| input.id == input_id) {
                         next.state.inputs.push(ComposerInput {
                             id: input_id.clone(),
@@ -413,6 +421,17 @@ impl ComposerInputs {
                 self.resolve_content_attachments(&mut content)?;
                 next.save_input(input_id, expected_revision, content, view)?;
             }
+            Op::RetainDraft {
+                context,
+                input_id,
+                mut content,
+                outcome_unknown,
+            } => {
+                validate_context(&context)?;
+                validate_id(&input_id)?;
+                self.resolve_content_attachments(&mut content)?;
+                next.retain_draft(input_id, content, Some(context), outcome_unknown);
+            }
             Op::EnsureTarget { context, seed } => {
                 validate_context(&context)?;
                 validate_choices(&seed)?;
@@ -456,37 +475,7 @@ impl ComposerInputs {
                 input_id,
                 expected_revision,
             } => {
-                validate_context(&context)?;
-                if !next.state.inputs.iter().any(|input| input.id == input_id) {
-                    return Err(Error::invalid("composer input does not exist"));
-                }
-                match next
-                    .state
-                    .bindings
-                    .iter_mut()
-                    .find(|binding| binding.context == context)
-                {
-                    Some(binding) if expected_revision == Some(binding.revision) => {
-                        if binding.input_id != input_id {
-                            binding.input_id = input_id;
-                            binding.revision = revision;
-                        }
-                    }
-                    None if expected_revision.is_none() => {
-                        next.state.bindings.push(ComposerInputBinding {
-                            context,
-                            input_id,
-                            revision,
-                        })
-                    }
-                    _ => {
-                        return Err(Failure::new(
-                            FailureClass::Stale,
-                            "输入关联已在另一端更新，当前输入已保留",
-                        )
-                        .into());
-                    }
-                }
+                next.bind_input(context, input_id, expected_revision, revision)?;
             }
             Op::SelectDraft { context, input_id } => {
                 validate_context(&context)?;
@@ -576,6 +565,40 @@ impl ComposerInputs {
             Op::Forget { context } => {
                 next.forget(&context)?;
             }
+            Op::RegisterSubmission { mut registration } => {
+                self.resolve_content_attachments(&mut registration.content)?;
+                next.bind_if_unclaimed(&registration.context, &registration.input_id, revision)?;
+                next.register_submission(registration)?;
+            }
+            Op::RegisterEditSubmission {
+                submission_id,
+                context,
+                mut content,
+            } => {
+                self.resolve_content_attachments(&mut content)?;
+                next.register_edit_submission(submission_id, context, content)?;
+            }
+            Op::BeginSubmission { submission_id } => next.begin_submission(&submission_id)?,
+            Op::ResolveSubmission {
+                submission_id,
+                status,
+                conversation_id,
+                queued,
+            } => {
+                next.resolve_submission(&submission_id, status, conversation_id, queued)?;
+            }
+            Op::QuerySubmission {
+                submission_id,
+                mut original,
+            } => {
+                if next.submission_receipt(&submission_id).is_none()
+                    && let Some(original) = &mut original
+                {
+                    self.resolve_content_attachments(&mut original.content)?;
+                }
+                next.query_submission(&submission_id, original)?;
+            }
+            Op::DiscardSubmission { submission_id } => next.discard_submission(&submission_id)?,
         }
         if next.state != self.stored.state || next.drafts != self.stored.drafts {
             next.state.revision = revision;
@@ -610,8 +633,12 @@ impl ComposerInputs {
 
     fn publish(&mut self, mut next: Stored) -> Result<(), Error> {
         next.reconcile_drafts(&self.stored);
+        let removed = next.prune_submission_attachments(&self.stored);
         commit(&self.path, &serde_json::to_vec_pretty(&next)?)?;
         self.stored = Arc::new(next);
+        for id in removed {
+            let _ = fs::remove_dir_all(self.attachments.join(id));
+        }
         Ok(())
     }
 
@@ -716,6 +743,36 @@ impl ComposerInputs {
             }
         }
         result
+    }
+
+    pub(crate) fn has_submission_records(&self) -> bool {
+        self.stored
+            .drafts
+            .submissions
+            .values()
+            .any(|record| record.needs_queue_evidence())
+    }
+
+    pub(crate) fn submission_receipt(&self, id: &str) -> Option<ComposerSubmissionReceipt> {
+        self.stored.submission_receipt(id)
+    }
+
+    pub(crate) fn observe_submission_evidence(
+        &mut self,
+        queued_ids: &BTreeSet<String>,
+        session_ids: &BTreeSet<String>,
+    ) -> Result<(), Error> {
+        let mut next = self.stored.as_ref().clone();
+        next.observe_submission_evidence(queued_ids, session_ids)?;
+        if next.drafts != self.stored.drafts || next.state != self.stored.state {
+            next.state.revision = next
+                .state
+                .revision
+                .checked_add(1)
+                .ok_or_else(|| Error::invalid("共享输入修订已达上限"))?;
+            self.publish(next)?;
+        }
+        Ok(())
     }
 
     pub(crate) fn revision(&self) -> u64 {

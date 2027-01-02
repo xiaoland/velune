@@ -44,6 +44,7 @@ fn a_confirmed_gateway_history_without_a_record_key_can_follow_a_unique_model() 
         role: MessageRole::User,
         completed: true,
         timestamp_unix_ms: None,
+        timestamp_is_observed: false,
         blocks: vec![MessageBlock::Text {
             text: "synthetic".into(),
         }],

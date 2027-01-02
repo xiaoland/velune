@@ -320,7 +320,8 @@ fn daily_limit_serializes_only_the_last_percentage_point_across_sessions() {
             QuotaSnapshot::Known {
                 available: Some(true),
                 windows: vec![QuotaWindow {
-                    observed_at_ms: now,
+                    // The scheduler reads its clock before asking for the quota.
+                    observed_at_ms: now - 1_000,
                     expires_at_ms: now + 60_000,
                     reset_at_ms: None,
                     ..window(30.)

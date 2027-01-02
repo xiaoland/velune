@@ -450,7 +450,7 @@ impl Owner {
         }
         if cancel_delivered {
             let (reply, _) = mpsc::channel();
-            self.cancel_handoff_summary(work_id.into(), false, reply);
+            self.cancel_handoff_summary(work_id.into(), false, reply.into());
         }
     }
 }

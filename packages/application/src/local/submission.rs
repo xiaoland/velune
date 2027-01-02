@@ -196,6 +196,11 @@ impl CoreRuntime {
         if self.session.send_queue.preparation_cancellable() {
             snapshot.actions.can_cancel = true;
         }
+        if matches!(&self.session.active_state, ActiveState::Native(native) if native.claude_later_pending())
+        {
+            snapshot.actions.can_send = false;
+            snapshot.actions.can_cancel = true;
+        }
         if self.session.side.is_some() {
             snapshot.follow_up.can_resume = false;
             snapshot.follow_up.can_compact = false;

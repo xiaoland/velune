@@ -69,7 +69,7 @@ extension ConversationStore {
                 guard let self, self.sessionOptionsKey == key else { return }
                 let becameLive = self.sessionOptions == nil && options != nil
                 self.updateSessionOptions(options)
-                if becameLive, case .ready = self.modelCatalog(for: runtimeID) {
+                if becameLive, self.modelCatalog(for: runtimeID)?.models != nil {
                     self.loadModelCatalog(runtimeID: runtimeID, force: true)
                 }
             }

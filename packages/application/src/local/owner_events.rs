@@ -16,10 +16,11 @@ pub(crate) enum OwnerEvent {
     ExecutableHealth,
     ExternalData,
     Leases,
+    SubmissionSettlement,
 }
 
 impl OwnerEvent {
-    pub(crate) const ALL: [Self; 13] = [
+    pub(crate) const ALL: [Self; 14] = [
         Self::Sessions,
         Self::Detached,
         Self::Cohub,
@@ -33,6 +34,7 @@ impl OwnerEvent {
         Self::ExecutableHealth,
         Self::ExternalData,
         Self::Leases,
+        Self::SubmissionSettlement,
     ];
 }
 

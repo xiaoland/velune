@@ -48,7 +48,7 @@ extension ConversationWindowModel {
         case .attach: store.allowsAttachments && !store.isShuttingDown
         case .chooseRuntime: !store.device.enabledRuntimeInstances.filter { !store.isSideChat || store.device.supportsSideChat(agentID: $0.id) }.isEmpty && !store.isShuttingDown
         case .chooseModel: input?.canSwitchModel ?? false
-        case .chooseEffort: input?.canSwitchModel == true && input?.reasoningEffortOptions.isEmpty == false
+        case .chooseEffort: input?.canSwitchModel == true && (input?.reasoningEffortOptions.isEmpty == false || input?.nextTurn?.choice.effort != nil)
         case .choosePermission: input?.canSwitchModel == true && input?.permissionModeOptions.isEmpty == false
         case .chooseWorkingDirectory: input?.canChangeWorkingDirectory ?? false
         case .reload: store.canReloadFromRuntimes

@@ -54,6 +54,7 @@ internal fun ComposerActionButtons(
     actions: TurnActions,
     recovering: Boolean,
     connected: Boolean,
+    canDefer: Boolean,
     inputEnabled: Boolean,
     unavailable: String?,
     executionBlocked: Boolean = false,
@@ -62,7 +63,7 @@ internal fun ComposerActionButtons(
 ) {
     val submit = state.submitAction(recovering)
     val progress = state.submissionProgress
-    val ready = connected && inputEnabled && state.canSubmitNextTurn && !executionBlocked
+    val ready = (connected || canDefer && submit != SubmitAction.RESUME) && inputEnabled && state.canSubmitNextTurn && !executionBlocked
     val sendReady = ready && state.controls.canSend && !recovering
     ReportLoadFrame("conversation_send_ready", sendReady)
     if (stop != null && state.pendingStop == stop.target) {
@@ -86,7 +87,7 @@ internal fun ComposerActionButtons(
                 SubmitAction.QUEUE -> {
                     val queue = { actions.queue(state.composer.draft.trim()) }
                     val steer = { actions.steer(state.composer.draft.trim()) }
-                    if (state.offersInsertion(submit, ready)) {
+                    if (state.offersInsertion(submit, connected && ready)) {
                         ComposerQueueMenu(queue, steer)
                     } else {
                         ComposerIconButton(unavailable ?: L10n.text("排队，本轮结束后发送"), ready, queue) {

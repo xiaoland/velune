@@ -386,6 +386,7 @@ WORKSPACE_CHECKS = {
     'change-review': ['--check-background-tasks'],
     'side-chat': ['--check-native-side-chat'],
     'xurl-copy': ['--check-xurl-copy'],
+    'new-tab': ['--check-new-tab'],
 }
 
 

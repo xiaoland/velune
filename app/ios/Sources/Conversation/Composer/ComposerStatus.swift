@@ -2,10 +2,11 @@ import UIKit
 
 struct ComposerStatus: Equatable {
     enum Recovery: Equatable {
-        case reload, sync, chooseAgent, chooseModel, chooseProject, resume, cancelHandoff, retryAttachment(String), clearDraft
+        case outbox, reload, sync, chooseAgent, chooseModel, chooseProject, resume, cancelHandoff, retryAttachment(String), clearDraft
 
         var title: String {
             switch self {
+            case .outbox: L10n.text("查看")
             case .reload: L10n.text("重新检查")
             case .sync: L10n.text("重试同步")
             case .chooseAgent: L10n.text("选择代理")
@@ -33,21 +34,21 @@ extension ConversationModel {
 
     var canStopTurn: Bool { stoppableTurn != nil }
 
-    func requestStop(from presenter: UIViewController?) {
-        resolveStop(from: presenter)?()
+    func requestStop(from presenter: UIViewController?, deferred: Bool = false) {
+        resolveStop(from: presenter, deferred: deferred)?()
     }
 
-    func resolveStop(from presenter: UIViewController?) -> (() -> Void)? {
+    func resolveStop(from presenter: UIViewController?, deferred: Bool = false) -> (() -> Void)? {
         guard let (current, target, action) = stoppableTurn else { return nil }
         if action.requiresConfirmation {
             guard let presenter else { return nil }
-            return { self.confirmStop(action, observed: current, target: target, from: presenter) }
+            return { self.confirmStop(action, observed: current, target: target, from: presenter, deferred: deferred) }
         }
-        return { self.stop(current) }
+        return { self.stop(current, deferred: deferred) }
     }
 
     private func confirmStop(_ action: ComposerStopAction, observed: DeliveredSnapshot, target: String,
-                             from presenter: UIViewController) {
+                             from presenter: UIViewController, deferred: Bool) {
         let alert = UIAlertController(title: L10n.text("强制结束？"),
                                       message: L10n.text("强制结束运行连接，本轮结果未知，发送队列暂停"),
                                       preferredStyle: .alert)
@@ -56,7 +57,7 @@ extension ConversationModel {
             guard let self, self.stopAction == action, let live = self.snapshot,
                   live.stopTarget == target, live.contextRuntimeId == observed.contextRuntimeId,
                   live.conversation.id == observed.conversation.id else { return }
-            self.stop(live)
+            self.stop(live, deferred: deferred)
         })
         var top = presenter
         while let next = top.presentedViewController { top = next }
@@ -108,7 +109,7 @@ extension ConversationModel {
                !browser.agentChoices(for: self).isEmpty {
                 return .init(message: L10n.text("所选代理已不存在，请重新选择"), recovery: .chooseAgent)
             }
-            return .init(message: composer.catalog.catalogFailure ?? L10n.text("模型目录读取失败"), recovery: .reload, failed: true)
+            return .init(message: L10n.text("正在读取执行配置…"), recovery: .reload)
         }
         if composer.permissionUnavailable {
             return .init(message: L10n.text("所选权限模式不可用，请重新选择"), recovery: .chooseModel)

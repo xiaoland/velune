@@ -41,6 +41,7 @@ import AppKit
     let issue = NSTextField(labelWithString: "")
     let attachment = ComposerButton(L10n.text("添加附件"), symbol: "paperclip")
     let accessories = ComposerButton(L10n.text("输入详情"), symbol: "tray.full")
+    let queuedActions = ComposerButton("")
     private let preparation = ComposerButton("")
     private let stop = ComposerButton("")
     private let steer = ComposerButton(L10n.text("插入本轮"))
@@ -56,7 +57,7 @@ import AppKit
         row.alignment = .centerY
         row.spacing = 6
         row.detachesHiddenViews = true
-        for view in [preparation, stop, steer, handoffText, handoff, access, cancel, submit] as [NSView] {
+        for view in [queuedActions, preparation, stop, steer, handoffText, handoff, access, cancel, submit] as [NSView] {
             row.addArrangedSubview(view)
         }
         for label in [issue, handoffText] {
@@ -73,6 +74,8 @@ import AppKit
             minimumWidth.priority = .init(999)
             minimumWidth.isActive = true
         }
+        queuedActions.isHidden = true
+        queuedActions.setAccessibilityIdentifier("composer-outbox")
         preparation.setAccessibilityIdentifier("composer-continuation-preparation")
         stop.setAccessibilityIdentifier("composer-stop")
         steer.toolTip = L10n.text("插入正在运行的本轮，沿用本轮的模型和推理强度")
@@ -83,7 +86,7 @@ import AppKit
                  send: @escaping () -> Void, steer: @escaping () -> Void, resume: @escaping () -> Void) {
         let font = AppearancePreferences.shared.values.uiFont(size: 12)
         let size: NSControl.ControlSize = font.pointSize > NSFont.systemFontSize(for: .regular) ? .large : .regular
-        for button in [preparation, stop, self.steer, handoff, access, cancel, submit] {
+        for button in [queuedActions, preparation, stop, self.steer, handoff, access, cancel, submit] {
             if button.controlSize != size { button.controlSize = size }
             if button.font != font { button.font = font }
         }
@@ -99,6 +102,12 @@ import AppKit
             input.chooseAttachments()
         }
         attachment.toolTip = KeyboardShortcutSettings.shared.help(L10n.text("添加附件"), .attach)
+        let actions = DeviceHub.shared?.state?.outbox.filter {
+            $0.peerId == store.device.peerID && $0.conversationId == store.loadedConversationID
+        } ?? []
+        let queued = L10n.text("待执行操作（{value}）", actions.count)
+        queuedActions.update(title: queued, visible: editing == nil && !actions.isEmpty,
+                             help: actions.contains { $0.needsAttention } ? L10n.text("需要处理") : queued)
         let inputIssue = context.inputIssue(attachments: .cached)
         let message = inputIssue == context.attachmentDeliveryIssue ? nil : inputIssue
         if issue.stringValue != (message ?? "") {

@@ -8,11 +8,13 @@ import app.velune.android.AboutScreen
 import app.velune.android.ConversationTarget
 import app.velune.android.DeviceStatus
 import app.velune.android.LegalDocument
+import app.velune.android.OutgoingMessage
 import app.velune.android.LegalDocumentScreen
 import app.velune.android.Screen
 import app.velune.android.SettingsScreen
 import app.velune.android.Tone
 import app.velune.android.conversationConnection
+import app.velune.bindings.conversation.InputAccess
 import app.velune.bindings.conversation.QueuePause
 import app.velune.bindings.conversation.RunState
 import kotlinx.coroutines.CoroutineScope
@@ -175,7 +177,23 @@ internal object PreviewCatalog {
         },
         conversation("send-failure-inline", "会话发送失败", "在最后一轮下方查看发送错误") {
             val state = PreviewFixtures.completedConversation()
-            PreviewConversation(PreviewFixtures.macPeer, state.copy(composer = state.composer.copy(failure = "消息没有发出，请重试。")))
+            PreviewConversation(PreviewFixtures.macPeer, state.copy(failure = "消息没有发出，请重试。"))
+        },
+        conversation("accepted-before-echo", "已接纳后执行失败", "原消息等待同步时，仍可编辑并发送下一条") {
+            val state = PreviewFixtures.failedConversation()
+            PreviewConversation(PreviewFixtures.macPeer, state.copy(
+                outgoing = OutgoingMessage("receipt", state.composer.content.copy(text = "请检查刚才的执行结果。"), null, acknowledged = true),
+            ))
+        },
+        conversation("external-turn-release", "其他客户端正在执行", "输入下一条，刷新模拟其他客户端结束本轮，再发送") {
+            val state = PreviewFixtures.completedConversation()
+            val locked = state.copy(
+                runState = RunState.ELSEWHERE,
+                controls = state.controls.copy(canSend = false, inputAccess = InputAccess.EXTERNAL_EXECUTION),
+            )
+            PreviewConversation(PreviewFixtures.macPeer, locked, afterRefresh = {
+                it.copy(runState = RunState.IDLE, controls = state.controls)
+            })
         },
         conversation("quota-fresh", "上下文与额度", "从会话信息查看上下文、会话限额和提供商额度") {
             previewQuotaConversation(QuotaPreview.FRESH)

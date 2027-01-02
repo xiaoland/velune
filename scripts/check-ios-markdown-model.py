@@ -4,10 +4,11 @@
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-SCRATCH = Path("/Volumes/WorkSSD/tmp/velune") / ROOT.name / "ios-markdown-model-check"
+SCRATCH = Path(tempfile.gettempdir()) / "velune-checks" / ROOT.name / "ios-markdown-model-check"
 
 PACKAGE = '''// swift-tools-version: 5.9
 import PackageDescription

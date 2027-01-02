@@ -205,11 +205,12 @@ fn pi_edit_fork_failure_preserves_original_association_and_recovery_without_repl
             .unwrap()
             .err()
             .expect("fork failure");
-        assert!(
-            error.message.contains("副本") || error.message.contains("unknown"),
-            "{}",
-            error.message
-        );
+        assert_eq!(error.class(), crate::FailureClass::OutcomeUnknown);
+        assert!(error.message.contains("会话列表"));
+        assert!(!error.message.contains('{'));
+        assert!(!error.message.chars().any(char::is_control));
+        let diagnostic = error.diagnostics.chain_json(&error.message);
+        assert!(diagnostic.contains("synthetic"), "{diagnostic}");
         assert!(!fixture.0.join("app/conversation-links.json").exists());
         assert!(
             fixture.0.join("fork.jsonl").exists(),

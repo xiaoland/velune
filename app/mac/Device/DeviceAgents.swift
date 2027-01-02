@@ -140,15 +140,15 @@ extension DeviceStore {
             if data.executionInvalidated { self?.refreshAfterConfigurationChange() }
         }
     }
-    func readModelCatalog(runtimeID: String, done: @escaping (RuntimeModelCatalog) -> Void) {
-        guard !isPreview else { done(.ready([])); return }
-        guard let transport else { done(.failed(L10n.text("本地核心未配置"))); return }
+    func readModelCatalog(runtimeID: String, conversationID: String? = nil, mode: RuntimeModelReadMode = .automatic, previous: RuntimeModelCatalog? = nil, done: @escaping (RuntimeModelCatalog) -> Void) {
+        guard !isPreview else { done(.preview([])); return }
+        guard let transport else { done(.init(previous?.observation, transportFailure: L10n.text("本地核心未配置"))); return }
         performOnQueue {
-            let result = Result { try transport.runtimeModels(runtimeID: runtimeID) }
+            let result = Result { try transport.runtimeModelSnapshot(runtimeID: runtimeID, conversationID: conversationID, mode: mode) }
             DispatchQueue.main.async {
                 switch result {
-                case .success(let models): done(.ready(models))
-                case .failure(let error): done(.failed(AppProblem.failure(error, source: L10n.text("模型目录")).localizedDetail))
+                case .success(let models): done(.init(models))
+                case .failure(let error): done(.init(previous?.observation, transportFailure: AppProblem.failure(error, source: L10n.text("模型目录")).localizedDetail))
                 }
             }
         }

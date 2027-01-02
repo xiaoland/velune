@@ -405,7 +405,7 @@ import VeluneBindings
         }
         draftItems = []
         guard let window = context.window, let input = context.input, !input.store.isSideChat else { return }
-        let alternatives = input.store.device.composerInputs.state?.drafts ?? []
+        let alternatives = input.draftAlternatives
         guard !alternatives.isEmpty else { return }
         let separator = NSMenuItem.separator()
         menu.addItem(separator)

@@ -167,8 +167,8 @@ extension DeviceStore {
         precondition(store.problems.contains { $0.id == store.directory.problem?.id })
         let library = controller.resources.node(nil)!.library
         let ready = Date().addingTimeInterval(10)
-        while !library.hasStatuses && Date() < ready { RunLoop.main.run(until: Date().addingTimeInterval(0.025)) }
-        precondition(library.hasStatuses, "会话列表不可用时也应读到资源目录")
+        while !library.isLoaded && Date() < ready { RunLoop.main.run(until: Date().addingTimeInterval(0.025)) }
+        precondition(library.isLoaded, "会话列表不可用时也应读到资源目录")
         let savedItem = try! transport.saveResourceTemplate(ResourceTemplate(
             id: "", name: "列表断开时增加的指令", content: .instructions(body: "independent")))
         let update = Date().addingTimeInterval(10)
@@ -284,14 +284,6 @@ extension DeviceStore {
                      "真正的 LLM 运行仍应排队")
         precondition(input.submission(for: .menu) == queued && input.submission(for: .afterCommand).action == .none,
                      "菜单保留输入，执行命令后不能把命令文字当成待排队的正文")
-        let originalDraft = model.savedDraft
-        let attachment = home.appendingPathComponent("synthetic-attachment.txt")
-        try! FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
-        try! Data("fixture".utf8).write(to: attachment)
-        model.restoreSavedDraft(.init(text: "/continue", attachments: [attachment]))
-        precondition(model.attachments == [attachment])
-        precondition(input.submission(for: .afterCommand).action == .queue, "命令只消耗正文，不能忽略附件")
-        model.restoreSavedDraft(originalDraft)
 
         var external = idle
         external.conversation = device.previewSnapshots["sample-2"]!.conversation

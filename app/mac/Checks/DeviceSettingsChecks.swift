@@ -8,17 +8,17 @@ import VeluneBindings
     try! FileManager.default.createDirectory(at: output, withIntermediateDirectories: true)
     let locator = DeviceLocator(relayUrls: ["https://relay.example.com"], directAddresses: [], lookupUrls: [])
     let contacts = [
-        DeviceContact(peerId: "synthetic-ipad", name: "iPad Air", locator: locator, confirmation: .confirmed(attemptId: "pair-ipad"),
+        DeviceContact(peerId: "synthetic-ipad", name: "Test iPad", locator: locator, confirmation: .confirmed(attemptId: "pair-ipad"),
                       paused: false, locatorSource: .authenticatedPeer, hostsSessions: true),
-        DeviceContact(peerId: "synthetic-rt3", name: "Redmi Turbo 3", locator: locator, confirmation: .confirmed(attemptId: "pair-rt3"),
+        DeviceContact(peerId: "synthetic-android", name: "Android Phone", locator: locator, confirmation: .confirmed(attemptId: "pair-android"),
                       paused: true, locatorSource: .authenticatedPeer, hostsSessions: true),
     ]
     let members = [
-        DeviceMember(peerId: "synthetic-ipad", name: "iPad Air", canExecute: true),
-        DeviceMember(peerId: "synthetic-rt3", name: "Redmi Turbo 3", canExecute: true),
+        DeviceMember(peerId: "synthetic-ipad", name: "Test iPad", canExecute: true),
+        DeviceMember(peerId: "synthetic-android", name: "Android Phone", canExecute: true),
     ]
     let items = DeviceSettingsProjection.items(
-        contacts: contacts, members: members, localName: "Lan 的 Mac mini", controlIngress: true,
+        contacts: contacts, members: members, localName: "工作室 Mac", controlIngress: true,
         status: { $0 == "synthetic-ipad" ? "已连接" : "已停用" }, requestSummary: { _ in nil }
     )
     precondition(items.count == 2, "同一身份的联系人和可信成员必须只显示一次")
@@ -77,7 +77,7 @@ import VeluneBindings
     networkModel.installForCheck(sampleNetwork)
     let previewHome = output.appendingPathComponent("preview")
     let previewHub = DeviceHub(local: Transport(stateDirectory: previewHome, resourcesDirectory: Bundle.main.resourceURL!))
-    let hostname = "Lan 的 Mac mini"
+    let hostname = "工作室 Mac"
     let descriptor = EndpointDescriptor(version: 1, endpointId: "synthetic-local", name: hostname, incarnation: "device-checks",
                                         relayUrls: [], directAddresses: [], lookupUrls: [])
     let gateway = McpGatewayState(config: nil, revision: 0, identityRevision: 0,
@@ -85,12 +85,20 @@ import VeluneBindings
     let snapshot = RemoteServiceSnapshot(
         version: 1, deviceId: "synthetic-local", controlIngress: true, portForwardIngress: false, portForwards: [], descriptor: descriptor,
         contacts: contacts, members: members,
-        incomingPairings: [], outgoingPairings: [], pending: [], controllers: [
+        incomingPairings: [], outgoingPairings: [], pending: [], outbox: [
+            OutboxItem(id: "message", peerId: "synthetic-android", conversationId: "docs", title: "更新文档", kind: .send,
+                       phase: .waiting, preview: "先核对本周的改动，再更新说明。", detail: nil, attempts: 0,
+                       maxAttempts: 4, canCancel: true, needsAttention: false),
+            OutboxItem(id: "stop", peerId: "synthetic-android", conversationId: "docs", title: "更新文档", kind: .stop,
+                       phase: .uncertain, preview: "", detail: nil, attempts: 4,
+                       maxAttempts: 4, canCancel: false, needsAttention: true)
+        ], controllers: [
             ControllerStatus(peerId: "synthetic-ipad", phase: .connected, selected: true, foreground: false, paused: false,
                              intentRevision: 1, connectionEpoch: 1, viaDeviceIds: [], errorCode: nil, errorDetail: nil)
         ], network: sampleNetwork, mcpGateway: gateway, resetNotice: nil
     )
     previewHub.installForCheck(snapshot)
+    capture(OutboxController(hub: previewHub), name: "pending-actions", width: 560, height: 480)
     let overview = RemoteDevicesController(hub: previewHub)
     capture(overview, name: "device-settings-light", width: 690, height: 480)
     precondition(deviceButton("安装到 iPad…", in: overview.view) != nil, "设备总览缺少 iPad 安装入口")
@@ -104,7 +112,7 @@ import VeluneBindings
     let selector = nativeCheckControl(portView, "ports.device", as: NSPopUpButton.self)
     let direction = nativeCheckControl(portView, "ports.direction", as: NSPopUpButton.self)
     let submit = nativeCheckControl(portView, "ports.start", as: NSButton.self)
-    precondition(selector?.titleOfSelectedItem == "iPad Air" && selector?.itemTitles.contains("Redmi Turbo 3") == false,
+    precondition(selector?.titleOfSelectedItem == "Test iPad" && selector?.itemTitles.contains("Android Phone") == false,
                  "自动选中唯一启用的配对设备，停用的联系人不能监听端口")
     let pageURL = "http://localhost:3000/html/demo?panel=one#document"
     nativeCheckEdit(target, value: pageURL)
@@ -476,7 +484,10 @@ import VeluneBindings
         precondition(menu.itemTitles.contains(L10n.text("在本机撤销信任…")) && menu.itemTitles.contains(L10n.text("在本机移除此设备…")))
     }
     let links = views.compactMap { $0 as? DeviceLink }
-    precondition(links.map(\.title) == ["iPad Air", L10n.text("连接设置"), L10n.text("端口转发"), L10n.text("会话共享"), L10n.text("设备遥测")])
+    precondition(links.map(\.title) == ["Test iPad", L10n.text("连接设置"), L10n.text("待执行操作"), L10n.text("端口转发"), L10n.text("会话共享"), L10n.text("设备遥测")])
+    let arrows = links.dropFirst().compactMap { ($0.subviews.first as? ListValueRow)?.arrangedSubviews.last }
+    precondition(arrows.count == links.count - 1)
+    checkTrailingColumn(arrows, in: view)
     for link in links {
         precondition(link.bounds.width > view.bounds.width * 0.7)
         for x in [2, link.bounds.midX, link.bounds.maxX - 2] {

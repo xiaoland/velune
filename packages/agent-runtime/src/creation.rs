@@ -193,6 +193,7 @@ impl Drop for ReadLease {
 }
 
 pub struct Retained<T> {
+    historical: bool,
     value: T,
     retention: DataRetention,
 }
@@ -260,6 +261,7 @@ impl<T: Clone> Retained<T> {
     pub fn try_clone(&self) -> io::Result<Self> {
         let retention = self.retention.try_clone()?;
         Ok(Self {
+            historical: self.historical,
             value: self.value.clone(),
             retention,
         })
@@ -283,15 +285,25 @@ impl<T> Retained<T> {
     }
 
     pub fn map<U>(self, map: impl FnOnce(T) -> U) -> Retained<U> {
-        let Self { value, retention } = self;
+        let Self {
+            historical,
+            value,
+            retention,
+        } = self;
         Retained {
+            historical,
             value: map(value),
             retention,
         }
     }
     pub fn try_map<U, E>(self, map: impl FnOnce(T) -> Result<U, E>) -> Result<Retained<U>, E> {
-        let Self { value, retention } = self;
+        let Self {
+            historical,
+            value,
+            retention,
+        } = self;
         Ok(Retained {
+            historical,
             value: map(value)?,
             retention,
         })
@@ -301,10 +313,12 @@ impl<T> Retained<T> {
         let shared = DataRetention(self.retention.0.clone());
         (
             Retained {
+                historical: self.historical,
                 value: left,
                 retention: shared,
             },
             Retained {
+                historical: self.historical,
                 value: right,
                 retention: self.retention,
             },
@@ -312,6 +326,7 @@ impl<T> Retained<T> {
     }
     pub fn zip<U>(self, other: Retained<U>) -> Retained<(T, U)> {
         Retained {
+            historical: self.historical && other.historical,
             value: (self.value, other.value),
             retention: self.retention.merge(other.retention),
         }
@@ -319,12 +334,17 @@ impl<T> Retained<T> {
     pub(crate) fn from_record(value: T, mut retention: ReadLease) -> Self {
         retention.transfer_to_native();
         Self {
+            historical: false,
             value,
             retention: DataRetention(vec![Arc::new(retention)]),
         }
     }
     pub fn from_parts(value: T, retention: DataRetention) -> Self {
-        Self { value, retention }
+        Self {
+            historical: false,
+            value,
+            retention,
+        }
     }
     pub fn into_parts(self) -> (T, DataRetention) {
         (self.value, self.retention)
@@ -335,6 +355,7 @@ impl Retained<velune_conversation::NativeReadState> {
     /// Share the charge for an already admitted receipt when publishing it to another projection.
     pub fn share_read_state(&self) -> Self {
         Self {
+            historical: self.historical,
             value: self.value.clone(),
             retention: self.retention.shared(),
         }
@@ -342,6 +363,14 @@ impl Retained<velune_conversation::NativeReadState> {
 }
 
 impl Retained<Value> {
+    pub(crate) fn mark_historical(&mut self) {
+        self.historical = true;
+    }
+
+    pub(crate) fn is_historical(&self) -> bool {
+        self.historical
+    }
+
     pub(crate) fn settle_history_page(&mut self) {
         let [lease] = self.retention.0.as_mut_slice() else {
             return;

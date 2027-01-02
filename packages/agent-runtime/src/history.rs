@@ -14,6 +14,7 @@ mod claude_tasks;
 pub use claude_tasks::ClaudeTasks;
 pub(crate) use claude_tasks::read_output_file as read_claude_task_output_file;
 mod context;
+mod failures;
 mod pi;
 mod summaries;
 pub use summaries::{
@@ -146,6 +147,8 @@ pub struct History {
     pub can_resume: bool,
     #[serde(skip)]
     pub native_turns: Vec<(String, Option<TurnOutcome>)>,
+    #[serde(skip)]
+    pub legacy_codex: bool,
 }
 
 pub fn restart_resume_digest(
@@ -687,7 +690,7 @@ fn read_bridge_observed(
         known_revision,
     }
     .run(config, runtime_id)?;
-    let value: serde_json::Value = serde_json::from_slice(&bytes).map_err(|error| {
+    let mut value: serde_json::Value = serde_json::from_slice(&bytes).map_err(|error| {
         HistoryError::new(HistoryFailureKind::BridgeContract, "read").with_detail(error.to_string())
     })?;
     if let Some(code) = value
@@ -709,6 +712,7 @@ fn read_bridge_observed(
     {
         return Ok(None);
     }
+    failures::normalize_bridge_failures(&mut value);
     let result: Read = serde_json::from_value(value).map_err(|error| {
         HistoryError::new(HistoryFailureKind::BridgeContract, "read").with_detail(error.to_string())
     })?;

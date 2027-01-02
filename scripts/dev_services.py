@@ -5,6 +5,8 @@ import socket
 import subprocess
 from pathlib import Path
 
+from remote_build import local_setting
+
 ROOT = Path(__file__).resolve().parent.parent
 STATE = Path.home() / ".local/state/velune/dev"
 SSH = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5"]
@@ -29,6 +31,15 @@ def backend_ready():
             raise RuntimeError("Grafana 尚未就绪")
     finally:
         connection.close()
+
+
+def lgtm(args):
+    command = {
+        "start": "cd ~/.local/share/velune-observability && docker compose --env-file private.env up -d",
+        "stop": "cd ~/.local/share/velune-observability && docker compose --env-file private.env stop",
+        "status": "curl -fsS --max-time 5 http://127.0.0.1:30300/api/health",
+    }[args.action]
+    run(*SSH, args.host, command, timeout=120)
 
 
 def tunnel(args):
@@ -80,16 +91,19 @@ def android(args):
 
 def main():
     parser = argparse.ArgumentParser(description='Native transport actions for the capabilities declared in svc.json.')
-    parser.add_argument("service", choices=("telemetry", "windows", "android"))
+    parser.add_argument("service", choices=("telemetry", "lgtm", "windows", "android"))
     parser.add_argument("action", choices=("status", "start", "stop"))
     parser.add_argument("--host", help="SSH config 主机别名")
     parser.add_argument("--device", help="Android 序列号；默认唯一 USB 设备")
     parser.add_argument("--adb", default="adb")
     args = parser.parse_args()
-    if args.service != "android" and not args.host:
-        parser.error("SSH 转发需要 --host")
+    if args.service != "android":
+        setting = "VELUNE_TELEMETRY_WINDOWS_HOST" if args.service == "windows" else "VELUNE_TELEMETRY_HOST"
+        args.host = args.host or local_setting(setting, ROOT)
+        if not args.host or args.host.startswith("-") or any(char.isspace() for char in args.host):
+            parser.error(f"请配置 {setting} 为 SSH 主机别名，或传入 --host")
     try:
-        (android if args.service == "android" else tunnel)(args)
+        {"android": android, "lgtm": lgtm, "telemetry": tunnel, "windows": tunnel}[args.service](args)
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError, http.client.HTTPException) as error:
         detail = error.stderr.strip()[-1500:] if isinstance(error, subprocess.CalledProcessError) else str(error)
         print(f"{args.service} {args.action}: {detail or type(error).__name__}")

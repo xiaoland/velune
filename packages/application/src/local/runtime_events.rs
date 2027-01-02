@@ -214,6 +214,7 @@ impl CoreRuntime {
         self.advance_native_submissions(false);
         self.advance_claude_submission(false);
         self.take_claude_returned_inputs();
+        self.take_native_later_facts();
         self.advance_rpc_submission(false);
         self.advance_cohub_submissions(false);
         self.advance_acp_config_write(false);

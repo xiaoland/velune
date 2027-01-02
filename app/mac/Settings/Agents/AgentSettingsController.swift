@@ -18,7 +18,7 @@ import VeluneBindings
 
     private typealias Row = AgentDetailController.Row
     let directory: NetworkEnvironments
-    lazy var resources = directory.resources(includeNative: false)
+    lazy var resources = directory.resources()
     var revealEnvironment: ((EnvironmentPath.Key) -> Void)?
     var didChoose: ((String?) -> Void)?
     private let table = ToolTable(label: L10n.text("代理"), sidebar: true)

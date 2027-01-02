@@ -208,6 +208,8 @@ pub struct VeluneApplication {
     trace_carrier: Option<velune_telemetry::TraceCarrier>,
     composer_authority: Option<Arc<VeluneApplication>>,
     diagnostics: diagnostics::Diagnostics,
+    resource_catalog_install: Arc<Mutex<resources::CatalogInstall>>,
+    model_catalog_install: Arc<Mutex<composer::ModelCatalogInstall>>,
     #[cfg(all(feature = "local-runtime", feature = "remote"))]
     remote_service: Arc<Mutex<Option<Arc<remote::ServiceOwner>>>>,
 }
@@ -292,10 +294,18 @@ impl From<Failure> for BindingError {
 #[uniffi::export]
 pub fn first_turn_result(outcome: FirstTurnOutcome) -> Result<SnapshotResult, BindingError> {
     match outcome {
-        FirstTurnOutcome::Sent { result } => Ok(*result),
+        FirstTurnOutcome::Sent { result }
+        | FirstTurnOutcome::NotSent {
+            result: Some(result),
+            ..
+        }
+        | FirstTurnOutcome::Unknown {
+            result: Some(result),
+            ..
+        } => Ok(*result),
         FirstTurnOutcome::Accepted { failure }
-        | FirstTurnOutcome::NotSent { failure }
-        | FirstTurnOutcome::Unknown { failure } => {
+        | FirstTurnOutcome::NotSent { failure, .. }
+        | FirstTurnOutcome::Unknown { failure, .. } => {
             Err(BindingError::from(failure).with_title("bindings.send_turn"))
         }
     }

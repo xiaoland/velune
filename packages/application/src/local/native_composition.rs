@@ -1,12 +1,7 @@
 use super::*;
 use velune_agent_runtime::native::SessionAgent;
 pub(super) fn fork_failure(error: velune_agent_runtime::native::Error) -> RuntimeError {
-    let mut failure = crate::Failure::new(
-        RuntimeError::native_class(&error),
-        format!("会话分叉：{error}"),
-    );
-    failure.code = error.code().into();
-    RuntimeError::from(failure)
+    RuntimeError::native_copy_failure(error)
 }
 
 impl CoreRuntime {
@@ -47,7 +42,7 @@ impl CoreRuntime {
         let resolved = gateway
             .config()
             .resolve_dispatch(key)
-            .map_err(|error| RuntimeError::invalid(error))?;
+            .map_err(|reason| reason.failure())?;
         let provider = resolved.provider();
         let model = resolved.model();
         let ingress = crate::config::runtime_ingress(runtime.type_id, &provider.protocol)
@@ -88,7 +83,7 @@ impl CoreRuntime {
             .ok_or_else(|| RuntimeError::not_found("网关", &runtime.gateway_id))?;
         let model = gateway
             .resolve_dispatch(key)
-            .map_err(|error| RuntimeError::invalid(error))?
+            .map_err(|reason| reason.failure())?
             .model();
         let mut aliases = BTreeMap::from([(model.provider_model_id.clone(), key.into())]);
         for template in self.enabled_subagents(runtime) {

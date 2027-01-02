@@ -48,7 +48,7 @@ async function fixture(t) {
       cost:{input:0,output:0,cacheRead:0,cacheWrite:0}}],
   }}}));
   await writeFile(join(agent,"settings.json"),JSON.stringify({
-    retry:{enabled:true,maxRetries:1,baseDelayMs:1000,maxDelayMs:8000},compaction:{enabled:false},
+    retry:{enabled:true,maxRetries:1,baseDelayMs:1000,maxDelayMs:8000},compaction:{enabled:false,keepRecentTokens:1},
   }));
   const options = {cwd:home,env:{PATH:process.env.PATH,HOME:home,TMPDIR:home,PI_CODING_AGENT_DIR:agent,
     PI_SKIP_VERSION_CHECK:"1",PI_TELEMETRY_DISABLED:"1",CI:"true"}};
@@ -60,14 +60,17 @@ async function fixture(t) {
       ...(session ? ["--session",session] : [])], {...options,stdio:["pipe","pipe","inherit"]});
     const exited = once(child,"exit");
     const lines = createInterface({input:child.stdout})[Symbol.asyncIterator]();
-    const send = (type, message) => child.stdin.write(JSON.stringify({type,id:type,message})+"\n");
-    async function wait(type, matches = () => true) {
+    const send = (type, message, fields = {}) => child.stdin.write(JSON.stringify({type,id:type,message,...fields})+"\n");
+    async function wait(type, matches = () => true, success = true) {
       for (;;) {
         const line = await lines.next();
         assert(!line.done, `Pi exited before ${type}`);
         const event = JSON.parse(line.value);
+        if (event.type === type && matches(event)) {
+          if (type === "response") assert.equal(event.success, success, event.error);
+          return event;
+        }
         if (event.type === "response") assert(event.success, event.error);
-        if (event.type === type && matches(event)) return event;
       }
     }
     const timer = setTimeout(() => child.kill("SIGKILL"), 20000);
@@ -96,7 +99,7 @@ async function fixture(t) {
       const text = Array.isArray(m.content) ? m.content.map(b => b.text).join("") : m.content;
       return m.role === "tool" ? [m.role,m.tool_call_id,text] : [m.role,text];
     });
-    assert.deepEqual(actual, expected);
+    if (expected) assert.deepEqual(actual, expected);
     return res;
   }
 
@@ -104,7 +107,7 @@ async function fixture(t) {
     return JSON.parse(execFileSync(process.execPath,[join(resources,"pi_sessions.mjs"),...args,
       "--"+operation,source],{...options,timeout:15000,input:JSON.stringify(input)}));
   }
-  return {run,request,read};
+  return {run,request,read,server};
 }
 
 const a = ["user","A"], b = ["user","B"], c = ["user","C"];
@@ -185,3 +188,112 @@ for (const scenario of scenarios) {
     assert.deepEqual(await readFile(source), original);
   });
 }
+
+test("manual compaction confirms its own native entry", {timeout:45000}, async t => {
+  const {run,read,server} = await fixture(t);
+  const {live,operations} = await run(null, async ({send,wait}) => {
+    const operations = [];
+    const prompt = async text => {
+      server.once("request",(req,res) => {req.resume(); answer(res,"answer "+text);});
+      send("prompt",text);
+      await wait("agent_settled");
+    };
+    async function compact(mode) {
+      const respond = (req,res) => {
+        req.resume();
+        if (mode === "cancelled") send("abort");
+        else answer(res,"same summary");
+      };
+      server.on("request",respond);
+      try {
+        send("compact");
+        const start = await wait("compaction_start");
+        const end = await wait("compaction_end");
+        assert.equal(Boolean(end.result),mode === "success",JSON.stringify(end));
+        assert.equal(Boolean(end.aborted),mode === "cancelled");
+        await wait("response", e => e.command === "compact", mode === "success");
+        operations.push({start,end});
+      } finally {
+        server.off("request",respond);
+      }
+    }
+    await prompt("first input");
+    await prompt("second input");
+    await compact("success");
+    await prompt("third input");
+    await prompt("fourth input");
+    await compact("success");
+    await compact("failed");
+    await prompt("fifth input");
+    await prompt("sixth input");
+    await compact("cancelled");
+    send("prompt","/velune-projection-sync check");
+    const metadata = await wait("extension_ui_request", e => e.statusKey === "velune.session-metadata");
+    return {live:JSON.parse(metadata.statusText),operations};
+  });
+  const cold = read("inspect-session",live.sessionFile);
+  const checkpoints = cold.messages.filter(m => ["compactionSummary","compactionStatus"].includes(m.role));
+  assert.equal(checkpoints.length,4);
+  assert.equal(checkpoints[0].summary,checkpoints[1].summary,"same summary fixture");
+  assert.equal(checkpoints[2].status,"failed");
+  assert.match(checkpoints[2].errorMessage,/Already compacted/);
+  assert.equal(checkpoints[3].status,"cancelled");
+  assert.deepEqual(live.messages,cold.messages);
+  assert.deepEqual(live.executionRanges,cold.executionRanges);
+  assert.deepEqual(cold.executionRanges.filter(r => r.kind === "ContextMaintenance").map(r => r.reason),
+    ["stop","stop","error","aborted"]);
+  assert.equal(new Set(operations.map(({start}) => start.veluneCompactionId)).size,4);
+  const reopened = await run(live.sessionFile, async ({send,wait}) => {
+    send("prompt","/velune-projection-sync reopen");
+    const metadata = await wait("extension_ui_request", e => e.statusKey === "velune.session-metadata");
+    return JSON.parse(metadata.statusText);
+  });
+  assert.deepEqual(reopened.messages,cold.messages);
+  assert.deepEqual(reopened.executionRanges,cold.executionRanges);
+  for (const [i,{start,end}] of operations.entries()) {
+    const confirmation = live.identityConfirmations.find(c => c.currentId === checkpoints[i].id);
+    assert.ok(confirmation, "the live compaction operation must confirm the native checkpoint identity");
+    assert.equal(confirmation.previousId,start.veluneCompactionId);
+    assert.equal(end.veluneCompactionId,start.veluneCompactionId);
+    assert.deepEqual(end.veluneCompactionMessage,checkpoints[i]);
+  }
+});
+
+test("overflow compaction belongs to the retried execution", {timeout:45000}, async t => {
+  const {run,request,read,server} = await fixture(t);
+  const {live,start,end} = await run(null, async ({send,wait}) => {
+    send("prompt","A");
+    answer(await request([a]),"answer A");
+    await wait("agent_settled");
+    send("set_auto_compaction",undefined,{enabled:true});
+    await wait("response", e => e.command === "set_auto_compaction");
+    send("prompt","B");
+    const failed = await request([a,finalA,b]);
+    failed.writeHead(400,{"Content-Type":"application/json"});
+    failed.end(JSON.stringify({error:{message:"maximum context length exceeded",type:"invalid_request_error",code:"context_length_exceeded"}}));
+    const start = await wait("compaction_start");
+    const respond = (req,res) => {req.resume(); answer(res,"same summary");};
+    server.on("request",respond);
+    const end = await wait("compaction_end");
+    assert.equal(end.willRetry,true);
+    await wait("agent_settled");
+    server.off("request",respond);
+    send("prompt","/velune-projection-sync check");
+    const metadata = await wait("extension_ui_request", e => e.statusKey === "velune.session-metadata");
+    return {live:JSON.parse(metadata.statusText),start,end};
+  });
+  const cold = read("inspect-session",live.sessionFile);
+  assert.deepEqual(live.messages,cold.messages);
+  assert.deepEqual(live.executionRanges,cold.executionRanges);
+  const index = live.messages.findIndex(m => m.role === "compactionSummary");
+  assert(index >= 0);
+  assert.equal(live.executionRanges.filter(r => r.kind === "UserTurn").length,2);
+  assert.equal(live.executionRanges.filter(r => r.kind === "ContextMaintenance").length,0);
+  const execution = live.executionRanges.find(r => r.start <= index && index < r.end);
+  assert.equal(execution.kind,"UserTurn");
+  assert.equal(execution.reason,"stop");
+  assert.deepEqual(live.messages[execution.start].content,[{type:"text",text:"B"}]);
+  assert.equal(end.veluneCompactionInExecution,true);
+  assert.deepEqual(live.identityConfirmations.find(c => c.currentId === live.messages[index].id),
+    {previousId:start.veluneCompactionId,currentId:live.messages[index].id});
+});

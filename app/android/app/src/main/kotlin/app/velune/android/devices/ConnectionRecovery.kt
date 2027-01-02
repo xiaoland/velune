@@ -38,9 +38,9 @@ data class RemoteAccessBlock(private val source: String) {
 }
 
 internal fun remoteAccessBlock(code: String?, detail: String? = null): RemoteAccessBlock? = when (code) {
-    "unauthorized" -> RemoteAccessBlock.AUTHORIZATION
-    "peer_mismatch" -> RemoteAccessBlock("对端身份与已配对的设备不符")
-    "ingress_disabled" -> RemoteAccessBlock("对端已关闭远程控制，请在该设备的设备设置中打开后重试")
+    "unauthorized" -> detail?.let(::RemoteAccessBlock) ?: RemoteAccessBlock.AUTHORIZATION
+    "peer_mismatch" -> RemoteAccessBlock(detail ?: "对端身份与已配对的设备不符")
+    "ingress_disabled" -> RemoteAccessBlock(detail ?: "对端已关闭远程控制，请在该设备的设备设置中打开后重试")
     "incompatible_version", "application_wire_mismatch" ->
         RemoteAccessBlock(detail ?: "两端远控版本不兼容")
     else -> null

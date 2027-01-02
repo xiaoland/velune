@@ -149,6 +149,7 @@ fn request(
         list: Some(9),
         composer: Some(2),
         conversations: vec![ConversationWatch {
+            observation_cursor: 0,
             runtime_id: "runtime".into(),
             conversation_id: "runtime:chat".into(),
             since,
@@ -171,6 +172,7 @@ fn delivery(host: &mut Cache, request: Exchange, snapshot: DeliveredSnapshot) ->
         composer: 2,
         topics: Vec::new(),
         conversations: vec![ConversationChange {
+            observation: None,
             runtime_id: "runtime".into(),
             conversation_id: "runtime:chat".into(),
             since,
@@ -188,6 +190,43 @@ fn received(controller: &mut Cache, request: Exchange, response: Response) -> Co
     assert_eq!(notice.list, 10);
     assert_eq!(notice.composer, 2);
     notice.conversations.remove(0)
+}
+
+#[test]
+fn observation_transitions_round_trip_without_transcript_changes() {
+    use velune_application_api::{ConversationObservation, Failure, FailureClass};
+
+    let initial = snapshot(cursor(1, 1), 2);
+    let (mut host, mut controller) = (Cache::default(), Cache::default());
+    seed(&mut host, &mut controller, &initial);
+    let failure = Failure::new(FailureClass::Unavailable, "history timeout").with_code("timeout");
+    for (observation_cursor, failure) in [(1, Some(failure)), (2, None)] {
+        let (peer, owner, since) = request(&host, &controller, initial.cursor);
+        let observation = ConversationObservation {
+            cursor: observation_cursor,
+            failure,
+        };
+        let response = Response::AwaitChanges(ChangeNotice {
+            list: 10,
+            composer: 2,
+            topics: Vec::new(),
+            conversations: vec![ConversationChange {
+                runtime_id: "runtime".into(),
+                conversation_id: "runtime:chat".into(),
+                since,
+                update: SnapshotUpdate::Unchanged,
+                observation: Some(observation.clone()),
+            }],
+        });
+        let wire = owner.encode(&mut host, response).unwrap();
+        let wire = serde_json::from_slice(&serde_json::to_vec(&wire).unwrap()).unwrap();
+        let result = received(&mut controller, peer, wire);
+        assert!(matches!(result.update, SnapshotUpdate::Unchanged));
+        assert_eq!(
+            serde_json::to_value(result.observation).unwrap(),
+            serde_json::to_value(observation).unwrap()
+        );
+    }
 }
 
 #[test]

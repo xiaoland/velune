@@ -134,7 +134,7 @@ final class ComposerBarView: UIView, UITextViewDelegate {
         send.addAction(UIAction { [weak self] _ in self?.submitDraft() }, for: .touchUpInside)
         stop.addAction(UIAction { [weak self] _ in
             guard let self, isTarget else { return }
-            model.requestStop(from: attachmentPresenter)
+            model.requestStop(from: attachmentPresenter, deferred: deferActions)
         }, for: .touchUpInside)
         sessionStatus.accessibilityLabel = L10n.text("会话状态")
         sessionStatus.addAction(UIAction { [weak self] _ in self?.showStatus() }, for: .touchUpInside)
@@ -289,7 +289,13 @@ final class ComposerBarView: UIView, UITextViewDelegate {
         refreshExecution()
         textView.isEditable = !composer.continuedByParent && !composer.switchingInput
         let browser = controller?.browser(for: model)
-        let next = model.composerStatus(in: browser, connection: disconnectedDeviceStatus)
+        var next = model.composerStatus(in: browser, connection: disconnectedDeviceStatus)
+        let actions = queuedActions
+        if !actions.isEmpty, next?.failed != true {
+            let attention = actions.contains { $0.needsAttention }
+            next = ComposerStatus(message: L10n.text("待执行操作（{value}）", actions.count),
+                                  recovery: .outbox, failed: attention)
+        }
         if next != status {
             status = next
             message.text = next?.message
@@ -343,6 +349,15 @@ final class ComposerBarView: UIView, UITextViewDelegate {
         return directory.status(model.peer)
     }
 
+    private var queuedActions: [OutboxItem] {
+        controller?.windowStore.directory.state?.outbox.filter {
+            $0.peerId == model.peer && $0.conversationId == model.snapshot?.conversation.id
+        } ?? []
+    }
+    private var deferActions: Bool {
+        controller?.windowStore.directory.defersActions(for: model) == true
+    }
+
     private func refreshActions() {
         let composer = model.composer
         let showsSessionUsage = refreshSessionStatus()
@@ -354,9 +369,10 @@ final class ComposerBarView: UIView, UITextViewDelegate {
             hasRetainedDrafts: !composer.retainedInputs.isEmpty,
             showsSessionUsage: showsSessionUsage,
             canStop: model.canStopTurn,
-            canSteer: composer.canSteer,
+            canSteer: composer.canSteer && !deferActions,
             connected: disconnectedDeviceStatus == nil,
-            canSubmit: composer.primarySubmit != nil && agentExecutable))
+            canDefer: deferActions,
+            canSubmit: (deferActions ? composer.deferredMode : composer.primarySubmit) != nil && agentExecutable))
         attachments.button.isHidden = !controls.attachments
         project.isHidden = !controls.project
         chip.isHidden = !controls.execution
@@ -483,6 +499,13 @@ final class ComposerBarView: UIView, UITextViewDelegate {
     private func recover() {
         guard isTarget, recovery.isEnabled else { return }
         switch status?.recovery {
+        case .outbox:
+            guard let directory = controller?.windowStore.directory else { return }
+            let page = OutboxViewController(directory: directory)
+            page.navigationItem.rightBarButtonItem = UIBarButtonItem(systemItem: .done, primaryAction: UIAction { [weak page] _ in
+                page?.dismiss(animated: true)
+            })
+            attachmentPresenter?.present(UINavigationController(rootViewController: page), animated: true)
         case .reload: model.requestReload()
         case .sync: Task { [model] in await model.composer.pollComposer() }
         case .chooseAgent: if focusBoundModel() { controller?.perform(.chooseRuntime) }
@@ -627,13 +650,13 @@ final class ComposerBarView: UIView, UITextViewDelegate {
 
     private func submitDraft(steer: Bool = false) {
         guard isTarget, textView.markedTextRange == nil else { return }
-        if disconnectedDeviceStatus != nil { return }
+        if disconnectedDeviceStatus != nil && !deferActions || steer && deferActions { return }
         if !steer, controller?.browser(for: model)?.harness(model.runtimeID)?.enabled == false { return }
         #if DEBUG
         if let previewSubmission { previewSubmission(model.composer.draft); return }
         #endif
         if steer { model.composer.steer() }
-        else { model.composer.send() }
+        else { model.composer.send(deferred: deferActions) }
     }
 }
 

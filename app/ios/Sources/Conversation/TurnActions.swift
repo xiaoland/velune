@@ -106,10 +106,23 @@ extension ConversationModel {
         }
     }
 
-    func stop(_ observed: DeliveredSnapshot? = nil) {
+    func stop(_ observed: DeliveredSnapshot? = nil, deferred: Bool = false) {
         guard let current = observed ?? snapshot, let target = current.stopTarget, target != pendingStop else { return }
         let source = Self.stopAction(for: current)?.kind == .forceEnd ? "强制结束" : "停止"
         pendingStop = target
+        if deferred {
+            let id = peer, title = current.conversation.title.localizedText
+            Task {
+                defer { if self.pendingStop == target { self.pendingStop = nil } }
+                do {
+                    _ = try await self.client.service {
+                        try $0.enqueueOperation(peerId: id, title: title, command: .cancelObservedTurn(
+                            runtimeId: current.contextRuntimeId, conversationId: current.conversation.id, turnId: target))
+                    }
+                } catch { self.report(error, source: source) }
+            }
+            return
+        }
         act(source) {
             defer { if self.pendingStop == target { self.pendingStop = nil } }
             let version = self.transcriptVersion

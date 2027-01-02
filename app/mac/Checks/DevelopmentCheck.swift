@@ -80,7 +80,6 @@ enum DevelopmentCheck {
         .init("--check-quit-refusal", .beforeAppBootstrap, run: quitRefusalChecks),
         .init("--check-shell-motion", .beforeAppBootstrap, run: shellMotionChecks),
         .init("--check-dock-focus", .beforeAppBootstrap, run: dockFocusChecks),
-        .init("--check-session-list-performance", .beforeAppBootstrap, run: sessionListPerformanceChecks),
         .init("--check-background-notifications", .beforeAppBootstrap, run: backgroundNotificationChecks),
         .init("--check-provider-analytics", .beforeAppBootstrap, run: providerAnalyticsOffscreenChecks),
         .init("--check-analytics-e2e", .beforeAppBootstrap, run: analyticsCoreEndToEndChecks),

@@ -84,9 +84,16 @@ extension WorkspaceController {
             return { model.requestReload() }
 
         case .submit:
-            guard let composer = model?.composer, composer.primarySubmit != nil else { return nil }
-            return composer.send
-        case .stop: return model?.resolveStop(from: presenter)
+            guard let model else { return nil }
+            let composer = model.composer, deferred = store.directory.defersActions(for: model)
+            guard (deferred ? composer.deferredMode : composer.primarySubmit) != nil,
+                  deferred || store.directory.isConnected(model.peer) || model.peer == "preview" else { return nil }
+            return { composer.send(deferred: deferred) }
+        case .stop:
+            guard let model else { return nil }
+            let deferred = store.directory.defersActions(for: model)
+            guard deferred || store.directory.isConnected(model.peer) || model.peer == "preview" else { return nil }
+            return model.resolveStop(from: presenter, deferred: deferred)
         case .stopSubAgents:
             guard let model, model.snapshot?.followUp.canStopSubAgents == true, !model.busy && !model.stoppingSubAgents else { return nil }
             return model.stopSubAgents

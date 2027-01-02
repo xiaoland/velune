@@ -77,10 +77,20 @@ impl CoreRuntime {
             }
             let matches = queue.turns.front().is_some_and(|head_turn| {
                 head_turn.id == id
-                    && matches!(&head_turn.delivery,
-                        QueueDelivery::Unknown { operation_id: expected }
-                            if Some(expected.as_str()) == operation_id)
+                    && head_turn.delivery.blocking_class() == Some(FailureClass::OutcomeUnknown)
+                    && head_turn.delivery.operation_id() == operation_id
             });
+            if matches
+                && queue.turns[0].delivery.native_id().is_some()
+                && (self.session.has_pending_execution()
+                    || (intent == QueueActionIntent::RetryUnknown
+                        && (head.run_state == RunState::Failed
+                            || self.detached_turns.connection_lost(&head.conversation.id))))
+            {
+                return Err(RuntimeError::invalid(
+                    "请先重新连接并核对原生消息的发送结果",
+                ));
+            }
             return if matches {
                 Ok(())
             } else {
@@ -272,6 +282,14 @@ impl CoreRuntime {
         &mut self,
         operation: &SendQueueOperation,
     ) -> Result<(), RuntimeError> {
+        let native_head = self
+            .session
+            .send_queue
+            .turns
+            .front()
+            .filter(|turn| turn.delivery.native_id().is_some())
+            .map(|turn| turn.id.clone());
+        self.take_native_later_facts();
         let snapshot = self
             .native_snapshot()
             .ok_or_else(|| RuntimeError::invalid("请选择会话"))?;
@@ -342,6 +360,16 @@ impl CoreRuntime {
             ),
             SendQueueOperation::Add { .. } | SendQueueOperation::Resume => return Ok(()),
         };
+        if native_head.as_deref() == Some(id)
+            && !self
+                .session
+                .send_queue
+                .turns
+                .iter()
+                .any(|turn| turn.id == id)
+        {
+            return Err(RuntimeError::invalid("Claude Code 已经开始执行此排队消息"));
+        }
         self.check_local_queue_action(
             &head,
             &admission,
@@ -349,7 +377,8 @@ impl CoreRuntime {
             intent,
             expected_revision,
             operation_id,
-        )
+        )?;
+        self.withdraw_native_later(id, intent)
     }
 
     pub(in crate::local) fn validate_cohub_queue_action(

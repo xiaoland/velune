@@ -16,6 +16,57 @@ class ComposerDraftTest {
     private val binding = ComposerInputBinding(ComposerContextKey.NewConversation, shared.id, 8uL)
 
     @Test
+    fun directoryReadStartedBeforeSendCannotRefillTheEditorOrReplaceTheNextDraft() {
+        val echo = SharedDraftVersion(binding, shared)
+        val newer = echo.copy(input = shared.copy(revision = 5uL, content = local))
+        for (next in listOf(local.copy(text = ""), local, shared.content)) {
+            val draft = ComposerDraft().apply { adopt(shared, binding.revision) }
+            assertEquals(shared.content, draft.stageForDelivery(shared.content))
+            assertEquals(DraftObservation.KeepLocal, draft.observe(echo, false, false, next))
+            assertNull(draft.openClean(newer))
+            assertNull(draft.acceptReceipt(newer))
+            assertEquals(DraftObservation.KeepLocal, draft.observe(newer, false, false, next))
+            val cached = requireNotNull(draft.snapshot(next))
+            assertEquals(next, cached.visibleContent)
+            assertEquals(shared, cached.input)
+
+            draft.endDelivery()
+            draft.edit(next)
+            assertEquals(DraftWrite(shared.id, shared.revision, next), draft.prepareWrite(next))
+            draft.committed(shared.copy(revision = 6uL, content = next), next)
+            val later = newer.copy(input = shared.copy(revision = 7uL, content = local))
+            assertEquals(DraftObservation.Replace(local), draft.observe(later, false, false, next))
+        }
+    }
+
+    @Test
+    fun cancelledRegistrationDoesNotSilentlyRejectTheNextSend() {
+        val draft = ComposerDraft().apply { adopt(shared, binding.revision) }
+        draft.stageForDelivery(shared.content)
+        val cancelled = kotlinx.coroutines.CancellationException("interrupted while saving")
+        val failure = runCatching {
+            draft.registering({ local }) { throw cancelled }
+        }.exceptionOrNull()
+        assertSame(cancelled, failure)
+        assertEquals(local, draft.snapshot(local)?.visibleContent)
+        assertNull(draft.acceptReceipt(SharedDraftVersion(binding, shared)))
+        assertEquals(local, draft.stageForDelivery(local))
+    }
+
+    @Test
+    fun registrationFailureAllowsRecoveryOnlyWhenThereIsNoFollowingInput() {
+        val echo = SharedDraftVersion(binding, shared)
+        val empty = local.copy(text = "")
+        for (next in listOf(empty, local, shared.content)) {
+            val draft = ComposerDraft().apply { adopt(shared, binding.revision) }
+            draft.stageForDelivery(shared.content)
+            draft.registrationFailed(next)
+            assertEquals(if (next == empty) shared.content else null, draft.acceptReceipt(echo))
+            assertEquals(next != empty, draft.pending)
+        }
+    }
+
+    @Test
     fun aNewerDraftCanArriveBeforeHistoryWithoutDuplicatingTheNextKeystroke() {
         val version = SharedDraftVersion(binding, shared)
         for (earlier in listOf(null, local, local.copy(text = ""))) {

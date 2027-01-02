@@ -50,7 +50,8 @@ internal fun ConversationComposer(
     actions: ComposerActions,
     listing: DeviceListing,
     connectionInterrupted: Boolean,
-    inputUnavailable: Boolean,
+    canDefer: Boolean,
+    dispatchPending: Boolean,
     newConversation: Boolean,
     destinationPending: Boolean,
     projectUnavailable: Boolean,
@@ -61,7 +62,7 @@ internal fun ConversationComposer(
     destinationControls: (@Composable () -> Unit)? = null,
 ) {
     val text = state.composer.draft
-    val unavailable = if (inputUnavailable) L10n.text("手机未联网，联网后可发送") else null
+    val unavailable = if (canDefer || dispatchPending) L10n.text("加入待执行操作") else null
     val spacing = LocalAppearance.current.spacingScale
     val dock = rememberComposerDock()
     val selectedAgent = listing.harnessLabels[state.execution.selectedRuntimeId]
@@ -69,7 +70,7 @@ internal fun ConversationComposer(
     val chooseAttachments = rememberComposerAttachmentPicker(actions.addAttachments)
     val canAttach = state.canEditDraft && !state.loading && !state.composer.waitingForHistory &&
         !state.busy && !connectionInterrupted && !destinationPending && !state.composer.uploadingAttachment
-    val stop = state.stopAction(automaticRecovery, connected = !connectionInterrupted)
+    val stop = state.stopAction(automaticRecovery, connected = !connectionInterrupted || canDefer)
     val latestStop by rememberUpdatedState(stop)
     val dispatchStop by rememberUpdatedState(actions.turns.stop)
     var confirmingStop by remember { mutableStateOf<ResolvedComposerStop?>(null) }
@@ -149,7 +150,8 @@ internal fun ConversationComposer(
                     enabled = !destinationPending, onClick = { openExecutionSettings(ExecutionSettingsStep.OVERVIEW) })
             }
             ComposerActionButtons(
-                state, actions.turns, automaticRecovery, connected = !connectionInterrupted,
+                state, actions.turns, automaticRecovery, connected = !connectionInterrupted && !dispatchPending,
+                canDefer = canDefer || (!connectionInterrupted && dispatchPending),
                 inputEnabled = draftMatchesEditor && !destinationPending && !projectUnavailable,
                 unavailable = unavailable, stop = stop, requestStop = requestStop, executionBlocked = agentUnavailable != null,
             )
@@ -256,7 +258,7 @@ private fun ComposerStatus(
         InputAccess.CHECKING_CONTROL -> L10n.text("正在检查会话控制权…")
         InputAccess.EXTERNAL_CONTROLLER -> L10n.text("另一个客户端正在控制此会话，草稿可继续编辑，暂不能发送。")
         InputAccess.CONTROL_UNAVAILABLE -> L10n.text("暂时无法确认会话控制权，正在重试。")
-        InputAccess.EXTERNAL_EXECUTION -> L10n.text("此会话正在其他客户端执行。")
+        InputAccess.EXTERNAL_EXECUTION -> L10n.text("其他客户端正在执行。可继续编辑草稿，等本轮结束后再发送。")
         InputAccess.READ_ONLY -> if (state.canEditDraft) L10n.text("此会话当前不能提交，草稿可继续编辑。") else L10n.text("此会话当前只可阅读。")
     }
     when (state.controls.controlHandoff.takeUnless { connectionInterrupted }) {
@@ -275,7 +277,7 @@ private fun ComposerStatus(
         connectionInterrupted || lockMessage != null || state.composer.failure != null || automaticRecovery -> null
         agentUnavailable != null -> agentUnavailable
         state.readyForNewTurn -> L10n.text("会话当前无法继续，请刷新会话再试。").takeIf {
-            state.conversation != null && !state.controls.canSend && !state.controls.canQueue && !state.controls.canCancel && state.runState == RunState.IDLE &&
+            state.conversation != null && !state.controls.canSend && !state.controls.canQueue && !state.controls.canCancel && !state.running &&
                 !state.busy && !state.controls.isCompacting && state.interactions.isEmpty() &&
                 state.controls.controlHandoff != ControlHandoff.RELEASED && state.controls.controlHandoff != ControlHandoff.RELEASING
         }

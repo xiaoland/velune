@@ -81,6 +81,7 @@ internal class PreviewConversation(
     private val chatAttachments: app.velune.android.ChatAttachmentActions? = null,
     initialConnection: ConversationConnection = ConversationConnection(),
     private val quotaPreview: QuotaPreview? = null,
+    private val afterRefresh: (ConversationState) -> ConversationState = { it },
 ) {
     private var connection by mutableStateOf(initialConnection)
     private var peer by mutableStateOf(initialPeer)
@@ -101,7 +102,7 @@ internal class PreviewConversation(
             runtimeId = runtime,
             runtimeType = null,
             providers = emptyList(),
-            catalog = catalog.models,
+            catalog = app.velune.bindings.application.RuntimeModelCatalog(lastGood = app.velune.bindings.application.RuntimeModelKnown(catalog.models, 0L, true)),
             turnSettings = turnSettings,
             conversationRuntimeId = current.contextRuntimeId,
             kept = choice,
@@ -269,7 +270,7 @@ internal class PreviewConversation(
                         state = state.copy(refreshing = true)
                         gallery.scope.launch {
                             delay(FEEDBACK_DELAY_MS)
-                            state = state.copy(refreshing = false)
+                            state = afterRefresh(state).copy(refreshing = false)
                         }
                     },
                     loadOlderHistory = {
@@ -393,6 +394,8 @@ internal class PreviewConversation(
         target = null
         state = withRuntime(state.copy(
             conversation = summary,
+            outgoing = null,
+            failure = null,
             contextRuntimeId = runtime,
             runState = RunState.IDLE,
             controls = state.controls.copy(canResume = false),
@@ -634,7 +637,7 @@ internal class PreviewConversation(
             fields = emptyList(), permissionModes = catalog.permissions,
         )
         return HistoryEditOptions("preview", NextTurnInput(
-            runtimeId = runtime, runtimeType = type, providers = emptyList(), catalog = catalog.models,
+            runtimeId = runtime, runtimeType = type, providers = emptyList(), catalog = app.velune.bindings.application.RuntimeModelCatalog(lastGood = app.velune.bindings.application.RuntimeModelKnown(catalog.models, 0L, true)),
             turnSettings = listOfNotNull(settings?.takeIf { it.runtimeId == runtime }),
             conversationRuntimeId = state.contextRuntimeId, newConversation = NewConversationChoice.LastChosen,
         ))

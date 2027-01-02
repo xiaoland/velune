@@ -2,6 +2,16 @@ import AppKit
 import Combine
 import VeluneBindings
 
+private struct RemoteComposerState: Equatable {
+    let phase: ControllerPhase?
+    let operations: [OutboxItem]
+
+    init(_ state: RemoteServiceSnapshot?, peer: String) {
+        phase = state?.controllers.first(where: { $0.peerId == peer })?.phase
+        operations = state?.outbox.filter { $0.peerId == peer } ?? []
+    }
+}
+
 @MainActor final class ComposerViewController: NSViewController {
     private(set) var store: ConversationStore
     private(set) var model: ComposerModel
@@ -158,6 +168,14 @@ import VeluneBindings
         for publisher in [store.objectWillChange, model.objectWillChange, layout.objectWillChange,
                           AppearancePreferences.shared.objectWillChange, KeyboardShortcutSettings.shared.objectWillChange] {
             publisher.sink { [weak self] in self?.scheduleRefresh() }.store(in: &subscriptions)
+        }
+        if let peer = store.device.peerID, let hub = DeviceHub.shared {
+            hub.$state.map { RemoteComposerState($0, peer: peer) }.removeDuplicates()
+                .sink { [weak self] _ in self?.scheduleRefresh() }.store(in: &subscriptions)
+            actions.queuedActions.perform = { [weak self, weak hub] in
+                guard let self, let hub else { return }
+                SettingsControls.sheet(self, OutboxController(hub: hub), title: L10n.text("待执行操作"))
+            }
         }
         store.device.composerInputs.changes.sink { [weak self] _ in
             self?.scheduleRefresh()
@@ -413,7 +431,7 @@ extension ComposerViewController {
             submenu.addItem(ClosureMenuItem(L10n.text("新建草稿")) { [weak layout, weak tab = input.tab] in
                 if let tab { layout?.newComposerDraft(for: tab) }
             })
-            let alternatives = input.store.device.composerInputs.state?.drafts ?? []
+            let alternatives = input.draftAlternatives
             if !alternatives.isEmpty { submenu.addItem(.separator()) }
             for item in alternatives {
                 submenu.addItem(ClosureMenuItem(composerDraftLabel(item)) { [weak layout, weak tab = input.tab] in

@@ -31,6 +31,7 @@ import androidx.compose.ui.unit.dp
 import app.velune.bindings.application.ConversationMenuAction
 import app.velune.bindings.application.ConversationMenuSurface
 import app.velune.bindings.application.ConversationPageMenuFacts
+import app.velune.bindings.application.ComposerDraftSource
 import app.velune.bindings.application.SessionInfo
 import app.velune.bindings.application.conversationMenuSections
 import app.velune.bindings.application.conversationPageMenuTools
@@ -97,7 +98,7 @@ internal fun ConversationMenu(
     // Keying the scope revokes callbacks from a dismissed popup, including A → B → A.
     fun ownsMenu() = scope.coroutineContext.isActive
     val backgroundTaskCount = state.backgroundTasks.activeCount
-    val hasUnconfirmedInput = state.composer.retainedInputs.any { it.outcomeUnknown }
+    val hasUnconfirmedInput = state.composer.drafts.any { it.source == ComposerDraftSource.SUBMISSION_UNKNOWN }
     fun execute(commands: SessionPageCommands, action: SessionManagementAction, value: String?) {
         scope.launch {
             try {

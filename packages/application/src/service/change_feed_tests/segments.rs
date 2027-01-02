@@ -131,6 +131,7 @@ impl LinkedFixture {
                 list: None,
                 composer: None,
                 conversations: vec![ConversationWatch {
+                    observation_cursor: 0,
                     runtime_id: "claude".into(),
                     conversation_id: id.into(),
                     since,
@@ -382,6 +383,7 @@ fn linked_segment_send_keeps_remote_watch_across_three_turns() {
                 list: None,
                 composer: None,
                 conversations: vec![ConversationWatch {
+                    observation_cursor: 0,
                     runtime_id: runtime.into(),
                     conversation_id: logical.clone(),
                     since: cursor,

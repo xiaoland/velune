@@ -32,7 +32,15 @@ internal fun ConversationState.beginTurnSubmission(
     )
 }
 
-internal fun ConversationState.finishFollowUp() = copy(pendingInput = null, submittingFollowUp = null)
+// A turn can already be staged while an earlier command still holds the intent queue.
+// Only the turn itself may retire its progress. Accepted messages await their native echo.
+internal fun ConversationState.finishAction(turnSubmission: Boolean) = copy(
+    busy = false,
+    submittingFollowUp = null,
+    submittingTurn = submittingTurn && !turnSubmission,
+    pendingInput = pendingInput.takeUnless { turnSubmission },
+    outgoing = outgoing?.takeIf { !turnSubmission || it.acknowledged },
+)
 
 internal enum class SubmitAction { SEND, RESUME, QUEUE }
 

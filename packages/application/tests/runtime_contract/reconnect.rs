@@ -51,7 +51,13 @@ fn disconnect(
     partial(&mut peer, &first);
     peer.snapshot_when("partial output arrived", has_output);
     let head = peer.queue("unresolved input");
+    let reap = (runtime.kind == velune_application::conversation::RuntimeKind::Pi).then(|| {
+        velune_agent_runtime::gate_process_reap_for_test(first["pid"].as_u64().unwrap() as u32)
+    });
     peer.disconnect();
+    if let Some((entered, _)) = &reap {
+        entered.recv_timeout(LIMIT).expect("Pi cleanup entered");
+    }
 
     let lost = peer.after_disconnect("disconnected turn settled", first_turn_ended);
     assert!(has_output(&lost), "C12 lost received output");
@@ -64,6 +70,17 @@ fn disconnect(
         "C12 local queue must pause"
     );
     assert_eq!(queue_ids(&lost), [head.as_str()]);
+    let lost = if let Some((_, release)) = reap {
+        // A stopped turn and a released native connection are separate facts.
+        assert!(!lost.actions.can_send);
+        assert_eq!(lost.follow_up.waiting, Some(QueueWait::Control));
+        drop(release);
+        peer.snapshot_when("Pi connection cleanup settled", |snapshot| {
+            snapshot.follow_up.waiting != Some(QueueWait::Control)
+        })
+    } else {
+        lost
+    };
     (peer, first, head, lost)
 }
 
@@ -184,8 +201,8 @@ fn acp_c12_resume_only() {
     });
 }
 
-fn load_only(partial: fn(&mut Peer, &Value)) {
-    reconnect(&Runtime {
+fn load_only_runtime(partial: fn(&mut Peer, &Value)) -> Runtime {
+    Runtime {
         fixture: |cwd| acp_capabilities(cwd, false, true),
         reconnect: Reconnect::Local {
             reopen: false,
@@ -193,7 +210,11 @@ fn load_only(partial: fn(&mut Peer, &Value)) {
             resume: Some(|p, r| acp_resume(p, r, "session/load")),
         },
         ..ACP
-    });
+    }
+}
+
+fn load_only(partial: fn(&mut Peer, &Value)) {
+    reconnect(&load_only_runtime(partial));
 }
 
 #[test]
@@ -213,6 +234,61 @@ fn acp_c12_load_only() {
 #[test]
 fn acp_c12_load_keeps_unpersisted_output() {
     load_only(acp_partial);
+}
+
+#[tokio::test]
+async fn acp_mcp_reads_unpersisted_output_after_load() {
+    use velune_mcp::{Object, Reference, Scope};
+
+    let runtime = load_only_runtime(acp_partial);
+    let (mut peer, first, _, lost) = disconnect(&runtime, acp_partial);
+    let old_output = lost
+        .messages
+        .iter()
+        .find(|message| {
+            message
+                .blocks
+                .iter()
+                .any(|block| matches!(block, DeliveredBlock::Text { text } if text == OUTPUT))
+        })
+        .unwrap()
+        .id
+        .clone();
+
+    let next = peer.start_turn(CONTINUE);
+    assert_ne!(next["pid"], first["pid"]);
+    acp_resume(&peer, &next, "session/load");
+    peer.app.bind_mcp_device("acp-recovery".into()).unwrap();
+    let reference = Reference::new(
+        "acp-recovery",
+        Object::Message {
+            conversation: peer.id.clone(),
+            message: old_output.clone(),
+        },
+    );
+    let request = serde_json::from_value(json!({
+        "type": "read",
+        "arguments": {"ref": reference.to_string()}
+    }))
+    .unwrap();
+    let read = peer
+        .app
+        .call_mcp(
+            velune_application::McpCaller::remote("reader".into(), Scope::SessionControl),
+            request,
+        )
+        .await;
+
+    peer.signal(Signal::Completed, &next);
+    let resumed = peer.snapshot_when("explicit continuation ended", |s| {
+        s.transcript_turns.len() == 2 && !s.transcript_turns[1].is_running
+    });
+    assert!(has_output(&resumed), "C12 reconnect lost prior output");
+    peer.done();
+
+    let read = read.unwrap();
+    assert_eq!(read["message_id"], old_output);
+    assert_eq!(read["text"].as_str().unwrap().trim_end(), OUTPUT);
 }
 
 #[test]

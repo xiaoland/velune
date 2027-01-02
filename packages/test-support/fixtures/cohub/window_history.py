@@ -37,9 +37,13 @@ elif operation == "models":
         while not (root / "release-models").exists() and time.monotonic() < deadline:
             time.sleep(.01)
         assert (root / "release-models").exists(), "owner did not progress"
+    if (root / "fail-models").exists():
+        raise RuntimeError("synthetic model catalog failure")
     result = {"models": [{"id": "synthetic-model",
                          "name": "Synthetic 2" if (root / "newer-models").exists() else "Synthetic",
                          "reasoningEfforts": ["medium", "high"], "isDefault": True}]}
+    if (root / "empty-models").exists():
+        result = {"models": []}
 elif operation == "read_page":
     if ((root / "block-head").exists() and request["forSubmission"]
             or (root / "block-window").exists() and request.get("before") is None):

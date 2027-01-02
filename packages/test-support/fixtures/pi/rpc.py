@@ -1,4 +1,4 @@
-import json,pathlib,sys,time,os,base64
+import json,pathlib,sys,time,os,base64,socket,threading
 if '--validate' in sys.argv: sys.exit(0)
 # Follow the same explicit sessionDir override as the history reader; HOME and
 # PI_CODING_AGENT_DIR remain the production-selected managed native config root.
@@ -11,8 +11,21 @@ history=json.loads(root.joinpath(name+'-history.json').read_text()); branched=Fa
 (root/(name+'-pid')).write_text(str(os.getpid()))
 (root/(name+'-home')).write_text(os.environ.get('HOME',''))
 mode=(root/'gate').read_text(); reject=(root/'reject').read_text()=='yes'
-def emit(value): print(json.dumps(value),flush=True)
+emit_lock=threading.Lock()
+def emit(value):
+ with emit_lock: print(json.dumps(value),flush=True)
 def status(key,value): emit({'type':'extension_ui_request','method':'setStatus','statusKey':key,'statusText':json.dumps(value)})
+def projection_sync(request, held=False):
+ if held:
+  with socket.create_connection(('127.0.0.1', int((root/'hold-fork-sync').read_text()))) as fence:
+   fence.recv(1)
+ messages=history['messages']
+ name_file=root/'name-written'
+ title=name_file.read_text() if name_file.exists() else 'Synthetic'
+ session_id=json.loads(source.read_text().splitlines()[0])['id']
+ status('velune.session-metadata',{'requestId':request['id'],'snapshotVersion':1,'messages':messages,'messageIds':[m['id'] for m in messages],'identityConfirmations':[],'sessionFile':str(source),'sessionId':session_id,'name':title,'cwd':str(root)})
+ emit({'type':'response','id':request['id'],'command':request['type'],'success':True,'data':{'disposition':'handled'}})
+
 def gate(phase):
  if name!='edit' or phase!=mode: return False
  (root/('entered-'+phase)).touch()
@@ -61,12 +74,12 @@ for line in requests():
     emit({'type':'response','id':r['id'],'command':command,'success':False,'error':'synthetic source rejection'}); continue
    if branched and gate('snapshot'):
     emit({'type':'response','id':r['id'],'command':command,'success':False,'error':'synthetic snapshot rejection'}); continue
-   messages=history['messages']
-   name_file=root/'name-written'
-   title=name_file.read_text() if name_file.exists() else 'Synthetic'
-   session_id=json.loads(source.read_text().splitlines()[0])['id']
-   status('velune.session-metadata',{'requestId':r['id'],'snapshotVersion':1,'messages':messages,'messageIds':[m['id'] for m in messages],'identityConfirmations':[],'sessionFile':str(source),'sessionId':session_id,'name':title,'cwd':str(root)})
-   data={'disposition':'handled'}
+   if name=='fork' and r['id'].startswith('velune-pi-') and (root/'hold-fork-sync').exists():
+    # Startup reads identity synchronously. Hold only the live port sync.
+    threading.Thread(target=projection_sync,args=(r,True),daemon=True).start()
+   else:
+    projection_sync(r)
+   continue
   elif text.startswith('/velune-background-work '):
    if mode=='mcp-management' or live_model:
     encoded=text.split(' ',1)[1]; request=json.loads(base64.urlsafe_b64decode(encoded+'='*((-len(encoded))%4)))
@@ -195,6 +208,7 @@ for line in requests():
     emit({'type':'response','id':r['id'],'command':command,'success':True,'data':{'provider':provider,'id':model}}); continue
    if mode=='live-model-timeout': continue
   provider=r['provider']; model=r['modelId']; data={'provider':provider,'id':model}
+  if mode=='live-model': data['reasoning']=model!='alpha'
   if name=='fork' and mode!='mcp-management':
    (root/'entered-fallback-model').touch()
    while not (root/'release-model').exists(): time.sleep(.005)
@@ -214,7 +228,9 @@ for line in requests():
   compact_request=r; (root/'entered-compact').touch(); continue
  elif command=='set_session_name':
   (root/'name-written').write_text(r['name'])
- elif command=='get_state': data={'sessionFile':str(source),'sessionName':'Synthetic','model':{'provider':provider,'id':model}}
+ elif command=='get_state':
+  data={'sessionFile':str(source),'sessionName':'Synthetic','model':{'provider':provider,'id':model}}
+  if mode=='live-model': data['model']['reasoning']=model!='alpha'
  elif command=='get_messages': data={'messages':history['messages']}
  elif command=='extension_ui_response':
   if mode=='primary-controls' and name=='edit':

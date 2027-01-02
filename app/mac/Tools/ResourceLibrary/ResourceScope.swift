@@ -13,6 +13,7 @@ extension AssemblyCondition {
 extension Array where Element == NetworkBinding {
     @MainActor var scopeSummary: String {
         let enabled = filter(\.hasEnabledScope)
+        if contains(where: { $0.syncIssue != nil }) { return L10n.text("有代理需要处理") }
         if enabled.contains(where: { $0.status.needsAttention || $0.needsUpdate }) { return L10n.text("有代理需要处理") }
         guard !enabled.isEmpty else { return L10n.text("未启用") }
         if enabled.allSatisfy({ binding in
@@ -40,12 +41,13 @@ extension NetworkBinding {
     }
 
     var nativeAvailable: Bool {
-        if case .unsupported = status { return false }
+        if case .unsupported? = status { return false }
         // A first delivery to another node has no native status until a copy exists.
         return resourceNativeLimitation(agentKind: agent.instance.typeId.description, kind: resource.item.kind) == nil
     }
 
     var scopeTitle: String {
+        if status == nil { return L10n.text("尚未读取同步状态") }
         if status.isEnabled {
             guard status == .synced else { return status.title }
             let count = scopeRules.count
@@ -70,12 +72,13 @@ extension NetworkBinding {
 
     var scopeBlock: String? {
         if let issue = target.issue { return issue }
-        if target.library.isWorking || !target.library.hasStatuses { return L10n.text("正在处理资源。") }
+        if target.library.isWorking || !target.library.isLoaded { return L10n.text("正在处理资源。") }
+        if status == nil { return syncIssue ?? L10n.text("尚未读取同步状态") }
         if !scopeRules.isEmpty || status.isEnabled { return nil }
         if resource.item.origin != nil { return L10n.text("请先连接资源的来源节点。") }
         if let issue = resource.owner.issue { return issue }
         if !nativeAvailable, let sessionLimit {
-            if case .unsupported(let reason) = status { return L10n.diagnostic(reason) }
+            if case .unsupported(let reason)? = status { return L10n.diagnostic(reason) }
             return L10n.diagnostic(sessionLimit)
         }
         return nil
@@ -103,6 +106,10 @@ extension NetworkBinding {
     private var mode: Choice
     private let note = ToolUI.label(secondary: true, lines: 0)
     private let fields = NSView()
+    private lazy var retryModels = ToolButton(L10n.text("重试")) { [weak self] in
+        guard let self else { return }
+        model.loadModels(runtimeID: binding.agent.key.id, mode: .refresh)
+    }
     private lazy var apply = ToolButton(L10n.text("应用")) { [weak self] in self?.commit() }
     private lazy var provider = ToolPicker([], selected: 0) { [weak self] i in self?.selectProvider(i) }
     private lazy var engine = ToolPicker([], selected: 0) { [weak self] i in
@@ -120,7 +127,7 @@ extension NetworkBinding {
         self.dismiss = dismiss
         self.write = write
         self.disable = disable
-        model = ResourceAssemblyModel(transport: binding.target.store.transport)
+        model = ResourceAssemblyModel(transport: binding.target.store.transport, store: binding.target.store)
         choices = AssemblyChoices(source: binding.target, model: model)
         rule = binding.independentRule
         condition = rule?.condition ?? AssemblyCondition(project: nil, agentKind: binding.agent.instance.typeId.description,
@@ -161,7 +168,7 @@ extension NetworkBinding {
         apply.keyEquivalent = "\r"
         apply.setAccessibilityIdentifier("resource-scope-apply")
         let footer = ToolUI.row(NSView(), cancel, apply)
-        let stack = ToolUI.column([heading, modeRow, fields, note, NSView(), footer], spacing: 10)
+        let stack = ToolUI.column([heading, modeRow, fields, ToolUI.row(note, retryModels), NSView(), footer], spacing: 10)
         stack.setCustomSpacing(18, after: heading)
         ToolUI.pin(stack, in: view, inset: 18)
         for row in stack.arrangedSubviews { ToolUI.width(row, in: stack) }
@@ -227,7 +234,7 @@ extension NetworkBinding {
             if fields.subviews.isEmpty { setupFields() }
             let list = choices.models(binding.agent.key.id)
             // Keep the project field and its first responder intact while the catalog loads.
-            let manual = list.isEmpty && (model.failure != nil || model.models[binding.agent.key.id] != nil)
+            let manual = list.isEmpty && (model.modelObservations[binding.agent.key.id]?.failure != nil || model.models[binding.agent.key.id] != nil)
             provider.isHidden = manual
             engine.isHidden = manual
             providerID.isHidden = !manual
@@ -264,10 +271,13 @@ extension NetworkBinding {
         }
         let extra: String?
         if mode == .conditional {
-            extra = modelID.isHidden ? nil : L10n.text("模型目录不可用，可手动填写 ID。")
-            note.toolTip = model.failure
+            let catalog = model.modelObservations[binding.agent.key.id]
+            extra = catalog?.caption
+            retryModels.isHidden = catalog?.failure == nil
+            note.toolTip = catalog?.failure
         } else {
             extra = binding.sessionLimit.map { L10n.diagnostic($0) }
+            retryModels.isHidden = true
             note.toolTip = nil
         }
         note.stringValue = [text, extra].compactMap { $0 }.joined(separator: " ")

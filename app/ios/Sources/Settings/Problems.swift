@@ -35,7 +35,7 @@ func problemRecoveryButtons(_ recovery: [RecoveryAction], listRead: Bool, canUse
     var refresh = false
     for action in recovery {
         switch action {
-        case .retry where listRead, .refresh:
+        case .retry where listRead, .refresh, .reconnect:
             refresh = true
         case .viewConversation(let id), .stopWork(let id):
             if conversations.insert(id).inserted { buttons.append(.conversation(id)) }

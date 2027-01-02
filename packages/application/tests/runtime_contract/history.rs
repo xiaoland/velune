@@ -160,6 +160,7 @@ pub(super) fn replace(runtime: &Runtime, stage: Edit) {
     };
     let target = &before.transcript_turns[1].user_message_id;
     let edit = |placement, expected_revision| Command::EditMessage {
+        submission_id: None,
         runtime_id: RUNTIME_ID.into(),
         conversation_id: peer.id.clone(),
         message_id: target.clone(),
@@ -490,6 +491,7 @@ fn codex_resends_after_attachment_projection_changes() {
     ]}));
     peer.root.write("history", json!(turns).to_string());
     let result = peer.begin(Command::EditMessage {
+        submission_id: None,
         runtime_id: RUNTIME_ID.into(),
         conversation_id: peer.id.clone(),
         message_id: target,

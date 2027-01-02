@@ -1,5 +1,6 @@
 pub mod auth;
 pub mod config;
+mod failures;
 pub mod history;
 mod pool;
 pub mod session;

@@ -16,6 +16,7 @@ impl<'a> borrowed::Composer<'a> {
                 ComposerInputOperation::Read { .. } => Traits::OBSERVATION,
                 ComposerInputOperation::Ensure { .. }
                 | ComposerInputOperation::Save { .. }
+                | ComposerInputOperation::RetainDraft { .. }
                 | ComposerInputOperation::EnsureTarget { .. }
                 | ComposerInputOperation::SaveTarget { .. }
                 | ComposerInputOperation::Bind { .. }
@@ -23,7 +24,13 @@ impl<'a> borrowed::Composer<'a> {
                 | ComposerInputOperation::Promote { .. }
                 | ComposerInputOperation::PromoteWithTarget { .. }
                 | ComposerInputOperation::DiscardDraft { .. }
-                | ComposerInputOperation::Forget { .. } => Traits::EFFECT,
+                | ComposerInputOperation::Forget { .. }
+                | ComposerInputOperation::RegisterSubmission { .. }
+                | ComposerInputOperation::RegisterEditSubmission { .. }
+                | ComposerInputOperation::BeginSubmission { .. }
+                | ComposerInputOperation::ResolveSubmission { .. }
+                | ComposerInputOperation::QuerySubmission { .. }
+                | ComposerInputOperation::DiscardSubmission { .. } => Traits::EFFECT,
             },
             Self::ReadComposerTargetIdentity { request }
             | Self::ReadComposerTargetBasis { request, .. } => {
@@ -352,12 +359,14 @@ impl<'a> borrowed::Conversations<'a> {
                 conversation_id,
                 project,
                 model_id,
+                mode,
             } => Traits {
                 route: CommandRoute::RuntimeCatalog(RuntimeCatalogTarget {
                     runtime_id,
                     conversation_id: conversation_id.as_deref(),
                     project: project.as_deref(),
                     model_id: model_id.as_deref(),
+                    mode: *mode,
                 }),
                 ..Traits::OBSERVATION
             },

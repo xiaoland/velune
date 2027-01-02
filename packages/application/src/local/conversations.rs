@@ -34,6 +34,7 @@ pub(super) struct Prompt {
     pub options: TurnOptions,
     pub cohub_source: velune_agent_runtime::cohub::CohubPromptSource,
     pub codex_mode: Option<velune_agent_runtime::native::CodexCollaborationMode>,
+    pub submission_id: Option<String>,
 }
 
 impl CoreRuntime {

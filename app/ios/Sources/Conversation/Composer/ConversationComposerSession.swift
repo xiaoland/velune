@@ -59,10 +59,13 @@ final class ConversationComposerSession: ObservableObject {
     @Published private(set) var destination: DraftDestination
     @Published private(set) var discardingDraft = false
     @Published private(set) var switchingInput = false
-    @Published var retainedInputs: [ComposerDraftEntry] = []
-    var pendingRetainedInputs: [String: ComposerInputContent] = [:]
+    @Published var draftDirectoryEntries: [ComposerDraftEntry] = []
+    var retainedInputs: [ComposerDraftEntry] {
+        guard let context = composerTargetContext else { return [] }
+        return composerDraftsForContext(drafts: draftDirectoryEntries, context: context, activeInputId: inputSync.input?.id)
+    }
     var isCodexDraft: Bool {
-        !inputSync.pendingContent && retainedInputs.contains { $0.inputId == inputSync.input?.id && $0.source == .codex }
+        !inputSync.pendingContent && draftDirectoryEntries.contains { $0.inputId == inputSync.input?.id && $0.source == .codex }
     }
     @Published var draft = "" {
         didSet {
@@ -101,6 +104,7 @@ final class ConversationComposerSession: ObservableObject {
     private var carried: String?
     @Published private var composerPolling = false
     private var composerRefreshPending = false
+    private var composerRecoveryPending = false
     @Published private(set) var legacyInput: ComposerInputContent?
     var legacyInputs: [LegacyComposerEntry] = []
     private var targetSync = ComposerTargetSync()
@@ -119,6 +123,9 @@ final class ConversationComposerSession: ObservableObject {
     private var composerSaveTask: Task<Void, Never>?
     var applyingComposer = false
     var pendingCreation: PendingComposerCreation?
+    var pendingSubmission: PendingComposerSubmission?
+    var pendingSubmissionChecks: [PendingComposerSubmission] = []
+    var pendingEditSubmissionIDs: [String] = []
     var projects: ComposerProjects?
     var projectAvailable: Bool {
         guard isNew, destination.temporary != true else { return true }
@@ -131,10 +138,6 @@ final class ConversationComposerSession: ObservableObject {
     @Published var outgoingMessages: [OutgoingMessage] = []
     var transcriptOutgoing: [OutgoingMessage] { outgoingMessages.previews }
     var pendingQueuedMessages: [QueuedMessage] { outgoingMessages.pendingQueuedMessages }
-    /// First-turn creation references the shared input identity, so its original
-    /// content must reach the directory once before the cleared or replacement draft.
-    var creationInputContent: ComposerInputContent?
-    var creationInputSynced = false
     /// Legacy preview surfaces only need to know whether a send owns the visible draft.
     var sending: String? { transcriptOutgoing.last?.content.text }
     @Published var submittingDraft = false
@@ -143,7 +146,7 @@ final class ConversationComposerSession: ObservableObject {
     var canReadQuota: Bool { !runtimeID.isEmpty && peer != "preview" && snapshot?.conversation.parentConversationId == nil }
     private var canChangeInput: Bool {
         composerLoaded && inputSync.input != nil && !inputSync.pendingBinding && !busy && !submittingDraft && !discardingDraft &&
-            !switchingInput && !continuedByParent && pendingCreation == nil && attachmentImports.isEmpty
+            !switchingInput && !continuedByParent && pendingCreation == nil && pendingSubmission == nil && attachmentImports.isEmpty
     }
     var canOfferRetainedInputs: Bool { canChangeInput || retainedInputs.contains { $0.source == .codex } }
     var canSwitchRetainedInput: Bool { canChangeInput && !composerSaving && !composerPolling }
@@ -168,6 +171,9 @@ final class ConversationComposerSession: ObservableObject {
             pendingCreation: pendingCreation)
         inputSync.save(into: &state, content: composerContent)
         state.windowChoice = windowChoice
+        state.pendingSubmission = pendingSubmission
+        state.pendingSubmissionChecks = pendingSubmissionChecks
+        state.pendingEditSubmissionIDs = pendingEditSubmissionIDs
         return state
     }
 
@@ -179,6 +185,8 @@ final class ConversationComposerSession: ObservableObject {
         legacyTarget = state.legacyTarget
         inputSync = ComposerInputSync(restoring: state)
         pendingCreation = state.pendingCreation
+        pendingSubmissionChecks = (state.pendingSubmissionChecks ?? []) + [state.pendingSubmission].compactMap { $0 }
+        pendingEditSubmissionIDs = state.pendingEditSubmissionIDs ?? []
         legacyInput = state.legacyInput
         if state.composerSchema != 2, state.sharedInput != nil || !state.text.isEmpty || !(state.choices ?? [:]).isEmpty {
             legacyInput = state.sharedInput?.content ?? .init(text: state.text, attachments: [])
@@ -254,8 +262,8 @@ final class ConversationComposerSession: ObservableObject {
         targetChanged(userInitiated: userInitiated)
         if changed { catalog.clearModels() }
     }
-    func loadModels() async {
-        await catalog.loadForCurrentRuntime()
+    func loadModels(mode: RuntimeModelReadMode = .automatic) async {
+        await catalog.loadForCurrentRuntime(mode: mode)
     }
     var needsAgentSelection: Bool {
         runtimeID.isEmpty || (composerOwner != nil && execution.owner != nil && execution.owner != composerOwner)
@@ -281,14 +289,14 @@ final class ConversationComposerSession: ObservableObject {
     var modelUnavailable: Bool { nextTurn?.chosenModelUnavailable == true }
     var hasAttachments: Bool { !inputAttachments.isEmpty || !attachmentImports.isEmpty }
     var hasInput: Bool { !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || hasAttachments }
-    private var inputReady: Bool {
-        !loading && !submittingDraft && !discardingDraft && !switchingInput && pendingCreation == nil && hasInput
+    private func readyForInput(deferred: Bool = false) -> Bool {
+        !loading && !submittingDraft && !discardingDraft && !switchingInput && pendingCreation == nil && pendingSubmission == nil && hasInput
             && attachmentImports.isEmpty && !inputAttachments.contains { $0.deliveryIssue != nil }
-            && composerFailure == nil && (composerLoaded || peer == "preview")
+            && (composerFailure == nil || (deferred && !targetWriteFailed)) && (composerLoaded || peer == "preview")
             && !needsAgentSelection && projectAvailable
     }
     var canSend: Bool {
-        guard inputReady,
+        guard readyForInput(),
               target.conversation == nil || snapshot != nil, snapshot?.actions.canSend != false else { return false }
         guard peer != "preview" else { return true }
         return nextTurn?.canStart == true
@@ -321,7 +329,7 @@ final class ConversationComposerSession: ObservableObject {
     }
 
     private var canSubmitFollowUp: Bool {
-        peer != "preview" && inputReady && snapshot?.followUp.canQueue == true && nextTurn?.canStart == true
+        peer != "preview" && readyForInput() && snapshot?.followUp.canQueue == true && nextTurn?.canStart == true
     }
     var canQueue: Bool { canSubmitFollowUp }
     var canSteer: Bool {
@@ -333,6 +341,12 @@ final class ConversationComposerSession: ObservableObject {
         return associationRecovery
     }
     var primaryMode: TurnSubmission.Mode { recovery == nil && snapshot?.followUp.canQueue == true ? .queue : .send }
+    var deferredMode: TurnSubmission.Mode? {
+        guard !isNew, recovery == nil, let snapshot, readyForInput(deferred: true),
+              nextTurn?.canStart == true else { return nil }
+        if snapshot.followUp.canQueue { return .queue }
+        return snapshot.actions.canSend ? .send : nil
+    }
     var primarySubmit: TurnSubmission.Mode? {
         if recovery != nil {
             return busy ? nil : .send
@@ -356,19 +370,26 @@ extension ConversationComposerSession {
     var executionPlan: ComposerPlan? {
         guard let preparedComposerTarget, preparedComposerTarget.request == composerTargetRequest,
               snapshot == nil || preparedComposerTarget.defaultRuntimeId == snapshot?.contextRuntimeId else { return nil }
-        let key = ComposerNextTurnInputs(prepared: preparedComposerTarget, choices: composerTargetContent,
-                                 catalog: catalog.observation(for: preparedComposerTarget.basis.runtimeId),
+        var key = ComposerNextTurnInputs(prepared: preparedComposerTarget, choices: composerTargetContent,
+                                 catalog: nil,
                                  window: windowChoice.flatMap { value in value.choice.map {
                                      ComposerRuntimeChoice(ownerId: preparedComposerTarget.ownerId, runtimeId: value.destination.runtime, choice: $0)
                                  } },
                                  application: isNew ? applicationChoice?(preparedComposerTarget.basis.runtimeId) : nil,
                                  reuse: !targetSync.pending && !execution.pickedModels.contains(runtimeID))
+        let scope = (isNew
+            ? prepareWindowComposerPlan(prepared: key.prepared, choices: key.choices, catalog: nil,
+                                        window: key.window, application: key.application, reusePreference: key.reuse)
+            : prepareComposerPlan(prepared: key.prepared, choices: key.choices, catalog: nil, reusePreference: key.reuse))?.claudeCatalogModel
+        var address = catalogAddress
+        address.modelID = scope
+        key.catalog = catalog.observation(for: address)
         if let nextTurnMemo, nextTurnMemo.inputs == key { return nextTurnMemo.value }
         let value = client.composerPlan(key, isNew: isNew)
         nextTurnMemo = (key, value)
         return value
     }
-    private var composerTargetContext: ComposerContextKey? {
+    var composerTargetContext: ComposerContextKey? {
         guard let owner = composerOwner else { return nil }
         return (snapshot?.conversation.id ?? target.conversation).map { .conversation(ownerId: owner, conversationId: $0) } ?? .newConversation
     }
@@ -424,7 +445,7 @@ extension ConversationComposerSession {
             catch { self?.composerFailure = self?.composerError(error); self?.report(error, source: source) }
         }
     }
-    private func receiveComposer(_ input: ComposerInput, needsBinding: Bool = false) {
+    func receiveComposer(_ input: ComposerInput, needsBinding: Bool = false) {
         // A different binding supersedes this input. An old reader or upload
         // must never append its result to the replacement.
         if let previous = inputSync.input, previous.id != input.id {
@@ -437,16 +458,19 @@ extension ConversationComposerSession {
         applyingComposer = false
         changed()
     }
+    func waitForComposerWrite() async throws {
+        composerSaveTask?.cancel()
+        while composerSaving { try await Task.sleep(for: .milliseconds(30)) }
+    }
+
     private func flushComposer() async throws {
         guard peer != "preview", composerLoaded, !discardingDraft else { return }
         while composerSaving { try await Task.sleep(for: .milliseconds(30)) }
         composerSaving = true
         defer { composerSaving = false }
-        while inputSync.pendingContent, let input = inputSync.input {
-            let preserved = creationInputSynced ? nil : creationInputContent
-            let content = preserved ?? composerContent
+        while pendingSubmission == nil, inputSync.pendingContent, let input = inputSync.input {
+            let content = composerContent
             let saved = try await directory.save(content, inputID: input.id, baseline: inputSync.contentBaseline)
-            if preserved != nil { creationInputSynced = true }
             inputSync.saved(saved, sent: content, current: composerContent)
             if !inputSync.pendingContent, saved.content != composerContent {
                 applyingComposer = true
@@ -480,7 +504,7 @@ extension ConversationComposerSession {
             guard let conversation else { throw CancellationError() }
             try await conversation.recoverCreation(.init(peer: peer, runtime: creation.runtimeID, id: creation.conversationID))
         }
-        let promotion = ComposerPromotion(inputId: creation.inputID, ownerId: creation.ownerID, conversationId: creation.conversationID, runtimeId: creation.runtimeID, choices: creation.choices)
+        let promotion = ComposerPromotion(inputId: creation.inputID, ownerId: creation.ownerID, conversationId: creation.conversationID, runtimeId: creation.runtimeID, choices: creation.choices, sourceDraftId: nil, submissionId: creation.submissionID ?? pendingSubmission?.id)
         let revision = inputSync.directoryRevision
         let updated: ComposerInputUpdate
         if let promoted { updated = promoted }
@@ -497,9 +521,10 @@ extension ConversationComposerSession {
         guard !isNew else { return }
         if targetSync.observe(target, current: composerTargetContent) { adoptSharedExecution() }
     }
-    func pollComposer() async {
+    func pollComposer(recoverSubmission: Bool = false) async {
         if composerPolling {
             composerRefreshPending = true
+            composerRecoveryPending = composerRecoveryPending || recoverSubmission
             return
         }
         guard peer != "preview", !busy, !composerSaving, !discardingDraft, !switchingInput, isNew || snapshot != nil else { return }
@@ -508,9 +533,11 @@ extension ConversationComposerSession {
         defer {
             composerPolling = false
             let refreshAgain = composerRefreshPending || (runtimeID != startingRuntime && preparedComposerTarget?.basis.runtimeId != runtimeID)
+            let recoverAgain = composerRecoveryPending
             composerRefreshPending = false
+            composerRecoveryPending = false
             if !Task.isCancelled, refreshAgain {
-                Task { await pollComposer() }
+                Task { await pollComposer(recoverSubmission: recoverAgain) }
             }
         }
         do {
@@ -519,13 +546,13 @@ extension ConversationComposerSession {
                 if !targetSync.pending { adoptSharedExecution() }
             }
             guard let owner = composerOwner else { return }
+            if recoverSubmission {
+                await recoverPendingSubmission()
+                await conversation?.reconcileHistoryEdit()
+            }
             try await completeCreation()
             guard let context = composerTargetContext else { return }
             let request = composerTargetRequest
-            for (id, content) in pendingRetainedInputs {
-                _ = try await directory.save(content, inputID: id, baseline: nil)
-                pendingRetainedInputs[id] = nil
-            }
             let since = inputSync.directoryRevision
             let state = try await directory.read(since: since)
             guard !Task.isCancelled, request == composerTargetRequest else { return }
@@ -543,7 +570,7 @@ extension ConversationComposerSession {
                 if let input = inputSync.observe(resolved, in: context) {
                     receiveComposer(input)
                 }
-                retainedInputs = resolved.drafts
+                draftDirectoryEntries = resolved.drafts
                 if let target = resolved.targets.first(where: { $0.context == context }) { observeTarget(target) }
             }
             composerLoaded = true
@@ -607,6 +634,11 @@ extension ConversationComposerSession {
     }
 
     var catalogTarget: ComposerModelCatalog.Target {
+        var address = catalogAddress
+        address.modelID = executionPlan?.claudeCatalogModel
+        return address
+    }
+    private var catalogAddress: ComposerModelCatalog.Target {
         let project = destination.project.flatMap { projects?.project($0, for: runtimeID) }
         return .init(runtime: runtimeID, conversation: snapshot?.conversation.id ?? target.conversation,
                      project: isNew && project?.canSelectProject == true ? project?.project : nil)
@@ -630,7 +662,6 @@ extension ConversationComposerSession {
     }
 
     func chooseEffort(_ effort: String?) {
-        guard effort.map(effortOptions.contains) ?? true else { return }
         changeChoice(.effort(level: effort))
     }
     func choosePermission(_ mode: String?) { changeChoice(.permissionMode(mode: mode)) }
@@ -676,7 +707,7 @@ extension ConversationComposerSession {
             else { state = try await directory.bind(next, in: context, baseline: inputSync.bindingRevision).state }
             guard let input = inputSync.observe(state, in: context) else { throw MobileError.unavailable }
             receiveComposer(input)
-            retainedInputs = state.drafts
+            draftDirectoryEntries = state.drafts
             return true
         } catch {
             report(error, source: "切换草稿")

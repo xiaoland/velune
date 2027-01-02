@@ -1,6 +1,10 @@
 package app.velune.android
 
 import app.velune.bindings.application.FailureClass
+import app.velune.bindings.application.RuntimeModelReadMode
+import app.velune.bindings.application.identifyRuntimeModel
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.emptyFlow
 import app.velune.bindings.BindingException
 import app.velune.bindings.application.ComposerAttachment
 import app.velune.bindings.application.SnapshotResult
@@ -19,6 +23,8 @@ class QueueActions(
     },
     val executionOptions: suspend (String) -> HistoryEditOptions = { error(L10n.text("执行配置暂不可用")) },
     val upload: suspend (String, ByteArray) -> ComposerAttachment = { _, _ -> error(L10n.text("附件上传暂不可用")) },
+    val refreshCatalog: suspend (HistoryEditOptions, RuntimeModelReadMode) -> HistoryEditOptions = { options, _ -> options },
+    val catalogChanges: Flow<Unit> = emptyFlow(),
 )
 
 sealed interface QueueResult {
@@ -110,7 +116,7 @@ internal val ConversationState.queuePreviewNotice: String?
 internal fun ConversationState.queuedExecutionDiffers(context: QueuedMessageEditContext): Boolean {
     val current = execution.nextTurn ?: return context.runtimeId != execution.selectedRuntimeId
     val model = if (context.selection == null) current.choice.model else current.model
-    return context.runtimeId != current.runtimeId || context.selection != model
+    return context.runtimeId != current.runtimeId || identifyRuntimeModel(context.selection, current.models) != model
 }
 
 private fun disabledReason(review: QueuedMessageActionReview): String? =

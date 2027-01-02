@@ -15,54 +15,25 @@ enum ComposerSubmissionOutcome {
     case accepted(receipt: SubmissionReceipt?)
     case interrupted(createdConversationID: String?, reason: ComposerSubmissionInterruption)
 
-    static func resolve(_ result: Result<SnapshotResult, Error>, createdConversationID: String? = nil,
-                        queueObserved: Bool = false) -> Self {
-        switch result {
-        case .success(let value): return received(value, createdConversationID: createdConversationID)
-        case .failure(let error): return failed(error, createdConversationID: createdConversationID, queueObserved: queueObserved)
+    static func received(_ result: SnapshotResult, createdConversationID: String?) -> Self {
+        switch submissionOutcome(result: result) {
+        case .sent(let accepted): return .accepted(receipt: accepted.submissionReceipt)
+        case .accepted: return .accepted(receipt: nil)
+        case .notSent(let failure, _):
+            return .interrupted(createdConversationID: createdConversationID, reason: .rejected(ContinuationIssue(detail: failure.message)))
+        case .unknown(let failure, _):
+            return .interrupted(createdConversationID: createdConversationID, reason: .deliveryUnknown(ContinuationIssue(detail: failure.message)))
         }
-    }
-
-    private static func received(_ result: SnapshotResult, createdConversationID: String?) -> Self {
-        var receipt = result.submissionReceipt
-        if let continuation = result.continuation {
-            if let failure = continuationInputFailure(receipt: continuation) {
-                let detail: String
-                if case .pending(_, _, _) = continuation.association {
-                    detail = L10n.text("{value} 再次提交可完成关联。", failure.message)
-                } else {
-                    detail = failure.message
-                }
-                let error = ContinuationIssue(detail: detail)
-                let reason: ComposerSubmissionInterruption = switch continuation.dispatch {
-                case .unknown, .awaitingReceipt: .deliveryUnknown(error)
-                default: .rejected(error)
-                }
-                return .interrupted(createdConversationID: createdConversationID, reason: reason)
-            }
-            if case .queued(let id) = continuation.dispatch { receipt = .queued(queueId: id) }
-        }
-        return .accepted(receipt: receipt)
-    }
-
-    private static func failed(_ error: Error, createdConversationID: String?, queueObserved: Bool) -> Self {
-        if queueObserved || (error as? BindingError)?.deliveryAccepted == true { return .accepted(receipt: nil) }
-        let unknown: Bool
-        if case .Diagnostic(_, let code, _, _, _, let failureClass, _)? = error as? BindingError {
-            unknown = failureClass == .outcomeUnknown || code == "runtime_operation_indeterminate"
-        } else { unknown = false }
-        return .interrupted(createdConversationID: createdConversationID,
-                            reason: unknown ? .deliveryUnknown(error) : .rejected(error))
     }
 }
 
 extension ConversationComposerSession {
-    func send() {
-        guard let mode = primarySubmit else { return }
+    func send(deferred: Bool = false) {
+        guard let mode = deferred ? deferredMode : primarySubmit else { return }
         if let recovery, let snapshot {
             recoverAssociation(recovery, runtime: snapshot.conversation.runtimeId)
         } else {
-            submit(mode)
+            submit(mode, deferred: deferred)
         }
     }
 
@@ -85,49 +56,91 @@ extension ConversationComposerSession {
         inputSync.submission(composerContent)
     }
 
-    private func submit(_ mode: TurnSubmission.Mode) {
-        guard !submittingDraft, let conversation, let input = inputForSubmission else { return }
+    private func submit(_ mode: TurnSubmission.Mode, deferred: Bool = false) {
+        guard !submittingDraft, pendingSubmission == nil, let conversation, let input = inputForSubmission,
+              let source = inputSync.input, let owner = composerOwner else { return }
         let plan = executionPlan
         let next = plan?.next
         let submission = turnSubmission(mode, input: input, next: next)
-        let submissionID = "submission:" + UUID().uuidString.lowercased()
+        if deferred {
+            guard let snapshot, let command = submission.deferredCommand(in: snapshot) else { return }
+            let peerID = peer, title = snapshot.conversation.title.localizedText
+            submittingDraft = true
+            Task {
+                defer { self.submittingDraft = false }
+                do {
+                    _ = try await self.client.service { try $0.enqueueOperation(peerId: peerID, title: title, command: command) }
+                } catch { conversation.report(error, source: mode.source); return }
+                guard self.inputForSubmission == input else { return }
+                self.applyingComposer = true
+                self.draft = ""
+                self.inputAttachments = []
+                self.applyingComposer = false
+                self.composerChanged()
+            }
+            return
+        }
+        let submissionID = composerSubmissionId(nonce: UUID().uuidString.lowercased())
         let project = isNew ? destination.project.flatMap { projects?.project($0, for: submission.runtime) } : nil
         let choices = plan?.choices ?? composerTargetContent
         let directory = cwd
         let temporary = destination.temporary == true
         let confirmed = captureExecution(next)
-        let creating = snapshot == nil
+        let origin = snapshot
+        let requestedAt = conversation.transcriptVersion
         beginOutgoing(input, id: submissionID, mode: mode)
-        if mode == .send {
-            if creating {
-                creationInputContent = input.content
-                creationInputSynced = false
-            }
-            clearForSubmission(input)
-        }
+        pendingSubmission = .init(id: submissionID, ownerID: owner,
+                                  conversationID: composerTargetContext.flatMap { context in
+                                      if case .conversation(_, let id) = context { return id }; return nil
+                                  },
+                                  original: .init(id: source.id, revision: source.revision, content: input.content))
+        clearForSubmission(input)
         if mode == .send || mode == .steer { conversation.scrollToLatest() }
         submittingDraft = true
         conversation.act(mode.source) {
-            defer { self.submittingDraft = false }
+            defer {
+                if let pending = self.pendingSubmission {
+                    self.pendingSubmissionChecks.append(pending)
+                    self.pendingSubmission = nil
+                    self.changed()
+                }
+                self.submittingDraft = false
+                Task { await self.pollComposer(recoverSubmission: true) }
+            }
+            do { try await self.registerPendingSubmission() }
+            catch {
+                self.outgoingMessages.removeAll { $0.id == submissionID }
+                throw error
+            }
             let result = await self.perform(submission, mode: mode, submissionID: submissionID, input: input,
                                             choices: choices, project: project, cwd: directory, temporary: temporary,
-                                            confirmed: confirmed, in: conversation)
+                                            confirmed: confirmed, origin: origin, in: conversation)
             if case .success(let value) = result {
-                conversation.apply(value, requestedAt: conversation.transcriptVersion)
+                conversation.apply(value, requestedAt: origin == nil ? conversation.transcriptVersion : requestedAt)
                 if let receipt = value.continuation { self.noteContinuation(receipt) }
             }
-            let createdID = creating ? self.snapshot?.conversation.id : nil
-            let observed = self.outgoingMessages.first { $0.id == submissionID }?.queueObserved == true
-            let outcome = ComposerSubmissionOutcome.resolve(result, createdConversationID: createdID, queueObserved: observed)
+            let createdID = origin == nil ? self.snapshot?.conversation.id : nil
+            guard case .success(let value) = result else {
+                self.outgoingMessages.removeAll { $0.id == submissionID }
+                if let pending = self.pendingSubmission {
+                    self.pendingSubmissionChecks.append(pending)
+                    self.pendingSubmission = nil
+                    switch try? await self.recoverSubmission(pending) {
+                    case .accepted: return
+                    case .notSent: _ = try result.get()
+                    case .unknown: throw ContinuationIssue(detail: L10n.text("发送结果未知"))
+                    default: break
+                    }
+                }
+                throw ContinuationIssue(detail: L10n.text("发送结果待核对；不会自动重发。"))
+            }
+            let outcome = ComposerSubmissionOutcome.received(value, createdConversationID: createdID)
             self.settleOutgoing(submissionID, result: result, outcome: outcome)
             switch outcome {
             case .accepted:
                 self.reconcileOutgoing(afterReceipt: true)
-                if mode == .send { await self.finishDelivery() }
-                else { await self.clearIfUnchanged(input) }
             case .interrupted(_, let reason):
                 self.applyPermissionFailure(reason.error)
-                if mode == .send { await self.recoverFailedDelivery(input) }
                 throw reason.error
             }
         }
@@ -168,9 +181,9 @@ extension ConversationComposerSession {
 
     private func perform(_ submission: TurnSubmission, mode: TurnSubmission.Mode, submissionID: String,
                          input: SubmittedInput, choices: ComposerTargetChoices, project: WorkingDirectoryProject?,
-                         cwd: String?, temporary: Bool, confirmed: (() -> Void)?,
+                         cwd: String?, temporary: Bool, confirmed: (() -> Void)?, origin: DeliveredSnapshot?,
                          in conversation: ConversationModel) async -> Result<SnapshotResult, Error> {
-        if let current = snapshot {
+        if let current = origin {
             do {
                 let value = try await client.application(peer, operation: .send) {
                     try submission.submit(in: current, submissionId: submissionID, via: $0)
@@ -180,7 +193,6 @@ extension ConversationComposerSession {
         }
         do {
             guard mode == .send, isNew, let owner = composerOwner else { throw MobileError.missingConversation }
-            if inputSync.input?.id == input.id, await syncDraft() == false { return .failure(MobileError.unavailable) }
             let composer = FirstTurnComposer(inputId: input.id, ownerId: owner, choices: choices, sourceDraftId: nil)
             let confirm = confirmed.flatMap {
                 executionConfirmations?.track(submissionID, inputID: input.id, ownerID: owner, runtime: submission.runtime, complete: $0)
@@ -206,7 +218,7 @@ extension ConversationComposerSession {
         // be retried just because its draft binding still needs repair.
         pendingCreation = .init(inputID: composer.inputId, ownerID: composer.ownerId,
                                 runtimeID: native.conversation.runtimeId, conversationID: native.conversation.id,
-                                choices: composer.choices)
+                                choices: composer.choices, submissionID: id)
         conversation.apply(reply.created, requestedAt: version)
         changed()
         do { try await completeCreation(promoted: reply.composer) }
@@ -243,54 +255,56 @@ extension ConversationComposerSession {
         draft = ""
         inputAttachments = []
         applyingComposer = false
-        composerChanged()
-        input.noteCleared(at: inputSync.currentGeneration)
+        inputSync.beginSubmission()
+        changed()
     }
 
-    private func clearIfUnchanged(_ input: SubmittedInput) async {
-        guard inputForSubmission == input else { return }
-        clearForSubmission(input)
-        _ = await syncDraft()
-    }
-
-    private func finishDelivery() async {
-        creationInputContent = nil
-        creationInputSynced = false
-        _ = await syncDraft()
-    }
-
-    private func restoreIfUnchanged(_ input: SubmittedInput) -> Bool {
-        guard let cleared = input.clearedGeneration, inputSync.currentGeneration == cleared,
-              inputSync.input?.id == input.id, composerContent.text.isEmpty, composerContent.attachments.isEmpty else { return false }
-        applyingComposer = true
-        draft = input.content.text
-        inputAttachments = input.content.attachments
-        applyingComposer = false
-        composerChanged()
-        return true
-    }
-
-    private func recoverFailedDelivery(_ input: SubmittedInput) async {
-        if restoreIfUnchanged(input) {
-            creationInputContent = nil
-            creationInputSynced = false
-            _ = await syncDraft()
-            return
+    func registerPendingSubmission() async throws {
+        try await waitForComposerWrite()
+        guard var pending = pendingSubmission else { throw MobileError.unavailable }
+        if let current = inputSync.input, current.id == pending.original.id {
+            pending.original.revision = current.revision
+            if current.content != pending.original.content {
+                let saved = try await directory.save(pending.original.content, inputID: current.id, baseline: current.revision)
+                pending.original.revision = saved.revision
+            }
         }
-        creationInputContent = nil
-        creationInputSynced = false
-        _ = await syncDraft()
-        await retainFailedDelivery(input.content)
+        pendingSubmission = pending
+        changed()
+        let registration = pending.registration
+        let update = try await client.application(peer, operation: .conversationWrite) {
+            try $0.manageComposerInputs(operation: .registerSubmission(registration: registration))
+        }
+        guard update.submission?.status == .registered else { throw MobileError.unavailable }
+        if let saved = update.state?.inputs.first(where: { $0.id == pending.original.id }) {
+            inputSync.saved(saved, sent: .init(text: "", attachments: []), current: composerContent)
+        }
     }
 
-    private func retainFailedDelivery(_ content: ComposerInputContent) async {
-        guard !content.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !content.attachments.isEmpty else { return }
-        let id = UUID().uuidString.lowercased()
-        do {
-            _ = try await directory.save(content, inputID: id, baseline: nil)
-        } catch {
-            pendingRetainedInputs[id] = content
-            report(error, source: "保留发送失败的输入")
+    func recoverPendingSubmission() async {
+        for pending in pendingSubmissionChecks {
+            if Task.isCancelled { return }
+            _ = try? await recoverSubmission(pending)
         }
+    }
+
+    private func recoverSubmission(_ pending: PendingComposerSubmission) async throws -> ComposerSubmissionStatus? {
+        let update = try await client.application(peer, operation: .conversationWrite) {
+            try $0.manageComposerInputs(operation: .querySubmission(submissionId: pending.id, original: pending.registration))
+        }
+        guard let state = update.state, let receipt = update.submission,
+              receipt.status != .registered, receipt.status != .dispatching else { return nil }
+        pendingSubmissionChecks.removeAll { $0.id == pending.id }
+        if state.revision >= (inputSync.directoryRevision ?? 0) {
+            draftDirectoryEntries = state.drafts
+            if !inputSync.pendingContent, let context = composerTargetContext,
+               let binding = state.bindings.first(where: { $0.context == context }),
+               let saved = state.inputs.first(where: { $0.id == binding.inputId }) {
+                inputSync.bound(binding)
+                receiveComposer(saved)
+            }
+        }
+        changed()
+        return receipt.status
     }
 }

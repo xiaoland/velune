@@ -6,26 +6,26 @@ profile=dev
 skip_native=false
 diagnostics=false
 assemble_only=false
-rt3_eval=false
+isolated_eval=false
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --skip-native) skip_native=true; shift ;;
     --assemble-only) assemble_only=true; shift ;;
-    --rt3-eval) rt3_eval=true; shift ;;
+    --isolated-eval) isolated_eval=true; shift ;;
     --emulator) emulator=true; shift ;;
     --diagnostics) diagnostics=true; shift ;;
     --profile) [[ $# -ge 2 ]] || { echo '--profile 需要 dev 或 release。' >&2; exit 1; }; profile="$2"; shift 2 ;;
-    *) echo '用法：scripts/build-android.sh [--profile dev|release] [--diagnostics] [--emulator] [--skip-native] [--assemble-only] [--rt3-eval]' >&2; exit 1 ;;
+    *) echo '用法：scripts/build-android.sh [--profile dev|release] [--diagnostics] [--emulator] [--skip-native] [--assemble-only] [--isolated-eval]' >&2; exit 1 ;;
   esac
 done
 if [[ "$emulator" == true && "$profile" != dev ]]; then
   echo '--emulator 仅支持 dev 构建。' >&2
   exit 1
 fi
-if [[ "$rt3_eval" == true ]]; then
+if [[ "$isolated_eval" == true ]]; then
   if [[ "$profile" != release || "${VELUNE_REQUIRE_ANDROID_RELEASE_SIGNING:-}" == true ||
         "${VELUNE_ANDROID_SIGN_ON_MAC:-}" == true || -n "${ANDROID_RELEASE_KEYSTORE_PATH:-}" ]]; then
-    echo 'RT3 隔离验收只能构建未签名的 Release 包，请移除发行签名配置。' >&2
+    echo '隔离验收只能构建未签名的 Release 包，请移除发行签名配置。' >&2
     exit 1
   fi
 fi
@@ -50,7 +50,7 @@ fi
 if [[ "${VELUNE_BUILD_MANAGED:-}" != android ]]; then
   arguments=(--profile "$profile")
   [[ "$emulator" == false ]] || arguments+=(--emulator)
-  [[ "$rt3_eval" == false ]] || arguments+=(--rt3-eval)
+  [[ "$isolated_eval" == false ]] || arguments+=(--isolated-eval)
   [[ "$skip_native" == false ]] || arguments+=(--skip-native)
   [[ "$diagnostics" == false ]] || arguments+=(--diagnostics)
   manager_arguments=(run --platform android --profile "$profile")
@@ -97,7 +97,7 @@ done
 tasks=(":app:assemble$variant")
 gradle_options=(--console=plain --max-workers="${VELUNE_BUILD_JOBS:-2}")
 [[ "$emulator" == false ]] || gradle_options+=(-PveluneEmulator=true)
-[[ "$rt3_eval" == false ]] || gradle_options+=(-PveluneApplicationId=app.velune.rt3eval)
+[[ "$isolated_eval" == false ]] || gradle_options+=(-PveluneApplicationId=app.velune.eval)
 if [[ "${VELUNE_BUILD_GATE:-}" == 1 ]]; then
   gradle_options+=(--no-daemon -Pkotlin.compiler.execution.strategy=in-process)
 fi

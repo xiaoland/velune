@@ -8,6 +8,10 @@ final class ReadReceipts {
     private var seenCursor: TranscriptCursor?
     private var conflictedRead: ConflictedReadReceipt?
     private var focusGeneration = 0
+    private var visitStarted = ContinuousClock.now
+
+    /// The user opened the conversation again. Returning to the app is not a new visit.
+    func beginVisit() { visitStarted = .now }
 
     func resume() {
         seenCursor = nil
@@ -51,9 +55,11 @@ final class ReadReceipts {
                                            listRevision: listRevision, focusGeneration: focusGeneration) else { return nil }
         guard markingRead.insert(reference).inserted else { return nil }
         defer { markingRead.remove(reference) }
+        let visitStarted = visitStarted
         do {
             let receipt = try await model.client.application(model.peer, operation: .conversationWrite) { app in
-                try app.organizeConversations(conversations: [reference], change: .noteDisplayed)
+                try app.organizeConversations(conversations: [reference], change: .noteDisplayed(
+                    viewingMs: UInt64(max(0, visitStarted.duration(to: .now) / .milliseconds(1)))))
             }
             if let status = receipt.items.first?.status, let detail = status.managementDetail {
                 if case .unknown = status { conflict(identity, listRevision: listRevision) }

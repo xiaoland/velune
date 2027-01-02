@@ -219,3 +219,4 @@ def wait_result(state_dir, request_id, interval=0.5):
                 retire_dead_owner(state_dir, record)
                 return record
         time.sleep(interval)
+

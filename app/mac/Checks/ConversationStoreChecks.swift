@@ -84,7 +84,7 @@ extension ConversationStore {
         store.checkAccess.started = true
         store.checkAccess.unopenedConversationID = sample.conversation.id
         store.checkAccess.selectedConversationID = sample.conversation.id
-        let pendingHistory = TransportError.operation("openConversation", .diagnostic(failureClass: .busy, detail: "可以重试历史读取", code: "history_read_pending", phase: "read", operationID: "synthetic", userFacing: nil))
+        let pendingHistory = TransportError.operation("openConversation", .diagnostic(failureClass: .busy, detail: "可以重试历史读取", code: "history_read_pending", phase: "read", operationID: "synthetic", userFacing: UserFacing(title: LocalizedText(template: "读取会话", args: []), explanation: LocalizedText(template: "可以重试", args: []), recovery: [.retry])))
         store.checkAccess.noteOpeningFailure(pendingHistory)
         precondition(store.checkAccess.snapshot == nil && store.isOpeningConversation && store.coldOpeningProblem != nil && store.canRetryFailedOpening)
         precondition(store.retriesOpeningQuietly && store.presentedOpeningProblem == nil &&
@@ -219,9 +219,9 @@ extension ConversationStore {
                 precondition(session.next?.chosenModelUnavailable == false, "目录加载不能被判成模型不可用")
                 precondition(session.next?.canStart == true, "目录加载期间允许提交")
                 store.checkAccess.seedModelCatalog(.ready([.init(selection: selection, name: recordedModel, reasoningEfforts: [])]), runtimeID: value.contextRuntimeID)
-                precondition(session.next?.model == nil && session.next?.chosenModelUnavailable == false
+                precondition(session.next?.model == nil && session.next?.canStart == true && session.next?.chosenModelUnavailable == false
                              && session.target.recordedModelName == recordedModel,
-                             "历史显示名仅供展示，不能据此选中同名的托管模型")
+                             "历史只有显示名时应保留记录名称并沿用当前设置，不按名称猜测模型")
                 if state == "legacy-model-loading" {
                     store.checkAccess.seedModelCatalog(.loading, runtimeID: value.contextRuntimeID)
                     let context = ComposerContext(tab: session.tab, model: session.editor, editingTarget: session.target)
@@ -407,6 +407,7 @@ extension ConversationStore {
                      "只读子会话必须只显示自己的记录，不保存输入或执行选择")
         inspect(window, true)
         child.actions.canCancel = false
+        child.stopTarget = nil
         child.runState = .elsewhere
         store.checkAccess.apply(child)
         precondition(!store.canCancel, "外部进程或没有精确停止能力的子会话不能伪造停止入口")
@@ -468,7 +469,7 @@ extension ConversationStore {
         store.checkAccess.finishConversationLoading()
         precondition(store.loadedConversationID == destination.conversation.id && store.nextTurn?.runtimeId == targetRuntime,
                      "打开完成后必须通过目标权威配置解析实际执行运行时")
-        guard case .ready? = store.checkAccess.modelCatalogs[targetRuntime] else {
+        guard store.checkAccess.modelCatalogs[targetRuntime]?.models != nil else {
             preconditionFailure("会话打开完成后应加载实际目标运行时的模型目录")
         }
         precondition(store.checkAccess.modelCatalogs[source.contextRuntimeID] == nil, "完成目标打开不能补启动来源会话的模型目录")

@@ -4,7 +4,12 @@ import app.velune.bindings.BindingException
 import app.velune.bindings.application.AssemblyRule
 import app.velune.bindings.application.FailureClass
 import app.velune.bindings.application.LoadedResource
-import app.velune.bindings.application.RuntimeModel
+import app.velune.bindings.application.RuntimeModelCatalog
+import app.velune.bindings.application.RuntimeModelReadMode
+import app.velune.bindings.application.DataTopic
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.emptyFlow
+import kotlinx.coroutines.flow.map
 import app.velune.bindings.application.ResourceBindingReceipt
 import app.velune.bindings.application.ResourceBindingResolution
 import app.velune.bindings.application.ResourceCatalogSnapshot
@@ -14,6 +19,7 @@ import app.velune.bindings.application.ResourceTemplate
 import app.velune.bindings.application.ResourceTemplateImport
 import app.velune.bindings.application.TemplateApplyReport
 import app.velune.bindings.application.TemplateApplyTarget
+import app.velune.bindings.application.UnmanagedRuntimeResource
 import app.velune.bindings.conversation.RuntimeResourceKind
 import app.velune.bindings.remote.ControllerPhase
 import app.velune.bindings.remote.RemoteServiceSnapshot
@@ -44,7 +50,8 @@ internal interface LibraryRemote {
     suspend fun deleteRule(peer: String, ruleId: String)
     suspend fun loaded(peer: String): List<LoadedResource>
     suspend fun setOverride(peer: String, templateId: String, enabled: Boolean?)
-    suspend fun models(peer: String, runtimeId: String): List<RuntimeModel>
+    suspend fun models(peer: String, runtimeId: String, mode: RuntimeModelReadMode): RuntimeModelCatalog
+    fun modelChanges(peer: String): Flow<Unit> = emptyFlow()
 }
 
 /** The library belongs to the host, so every call goes through that device's own application handle. */
@@ -75,8 +82,9 @@ internal class HubLibraryRemote(private val requests: DeviceRequests) : LibraryR
     override suspend fun loaded(peer: String) = read(peer) { it.loadedResources() }
     override suspend fun setOverride(peer: String, templateId: String, enabled: Boolean?) =
         write(peer) { it.setAssemblyOverride(templateId, enabled) }
-    override suspend fun models(peer: String, runtimeId: String) =
-        requests.read(peer, NativeOperation.READ) { it.runtimeModels(runtimeId) }
+    override suspend fun models(peer: String, runtimeId: String, mode: RuntimeModelReadMode) =
+        read(peer) { it.runtimeModelObservation(runtimeId, null, null, null, mode) }
+    override fun modelChanges(peer: String) = requests.dataChanges(peer, DataTopic.RUNTIME_MODELS).map { Unit }
 }
 
 internal data class LibraryConnection(val peer: String, val name: String, val onlineEpoch: ULong?)
@@ -111,6 +119,8 @@ internal data class ImportListing(
     val chosen: Set<String> = emptySet(),
     val result: String? = null,
     val failure: String? = null,
+    val skipped: List<String> = emptyList(),
+    val entries: List<UnmanagedRuntimeResource>? = null,
 )
 
 internal data class LibraryDevice(

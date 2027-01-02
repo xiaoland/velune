@@ -2,6 +2,8 @@ package app.velune.android
 
 import app.velune.bindings.application.ManagedModelUnavailableReason
 import app.velune.bindings.application.NextTurn
+import app.velune.bindings.application.EffortStatus
+import app.velune.bindings.application.effortStatus
 import app.velune.bindings.application.ProviderSummary
 import app.velune.bindings.application.RuntimeModel
 import androidx.compose.foundation.layout.Arrangement
@@ -24,7 +26,6 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
@@ -60,6 +61,24 @@ import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.unit.dp
 import app.velune.bindings.conversation.ModelSelection
 import app.velune.bindings.conversation.TurnSettings
+
+internal fun NextTurn.effortObservationCaption(): String? {
+    previousEffortUnavailable?.let {
+        return L10n.text("新模型不支持上次的推理强度 {value}，已改用模型默认值", it)
+    }
+    if (chosenEffortUnavailable) {
+        choice.effort?.let {
+            return L10n.text("此模型不支持所选推理强度 {value}，请重新选择或沿用默认值", it)
+        }
+    }
+    return when (effortStatus(effortObservation)) {
+        EffortStatus.UNREAD -> L10n.text("尚未确认可选推理强度")
+        EffortStatus.RETAINED -> L10n.text("显示上次读取的推理强度")
+        EffortStatus.FAILED -> L10n.text("无法读取推理强度：{value}", L10n.diagnostic(effortObservation?.failure?.cause?.message.orEmpty()))
+        EffortStatus.EMPTY -> L10n.text("此模型暂无可选推理档位")
+        EffortStatus.READY -> null
+    }
+}
 
 internal data class ExecutionSummary(val model: String, val effort: String?) {
     val text: String get() = listOfNotNull(model, effort).joinToString(L10n.text("，"))
@@ -190,15 +209,15 @@ internal fun ComposerModelChoices(
     state: TurnExecutionState,
     canEdit: Boolean,
     chooseModel: (ModelSelection?) -> Unit,
-    chooseEffort: (String) -> Unit,
+    chooseEffort: (String?) -> Unit,
     retry: () -> Unit,
     status: String? = null,
     statusIsError: Boolean = false,
     original: TurnSettings? = null,
 ) {
     val next = state.nextTurn
-    val models = next?.models ?: state.catalogModels
-    val selected = if (original != null || next == null) state.selection else next.choice.model
+    val models = if (state.modelObservation?.lastGood != null) next?.models ?: state.catalogModels else state.catalogModels
+    val selected = next?.choice?.model ?: state.selection.takeIf { next == null }
     val inherited = next?.hasCurrent == true
     val defaultOption = if (inherited) ModelOption(
         null, if (original == null) L10n.text("沿用当前") else L10n.text("沿用原轮次"),
@@ -215,8 +234,6 @@ internal fun ComposerModelChoices(
     val list = rememberLazyListState()
     val focus = LocalFocusManager.current
     val scope = rememberCoroutineScope()
-    val reload = rememberManualReadFeedback(state.selectedRuntimeId,
-        loading = { state.loadingModelCatalog }, failed = { state.modelCatalogFailure != null })
     LaunchedEffect(query, state.selectedRuntimeId) { list.scrollToItem(0) }
     fun select(option: ModelOption) {
         focus.clearFocus()
@@ -234,10 +251,9 @@ internal fun ComposerModelChoices(
             IconButton(onClick = { query = "" }) { Icon(Icons.Filled.Close, contentDescription = L10n.text("清除搜索")) }
         }),
     )
-    if (state.loadingModelCatalog) LinearProgressIndicator(Modifier.fillMaxWidth().padding(horizontal = 24.dp))
     LazyColumn(Modifier.navigationBarsPadding().padding(bottom = 16.dp), state = list) {
-        if (status != null || next == null || state.modelCatalogFailure != null) item(key = "status") {
-            val message = status ?: state.modelCatalogFailure ?: L10n.text("正在读取执行配置…")
+        if (status != null || next == null || state.modelCatalogFailure != null || state.modelCatalogNote != null) item(key = "status") {
+            val message = status ?: state.modelCatalogNote ?: state.modelCatalogFailure ?: L10n.text("正在读取执行配置…")
             Text(
                 message, style = MaterialTheme.typography.bodySmall,
                 color = if (status != null && statusIsError || state.modelCatalogFailure != null) {
@@ -245,35 +261,26 @@ internal fun ComposerModelChoices(
                 } else MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.padding(horizontal = 24.dp, vertical = 8.dp),
             )
-            if (reload.running || (!state.loadingModelCatalog && !state.switchingRuntime)) {
-                TextButton(
-                    onClick = {
-                        reload.begin()
-                        retry()
-                    },
-                    enabled = !reload.running && !state.loadingModelCatalog && !state.switchingRuntime,
-                    modifier = Modifier.padding(horizontal = 12.dp),
-                ) {
-                    when {
-                        reload.running -> CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
-                        reload.completed -> Text(L10n.text("模型已重新读取"))
-                        else -> Text(if (next == null || status != null) L10n.text("重试") else L10n.text("重新读取模型"))
-                    }
-                }
-            }
-        }
-        state.modelCatalogNote?.let { note ->
-            item(key = "catalog-note") {
-                Text(
-                    note, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.padding(horizontal = 24.dp, vertical = 4.dp),
-                )
+            TextButton(
+                onClick = retry,
+                enabled = !state.loadingModelCatalog && !state.switchingRuntime,
+                modifier = Modifier.padding(horizontal = 12.dp),
+            ) {
+                Text(if (next == null || status != null || state.modelCatalogFailure != null) L10n.text("重试") else L10n.text("重新读取模型"))
             }
         }
         val efforts = next?.takeUnless { it.chosenModelUnavailable }?.efforts.orEmpty()
-        if (query.isBlank() && efforts.isNotEmpty()) item(key = "effort") {
+        if (query.isBlank() && next != null && !next.chosenModelUnavailable) item(key = "effort") {
             ChoiceSectionTitle(L10n.text("推理强度"))
+            next.effortObservationCaption()?.let { caption ->
+                Text(listOfNotNull(next.effectiveEffort, caption).joinToString(L10n.text("，")),
+                    style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(horizontal = 24.dp))
+            }
             FlowRow(Modifier.padding(horizontal = 20.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (next.choice.effort != null) {
+                    FilterChip(selected = false, enabled = canEdit, onClick = { chooseEffort(null) },
+                        label = { Text(L10n.text("沿用会话 / 代理默认")) })
+                }
                 efforts.forEach { level ->
                     FilterChip(
                         selected = next?.effectiveEffort == level,
@@ -292,9 +299,17 @@ internal fun ComposerModelChoices(
                 next.unavailableModelLabel(), next.unavailableModelMessage(), selected = true, enabled = false,
             ) {}
         }
+        if (query.isBlank() && selected != null && next?.chosenModelUnavailable != true &&
+            options.none { it.selection == selected }) item(key = "model-retained") {
+            val name = when (selected) {
+                is ModelSelection.Native -> selected.modelId
+                is ModelSelection.Managed -> selected.modelRecordKey
+            }
+            ChoiceOption(name, L10n.text("已选模型，尚未确认"), selected = true, enabled = false) {}
+        }
         if (defaultOption.matches(query)) item(key = "model-default") {
             ChoiceOption(defaultOption.title, defaultOption.detail, selected == null && next != null, canEdit) { select(defaultOption) }
-        } else if (matching.isEmpty() && !state.loadingModelCatalog && state.modelCatalogFailure == null) item {
+        } else if (matching.isEmpty() && state.modelObservation?.lastGood != null) item {
             Text(L10n.text("没有匹配的模型"), modifier = Modifier.padding(horizontal = 24.dp, vertical = 12.dp))
         }
         for (native in listOf(true, false)) {

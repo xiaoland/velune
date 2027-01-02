@@ -154,7 +154,7 @@ impl CoreRuntime {
                     fact["ref"] = json!(canonical);
                     fact["run_state"] = json!(snapshot.run_state);
                     fact["snapshot_revision"] = json!(snapshot.revision);
-                    fact["edit_revision"] = json!(self.edit_revision(snapshot));
+                    fact["edit_revision"] = json!(self.edit_revision(&snapshot));
                     if let Some(bound) = self
                         .mcp_session(&id)
                         .and_then(|session| session.mcp_turn.as_ref())
@@ -179,7 +179,7 @@ impl CoreRuntime {
                     .find(|m| m.id == message)
                     .ok_or_else(|| Error::new(Code::NotFound, "没有这条消息"))?;
                 let mut fact = message_fact(device, &conversation, message);
-                fact["edit_revision"] = json!(self.edit_revision(snapshot));
+                fact["edit_revision"] = json!(self.edit_revision(&snapshot));
                 fact
             }
             Object::Turn { conversation, turn }

@@ -8,7 +8,7 @@ pub mod model_projection;
 mod process_tree;
 #[cfg(feature = "receive-budget-test-support")]
 #[doc(hidden)]
-pub use process_tree::hold_process_reap_for_test;
+pub use process_tree::{gate_process_reap_for_test, hold_process_reap_for_test};
 mod transport;
 pub use transport::{WriteCompletion, WriteFact};
 mod projection;

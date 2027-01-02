@@ -180,6 +180,7 @@ fn accepted_read_receipt_updates_open_history_when_summary_credit_is_exhausted()
             retention: history_charge,
             read_state_receipt: None,
             details_pending: false,
+            legacy_codex: false,
             cohub_resume: None,
             source_revision: None,
         },
@@ -318,6 +319,19 @@ fn organize_read_state(
     listed: &crate::ListedConversation,
     read: bool,
 ) -> Result<crate::ConfigurationSnapshot, RuntimeError> {
+    let change = if read {
+        crate::ConversationOrganizationChange::MarkRead
+    } else {
+        crate::ConversationOrganizationChange::MarkUnread
+    };
+    change_read_state(core, listed, change)
+}
+
+fn change_read_state(
+    core: &mut CoreRuntime,
+    listed: &crate::ListedConversation,
+    change: crate::ConversationOrganizationChange,
+) -> Result<crate::ConfigurationSnapshot, RuntimeError> {
     core.organize_conversations(
         vec![crate::ConversationReference {
             runtime_id: "synthetic".into(),
@@ -325,11 +339,7 @@ fn organize_read_state(
             native_read_state: listed.conversation.native_read_state.clone(),
             displayed_activity_unix_ms: listed.conversation.updated_at_unix_ms,
         }],
-        if read {
-            crate::ConversationOrganizationChange::MarkRead
-        } else {
-            crate::ConversationOrganizationChange::MarkUnread
-        },
+        change,
     )
     .and_then(|receipt| {
         use velune_application_api::OrganizationItemStatus;
@@ -422,6 +432,25 @@ fn read_state_cache_e2_followup_uses_fresh_cas_but_external_changes_conflict() {
     assert_eq!(crate::Failure::from(conflict).code, "read_state_conflict");
     drop(app);
     fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn native_unread_survives_the_visit_it_was_marked_from() {
+    use crate::ConversationOrganizationChange::NoteDisplayed;
+    let (mut app, _root) = read_state_app();
+    let core = &mut app.runtime;
+    let before = core.cached_list();
+    let read = organize_read_state(core, listed_row(&before), true).unwrap();
+    let unread = organize_read_state(core, listed_row(&read), false).unwrap();
+    assert!(listed_row(&unread).unread);
+    let same_visit = NoteDisplayed { viewing_ms: 60_000 };
+    let kept = change_read_state(core, listed_row(&unread), same_visit).unwrap();
+    assert!(listed_row(&kept).unread);
+
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    let reopened = NoteDisplayed { viewing_ms: 0 };
+    let seen = change_read_state(core, listed_row(&kept), reopened).unwrap();
+    assert!(!listed_row(&seen).unread);
 }
 
 #[test]

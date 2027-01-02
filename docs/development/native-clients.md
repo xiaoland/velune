@@ -21,7 +21,7 @@
 
 ## 按平台复现
 
-用户的 iPad 和手机只[原位重装日常版](../deployment/development.md#移动端日常版重装)，在「设备」中切换 Mac。下列 Android Gallery 和 iPad Debug 预览只用于专用测试环境。
+Android Gallery 和 iPad Debug 预览用于隔离测试环境。
 
 - Mac 使用[原生离屏检查](../../scripts/check-macos-composer.py)。列表看 `list-reveal`、`aggregated-list` 和 `archived`。菜单走实际打开回调，核对可用性、勾选和写入值。退出流程见[退出确认](#检查-mac-退出确认)。
 - Android 使用 Debug 版 [GalleryActivity 的场景](../../app/android/app/src/debug/kotlin/app/velune/android/preview/PreviewCatalog.kt)。从 `session-browser`、`conversation`、`library` 和 `scheduled-tasks` 进入，点击正式控件。用 360 dp 宽度重走关键路径。键盘出现后比较输入前后的按钮边界。检查可点父控件的大小和读屏标签，区分图标本身与点击区域。
@@ -93,7 +93,7 @@ adb -s "$ANDROID_SERIAL" shell am start -S -n app.velune.android/.GalleryActivit
 ```
 
 - 在已启动的隔离模拟器安装中文调试版后，运行 `python3 -B scripts/check-android-session-order.py --serial "$ANDROID_SERIAL" "$TMPDIR/session-order"`。脚本重新打开 `session-browser`，用系统触摸事件检查置顶行的长按菜单、拖动换位、恢复自动排序及点按打开。真实列表同时处理点击、滚动和长按，单测只验证移动距离时会漏掉按住松手后误进会话的问题。见[手势识别](../../app/android/app/src/main/kotlin/app/velune/android/browser/SessionOrderGesture.kt)及[对应控件](../../app/android/app/src/main/kotlin/app/velune/android/browser/SessionRows.kt)。
-- 用隔离的中继行程实测从启动到确认。点标题和点更多看会话信息分别计时。上滚要看到新内容并保留原锚点。选完配置、接续另一端草稿再发送，核对宿主只按所选设置执行一次。
+- 用隔离的中继连接实测从启动到确认。点标题和点更多看会话信息分别计时。上滚要看到新内容并保留原锚点。选完配置、接续另一端草稿再发送，核对宿主只按所选设置执行一次。
 - 用配套生成的 Kotlin 绑定和原生库冷启动主界面。Android 14 的应用进程可能将 /data/user/0 映射到 /data/data，在设备列表尚为空时也要能启动远控服务。[日志目录检查](../../packages/telemetry/src/local_log/files.rs) 只接受系统持有且目标匹配的别名，进入应用目录后仍拒绝符号链接。
 - 调试画廊的 `running` 场景中，输入一条新消息并排队。在队列中把新消息的推理强度改为 high，保存后移回输入区。检查输入区保留正文和 high，队列里仍有原消息和附件。
 - `queue-delivery-unknown` 场景中，放弃结果未知的消息。检查其余消息留在队列里，原消息的再次发送操作消失。

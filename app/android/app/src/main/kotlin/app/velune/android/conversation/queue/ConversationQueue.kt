@@ -86,7 +86,9 @@ internal fun ConversationModel.resolveQueuedDelivery(item: QueuedMessage, retry:
 }
 
 internal suspend fun ConversationModel.queueExecutionOptions(runtime: String): HistoryEditOptions =
-    historyEditor.options(checkNotNull(snapshot) { L10n.text("会话尚未就绪") }, runtime, null)
+    checkNotNull(snapshot) { L10n.text("会话尚未就绪") }.let { current ->
+        historyEditor.refreshCatalog(current, historyEditor.options(current, runtime, null), app.velune.bindings.application.RuntimeModelReadMode.AUTOMATIC)
+    }
 
 internal suspend fun ConversationModel.uploadQueuedAttachment(name: String, bytes: ByteArray) =
     io(NativeOperation.CONVERSATION_WRITE) { it.uploadComposerAttachment(name, bytes) }

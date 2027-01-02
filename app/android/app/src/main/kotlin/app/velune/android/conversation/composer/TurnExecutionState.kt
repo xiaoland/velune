@@ -4,6 +4,7 @@ import app.velune.bindings.application.ComposerTargetChoices
 import app.velune.bindings.application.NextTurn
 import app.velune.bindings.application.ProviderSummary
 import app.velune.bindings.application.RuntimeModel
+import app.velune.bindings.application.RuntimeModelCatalog
 import app.velune.bindings.application.TurnChoice
 import app.velune.bindings.conversation.ModelSelection
 
@@ -18,6 +19,7 @@ data class TurnExecutionState(
     val switchingRuntime: Boolean = false,
     val explicitTurnChoice: TurnChoice? = null,
     val nextTurn: NextTurn? = null,
+    val modelObservation: RuntimeModelCatalog? = null,
     val catalogModels: List<RuntimeModel> = emptyList(),
     val providers: List<ProviderSummary> = emptyList(),
     val loadingModelCatalog: Boolean = false,
@@ -48,14 +50,17 @@ internal data class ExecutionSettingsState(
             loading: Boolean,
             catalogFailure: String?,
             providers: List<ProviderSummary> = emptyList(),
+            observation: RuntimeModelCatalog? = null,
         ) = ExecutionSettingsState(
             turn = TurnExecutionState(
                 selectedRuntimeId = runtime,
                 canSwitch = true,
                 explicitTurnChoice = choice,
                 nextTurn = next,
-                loadingModelCatalog = loading,
-                modelCatalogFailure = catalogFailure,
+                modelObservation = observation,
+                loadingModelCatalog = observation?.attempt != null || loading,
+                modelCatalogFailure = catalogFailure ?: observation?.failure?.cause?.message,
+                modelCatalogNote = observation.catalogCaption(),
                 providers = providers,
             ),
             access = if (locked) ExecutionSettingsAccess.BUSY else ExecutionSettingsAccess.EDITABLE,

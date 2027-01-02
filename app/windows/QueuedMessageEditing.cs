@@ -193,7 +193,10 @@ public sealed partial class ConversationView
             modelMenu.Items.Add(Choice("queued-model", L10n.Text("代理默认"), Current.Model == null, () => Choose(Current with { Model = null, Effort = null })));
             foreach (var model in next.Models)
                 modelMenu.Items.Add(Choice("queued-model", model.Name, Equals(model.Selection, Current.Model), () =>
-                    Choose(Current with { Model = model.Selection, Effort = model.ReasoningEfforts.Contains(currentEffort) ? currentEffort : null })));
+                    {
+                        var update = VeluneApplicationApiMethods.ChangeNextTurn(next, null, new TurnChoiceChange.Model(model.Selection));
+                        if (update != null) Choose(update.Choice);
+                    }));
             modelMenu.Items.Add(Item(L10n.Text("重新读取模型"), () => conversation.LoadCatalog(runtimeID, true), catalog is not { Loading: true }));
             menu.Items.Add(modelMenu);
 

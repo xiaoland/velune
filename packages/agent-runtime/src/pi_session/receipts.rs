@@ -81,7 +81,7 @@ impl PiSession {
                 wait.result = Some(Err(match &receipt.phase {
                     PiReceiptPhase::NotSent => Error::Sdk("Pi 操作尚未发送；连接需要清理".into()),
                     PiReceiptPhase::DependencyFailed(error) => Error::CommandFailed(error.clone()),
-                    PiReceiptPhase::Rejected(response) => Error::CommandFailed(
+                    PiReceiptPhase::Rejected(response) => Error::CommandRejected(
                         response["error"]
                             .as_str()
                             .unwrap_or("Pi command rejected")
@@ -122,7 +122,7 @@ impl PiSession {
                 ) {
                     self.background.pending_sync = true;
                 }
-                Err(Error::CommandFailed(
+                Err(Error::CommandRejected(
                     response["error"]
                         .as_str()
                         .unwrap_or("Pi command rejected")
@@ -170,7 +170,7 @@ impl PiSession {
         if let Err(error) = &result
             && !send_setting
         {
-            if prompt && let Error::CommandFailed(detail) = error {
+            if prompt && let Error::CommandFailed(detail) | Error::CommandRejected(detail) = error {
                 let running = self.running.as_mut().unwrap();
                 running.projection.reject_prompt(detail);
             }
@@ -275,6 +275,7 @@ impl PiSession {
                 if response["command"] == "set_model" =>
             {
                 let model = &response["data"];
+                self.running()?.client.observe_model(model);
                 self.running()?.confirmed_model = model["provider"]
                     .as_str()
                     .zip(model["id"].as_str())

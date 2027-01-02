@@ -43,6 +43,7 @@ pub struct RuntimeCatalogTarget<'a> {
     pub conversation_id: Option<&'a str>,
     pub project: Option<&'a str>,
     pub model_id: Option<&'a str>,
+    pub mode: crate::RuntimeModelReadMode,
 }
 
 #[derive(Clone, Copy)]

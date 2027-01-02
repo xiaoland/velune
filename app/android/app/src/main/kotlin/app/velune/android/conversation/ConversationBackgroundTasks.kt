@@ -155,7 +155,7 @@ internal class ConversationBackgroundTasks(
             try {
                 listLock.withLock {
                     if (target() != requested) return@withLock
-                    val list = hub.requests.call(peer, NativeOperation.CANCEL, id) {
+                    val list = hub.requests.call(peer, NativeOperation.CANCEL, id, "background:$runtime:$taskId") {
                         it.stopBackgroundTask(runtime, id, taskId)
                     }
                     if (target() == requested) applyBackgroundTasks(list)

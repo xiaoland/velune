@@ -51,6 +51,7 @@ impl HistoryRead {
         let prepared_resources = preparation.prepare()?;
         let runtime_id = source.runtime_id();
         let mut cohub_resume = None;
+        let mut legacy_codex = false;
         let source_revision;
         let reader = source
             .reader()
@@ -79,6 +80,7 @@ impl HistoryRead {
                     },
                     retention,
                 ) = page.into_parts();
+                legacy_codex = history.legacy_codex;
                 source_revision = revision.map(|revision| (source.clone(), revision));
                 let mut snapshot = empty_history_snapshot(summary);
                 snapshot.conversation.cwd = history.cwd;
@@ -150,6 +152,7 @@ impl HistoryRead {
                         retention,
                         read_state_receipt: None,
                         details_pending: false,
+                        legacy_codex,
                         cohub_resume,
                         source_revision,
                     },

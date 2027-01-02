@@ -88,7 +88,7 @@ for line in sys.stdin:
     core.read_edit_sources(&decorated, None).unwrap();
 
     let edit = |core: &mut CoreRuntime, revision: &str, placement| {
-        core.edit_message_with_revision(
+        core.edit_message_for_test(
             "claude",
             &conversation_id,
             edited,
@@ -663,9 +663,22 @@ for line in sys.stdin:
     };
     core.present_history(live, None);
     let current = core.current_snapshot().unwrap();
-    let eligible = core.forkable_turn_users(&current);
-    assert!(!eligible.contains("first"));
-    assert!(eligible.contains("steer"));
+    assert!(
+        !current
+            .transcript_turns
+            .iter()
+            .find(|turn| turn.user_message_id == "first")
+            .unwrap()
+            .can_fork
+    );
+    assert!(
+        current
+            .transcript_turns
+            .iter()
+            .find(|turn| turn.user_message_id == "steer")
+            .unwrap()
+            .can_fork
+    );
     assert!(
         core.fork_message("claude", &conversation_id, "first")
             .is_err()

@@ -2,6 +2,9 @@ package app.velune.android
 
 import app.velune.bindings.application.ChangeNotice
 import app.velune.bindings.application.ConversationChange
+import app.velune.bindings.application.ConversationObservation
+import app.velune.bindings.application.Failure
+import app.velune.bindings.application.FailureClass
 import app.velune.bindings.application.ConversationWatch
 import app.velune.bindings.application.DataCursor
 import app.velune.bindings.application.DataTopic
@@ -170,7 +173,7 @@ class DeviceChangeFeedTest {
                     val update = ConversationChange("runtime", "thread", watch.since, SnapshotUpdate.Absent)
                     replies.send(ChangeNotice(12uL, 4uL, listOf(update), emptyList()))
                     val delivered = events.receiveAsFlow().first { it.list == 12uL }
-                    assertEquals(SnapshotUpdate.Absent, delivered.transcripts[watch])
+                    assertEquals(SnapshotUpdate.Absent, delivered.transcripts[watch]?.update)
                     assertEquals(12uL, entries.receive().first)
                     release.complete(Unit)
                     drained.await()
@@ -245,6 +248,74 @@ class DeviceChangeFeedTest {
     }
 
     @Test
+    fun observationFailureIsAcknowledgedWithoutChangingComposerOrClearingTheRetainedTranscript() = runBlocking {
+        withTimeout(5_000L) {
+            coroutineScope {
+                val original = ConversationWatch("runtime", "conversation", TranscriptCursor(12uL, 9uL))
+                val watch = MutableStateFlow<ConversationWatch?>(original)
+                data class Pending(val watches: List<ConversationWatch>, val composer: ULong?) {
+                    val reply = Channel<ChangeNotice>(1)
+                }
+                val waits = Channel<Pending>(Channel.UNLIMITED)
+                val feed = DeviceChangeFeed(this, MutableStateFlow(true), MutableStateFlow(1L)) { _, composer, watches, _, _ ->
+                    val pending = Pending(watches, composer)
+                    waits.send(pending)
+                    pending.reply.receive()
+                }
+                val observations = Channel<ConversationObservation>(Channel.UNLIMITED)
+                var transcript = TranscriptState()
+                var composerReads = 0
+                var lastComposer: ULong? = null
+                val observer = launch {
+                    feed.observe(DeviceSubscription.Conversation(watch)).collect { change ->
+                        if (change.mode != ChangeFeedMode.PUSH) return@collect
+                        if (lastComposer != change.composer) {
+                            composerReads++
+                            lastComposer = change.composer
+                        }
+                        val expected = watch.value
+                        val observation = expected?.let { change.transcripts[it]?.observation }
+                        if (observation != null && observation.cursor != transcript.observationCursor) {
+                            transcript = transcript.withObservation(observation)
+                            observations.send(observation)
+                            watch.value = expected?.copy(observationCursor = observation.cursor)
+                        }
+                        transcript = transcript.readSucceeded()
+                    }
+                }
+                val initial = waits.receive()
+                assertEquals(listOf(original), initial.watches)
+                val failure = Failure("timeout", "timeout", "history_source_validation", null, FailureClass.UNAVAILABLE)
+                val failed = ConversationObservation(17uL, failure)
+                initial.reply.send(ChangeNotice(3uL, 4uL, listOf(
+                    ConversationChange("runtime", "conversation", original.since, SnapshotUpdate.Unchanged, failed),
+                ), emptyList()))
+                assertEquals(failed, observations.receive())
+                repeat(4) {
+                    val idle = waits.receive()
+                    assertEquals(4uL, idle.composer)
+                    assertEquals(listOf(original.copy(observationCursor = 17uL)), idle.watches)
+                    idle.reply.send(ChangeNotice(3uL, 4uL, emptyList(), emptyList()))
+                }
+                val recovery = waits.receive()
+                assertEquals(1, composerReads)
+                assertNull(observations.tryReceive().getOrNull())
+                assertEquals(17uL, transcript.observationCursor)
+                org.junit.Assert.assertNotNull(transcript.observationFailure)
+                val recovered = ConversationObservation(18uL, null)
+                recovery.reply.send(ChangeNotice(3uL, 4uL, listOf(
+                    ConversationChange("runtime", "conversation", original.since, SnapshotUpdate.Unchanged, recovered),
+                ), emptyList()))
+                assertEquals(recovered, observations.receive())
+                assertNull(transcript.observationFailure)
+                assertEquals(1, composerReads)
+                observer.cancelAndJoin()
+                coroutineContext[kotlinx.coroutines.Job]!!.children.forEach { it.cancel() }
+            }
+        }
+    }
+
+    @Test
     fun listComposerTranscriptAndTopicsShareOneWait() = runBlocking {
         withTimeout(5_000L) {
             coroutineScope {
@@ -286,7 +357,7 @@ class DeviceChangeFeedTest {
                     listOf(ConversationChange("runtime", "conversation", transcript.since, SnapshotUpdate.Absent)),
                     listOf(DataCursor(DataTopic.BACKGROUND_TASKS, 7uL))))
                 val update = changes.receiveAsFlow().first { it.list == 12uL }
-                assertEquals(SnapshotUpdate.Absent, update.transcripts[transcript])
+                assertEquals(SnapshotUpdate.Absent, update.transcripts[transcript]?.update)
                 assertNull(update.transcripts[otherCursor])
                 assertEquals(7uL, update.topics[DataTopic.BACKGROUND_TASKS])
                 data.cancelAndJoin()

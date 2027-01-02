@@ -567,7 +567,7 @@ def restart(workspace=ROOT, profile="dev", home=None, preview=False, build=False
         entry = "build-macos" if profile == "dev" else "build-macos-release"
         command = ["svc", "run", entry]
         if os.environ.get("VELUNE_ADMISSION_LEASE"):
-            # Inside an admitted task (svc run run-macos-dev) this process already holds the gate and agent lane.
+            # Inside an admitted task this process already holds the gate and agent lane.
             # `svc run` would hand the build to a separate job that queues for those same locks, so build in-tree
             # and let the nested admission reuse this lease.
             command = ["bash", "scripts/build-macos.sh", "--profile", "dev" if profile == "dev" else "release"]

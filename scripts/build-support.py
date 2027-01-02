@@ -540,6 +540,9 @@ def run_locked(args, *, gated=False, reuse_only=False, remote_host=None, initial
         else:
             environment.pop("VELUNE_BUILD_GATE", None)
         environment.setdefault("CARGO_BUILD_JOBS", "2")
+        if args.platform == "macos" and environment.get("VELUNE_APPLE_REMOTE_BUILD") == "1":
+            from remote_apple import prepare_environment
+            prepare_environment(ROOT, args.profile, args.purpose, environment)
         if args.platform == "macos" and args.reuse_macos_build:
             environment["VELUNE_MACOS_SIGNING_SELECTOR"] = signing_identity(environment)
         if args.platform == "macos" and args.purpose == "development" and args.reuse_macos_build:
@@ -571,7 +574,7 @@ def run_locked(args, *, gated=False, reuse_only=False, remote_host=None, initial
             preparation = macos_build.prepare_runtime_support(ROOT, environment)
         extra_inputs = macos_build.macos_build_inputs(ROOT, args, environment) if preparation == 0 else None
         if extra_inputs is not None and not args.rebuild:
-            old = macos_build.reusable_macos_build(ROOT, success_path, args, command, before, extra_inputs)
+            old = macos_build.reusable_macos_build(ROOT, success_path, args, command, before, extra_inputs, environment)
             if (old is not None and source_identity(ROOT, args.platform) == before
                     and macos_build.macos_build_inputs(ROOT, args, environment) == extra_inputs):
                 from macos_identity import app_bundle_path, identity
@@ -726,25 +729,26 @@ def main():
             label = f"build-{args.platform} --profile {args.profile}" if args.action == "run" else "cargo build bindgen"
             command = [sys.executable, "-B", str(Path(__file__).resolve()), *sys.argv[1:]]
             if not os.environ.get("VELUNE_ADMISSION_LEASE"):
-                # Probe without running installers or producers. Release the
-                # worktree lock before queuing, then recheck inside the gate.
+                # Probe without installers or producers, release the worktree lock, then recheck inside the gate.
                 dev_mac = (args.action == "run" and args.platform == "macos"
                            and args.profile == "dev" and args.purpose == "development")
+                if dev_mac:
+                    import remote_apple
+                    remote_apple.prefer_remote(gated)
                 if dev_mac and args.reuse_macos_build and not args.rebuild and not os.environ.get("CI"):
                     probe = reuse_probe(args, gated=gated)
-                    if probe == 0:
-                        return 0
-                    if probe == 3:
-                        return 3
+                    if probe in (0, 3):
+                        return probe
+                if dev_mac:
+                    remote_apple.prefetch()
                 queue_record = None
                 if args.action == "run" and not os.environ.get("VELUNE_BUILD_QUEUE_ID"):
                     queue_record, merged = build_request.queue_request_or_report(args, ROOT, queue_state_dir())
                     if merged is not None:
                         return merged
                 memory_only = args.action == "bindgen"
-                cost = 4 if dev_mac else (0.5 if memory_only else None)
-                launcher = build_gate.admit(command, "build-macos" if dev_mac else label, cost=cost,
-                                            memory_only=memory_only)
+                launcher = build_gate.admit(command, "build-macos" if dev_mac else label,
+                                            cost=0.5 if memory_only else None, memory_only=memory_only)
                 if queue_record is not None:
                     return build_request.supervise_queued_launcher(launcher, queue_state_dir(), queue_record)
                 os.execv(launcher[0], launcher)

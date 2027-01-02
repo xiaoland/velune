@@ -611,3 +611,35 @@ fn pi_usage_combines_separate_cache_parts_even_without_total_tokens() {
     assert_eq!(usage.known_cache_read(), Some(500));
     assert_eq!(usage.output_tokens, Some(7));
 }
+
+#[test]
+fn message_time_pi_live_and_history() {
+    let mut p = projection();
+    let input = json!({"id":"user","role":"user","content":"hello"});
+    p.apply_event(&json!({"type":"message_start","message":input}));
+    let first = p.snapshot.as_ref().unwrap().messages[0].timestamp_unix_ms;
+    assert!(first.is_some());
+    p.apply_event(&json!({"type":"message_end","message":input}));
+    assert_eq!(
+        p.snapshot.as_ref().unwrap().messages[0].timestamp_unix_ms,
+        first
+    );
+    p.replace_history(
+        &json!({"messages":[input,{"id":"older","role":"assistant","content":"old"}]}),
+    );
+    let snapshot = p.snapshot.as_ref().unwrap();
+    assert_eq!(snapshot.messages[0].timestamp_unix_ms, first);
+    assert_eq!(snapshot.messages[1].timestamp_unix_ms, None);
+    let mut native = input.clone();
+    native["timestamp"] = json!(1234);
+    p.replace_history(&json!({"messages":[native]}));
+    assert_eq!(
+        p.snapshot.as_ref().unwrap().messages[0].timestamp_unix_ms,
+        Some(1234)
+    );
+    p.replace_history(&json!({"messages":[input]}));
+    assert_eq!(
+        p.snapshot.as_ref().unwrap().messages[0].timestamp_unix_ms,
+        Some(1234)
+    );
+}

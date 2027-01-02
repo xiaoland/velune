@@ -335,7 +335,8 @@ impl CoreRuntime {
                     self.cancel_mcp_queued(&id)?;
                 }
                 let queue = &mut self.session.send_queue;
-                if matches!(queue.turns[index].delivery, QueueDelivery::Unknown { .. })
+                if queue.turns[index].delivery.blocking_class()
+                    == Some(FailureClass::OutcomeUnknown)
                     && queue.paused == Some(QueuePause::DeliveryUnknown)
                 {
                     queue.paused = None;

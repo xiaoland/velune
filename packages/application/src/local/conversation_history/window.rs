@@ -26,6 +26,15 @@ impl CoreRuntime {
             }
             return Ok(ConversationRead::PageUnavailable);
         }
+        if retain
+            && before.is_none()
+            && self.session.history_validation_failure.is_some()
+            && self.conversation_is_present(runtime_id, id)?
+        {
+            return self
+                .snapshot_result()
+                .map(|current| ConversationRead::Ready(Box::new(current)));
+        }
         if self.conversation_link(id).is_some()
             || !matches!(
                 self.resolve_runtime_address(&address.source_runtime_id)
@@ -95,6 +104,7 @@ impl CoreRuntime {
             ConversationHistoryRequest {
                 runtime_id: address.source_runtime_id,
                 id: id.to_owned(),
+                generation: self.history_source_generation(id),
                 parts: HistoryParts::Page((read, request)),
                 submission: false,
                 reopens_projection: false,
@@ -115,6 +125,7 @@ impl CoreRuntime {
         before: Option<&str>,
         retain: bool,
     ) -> Result<Option<crate::ConversationHistoryPage>, RuntimeError> {
+        loaded.verify_source(self)?;
         let first = before.is_none();
         if matches!(loaded.parts, HistoryParts::Unchanged) {
             self.verify_reused_history(&loaded)?;
@@ -132,14 +143,8 @@ impl CoreRuntime {
             runtime_id,
             id,
             parts,
-            sources,
             ..
         } = loaded;
-        if sources.iter().any(|source| !source.is_current(self))
-            || self.conversation_links.iter().any(|link| link.id == id)
-        {
-            return Err(history_read_changed());
-        }
         if (first && self.history_needs_full_view(&runtime_id, &id)?)
             || self.detached_turn_connection_pending(&id)?
         {
@@ -282,6 +287,7 @@ impl CoreRuntime {
         &mut self,
         loaded: LoadedConversationHistory,
     ) -> Result<Option<LoadedConversationHistory>, RuntimeError> {
+        loaded.verify_source(self)?;
         if matches!(loaded.parts, HistoryParts::Unchanged) {
             self.verify_reused_history(&loaded)?;
             Ok(None)
@@ -319,6 +325,7 @@ impl CoreRuntime {
                 current.read_state_receipt = snapshot.read_state_receipt;
                 current.details_pending = snapshot.details_pending;
                 current.cohub_resume = snapshot.cohub_resume;
+                self.clear_history_validation();
                 return Ok(());
             }
             snapshot.revision = loaded_revision;

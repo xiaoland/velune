@@ -49,6 +49,19 @@ enum class NativeOperation(val wireName: String) {
     CONVERSATION_READ("ui.conversation.read"), CONVERSATION_WRITE("ui.conversation.write"),
     SEND("ui.turn.send"), CANCEL("ui.turn.cancel"), COMPACT("ui.turn.compact"), REPLY("ui.interaction.reply"),
     COMPOSER_SAVE("ui.composer.save");
+    val problemLabel: String get() = when (this) {
+        READ -> "读取数据"
+        WRITE -> "更新数据"
+        CONFIGURATION_READ -> "读取配置"
+        CONFIGURATION_WRITE -> "保存配置"
+        CONVERSATION_READ -> "读取会话"
+        CONVERSATION_WRITE -> "整理会话"
+        SEND -> "发送消息"
+        CANCEL -> "停止生成"
+        COMPACT -> "压缩会话上下文"
+        REPLY -> "回答问题"
+        COMPOSER_SAVE -> "保存草稿"
+    }
     val quiet: Boolean get() = this == READ || this == CONVERSATION_READ
 }
 

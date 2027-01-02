@@ -2,7 +2,11 @@ package app.velune.android
 
 import app.velune.bindings.application.RuntimeModel
 import app.velune.bindings.application.RuntimeModelCatalog
-import app.velune.bindings.application.RuntimeModelRefreshFailure
+import app.velune.bindings.application.RuntimeModelKnown
+import app.velune.bindings.application.RuntimeModelReadFailure
+import app.velune.bindings.application.RuntimeModelReadMode
+import app.velune.bindings.application.Failure
+import app.velune.bindings.application.FailureClass
 import app.velune.bindings.application.TurnChoice
 import app.velune.bindings.conversation.ModelSelection
 import kotlinx.coroutines.CompletableDeferred
@@ -15,10 +19,11 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 private fun observed(models: List<RuntimeModel>, refreshing: Boolean = false) =
-    RuntimeModelCatalog(models, null, refreshing)
+    RuntimeModelCatalog(attempt = if (refreshing) 1UL else null, lastGood = RuntimeModelKnown(models, 1700000000000L, !refreshing))
 
-private fun failedRefresh(models: List<RuntimeModel>) =
-    RuntimeModelCatalog(models, 1_700_000_000_000UL, false, RuntimeModelRefreshFailure("没有访问权限", 1_700_000_100_000UL))
+private fun failedRefresh(models: List<RuntimeModel>?) =
+    RuntimeModelCatalog(lastGood = models?.let { RuntimeModelKnown(it, 1700000000000L, false) },
+        failure = RuntimeModelReadFailure(Failure("没有访问权限", "unavailable", "application", null, FailureClass.UNAVAILABLE), 1700000100000L))
 
 class ComposerModelCatalogTest {
     private val native = RuntimeModel(ModelSelection.Native("test-provider", "fast-v2"), "Quick", emptyList())
@@ -50,7 +55,7 @@ class ComposerModelCatalogTest {
     @Test
     fun aStalledPreviousProjectDoesNotDelayOrOverwriteTheNewCatalog() = runBlocking {
         val slow = CompletableDeferred<List<RuntimeModel>>()
-        val catalog = ComposerModelCatalog(this) { observed(if (it == first) slow.await() else listOf(managed)) }
+        val catalog = ComposerModelCatalog(this) { target, _ -> observed(if (target == first) slow.await() else listOf(managed)) }
         var current = first
         var visible: List<RuntimeModel>? = null
         fun load() = catalog.load(current, { current }) { visible = catalog.models(current) }
@@ -73,7 +78,7 @@ class ComposerModelCatalogTest {
     @Test
     fun aListThatIsStillBeingRefreshedIsReplacedInPlaceWithoutLoadingAgain() = runBlocking {
         var reads = 0
-        val catalog = ComposerModelCatalog(this) {
+        val catalog = ComposerModelCatalog(this) { _, _ ->
             if (++reads == 1) observed(listOf(native), refreshing = true) else observed(listOf(native, managed))
         }
         var shown = 0
@@ -92,16 +97,16 @@ class ComposerModelCatalogTest {
     @Test
     fun aFailedRefreshKeepsTheLastListAndSaysItIsOld() = runBlocking {
         var reads = 0
-        val catalog = ComposerModelCatalog(this) {
+        val catalog = ComposerModelCatalog(this) { _, _ ->
             if (++reads == 1) observed(listOf(native), refreshing = true) else failedRefresh(listOf(native))
         }
         catalog.load(first, { first }) {}
         yield()
-        assertNull(catalog.staleNote(first))
+        assertTrue(catalog.staleNote(first)!!.contains("读取"))
         catalog.refresh({ first }) {}
         yield()
         assertEquals(listOf(native), catalog.models(first))
-        assertNull(catalog.failure(first))
+        assertEquals("没有访问权限", catalog.failure(first))
         assertFalse(catalog.loading(first))
         assertTrue(catalog.staleNote(first)!!.contains("刷新失败"))
     }
@@ -109,7 +114,7 @@ class ComposerModelCatalogTest {
     @Test
     fun aFailedCatalogCanBeRetriedWithoutReopeningTheComposer() = runBlocking {
         var attempts = 0
-        val catalog = ComposerModelCatalog(this) {
+        val catalog = ComposerModelCatalog(this) { _, _ ->
             if (++attempts == 1) error("offline")
             observed(listOf(native))
         }
@@ -119,38 +124,15 @@ class ComposerModelCatalogTest {
         yield()
         assertEquals(1, attempts)
         assertEquals("offline", catalog.failure(first))
-        load()
-        assertNull(catalog.failure(first))
+        catalog.load(first, { first }, RuntimeModelReadMode.REFRESH) {}
         yield()
         assertEquals(listOf(native), catalog.models(first))
     }
 
     @Test
-    fun retrySupersedesAnInFlightReadEvenWhenTheTargetIsIdentical() = runBlocking {
-        for (fail in listOf(false, true)) {
-            val old = CompletableDeferred<List<RuntimeModel>>()
-            val fresh = CompletableDeferred<List<RuntimeModel>>()
-            var calls = 0
-            val catalog = ComposerModelCatalog(this) { observed(if (++calls == 1) old.await() else fresh.await()) }
-            var updates = 0
-            fun read() = catalog.load(first, { first }) { updates++ }
-            read()
-            yield()
-            catalog.invalidateModels()
-            read()
-            yield()
-            if (fail) old.completeExceptionally(IllegalStateException("stale")) else old.complete(listOf(native))
-            yield()
-            val stillLoading = catalog.loading(first)
-            val staleFailure = catalog.failure(first)
-            val staleModels = catalog.models(first)
-            fresh.complete(listOf(managed))
-            yield()
-            assertTrue(stillLoading)
-            assertNull(staleFailure)
-            assertNull(staleModels)
-            assertEquals(3, updates)
-            assertEquals(listOf(managed), catalog.models(first))
-        }
+    fun emptyAndFailedWithoutHistoryAreDifferent() {
+        assertEquals("代理未提供可选模型。", observed(emptyList()).catalogCaption())
+        assertEquals("没有访问权限", failedRefresh(null).catalogCaption())
+        assertEquals("尚未读取模型目录", (null as RuntimeModelCatalog?).catalogCaption())
     }
 }

@@ -25,11 +25,16 @@ impl CoreRuntime {
         use velune_agent_runtime::send_plan::{SendHold, SendPlan};
         let queue = &self.session.send_queue;
         let head = queue.turns.front()?;
-        if queue
-            .turns
-            .iter()
-            .any(|turn| matches!(turn.delivery, QueueDelivery::Awaiting { .. }))
-        {
+        if queue.turns.iter().any(|turn| {
+            matches!(
+                turn.delivery,
+                QueueDelivery::Awaiting { .. }
+                    | QueueDelivery::Native {
+                        state: ClaudeLaterState::Pending,
+                        ..
+                    }
+            )
+        }) {
             return Some(QueueWait::DeliveryConfirmation);
         }
         if queue.preparation.is_some() {
@@ -72,7 +77,6 @@ impl CoreRuntime {
             || queue.delivery_locked()
             || queue.dispatching
             || self.session.compacting
-            || self.turn_running()
             || self.login_running()
         {
             return;
@@ -91,6 +95,20 @@ impl CoreRuntime {
             .turns
             .front()
             .expect("validated queue");
+        if turn.delivery.native_id().is_some() {
+            return;
+        }
+        let later = if self.turn_running() {
+            if input_access != Some(InputAccess::Editable) {
+                return;
+            }
+            let Some(options) = self.native_later_options(turn) else {
+                return;
+            };
+            Some(options)
+        } else {
+            None
+        };
         let id = turn.id.clone();
         let mcp = turn.mcp;
         let revision = turn.edit_revision;
@@ -134,6 +152,10 @@ impl CoreRuntime {
                 return;
             }
         };
+        if let Some(options) = later {
+            self.submit_native_later(&id, &request, &options, staged.as_ref());
+            return;
+        }
         let mut dispatched = false;
         let (result, ticket, operation_id) = self.dispatch_send(|core| {
             core.record_recovered_dispatch(&id)?;

@@ -21,6 +21,57 @@
         "timeout": 30
       }
     },
+    "telemetry": {
+      "label": "观测栈 (Grafana + OTLP)",
+      "scope": "shared",
+      "port": 30300,
+      "url": "http://127.0.0.1:30300",
+      "depends_on": ["lgtm"],
+      "external": {
+        "start": {
+          "argv": ["python3", "scripts/dev_services.py", "telemetry", "start"]
+        },
+        "stop": {
+          "argv": ["python3", "scripts/dev_services.py", "telemetry", "stop"]
+        }
+      },
+      "ready": {
+        "cmd": ["python3", "scripts/dev_services.py", "telemetry", "status"],
+        "timeout": 120
+      }
+    },
+    "lgtm": {
+      "label": "LGTM 观测后端",
+      "audience": "agent",
+      "scope": "shared",
+      "external": {
+        "start": {
+          "argv": [
+            "python3",
+            "scripts/dev_services.py",
+            "lgtm",
+            "start"
+          ]
+        },
+        "stop": {
+          "argv": [
+            "python3",
+            "scripts/dev_services.py",
+            "lgtm",
+            "stop"
+          ]
+        }
+      },
+      "ready": {
+        "cmd": [
+          "python3",
+          "scripts/dev_services.py",
+          "lgtm",
+          "status"
+        ],
+        "timeout": 90
+      }
+    },
     "mock-provider": {
       "label": "Mock LLM 上游",
       "audience": "agent",
@@ -39,28 +90,52 @@
         "cmd": ["python3", "scripts/mock-provider.py", "status"],
         "timeout": 30
       }
+    },
+    "telemetry-windows": {
+      "label": "Telemetry 转发 (Windows)",
+      "audience": "agent",
+      "scope": "shared",
+      "depends_on": ["lgtm"],
+      "external": {
+        "start": {
+          "argv": ["python3", "scripts/dev_services.py", "windows", "start"]
+        },
+        "stop": {
+          "argv": ["python3", "scripts/dev_services.py", "windows", "stop"]
+        }
+      },
+      "ready": {
+        "cmd": ["python3", "scripts/dev_services.py", "windows", "status"],
+        "timeout": 180
+      }
+    },
+    "telemetry-android": {
+      "label": "Telemetry 转发 (Android USB)",
+      "audience": "agent",
+      "scope": "shared",
+      "depends_on": ["telemetry"],
+      "external": {
+        "start": {
+          "argv": ["python3", "scripts/dev_services.py", "android", "start"]
+        },
+        "stop": {
+          "argv": ["python3", "scripts/dev_services.py", "android", "stop"]
+        }
+      },
+      "ready": {
+        "cmd": ["python3", "scripts/dev_services.py", "android", "status"],
+        "timeout": 150
+      }
     }
   },
   "tasks": {
-    "reinstall-macos": {
-      "label": "重装 Velune 日常版",
-      "argv": ["python3", "scripts/host_admission.py", "run", "--user-priority", "--cost", "6", "--label", "reinstall-macos", "--", "bash", "scripts/reinstall-macos.sh"]
-    },
-    "reinstall-ipad": {
-      "label": "重装 iPad 日常版",
-      "argv": ["python3", "scripts/host_admission.py", "run", "--user-priority", "--cost", "4", "--label", "reinstall-ipad", "--", "python3", "-B", "scripts/reinstall-mobile.py", "ipad"]
-    },
-    "reinstall-rt3": {
-      "label": "重装 RT3 日常版",
-      "argv": ["python3", "scripts/host_admission.py", "run", "--user-priority", "--cost", "4", "--label", "reinstall-rt3", "--", "python3", "-B", "scripts/reinstall-mobile.py", "rt3"]
-    },
     "run-macos-dev": {
       "label": "构建并重启 Mac 开发版",
-      "argv": ["python3", "scripts/host_admission.py", "run", "--cost", "4", "--label", "run-macos-dev", "--", "python3", "scripts/macos-dev.py", "restart", "--build"]
+      "argv": ["python3", "scripts/macos-dev.py", "restart", "--build"]
     },
     "build-macos": {
       "audience": "agent",
-      "argv": ["python3", "scripts/host_admission.py", "run", "--label", "build-macos", "--", "bash", "scripts/build-macos.sh", "--profile", "dev"],
+      "argv": ["python3", "scripts/host_admission.py", "run", "--", "bash", "scripts/build-macos.sh", "--profile", "dev"],
       "env": {
         "CARGO_BUILD_JOBS": "2"
       }

@@ -73,7 +73,7 @@ internal fun ConversationExecutionSettings(
 internal data class ExecutionSettingsChoices(
     val selectRuntime: (String) -> Unit,
     val select: (ModelSelection?) -> Unit,
-    val selectEffort: (String) -> Unit,
+    val selectEffort: (String?) -> Unit,
     val selectPermissionMode: (String?) -> Unit,
     val loadComposerCatalog: () -> Unit,
     val retry: () -> Unit = loadComposerCatalog,

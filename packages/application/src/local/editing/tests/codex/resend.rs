@@ -67,7 +67,12 @@ fn exercise_codex_resend_chain(nonfirst: bool) {
             .find(|e| e.message_id == target.id)
             .unwrap();
         assert!(choice.in_place, "round {round}: {:?}", view.follow_up);
-        core.edit_message_with_revision(
+        assert_eq!(
+            core.mcp_editing_runtime(&view, &target.id, EditPlacement::InPlace)
+                .unwrap(),
+            "codex"
+        );
+        core.edit_message_for_test(
             "codex",
             &id,
             &target.id,
@@ -339,6 +344,7 @@ fn codex_resend_fresh_editor_reads_the_same_failed_replacement_as_source_view() 
         app.execute(
             editor,
             Command::EditMessage {
+                submission_id: None,
                 runtime_id: "codex".into(),
                 conversation_id: id.clone(),
                 message_id: choice.message_id.clone(),
@@ -488,7 +494,7 @@ fn managed_history_no_choice_codex_send_and_edit_use_the_same_wire_settings() {
                 .iter()
                 .find(|edit| edit.message_id == "question")
                 .unwrap();
-            core.edit_message_with_revision(
+            core.edit_message_for_test(
                 "codex",
                 &id,
                 &edit.message_id,
@@ -552,4 +558,128 @@ fn managed_history_no_choice_codex_send_and_edit_use_the_same_wire_settings() {
     );
     assert_eq!(delivered[1], delivered[0], "in-place edit");
     assert_eq!(delivered[2], delivered[0], "fork edit");
+}
+
+#[test]
+fn codex_edit_unknown_provider_and_indeterminate_rewind_use_one_plan() {
+    for (mode, history_mode) in [
+        ("unknown-provider", "legacy"),
+        ("unknown-provider", "paginated"),
+        ("unknown-default", "paginated"),
+        ("indeterminate", "paginated"),
+    ] {
+        let root = TempRoot::new("codex-edit-plan");
+        let binary = root.executable("codex", include_str!("resend.py"));
+        let native = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+        let id = format!("codex:{native}");
+        root.write("revert-outcome", mode);
+        root.write(
+            format!("{native}.json"),
+            json!({
+                "id":native, "cwd":root.path(), "historyMode":history_mode,
+                "modelProvider":if mode == "unknown-default" {"previous-provider"} else {"openai"}, "model":"synthetic", "status":{"type":"idle"},
+                "turns":[{"id":"original", "status":"completed", "items":[user("question")]}],
+            })
+            .to_string(),
+        );
+        let mut app = application(&root);
+        let core = &mut app.runtime;
+        core.runtime_instances[0].settings = serde_json::from_value(json!({
+            "binary":binary, "agentDir":root.dir("native"),
+        }))
+        .unwrap();
+        let history = core.read_history("codex", &id).unwrap();
+        core.present_history(history, None);
+        let view = settled_edit_snapshot(core);
+        let target = view
+            .messages
+            .iter()
+            .find(|m| m.role == MessageRole::User)
+            .unwrap();
+        let choice = view
+            .follow_up
+            .editable
+            .iter()
+            .find(|choice| choice.message_id == target.id)
+            .unwrap();
+        assert!(choice.in_place, "{mode}/{history_mode}");
+        assert_eq!(
+            core.mcp_editing_runtime(&view, &target.id, EditPlacement::InPlace)
+                .unwrap(),
+            "codex"
+        );
+        assert!(matches!(
+            core.history_edit_plan(&view, &target.id, EditPlacement::InPlace, None),
+            HistoryOperationPlan::Native(_)
+        ));
+        let result = core.edit_message_for_test(
+            "codex",
+            &id,
+            &target.id,
+            EditPlacement::InPlace,
+            None,
+            choice.revision.as_deref(),
+            None,
+            crate::ComposedTurn {
+                text: "replacement".into(),
+                attachments: vec![],
+                effort: None,
+                permission_mode: None,
+                ignore_daily_limit: false,
+            },
+            None,
+        );
+        assert!(
+            root.join("reverted").exists(),
+            "{mode}/{history_mode}: {result:?}"
+        );
+        if mode == "indeterminate" {
+            let failure = crate::Failure::from(result.unwrap_err());
+            assert_eq!(failure.code, "runtime_operation_indeterminate");
+            assert!(!failure.message.contains('{'));
+            assert!(!failure.message.chars().any(char::is_control));
+            assert!(!failure.message.contains("请检查适配器版本与配置"));
+        } else {
+            result.unwrap();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+            while core.turn_running() || core.session.work_pending() {
+                core.drain_sessions().unwrap();
+                assert!(std::time::Instant::now() < deadline);
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+        let saved: Value =
+            serde_json::from_slice(&std::fs::read(root.join(format!("{native}.json"))).unwrap())
+                .unwrap();
+        let turns = saved["turns"].as_array().unwrap();
+        assert_eq!(turns.len(), usize::from(mode != "indeterminate"));
+        if let Some(turn) = turns.first() {
+            assert_eq!(turn["items"][0]["content"][0]["text"], "replacement");
+        }
+        assert!(
+            core.repository
+                .load_conversation_links()
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            std::fs::read_dir(root.path())
+                .unwrap()
+                .filter_map(|entry| entry.ok())
+                .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "json"))
+                .count(),
+            1
+        );
+        let closed = app.close_stopping_work();
+        if mode == "indeterminate" {
+            if let Err(error) = closed {
+                assert!(
+                    error.to_string().contains("运行时协议连接已关闭"),
+                    "{error}"
+                );
+            }
+        } else {
+            closed.unwrap();
+        }
+    }
 }

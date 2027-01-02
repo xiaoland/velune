@@ -131,18 +131,12 @@ final class TabStripView: NSView {
         image.frame = bounds
     }
 
-    private var hoverArea: NSTrackingArea?
+    private lazy var hover = HoverTracking(self) { [weak self] in self?.hovering = $0 }
 
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
-        if let hoverArea { removeTrackingArea(hoverArea) }
-        let area = NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .activeInActiveApp, .inVisibleRect], owner: self)
-        hoverArea = area
-        addTrackingArea(area)
+        hover.update()
     }
-
-    override func mouseEntered(with event: NSEvent) { hovering = true }
-    override func mouseExited(with event: NSEvent) { hovering = false }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
     private func containsPointer(_ event: NSEvent) -> Bool {
         bounds.intersection(visibleRect).contains(convert(event.locationInWindow, from: nil))
@@ -207,3 +201,4 @@ final class TabStripView: NSView {
         shadow?.draw(in: top, angle: flipped ? 90 : 270)
     }
 }
+

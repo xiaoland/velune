@@ -358,6 +358,7 @@ impl NativeSession {
             role: MessageRole::System,
             completed: true,
             timestamp_unix_ms: None,
+            timestamp_is_observed: false,
             blocks: vec![MessageBlock::RuntimeFailure {
                 failure: RuntimeFailureKind::Other,
                 detail,

@@ -24,7 +24,7 @@ class BuildSupportFixture(unittest.TestCase):
         scripts.mkdir()
         for name in ("build-support.py", "bindgen_cache.py", "build_files.py", "build_gate.py", "build_lock.py",
                      "build_inputs.py", "build_queue.py", "build_targets.py", "build_request.py", "build_source.py", "input_monitor.py", "macos_preflight.py",
-                     "build_stages.py", "host_admission.py", "admission_policy.py", "admission_state.py", "macos_native_cache.py", "process_identity.py", "process_tree.py", "remote_android.py", "remote_build.py", "remote_cargo.py",
+                     "build_stages.py", "host_admission.py", "admission_policy.py", "admission_state.py", "macos_native_cache.py", "process_identity.py", "process_tree.py", "remote_android.py", "remote_apple.py", "remote_apple_worker.py", "remote_build_worker.py", "build_tree.py", "apple_link_inputs.py", "remote_build.py", "remote_cargo.py",
                      "version.py", "disk_footprint.py", "macos_build.py", "macos_identity.py",
                      "macos_slots.py", "macos_signing.py", *extra):
             (scripts / name).write_bytes((Path(support.__file__).parent / name).read_bytes())

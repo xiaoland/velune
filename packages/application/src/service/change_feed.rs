@@ -6,6 +6,9 @@ use velune_application_api::{
     MAX_WATCHED_CONVERSATIONS, SnapshotUpdate, TranscriptCursor,
 };
 
+mod observation;
+use observation::{ColdCheck, WatchObservation};
+
 const MAX_CHANGE_WAITS: usize = 32;
 const UNWATCHABLE_SOURCE_RETRY: Duration = Duration::from_secs(10);
 pub(super) struct WaitOrigin {
@@ -19,7 +22,7 @@ pub(super) struct ChangeWait {
     origin: WaitOrigin,
     list: Option<u64>,
     composer: Option<u64>,
-    watches: Vec<WatchProgress>,
+    watches: Vec<ConversationWatch>,
     topics: Vec<DataCursor>,
     deadline: Instant,
     reply: CommandReply,
@@ -35,12 +38,10 @@ struct SourceVersion {
     file_event: u64,
 }
 
-struct WatchProgress {
-    watch: ConversationWatch,
-    checking: Option<(
-        SourceVersion,
-        mpsc::Receiver<Result<ApplicationReply, Failure>>,
-    )>,
+#[derive(Clone)]
+struct RetainedTranscript {
+    runtime: String,
+    failure: Option<Failure>,
 }
 
 const WATCH_LEASE: Duration = Duration::from_secs(6);
@@ -53,7 +54,9 @@ struct FileWatch {
 #[derive(Default)]
 pub(super) struct WatchFeed {
     cold_reads: BTreeMap<ColdReadKey, SourceVersion>,
-    retained: BTreeMap<TranscriptTarget, Result<Option<String>, Failure>>,
+    checking: BTreeMap<ColdReadKey, ColdCheck>,
+    observations: BTreeMap<TranscriptTarget, WatchObservation>,
+    retained: BTreeMap<TranscriptTarget, Result<Option<RetainedTranscript>, Failure>>,
     files: BTreeMap<WatchKey, FileWatch>,
     lists: BTreeMap<ClientViewId, FileWatch>,
     subscriptions: BTreeMap<ClientViewId, Instant>,
@@ -63,6 +66,11 @@ pub(super) struct WatchFeed {
     sources: BTreeMap<TranscriptTarget, TranscriptTarget>,
     source_retries: BTreeMap<TranscriptTarget, Instant>,
     file_epoch: u64,
+    last_slow_pass: Option<Instant>,
+    native_stores: Option<(
+        Revision,
+        BTreeMap<String, velune_agent_runtime::activity::SessionStore>,
+    )>,
 }
 
 impl WatchFeed {
@@ -75,6 +83,8 @@ impl WatchFeed {
 
     pub(super) fn release(&mut self, view: &ClientViewId) {
         self.cold_reads
+            .retain(|((owner, _, _), _, _), _| owner != view);
+        self.checking
             .retain(|((owner, _, _), _, _), _| owner != view);
         self.files.retain(|(owner, _, _), _| owner != view);
         self.initial_reads.retain(|(owner, _, _)| owner != view);
@@ -191,13 +201,7 @@ impl Owner {
                 .lists
                 .insert(origin.view.id().clone(), make_file_watch());
         }
-        let watches = conversations
-            .into_iter()
-            .map(|watch| WatchProgress {
-                watch,
-                checking: None,
-            })
-            .collect();
+        let watches = conversations;
         self.change_waits.push(ChangeWait {
             origin,
             list,
@@ -285,11 +289,20 @@ impl Owner {
     }
 
     pub(super) fn advance_change_waits(&mut self) {
+        let started = Instant::now();
         if self.application.runtime.collect_external_turns() {
             self.watch_feed.retained.clear();
         }
         self.publish_list_activity();
-        let stores = self.application.runtime.native_file_stores();
+        let stores = self
+            .watch_feed
+            .native_stores
+            .get_or_insert_with(|| (self.revision, self.application.runtime.native_file_stores()));
+        if stores.0 != self.revision {
+            *stores = (self.revision, self.application.runtime.native_file_stores());
+        }
+        let stores = stores.1.clone();
+        let activity_and_stores = started.elapsed();
         let now = Instant::now();
         self.watch_feed.lists.retain(|_, watch| watch.expires > now);
         self.watch_feed.files.retain(|_, watch| watch.expires > now);
@@ -376,11 +389,12 @@ impl Owner {
                     view,
                     remote,
                     list_refresh::ListReply::ChangedSources(changed.clone()),
-                    reply,
+                    reply.into(),
                     self.owner_sender.clone(),
                 );
             }
         }
+        let file_planning = started.elapsed() - activity_and_stores;
         self.watch_feed
             .file_events
             .retain(|key, _| targets.contains_key(key));
@@ -393,6 +407,16 @@ impl Owner {
         self.watch_feed
             .sources
             .retain(|key, _| targets.contains_key(key));
+        self.watch_feed.observations.retain(|key, _| {
+            targets.contains_key(key)
+                || self
+                    .application
+                    .runtime
+                    .has_published_snapshot(&key.0, &key.1)
+        });
+        self.watch_feed
+            .checking
+            .retain(|(key, _, _), _| self.watch_feed.files.contains_key(key));
         let initial: std::collections::BTreeSet<_> =
             std::mem::take(&mut self.watch_feed.initial_reads)
                 .into_iter()
@@ -458,40 +482,41 @@ impl Owner {
         if refresh_activity {
             self.application.runtime.native_files_changed();
         }
+        let source_planning = started.elapsed() - activity_and_stores - file_planning;
+        let delivery_started = Instant::now();
+        self.deliver_change_waits();
+        if started.elapsed() >= Duration::from_millis(50)
+            && self.watch_feed.last_slow_pass.is_none_or(|last| {
+                started.saturating_duration_since(last) >= Duration::from_secs(60)
+            })
+        {
+            self.watch_feed.last_slow_pass = Some(started);
+            tracing::warn!(target: "velune_application", event = "slow_change_pass",
+                activity_and_stores_ms = activity_and_stores.as_millis() as u64,
+                file_planning_ms = file_planning.as_millis() as u64,
+                source_planning_ms = source_planning.as_millis() as u64,
+                delivery_ms = delivery_started.elapsed().as_millis() as u64);
+        }
+    }
+
+    fn deliver_change_waits(&mut self) {
         let now = Instant::now();
         let composer = self.application.composer.revision();
         let waits = std::mem::take(&mut self.change_waits);
-        'wait: for mut wait in waits {
-            let mut changes = Vec::new();
-            for progress in &mut wait.watches {
-                let retained = self.retained_update(&wait.origin, &progress.watch);
-                let response = match retained {
-                    Some(result) => {
-                        progress.checking = None;
-                        result
-                    }
-                    None => match self.finish_cold_read(&wait.origin, progress) {
-                        Some(result) => result,
-                        None => continue,
-                    },
-                };
-                match response {
-                    Ok(SnapshotUpdate::Unchanged) => {}
-                    Ok(update) => changes.push(ConversationChange {
-                        runtime_id: progress.watch.runtime_id.clone(),
-                        conversation_id: progress.watch.conversation_id.clone(),
-                        since: progress.watch.since,
-                        update,
-                    }),
-                    Err(failure) => {
-                        let _ = wait.reply.send(Err(failure));
-                        continue 'wait;
-                    }
-                }
-            }
+        for wait in waits {
+            let changes: Vec<_> = wait
+                .watches
+                .iter()
+                .filter_map(|watch| {
+                    self.observe_transcript(&wait.origin, watch, now, wait.deadline)
+                })
+                .collect();
             let list_moved = wait.list.is_some_and(|since| since != self.list_feed.token);
             let composer_moved = wait.composer.is_some_and(|since| since != composer);
-            if !changes.is_empty() {
+            if changes
+                .iter()
+                .any(|change| !matches!(change.update, SnapshotUpdate::Unchanged))
+            {
                 self.application
                     .runtime
                     .publish_data_change(velune_application_api::DataTopic::SessionInfo);
@@ -516,67 +541,144 @@ impl Owner {
                         topics,
                     }),
                 }));
-                continue;
+            } else {
+                self.change_waits.push(wait);
             }
-            for progress in &mut wait.watches {
-                if progress.checking.is_some()
-                    || self
-                        .watch_feed
-                        .retained
-                        .get(&self.watch_target(
-                            &progress.watch.runtime_id,
-                            &progress.watch.conversation_id,
-                        ))
-                        .is_some_and(|projection| matches!(projection, Ok(Some(_))))
-                {
-                    continue;
-                }
-                let source = self.source_version(&progress.watch);
-                if self.watch_feed.cold_reads.get(&cold_read_key(
-                    &wait.origin,
-                    &progress.watch,
-                    progress.watch.since,
-                )) == Some(&source)
-                {
-                    continue;
-                }
-                let (reply, receiver) = mpsc::channel();
-                let job = Job::Execute(CommandRequest {
-                    view: wait.origin.view.clone(),
-                    context: wait.origin.context.clone(),
-                    command: Box::new(Command::ReadSnapshotUpdate {
-                        runtime_id: progress.watch.runtime_id.clone(),
-                        conversation_id: progress.watch.conversation_id.clone(),
-                        since: progress.watch.since,
-                    }),
-                    cancellation: None,
-                    queued_at: now,
-                    history_completion: self.owner_sender.clone(),
-                    dispatch: wait.origin.dispatch.clone(),
-                    span: wait.origin.span.clone(),
-                    reply,
-                });
-                if self.owner_sender.send(job).is_ok() {
-                    progress.checking = Some((source, receiver));
-                }
-            }
-            self.change_waits.push(wait);
         }
-        if self.watch_feed.cold_reads.len() > MAX_CHANGE_WAITS * MAX_WATCHED_CONVERSATIONS {
-            self.watch_feed.cold_reads.retain(|key, _| {
-                self.change_waits.iter().any(|wait| {
-                    wait.watches.iter().any(|progress| {
-                        cold_read_key(&wait.origin, &progress.watch, progress.watch.since) == *key
-                    })
-                })
-            });
+        self.watch_feed
+            .cold_reads
+            .retain(|(key, _, _), _| self.watch_feed.files.contains_key(key));
+    }
+
+    fn observe_transcript(
+        &mut self,
+        origin: &WaitOrigin,
+        watch: &ConversationWatch,
+        now: Instant,
+        deadline: Instant,
+    ) -> Option<ConversationChange> {
+        let target = self.watch_target(&watch.runtime_id, &watch.conversation_id);
+        let key = cold_read_key(origin, watch, watch.since);
+        let cold = self.finish_cold_read(origin, watch);
+        let retained = self.retained_update(origin, watch);
+        let cold_completed = cold.is_some();
+        let cold_failed = cold.as_ref().is_some_and(Result::is_err);
+        let retained_failed = matches!(&retained, Some(Ok((_, Some(_)))));
+        let (update, observed) = if let Some(Err(failure)) = cold.as_ref() {
+            (
+                retained
+                    .and_then(Result::ok)
+                    .map(|(update, _)| update)
+                    .unwrap_or(SnapshotUpdate::Unchanged),
+                Some(Some(failure.clone())),
+            )
+        } else if let Some(result) = retained {
+            match result {
+                Ok((update, failure)) => (update, Some(failure)),
+                Err(failure) => (SnapshotUpdate::Unchanged, Some(Some(failure))),
+            }
+        } else if let Some(result) = cold {
+            match result {
+                Ok(update) => (update, Some(None)),
+                Err(failure) => (SnapshotUpdate::Unchanged, Some(Some(failure))),
+            }
+        } else {
+            (SnapshotUpdate::Unchanged, None)
+        };
+        let state = self
+            .watch_feed
+            .observations
+            .entry(target.clone())
+            .or_default();
+        if retained_failed {
+            state.source_owns_retry();
+        }
+        // A cached healthy projection cannot settle a failed cold read. Retry
+        // that read until it succeeds or the retained source takes over.
+        let observed =
+            if matches!(observed, Some(None)) && state.cold_retry_pending() && !cold_completed {
+                None
+            } else {
+                observed
+            };
+        let has_observation = observed.is_some();
+        if let Some(failure) = observed {
+            state.settle(failure);
+        }
+        if cold_failed && !retained_failed {
+            state.cold_failed(now);
+        }
+        let observation = state.change_since(watch.observation_cursor);
+        let retry_ready = state.retry_ready(now);
+        let cold_retry = state.cold_retry_pending();
+        if !has_observation
+            && !self
+                .watch_feed
+                .checking
+                .keys()
+                .any(|((_, runtime, id), _, _)| self.watch_target(runtime, id) == target)
+            && (cold_retry
+                || !self
+                    .watch_feed
+                    .retained
+                    .get(&target)
+                    .is_some_and(|value| matches!(value, Ok(Some(_)))))
+            && retry_ready
+            && now < deadline
+        {
+            self.start_cold_read(origin, watch, key, now);
+        }
+        if matches!(update, SnapshotUpdate::Unchanged) && observation.is_none() {
+            return None;
+        }
+        Some(ConversationChange {
+            runtime_id: watch.runtime_id.clone(),
+            conversation_id: watch.conversation_id.clone(),
+            since: watch.since,
+            update,
+            observation,
+        })
+    }
+
+    fn start_cold_read(
+        &mut self,
+        origin: &WaitOrigin,
+        watch: &ConversationWatch,
+        key: ColdReadKey,
+        now: Instant,
+    ) {
+        let source = self.source_version(watch);
+        if self.watch_feed.cold_reads.get(&key) == Some(&source) {
+            return;
+        }
+        let (reply, receiver) = mpsc::channel();
+        let job = Job::Execute(CommandRequest {
+            view: origin.view.clone(),
+            context: origin.context.clone(),
+            command: Box::new(Command::ReadSnapshotUpdate {
+                runtime_id: watch.runtime_id.clone(),
+                conversation_id: watch.conversation_id.clone(),
+                since: watch.since,
+            }),
+            cancellation: None,
+            queued_at: now,
+            history_completion: self.owner_sender.clone(),
+            dispatch: origin.dispatch.clone(),
+            span: origin.span.clone(),
+            reply: reply.into(),
+        });
+        if self.owner_sender.send(job).is_ok() {
+            self.watch_feed
+                .checking
+                .insert(key, ColdCheck { source, receiver });
         }
     }
+
     fn retained_update(
         &mut self,
         origin: &WaitOrigin,
         watch: &ConversationWatch,
-    ) -> Option<Result<SnapshotUpdate, Failure>> {
+    ) -> Option<Result<(SnapshotUpdate, Option<Failure>), Failure>> {
         let key = self.watch_target(&watch.runtime_id, &watch.conversation_id);
         let remote = origin.context.is_some();
         let runtime = if let Some(published) = self.watch_feed.retained.get(&key) {
@@ -586,6 +688,12 @@ impl Owner {
                 application
                     .runtime
                     .publish_retained_transcript(&key.0, &key.1)
+                    .map(|runtime| {
+                        runtime.map(|runtime| RetainedTranscript {
+                            runtime,
+                            failure: application.runtime.retained_history_failure(&key.0, &key.1),
+                        })
+                    })
                     .map_err(Failure::from)
             });
             self.watch_feed
@@ -593,19 +701,16 @@ impl Owner {
                 .insert(key.clone(), published.clone());
             published
         };
-        let runtime = match runtime {
-            Ok(Some(runtime)) => runtime,
+        let retained = match runtime {
+            Ok(Some(retained)) => retained,
             Ok(None) => return None,
-            Err(failure) if failure.phase == "history_source_validation" => {
-                return Some(Err(failure));
-            }
             Err(_) => return None,
         };
-        let Some(update) =
-            self.application
-                .runtime
-                .published_transcript_update(&runtime, &key.1, watch.since)
-        else {
+        let Some(update) = self.application.runtime.published_transcript_update(
+            &retained.runtime,
+            &key.1,
+            watch.since,
+        ) else {
             // A watch without an observation lease may have lost its delivery
             // entry to retention. Re-materialize it on the next owner pass.
             self.watch_feed.retained.remove(&key);
@@ -615,7 +720,7 @@ impl Owner {
             .cold_reads
             .remove(&cold_read_key(origin, watch, watch.since));
         if !remote || matches!(update, SnapshotUpdate::Unchanged) {
-            return Some(Ok(update));
+            return Some(Ok((update, retained.failure)));
         }
         Some(
             self.application
@@ -624,7 +729,7 @@ impl Owner {
                     let Response::ReadSnapshotUpdate(update) = response else {
                         unreachable!("snapshot update response");
                     };
-                    update
+                    (update, retained.failure)
                 }),
         )
     }
@@ -632,26 +737,43 @@ impl Owner {
     fn finish_cold_read(
         &mut self,
         origin: &WaitOrigin,
-        progress: &mut WatchProgress,
+        watch: &ConversationWatch,
     ) -> Option<Result<SnapshotUpdate, Failure>> {
-        let (source, checking) = progress.checking.as_ref()?;
-        let response = match checking.try_recv() {
+        let key = self
+            .watch_feed
+            .checking
+            .keys()
+            .find(|(key, _, _)| key == &watch_key(origin, watch))?
+            .clone();
+        let checking = self.watch_feed.checking.get(&key)?;
+        let response = match checking.receiver.try_recv() {
             Err(mpsc::TryRecvError::Empty) => return None,
             Ok(Ok(ApplicationReply {
                 response: Response::ReadSnapshotUpdate(update),
                 ..
             })) => Ok(update),
-            Ok(Err(failure)) if failure.phase == "history_source_validation" => Err(failure),
-            _ => Ok(SnapshotUpdate::Unchanged),
+            Ok(Err(failure)) => Err(failure),
+            _ => Err(Failure::new(FailureClass::Closed, "会话读取未返回结果")),
         };
-        let cursor = match &response {
-            Ok(SnapshotUpdate::Changed { snapshot }) => snapshot.cursor,
-            _ => progress.watch.since,
-        };
-        self.watch_feed
-            .cold_reads
-            .insert(cold_read_key(origin, &progress.watch, cursor), *source);
-        progress.checking = None;
+        let source = checking.source;
+        self.watch_feed.checking.remove(&key);
+        if key != cold_read_key(origin, watch, watch.since) {
+            return Some(response.map(|_| SnapshotUpdate::Unchanged));
+        }
+        if let Ok(update) = &response {
+            let cursor = match update {
+                SnapshotUpdate::Changed { snapshot } => snapshot.cursor,
+                _ => watch.since,
+            };
+            self.watch_feed
+                .cold_reads
+                .retain(|(previous, _, _), _| previous != &key.0);
+            self.watch_feed
+                .cold_reads
+                .insert(cold_read_key(origin, watch, cursor), source);
+        } else {
+            self.watch_feed.cold_reads.remove(&key);
+        }
         Some(response)
     }
 }
@@ -671,3 +793,6 @@ fn cold_read_key(
 ) -> ColdReadKey {
     (watch_key(origin, watch), cursor.generation, cursor.sequence)
 }
+
+#[cfg(test)]
+mod failure_tests;

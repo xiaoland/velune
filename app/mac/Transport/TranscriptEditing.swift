@@ -10,11 +10,21 @@ extension Transport {
         }
     }
 
-    func editMessage(_ edit: MessageEdit.Submission) throws -> EditedMessage {
+    func editMessage(_ edit: MessageEdit.Submission, submissionID: String) throws -> EditedMessage {
         try withApplication("editMessage", .writes, .conversationWrite) { application in
-            try application.editMessageWithRuntime(message: edit.original.reference, placement: edit.placement,
-                targetRuntimeId: edit.targetRuntimeID, selection: edit.selection, turn: try deliver(edit.turn, using: application),
-                expectedRevision: edit.original.revision, target: edit.target)
+            let context = ComposerContextKey.conversation(ownerId: try application.composerOwnerId(),
+                                                          conversationId: edit.original.reference.conversationId)
+            let files = try edit.turn.attachments.map { path in
+                let url = URL(fileURLWithPath: path)
+                return try application.uploadComposerAttachment(name: url.lastPathComponent, bytes: Data(contentsOf: url))
+            }
+            var turn = edit.turn
+            turn.attachments = files.map { "composer:" + $0.id }
+            _ = try application.manageComposerInputs(operation: .registerEditSubmission(
+                submissionId: submissionID, context: context, content: .init(text: turn.text, attachments: files)))
+            return try application.editMessageWithRuntime(message: edit.original.reference, placement: edit.placement,
+                targetRuntimeId: edit.targetRuntimeID, selection: edit.selection, turn: turn,
+                expectedRevision: edit.original.revision, target: edit.target, submissionId: submissionID)
         }
     }
 
@@ -40,10 +50,10 @@ extension Transport {
     }
 
     func steerTurn(runtimeID: String, conversationID: String, turn: ComposedTurn,
-                   targetRuntimeID: String?) throws -> SnapshotResult {
+                   targetRuntimeID: String?, submissionID: String? = nil) throws -> SnapshotResult {
         try withApplication("steerTurn", .writes, .send) {
             try $0.steerTurn(runtimeId: runtimeID, conversationId: conversationID, turn: try deliver(turn, using: $0),
-                             targetRuntimeId: targetRuntimeID)
+                             targetRuntimeId: targetRuntimeID, submissionId: submissionID)
         }
     }
 

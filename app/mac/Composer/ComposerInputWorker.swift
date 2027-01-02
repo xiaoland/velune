@@ -22,6 +22,8 @@ final class ComposerInputWorker: @unchecked Sendable {
     private var lastTargetWrites: [ComposerContextKey: UInt64] = [:]
     private var attachments: [String: ComposerAttachment] = [:]
     private var sourceVersions: [String: (Date?, Int?)] = [:]
+    private var inFlight: Set<String> = []
+    private var checks: Set<String>?
     init(transport: Transport) { self.transport = transport }
 
     private func resolveOwner() throws -> String {
@@ -124,7 +126,66 @@ final class ComposerInputWorker: @unchecked Sendable {
         prepared = contents
         return ComposerInputSnapshot(state: result, drafts: contents, ownerID: ownerID)
     }
-    func poll(force: Bool) throws -> ComposerInputSnapshot { try perform(.read(sinceRevision: force ? nil : state?.revision)) }
+    func poll(force: Bool) throws -> ComposerInputSnapshot {
+        let previous = state?.revision
+        var result = try perform(.read(sinceRevision: force ? nil : previous))
+        if force || result.state.revision != previous {
+            for id in try submissionChecks().subtracting(inFlight) {
+                result = (try? querySubmission(id).0) ?? result
+            }
+        }
+        return result
+    }
+
+    private func submissionChecksURL() throws -> URL {
+        let owner = try resolveOwner().utf8.map { String(format: "%02x", $0) }.joined()
+        return transport.stateDirectory.appendingPathComponent("composer-submission-checks-\(owner).json")
+    }
+
+    private func submissionChecks() throws -> Set<String> {
+        if let checks { return checks }
+        let url = try submissionChecksURL()
+        guard FileManager.default.fileExists(atPath: url.path) else { return [] }
+        let loaded = Set(try JSONDecoder().decode([String].self, from: Data(contentsOf: url)))
+        checks = loaded
+        return loaded
+    }
+
+    private func writeSubmissionChecks(_ pending: Set<String>) throws {
+        try JSONEncoder().encode(pending.sorted()).write(to: submissionChecksURL(), options: .atomic)
+        checks = pending
+    }
+
+    func beginSubmissionCheck(_ id: String) throws {
+        var pending = try submissionChecks()
+        pending.insert(id)
+        try writeSubmissionChecks(pending)
+        inFlight.insert(id)
+    }
+
+    func registerSubmission(_ id: String, input: UUID, in conversationID: String,
+                            draft: SavedComposerDraft) throws -> ComposerInputSnapshot {
+        let snapshot = try poll(force: false)
+        let key = input.uuidString.lowercased()
+        guard let context = composerContextKey(ownerId: snapshot.ownerID, conversationId: conversationID),
+              let source = snapshot.state.inputs.first(where: { $0.id == key }) else {
+            throw TransportError.rejected(L10n.text("输入尚未同步，可继续编辑"))
+        }
+        let registration = ComposerSubmissionRegistration(submissionId: id, context: context, inputId: key,
+                                                             expectedRevision: source.revision, content: try content(draft))
+        try beginSubmissionCheck(id)
+        return try perform(.registerSubmission(registration: registration))
+    }
+
+    func querySubmission(_ id: String) throws -> (ComposerInputSnapshot, ComposerSubmissionReceipt?) {
+        inFlight.remove(id)
+        let update = try transport.composerInputs(.querySubmission(submissionId: id, original: nil))
+        if let status = update.submission?.status, status != .registered, status != .dispatching,
+           var pending = try? submissionChecks(), pending.remove(id) != nil {
+            try? writeSubmissionChecks(pending)
+        }
+        return (try adopt(update), update.submission)
+    }
 
     func acknowledgedRevision(of id: UUID) -> UInt64? {
         let key = id.uuidString.lowercased()
@@ -136,6 +197,17 @@ final class ComposerInputWorker: @unchecked Sendable {
         let result = try perform(.save(inputId: key, expectedRevision: observed, content: content(draft)))
         lastWrites[key] = nil
         return result
+    }
+    func settleUnsent(_ id: String, input: UUID, draft: SavedComposerDraft, in conversationID: String) throws -> ComposerInputSnapshot {
+        let snapshot = try poll(force: false)
+        let key = input.uuidString.lowercased()
+        guard let context = composerContextKey(ownerId: snapshot.ownerID, conversationId: conversationID) else {
+            throw TransportError.rejected(L10n.text("输入尚未同步，可继续编辑"))
+        }
+        let revision = snapshot.state.inputs.first { $0.id == key }?.revision ?? 0
+        let original = ComposerSubmissionRegistration(submissionId: id, context: context, inputId: key,
+                                                         expectedRevision: revision, content: try content(draft))
+        return try perform(.querySubmission(submissionId: id, original: original))
     }
     func saveTarget(context: ComposerContextKey, observed: UInt64?, choices: ComposerTargetChoices, policy: TargetWritePolicy) throws -> ComposerInputSnapshot {
         let current = state?.targets.first { $0.context == context }?.revision

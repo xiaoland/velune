@@ -99,6 +99,8 @@ extension TranscriptTableController {
         scroll.reflectScrolledClipView(scroll.contentView)
         controller.materializeVisibleRows()
         let oldTop = cells([newest[0]]).first!.frame.minY - scroll.contentView.bounds.minY
+        let loadDeadline = Date().addingTimeInterval(2)
+        while clicks == 0, Date() < loadDeadline { drain() }
         drain()
         precondition(clicks == 1 && !controller.isFollowing, "滚到顶部附近自动翻页一次：\(clicks) following=\(controller.isFollowing) y=\(scroll.contentView.bounds.minY)")
         present(older + newest, refresh: 1)

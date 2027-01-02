@@ -633,6 +633,7 @@ fn check_managed_selection_rejection(kind: RuntimeKind) {
                 velune_conversation::MessageRole::Assistant
             },
             timestamp_unix_ms: None,
+            timestamp_is_observed: false,
             blocks: vec![velune_conversation::MessageBlock::Text {
                 text: format!("synthetic message {i}"),
             }],

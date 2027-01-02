@@ -31,7 +31,7 @@ class RemoteBuildTests(unittest.TestCase):
         first, second = "primary.example", "overflow.example"
         busy = {first: False, second: False}
         with patch.dict(os.environ, {remote_build.SETTING: f"{first}, {second}"}), \
-                patch.object(remote_build, "check_connection", side_effect=busy.__getitem__):
+                patch.object(remote_build, "check_connection", side_effect=lambda host, _free: busy[host]):
             self.assertEqual(remote_build.reachable_host(), first)
             self.assertEqual(remote_build.reachable_host(), first)
             busy[first] = True
@@ -42,7 +42,7 @@ class RemoteBuildTests(unittest.TestCase):
     def test_pool_uses_the_remaining_host_when_the_preferred_host_is_down(self):
         import remote_build
 
-        def probe(host):
+        def probe(host, _free):
             if host == "down.example":
                 raise remote_build.HostUnreachable("down")
             return False
@@ -50,6 +50,23 @@ class RemoteBuildTests(unittest.TestCase):
         with patch.dict(os.environ, {remote_build.SETTING: "down.example,up.example"}), \
                 patch.object(remote_build, "check_connection", side_effect=probe):
             self.assertEqual(remote_build.reachable_host(), "up.example")
+
+    def test_pool_skips_hosts_without_the_space_a_job_needs(self):
+        import remote_build
+
+        free = {"small.example": 15, "large.example": 50}
+
+        def probe(host, needed):
+            if free[host] < needed:
+                raise remote_build.HostFull(f"{host} full")
+            return False
+
+        with patch.dict(os.environ, {remote_build.SETTING: "small.example,large.example"}), \
+                patch.object(remote_build, "check_connection", side_effect=probe):
+            self.assertEqual(remote_build.reachable_host(), "small.example")
+            self.assertEqual(remote_build.reachable_host(required_free=20), "large.example")
+            with self.assertRaises(remote_build.HostFull):
+                remote_build.reachable_host(required_free=60)
 
     def test_reclaim_targets_each_hosts_own_cache(self):
         import remote_build
@@ -542,12 +559,11 @@ with build_slot(Path(sys.argv[1]), None):
                             "commit", "-q", "--allow-empty", "-m", "x"], check=True)
             linked = Path(directory) / "linked"
             subprocess.run(["git", "-C", str(main), "worktree", "add", "-q", "-b", "b", str(linked)], check=True)
-            (main / "scripts").mkdir()
-            (main / "scripts/reinstall-mobile.py").write_text("# daily entry")
+            (main / ".svc.env.local").write_text("VELUNE_REMOTE_CACHE_IDENTITIES=.device-release\n")
             keys = remote_build.live_keys("h1", main)
             self.assertEqual(keys, sorted({remote_build.worktree_key(main, "h1"),
                                            remote_build.worktree_key(linked, "h1"),
-                                           remote_build.worktree_key(main / ".velune-reinstall-rt3", "h1")}))
+                                           remote_build.worktree_key(main / ".device-release", "h1")}))
             self.assertNotEqual(keys, remote_build.live_keys("h2", main))
 
     def test_builds_run_in_a_budgeted_user_scope_when_systemd_is_available(self):

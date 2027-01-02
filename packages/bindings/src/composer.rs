@@ -209,7 +209,7 @@ impl VeluneApplication {
         &self,
         runtime_id: String,
         model_record_key: String,
-    ) -> Result<Vec<String>, BindingError> {
+    ) -> Result<velune_application_api::ModelEfforts, BindingError> {
         request!(
             self,
             "reasoning_efforts",
@@ -232,41 +232,57 @@ impl VeluneApplication {
         )
     }
 
-    pub fn runtime_models(&self, runtime_id: String) -> Result<Vec<RuntimeModel>, BindingError> {
-        self.runtime_models_for(runtime_id, None, None)
-            .map(|catalog| catalog.models)
-    }
-
-    pub fn runtime_models_for(
-        &self,
-        runtime_id: String,
-        conversation_id: Option<String>,
-        project: Option<String>,
-    ) -> Result<velune_application_api::RuntimeModelCatalog, BindingError> {
-        self.runtime_models_for_selection(runtime_id, conversation_id, project, None)
-    }
-
-    pub fn runtime_models_for_selection(
+    pub fn runtime_model_observation(
         &self,
         runtime_id: String,
         conversation_id: Option<String>,
         project: Option<String>,
         model_id: Option<String>,
+        mode: velune_application_api::RuntimeModelReadMode,
     ) -> Result<velune_application_api::RuntimeModelCatalog, BindingError> {
-        request!(
+        self.read_model_observation(runtime_id, conversation_id, project, model_id, mode)
+    }
+}
+
+impl VeluneApplication {
+    fn read_model_observation(
+        &self,
+        runtime_id: String,
+        conversation_id: Option<String>,
+        project: Option<String>,
+        model_id: Option<String>,
+        mode: velune_application_api::RuntimeModelReadMode,
+    ) -> Result<velune_application_api::RuntimeModelCatalog, BindingError> {
+        let target = (
+            runtime_id.clone(),
+            conversation_id.clone(),
+            project.clone(),
+            model_id.clone(),
+        );
+        let view = Some(self.client_view.id().0.as_str());
+        let attempt = self
+            .model_catalog_install
+            .lock()
+            .map_err(|_| BindingError::closed())?
+            .begin(view, &target);
+        let catalog = request!(
             self,
             "runtime_models",
             ReadRuntimeModels {
                 runtime_id,
                 conversation_id,
                 project,
-                model_id
+                model_id,
+                mode
             }
-        )
+        )?;
+        self.model_catalog_install
+            .lock()
+            .map_err(|_| BindingError::closed())?
+            .install(view, target, attempt, &catalog)?;
+        Ok(catalog)
     }
-}
 
-impl VeluneApplication {
     pub(super) fn composer_for(&self, command: &Command) -> Option<&VeluneApplication> {
         match command {
             Command::ManageComposerInputs { .. }
@@ -295,6 +311,65 @@ impl VeluneApplication {
                     .reference;
             }
         }
+        Ok(())
+    }
+}
+
+pub(super) type ModelCatalogTarget = (String, Option<String>, Option<String>, Option<String>);
+
+#[derive(Default)]
+pub(super) struct ModelCatalogInstall {
+    host: resources::CatalogInstall,
+    epoch: String,
+    versions: std::collections::BTreeMap<ModelCatalogTarget, (u64, u64)>,
+    sources: std::collections::BTreeMap<u64, (u64, u64)>,
+    targets: std::collections::BTreeMap<String, (ModelCatalogTarget, u64)>,
+}
+
+impl ModelCatalogInstall {
+    pub(super) fn begin(&mut self, view: Option<&str>, target: &ModelCatalogTarget) -> u64 {
+        let attempt = self.host.begin();
+        if let Some(view) = view
+            && self.targets.get(view).is_none_or(|(old, _)| old != target)
+        {
+            self.targets
+                .insert(view.to_owned(), (target.clone(), attempt));
+        }
+        attempt
+    }
+
+    pub(super) fn install(
+        &mut self,
+        view: Option<&str>,
+        target: ModelCatalogTarget,
+        attempt: u64,
+        catalog: &velune_application_api::RuntimeModelCatalog,
+    ) -> Result<(), BindingError> {
+        let version = (catalog.version, attempt);
+        let stale = view.is_some_and(|view| {
+            self.targets
+                .get(view)
+                .is_none_or(|(current, since)| *current != target || attempt < *since)
+        }) || (catalog.observation_epoch == self.epoch
+            && [
+                self.versions.get(&target),
+                self.sources.get(&catalog.generation),
+            ]
+            .into_iter()
+            .flatten()
+            .any(|installed| version < *installed));
+        if stale {
+            return Err(Failure::new(FailureClass::Stale, "模型目录已更新，请重新读取").into());
+        }
+        self.host
+            .install_version(attempt, &catalog.observation_epoch, 0)?;
+        if self.epoch != catalog.observation_epoch {
+            self.epoch.clone_from(&catalog.observation_epoch);
+            self.versions.clear();
+            self.sources.clear();
+        }
+        self.versions.insert(target, version);
+        self.sources.insert(catalog.generation, version);
         Ok(())
     }
 }

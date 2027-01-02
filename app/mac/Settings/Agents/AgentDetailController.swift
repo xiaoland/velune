@@ -57,8 +57,7 @@ final class AgentDetailController: NSViewController {
     var homeEdit: (agentID: String, text: String)?
     var models: RuntimeModelCatalog?
     var modelRequest: UUID?
-    let inlineModelFeedback = ReloadFeedback()
-    var inlineModelObservation: ToolObservation?
+    private var modelChanges: Task<Void, Never>?
     var editorDetails: AgentEditorDetails?
     var detailsRequest: UUID?
     #if VELUNE_DEV_CHECKS
@@ -83,7 +82,16 @@ final class AgentDetailController: NSViewController {
         recovery.alignment = .width
         recovery.isHidden = true
         view = SettingsInspector.scroll(form)
+        let changes = store.dataChanges([.runtimeModels])
+        modelChanges = Task { [weak self] in
+            for await _ in changes {
+                guard let self else { return }
+                if let agent = selected, models != nil { loadModels(agent, mode: .observe) }
+            }
+        }
     }
+
+    deinit { modelChanges?.cancel() }
 
     func show(_ row: Row) {
         selectedRow = row
@@ -122,7 +130,6 @@ final class AgentDetailController: NSViewController {
             resources = nil
             models = nil
             modelRequest = nil
-            inlineModelFeedback.reset()
         }
         if changedDetails {
             detailsRequest = nil
@@ -188,6 +195,9 @@ final class AgentDetailController: NSViewController {
             window?.makeFirstResponder(replacement)
         }
         if changedDetails && !instance.isCohubRuntimeAgent { loadEditorDetails(row) }
+        if models == nil, instance.enabled, !instance.isCohubRuntimeAgent, !row.needsBinding {
+            loadModels(instance, mode: .automatic)
+        }
     }
 
     private func loadEditorDetails(_ row: Row) {

@@ -8,7 +8,8 @@ import app.velune.bindings.application.ResourceFileResult
 import app.velune.bindings.application.ResourceBindingCommit
 import app.velune.bindings.application.ResourceRuntime
 import app.velune.bindings.application.ResourceSyncState
-import app.velune.bindings.application.ResourceSyncStatus
+import app.velune.bindings.application.ResourceSyncKnown
+import app.velune.bindings.application.ResourceSyncObservation
 import app.velune.bindings.application.ResourceTemplateSummary
 import app.velune.bindings.application.RuntimeModel
 import app.velune.bindings.application.TemplateApplyOutcome
@@ -42,10 +43,10 @@ class LibraryCatalogTest {
 
     private fun summary(id: String, name: String, kind: RuntimeResourceKind = RuntimeResourceKind.SKILLS) =
         ResourceTemplateSummary(id, name, kind)
-    private fun status(id: String, runtime: String, state: ResourceSyncState) = ResourceSyncStatus(id, runtime, state)
-    private fun catalog(templates: List<ResourceTemplateSummary>, statuses: List<ResourceSyncStatus>) = LibraryCatalog(
+    private fun status(id: String, runtime: String, state: ResourceSyncState) = ResourceSyncObservation(id, runtime, 1uL, 1uL, ResourceSyncKnown(state, 100), null)
+    private fun catalog(templates: List<ResourceTemplateSummary>, statuses: List<ResourceSyncObservation>) = LibraryCatalog(
         ResourceCatalogSnapshot(
-            templates = templates, statuses = statuses, unmanaged = emptyList(),
+            templates = templates, statuses = emptyList(), unmanaged = emptyList(), syncObservations = statuses,
             runtimes = listOf(ResourceRuntime("claude", "Claude Code", "claude"), ResourceRuntime("codex", "Codex", "codex")),
         ),
     )
@@ -86,7 +87,7 @@ class LibraryCatalogTest {
             listOf(status("b", "claude", ResourceSyncState.Drifted(listOf("x")))),
         )
         assertEquals(LibraryBadge.NOT_ENABLED, library.badge("a"))
-        assertEquals(ResourceSyncState.NotEnabled, library.state("a", "claude"))
+        assertNull(library.state("a", "claude"))
         assertEquals("Codex", library.runtimeName("codex"))
         assertEquals("unknown", library.runtimeName("unknown"))
     }

@@ -21,7 +21,7 @@ import VeluneBindings
     private let activity = NSImageView()
     private let progress = NSProgressIndicator()
     private let moreButton = WorkspaceActionButton(symbol: "ellipsis", label: L10n.text("更多…"))
-    private var tracking: NSTrackingArea?
+    private lazy var hover = HoverTracking(self, active: .activeInKeyWindow) { [weak self] in self?.setHovered($0) }
     private var hovering = false
     private var presentation: SessionListSnapshot.RowPresentation?
     private(set) var rowID: AggregatedRowID?
@@ -130,15 +130,8 @@ import VeluneBindings
 
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
-        if let tracking { removeTrackingArea(tracking) }
-        let next = NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
-                                  owner: self, userInfo: nil)
-        addTrackingArea(next)
-        tracking = next
+        hover.update()
     }
-
-    override func mouseEntered(with event: NSEvent) { setHovered(true) }
-    override func mouseExited(with event: NSEvent) { setHovered(false) }
 
     func setHovered(_ value: Bool) {
         guard hovering != value else { return }

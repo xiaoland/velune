@@ -55,7 +55,7 @@ fn owner_waits_without_ticks_and_wakes_for_parked_change_deadline() {
         history_completion: send.clone(),
         dispatch: tracing::dispatcher::get_default(Clone::clone),
         span: tracing::Span::none(),
-        reply,
+        reply: reply.into(),
     }))
     .unwrap();
     let deadline = started + Duration::from_millis(wait_ms.into());
@@ -329,6 +329,7 @@ fn async_slice1_eval() {
 
         let conversations: Vec<_> = (0..8)
             .map(|index| ConversationWatch {
+                observation_cursor: 0,
                 runtime_id: "claude".into(),
                 conversation_id: format!("claude:{}", id(index)),
                 since: TranscriptCursor {

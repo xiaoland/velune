@@ -17,17 +17,10 @@ impl NativeSession {
         if self.side {
             return self.claude_side_send(input);
         }
-        let text = input.text.as_str();
-        let content = input
-            .images
-            .iter()
-            .map(|image| json!({"type":"image","source":{"type":"base64","media_type":image.kind.media_type(),"data":image.base64()}}))
-            .chain((!text.is_empty()).then(|| json!({"type":"text","text":text})))
-            .collect::<Vec<_>>();
         let id = composed_id
             .map(str::to_owned)
             .map_or_else(claude_uuid, Ok)?;
-        let frame = json!({"type":"user","uuid":id,"session_id":self.native_id,"parent_tool_use_id":null,"priority":"later","message":{"role":"user","content":content}});
+        let (frame, message) = self.claude_user_input(input, &id);
         let pending_write = if composed_id.is_some() {
             let deadline = std::time::Instant::now() + rpc::CONTROL_TIMEOUT;
             let (write, _) = self.rpc.enqueue_claude_frame_receipt(
@@ -49,25 +42,7 @@ impl NativeSession {
             None
         };
         self.claude_begin_input(&id);
-        if !content.is_empty() || composed_id.is_some() {
-            let message = Message {
-                turn_settings: None,
-                turn_usage: None,
-                branch_point: None,
-                agent_source: None,
-                phase: None,
-                delivery: Default::default(),
-                completed: true,
-                id,
-                role: MessageRole::User,
-                timestamp_unix_ms: None,
-                blocks: input
-                    .images
-                    .iter()
-                    .map(crate::TurnImage::message_block)
-                    .chain((!text.is_empty()).then(|| MessageBlock::Text { text: text.into() }))
-                    .collect(),
-            };
+        if !message.blocks.is_empty() || composed_id.is_some() {
             if let Some((write, deadline)) = pending_write {
                 self.claude.composed_prompt = Some(
                     crate::native::claude_composed::PendingPrompt::new(message, write, deadline),
@@ -80,6 +55,42 @@ impl NativeSession {
         self.running();
         Ok(())
     }
+    pub(super) fn claude_user_input(&self, input: &crate::TurnInput, id: &str) -> (Value, Message) {
+        let text = input.text.as_str();
+        let content = input
+            .images
+            .iter()
+            .map(|image| json!({"type":"image","source":{"type":"base64","media_type":image.kind.media_type(),"data":image.base64()}}))
+            .chain((!text.is_empty()).then(|| json!({"type":"text","text":text})))
+            .collect::<Vec<_>>();
+        let frame = json!({"type":"user","uuid":id,"session_id":self.native_id,"parent_tool_use_id":null,"priority":"later","message":{"role":"user","content":content}});
+        let blocks = input
+            .images
+            .iter()
+            .map(crate::TurnImage::message_block)
+            .chain((!text.is_empty()).then(|| MessageBlock::Text { text: text.into() }))
+            .collect();
+        let message = Self::claude_user_message(id, blocks);
+        (frame, message)
+    }
+
+    pub(super) fn claude_user_message(id: &str, blocks: Vec<MessageBlock>) -> Message {
+        Message {
+            turn_settings: None,
+            turn_usage: None,
+            branch_point: None,
+            agent_source: None,
+            phase: None,
+            delivery: Default::default(),
+            completed: true,
+            id: id.into(),
+            role: MessageRole::User,
+            timestamp_unix_ms: None,
+            timestamp_is_observed: false,
+            blocks,
+        }
+    }
+
     pub(super) fn claude_begin_input(&mut self, id: &str) {
         if let Some(snapshot) = &mut self.snapshot {
             snapshot.follow_up.can_resume = false;
@@ -102,6 +113,7 @@ impl NativeSession {
         self.claude_settle_response_phases(None);
         self.claude.response_phases.clear();
         self.claude.stream_id = None;
+        self.claude.stream_timestamp = None;
         self.turn_id = if self.detached_handle().is_some() {
             self.claude.detached_input_id = Some(id.into());
             Some(id.into())
@@ -114,7 +126,12 @@ impl NativeSession {
         };
     }
 
-    pub(in crate::native) fn claude_replay_user_input(&mut self, id: &str, content: &Value) {
+    pub(in crate::native) fn claude_replay_user_input(
+        &mut self,
+        id: &str,
+        content: &Value,
+        timestamp: Option<i64>,
+    ) {
         if self.claude.steers.contains(id)
             || self
                 .claude
@@ -145,8 +162,16 @@ impl NativeSession {
             self.running();
         }
         if let Some(snapshot) = &mut self.snapshot
-            && snapshot.messages.iter().any(|message| message.id == id)
+            && let Some(message) = snapshot
+                .messages
+                .iter_mut()
+                .find(|message| message.id == id)
         {
+            let previous = message.timestamp_unix_ms;
+            message.set_native_time(timestamp);
+            if message.timestamp_unix_ms != previous {
+                snapshot.revision += 1;
+            }
             if steer {
                 self.claude.steers.insert(id.into());
             } else {
@@ -161,7 +186,8 @@ impl NativeSession {
                 role: MessageRole::User,
                 blocks,
                 completed: true,
-                timestamp_unix_ms: None,
+                timestamp_unix_ms: timestamp,
+                timestamp_is_observed: false,
                 turn_settings: None,
                 turn_usage: None,
                 branch_point: None,
@@ -172,9 +198,9 @@ impl NativeSession {
             if steer {
                 self.claude_track_input(&message, true);
                 message.delivery = MessageDelivery::Written;
-                self.publish_message(message);
+                self.publish_message(message, false);
             } else {
-                self.message(message);
+                self.historical_message(message);
             }
         }
     }
@@ -320,6 +346,7 @@ impl NativeSession {
             id,
             role: MessageRole::User,
             timestamp_unix_ms: None,
+            timestamp_is_observed: false,
             blocks: input
                 .images
                 .iter()
@@ -329,7 +356,7 @@ impl NativeSession {
         };
         self.claude_track_input(&written, true);
         written.delivery = MessageDelivery::Written;
-        self.publish_message(written);
+        self.publish_message(written, true);
         Ok(())
     }
     pub(in crate::native) fn claude_cancel(&mut self) -> Result<()> {
@@ -344,7 +371,9 @@ impl NativeSession {
             return self.finish_turn(RunState::Idle);
         }
         self.claude_start_interrupt()?;
-        self.stopping(false);
+        if self.turn_running() {
+            self.stopping(false);
+        }
         Ok(())
     }
 }

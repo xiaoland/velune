@@ -42,6 +42,10 @@ class HostUnreachable(RemoteError):
     pass
 
 
+class HostFull(RemoteError):
+    pass
+
+
 def common_dir(root):
     if not root.is_dir():
         return None
@@ -52,12 +56,13 @@ def common_dir(root):
     return Path(result.stdout.strip()) if result.returncode == 0 else None
 
 
-def local_setting(name, root=ROOT):
+def local_setting(name, root=ROOT, environment=None):
     """Environment first, then this worktree's .svc.env.local, then the primary checkout's."""
-    if name in os.environ:
-        return os.environ[name].strip()
-    common = common_dir(root) or common_dir(ROOT)
-    primary = common.parent if common else ROOT
+    environment = os.environ if environment is None else environment
+    if name in environment:
+        return environment[name].strip()
+    common = common_dir(root) if (root / ".git").exists() else None
+    primary = common.parent if common else root
     value = ""
     for checkout in dict.fromkeys((primary, root)):
         settings = checkout / ".svc.env.local"
@@ -101,38 +106,48 @@ def transport_environment():
             if name not in SIGNING_NAMES and name != "VELUNE_DAILY_ANDROID_SIGNING_DIR"}
 
 
-def check_connection(host):
+def check_connection(host, required_free=0):
     """Return whether the reachable host's build lock is already held."""
-    probe = 'umask 077; root="$HOME/velune-remote"; mkdir -p "$root" && flock -n -E 75 "$root/build.lock" true'
+    probe = ('umask 077; root="$HOME/velune-remote"; mkdir -p "$root" || exit; '
+             f'''[ "$(df -Pk "$root" | awk 'NR == 2 {{ print $4 }}')" -ge {required_free // 1024} ] || exit 76; '''
+             'flock -n -E 75 "$root/build.lock" true')
     try:
         result = subprocess.run([*SSH, host, probe], timeout=8, env=transport_environment())
     except subprocess.TimeoutExpired:
         raise HostUnreachable(f"连接远端构建主机 {host} 超时。") from None
     if result.returncode == 255:
         raise HostUnreachable(f"无法连接远端构建主机 {host}。")
+    if result.returncode == 76:
+        raise HostFull(f"远端构建主机 {host} 可用空间不足 {required_free / 1024 ** 3:g} GiB。")
     if result.returncode not in (0, 75):
         raise RemoteError(f"无法检查 {host} 的远端构建锁（退出码 {result.returncode}）。")
     return result.returncode == 75
 
 
-def reachable_host(root=ROOT):
+def reachable_host(root=ROOT, required_free=0):
     """The remote host for a build that has not started yet; None when no pool is configured.
 
     Prefer the first idle host, or queue on the first reachable host when all are busy.
     An outage stops the build: the Mac has no memory to spare for Rust or Gradle.
     """
     hosts = configured_hosts(root)
-    queued = None
+    queued = full = None
     for host in hosts:
         try:
-            if not check_connection(host):
+            if not check_connection(host, required_free):
                 return host
+        except HostFull as error:
+            print(error, file=sys.stderr)
+            full = error
+            continue
         except HostUnreachable:
             print(f"远端构建主机 {host} 不可达。", file=sys.stderr)
             continue
         queued = queued or host
     if queued:
         return queued
+    if full:
+        raise full
     if hosts:
         raise HostUnreachable("所有远端构建主机均不可达，构建未开始，也没有改在本机运行。请等主机恢复后重试。")
     return None
@@ -150,7 +165,7 @@ def source_files(root, environment):
         relative = Path(os.fsdecode(name))
         source = root / relative
         if (ignored_source_path(relative.as_posix()) or
-                any(p in {".git", ".env", ".svc.env.local", "AGENTS.local.md", "node_modules", ".ssh", ".aws", ".netrc", ".npmrc"} for p in relative.parts)
+                any(p in {".git", ".work", ".env", ".svc.env.local", "AGENTS.local.md", "node_modules", ".ssh", ".aws", ".netrc", ".npmrc"} for p in relative.parts)
                 or any(p.startswith(".env.") for p in relative.parts)
                 or relative.name.lower() in {"android-release.json", "local.properties", "source-archive.json"}
                 or relative.suffix.lower() in {".p12", ".pfx", ".jks", ".keystore", ".der", ".pem", ".crt", ".cer"}
@@ -281,9 +296,14 @@ def worker(host, operation, key, *args, output=None):
     return code
 
 
+def extra_cache_identities(root=ROOT):
+    names = local_setting("VELUNE_REMOTE_CACHE_IDENTITIES", root).split(",")
+    return {name.strip() for name in names if re.fullmatch(r"\.[A-Za-z0-9_-]+", name.strip())}
+
+
 def source_cache(workspace, key):
-    # The daily Android build uses a path identity and a disposable checkout.
-    checkout = workspace.parent if workspace.name == ".velune-reinstall-rt3" else workspace
+    # Configured disposable checkouts share their parent checkout’s source staging.
+    checkout = workspace.parent if workspace.name in extra_cache_identities(workspace.parent) else workspace
     source = checkout.resolve() / "build-output/remote-source" / key
     if source.resolve() != source:
         raise RemoteError("远端源码暂存目录不能是符号链接")
@@ -321,8 +341,8 @@ def live_keys(host, root=ROOT):
                              capture_output=True, text=True, check=True).stdout
     paths = [Path(line[9:]) for line in listing.splitlines() if line.startswith("worktree ")]
     live = {worktree_key(path, host) for path in paths if path.is_dir()}
-    if live and (paths[0] / "scripts/reinstall-mobile.py").is_file():
-        live.add(worktree_key(paths[0] / ".velune-reinstall-rt3", host))
+    if live:
+        live.update(worktree_key(paths[0] / name, host) for name in extra_cache_identities(root))
     return sorted(live)
 
 

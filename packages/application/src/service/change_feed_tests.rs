@@ -584,7 +584,7 @@ fn await_changes_answers_list_and_watched_conversation_changes() {
                 history_completion: app.sender.clone(),
                 dispatch: tracing::dispatcher::get_default(Clone::clone),
                 span: tracing::Span::current(),
-                reply,
+                reply: reply.into(),
             }))
             .unwrap();
         receive
@@ -647,6 +647,7 @@ fn await_changes_answers_list_and_watched_conversation_changes() {
         panic!("the synthetic conversation opens");
     };
     let watch = ConversationWatch {
+        observation_cursor: 0,
         runtime_id: "claude".into(),
         conversation_id: id.clone(),
         since: opened.cursor,

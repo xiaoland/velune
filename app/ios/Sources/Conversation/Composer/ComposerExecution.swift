@@ -1,6 +1,24 @@
 /// User intent is per runtime. Display defaults come from NextTurn and never become explicit choices.
 
 extension NextTurn {
+    var effortObservationCaption: String? {
+        if let level = previousEffortUnavailable {
+            return L10n.text("新模型不支持上次的推理强度 {value}，已改用模型默认值", level)
+        }
+        if chosenEffortUnavailable, let level = choice.effort {
+            return L10n.text("此模型不支持所选推理强度 {value}，请重新选择或沿用默认值", level)
+        }
+        switch effortStatus(observation: effortObservation) {
+        case .unread: return L10n.text("尚未确认可选推理强度")
+        case .retained: return L10n.text("显示上次读取的推理强度")
+        case .failed:
+            return L10n.text("无法读取推理强度：{value}", L10n.diagnostic(effortObservation?.failure?.cause.message ?? ""))
+        case .empty: return L10n.text("此模型暂无可选推理档位")
+        case .ready: return nil
+        }
+    }
+
+
     var unavailableModelLabel: String {
         let base = modelName ?? L10n.text("所选模型")
         return switch modelUnavailableReason {
@@ -144,7 +162,7 @@ struct ComposerTargetSync {
 struct ComposerNextTurnInputs: Equatable {
     let prepared: PreparedComposerTarget
     let choices: ComposerTargetChoices
-    let catalog: ComposerCatalog
+    var catalog: RuntimeModelCatalog?
     let window: ComposerRuntimeChoice?
     let application: RuntimeComposerChoices?
     let reuse: Bool
@@ -163,11 +181,7 @@ extension ConversationComposerSession {
 
     var effectiveEffort: String? { nextTurn?.effectiveEffort }
     var effortReady: Bool { nextTurn?.effortReady == true }
-    var needsModelForEffort: Bool {
-        guard !catalog.loading, catalog.runtimeAvailable, let next = nextTurn,
-              catalog.models(for: next.runtimeId) != nil else { return false }
-        return next.chosenEffortUnavailable
-    }
+    var needsModelForEffort: Bool { nextTurn?.chosenEffortUnavailable == true }
     var permissionOptions: [PermissionMode] { nextTurn?.permissionModes ?? [] }
     var chosenEffort: String? { submissionChoice(for: runtimeID)?.effort }
     var chosenPermission: String? { submissionChoice(for: runtimeID)?.permissionMode }

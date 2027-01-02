@@ -28,7 +28,7 @@ extension PreviewData {
 
         let native = RuntimeModel(selection: .native(providerId: "preview", modelId: "native"),
                                   name: "Preview Native", reasoningEfforts: ["low", "high"])
-        model.composer.catalog.models = [native] + models
+        model.composer.catalog.installPreview([native] + models, for: model.composer.catalogTarget)
         let text = "正文中可 /model 切换模型"
         let file = ComposerAttachment(id: "preview-notes", name: "composer-preview-notes.txt", bytes: 40)
         var state = model.composerState
@@ -341,11 +341,15 @@ extension PreviewData {
         delivered.transcriptItems.append(.message(id: "echo-row", messageId: echo.id))
         delivered.transcriptOutline.append(.init(id: "echo-row", messageId: echo.id))
         let messages = Dictionary(uniqueKeysWithValues: delivered.messages.map { ($0.id, $0) })
+        precondition(outgoing.reconciled(in: delivered, justAcknowledged: true) { messages[$0] } != nil,
+                     "A filename cannot establish attachment identity")
+        outgoing.submittedMessageId = echo.id
         precondition(outgoing.reconciled(in: delivered, justAcknowledged: true) { messages[$0] } == nil,
-                     "The exact user echo, including attachment identity, replaces the optimistic row")
+                     "A confirmed identity replaces the optimistic row")
 
         var early = OutgoingMessage(id: "submission:early", content: .init(text: "立即进正文", attachments: [attachment]),
                                     snapshot: snapshot, showsInTranscript: true)
+        early.submittedMessageId = echo.id
         var ledger = [early]
         ledger.reconcile(in: delivered, justAcknowledged: false) { messages[$0] }
         precondition(ledger.count == 1 && ledger[0].echoVisible && ledger.previews.isEmpty,

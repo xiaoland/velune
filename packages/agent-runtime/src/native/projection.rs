@@ -138,22 +138,36 @@ impl NativeSession {
         (Some(index), Some(snapshot.messages.remove(index)))
     }
     pub(super) fn message_at(&mut self, message: Message, position: Option<usize>) {
-        self.message(message);
+        self.attach_message(&message.id);
+        self.publish_message(
+            message,
+            position.is_none() && !self.detached.replaying && !self.projecting_history,
+        );
         if let (Some(position), Some(snapshot)) = (position, &mut self.snapshot) {
             let message = snapshot.messages.pop().expect("moved message row");
             snapshot.messages.insert(position, message);
         }
     }
-    pub(super) fn message(&mut self, message: Message) {
+    fn attach_message(&mut self, id: &str) {
         if let Some(snapshot) = &mut self.snapshot {
-            snapshot.executions.attach(&message.id);
+            snapshot.executions.attach(id);
         }
-        self.publish_message(message);
+    }
+    pub(super) fn message(&mut self, message: Message) {
+        self.attach_message(&message.id);
+        self.publish_message(
+            message,
+            !self.detached.replaying && !self.projecting_history,
+        );
+    }
+    pub(super) fn historical_message(&mut self, message: Message) {
+        self.attach_message(&message.id);
+        self.publish_message(message, false);
     }
 
     /// A queued input can be visible before a runtime decides which execution
     /// consumes it. Publishing a receipt must not change that assignment.
-    pub(super) fn publish_message(&mut self, message: Message) {
+    pub(super) fn publish_message(&mut self, message: Message, live: bool) {
         if let Some(snapshot) = &mut self.snapshot {
             self.data.retain(DataOwner::Message(message.id.clone()));
             if message.role == MessageRole::User {
@@ -166,19 +180,11 @@ impl NativeSession {
             if self.sub_agents.len() > before {
                 self.data.retain(DataOwner::SubAgents);
             }
-            if let Some(old) = snapshot.messages.iter_mut().find(|m| m.id == message.id) {
-                let usage = old.turn_usage.take();
-                let timestamp = old.timestamp_unix_ms;
-                *old = message;
-                if old.timestamp_unix_ms.is_none() {
-                    old.timestamp_unix_ms = timestamp;
-                }
-                if old.turn_usage.is_none() {
-                    old.turn_usage = usage;
-                }
-            } else {
-                snapshot.messages.push(message);
-            }
+            Message::publish(
+                &mut snapshot.messages,
+                message,
+                live.then(crate::creation::unix_ms_now),
+            );
             if self.resumed_user.is_none() {
                 snapshot
                     .conversation
@@ -269,7 +275,32 @@ impl NativeSession {
                 id,
                 role: MessageRole::System,
                 timestamp_unix_ms: None,
+                timestamp_is_observed: false,
                 blocks: vec![MessageBlock::Notice { text: text.into() }],
+            });
+        }
+    }
+
+    pub fn runtime_failure(&mut self, failure: RuntimeFailureKind, detail: &str) {
+        if let Some(snapshot) = &mut self.snapshot {
+            let id = format!("failure-{}", snapshot.revision);
+            self.message(Message {
+                turn_settings: None,
+                turn_usage: None,
+                branch_point: None,
+                agent_source: None,
+                phase: None,
+                delivery: Default::default(),
+                completed: true,
+                id,
+                role: MessageRole::System,
+                timestamp_unix_ms: None,
+                timestamp_is_observed: false,
+                blocks: vec![MessageBlock::RuntimeFailure {
+                    failure,
+                    detail: detail.into(),
+                    retry: None,
+                }],
             });
         }
     }

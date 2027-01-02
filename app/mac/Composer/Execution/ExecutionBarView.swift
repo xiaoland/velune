@@ -227,10 +227,7 @@ import VeluneBindings
     private func showWho() {
         guard let window, let current = scopedInput(), canPresent(from: who) else { return }
         locationPopover.close()
-        // A tab can outlive the first catalog reply. Recheck an empty list once
-        // on opening, never from a render callback or on every keystroke.
-        if let context = current(), context.canSwitchModel, context.modelChoices.isEmpty,
-           let id = context.nextTurnAgentID, context.modelCatalog == nil || context.modelCatalog == .ready([]) {
+        if let context = current(), context.canSwitchModel, let id = context.nextTurnAgentID {
             context.store.loadModelCatalog(runtimeID: id, force: true)
         }
         let picker = modelPicker()

@@ -4,6 +4,10 @@ use crate::{
     ComposedTurn, ConversationOrganizationChange, ConversationReference, SendQueueOperation,
     SubmissionReceipt,
 };
+use velune_application_api::{
+    ComposerContextKey, ComposerInputContent, ComposerInputOperation,
+    ComposerSubmissionRegistration, ComposerSubmissionStatus,
+};
 use velune_conversation::InputAccess;
 
 fn open_server_queue(root: &TempRoot) -> ApplicationService {
@@ -31,7 +35,9 @@ elif op == "read":
     result = {"summary":summary(native),
         "history":{"nativeId":native,"title":{"source":"untitled"},"activeTurnStatus":"running" if running else None,
         "messages":[{"id":"cohub-user:external","role":"user","completed":True,"blocks":[
-            {"kind":"text","text":"[Cloud path](<" + str(root / "note.bin") + ">)"},{"kind":"file","path":str(root / "note.bin"),"bytes":3}]}],
+            {"kind":"text","text":"[Cloud path](<" + str(root / "note.bin") + ">)"},{"kind":"file","path":str(root / "note.bin"),"bytes":3}]}]
+            + ([{"id":"cohub-user:duplicate","role":"user","completed":True,"blocks":[
+                {"kind":"text","text":"Direct evidence unknown"}]}] if native == "space/idle" else []),
         "queuedMessages":[{"id":"cohub-queued:web","text":"Web follow-up","attachments":[],"steerAvailability":"available"}] if running else []}}
 elif op == "summary":
     native = request["nativeId"]
@@ -49,8 +55,11 @@ else:
 print(json.dumps(result))
 "#).unwrap();
     fs::write(root.join("cohub_rpc.mjs"), r#"
-import json, pathlib, sys, time
-def emit(record): print(json.dumps(record), flush=True)
+import json, pathlib, sys, time, threading
+emit_lock = threading.Lock()
+def emit(record):
+    with emit_lock:
+        print(json.dumps(record), flush=True)
 def queued(id, text, submission=None, pending_steer=False):
     return {"id":"cohub-queued:"+id,"submissionId":submission,"text":text,"attachments":[],
             "steerAvailability":"available","pendingSteer":pending_steer}
@@ -62,8 +71,8 @@ for raw in sys.stdin:
     data = {}
     if op == "init":
         native = call["nativeId"]
-        assert native in ["space/session", "space/other"]
-        assert call["seed"]["activeTurnStatus"] == "running"
+        assert native in ["space/session", "space/other", "space/idle"]
+        assert call["seed"]["activeTurnStatus"] == ("running" if native != "space/idle" else None)
         data = {"nativeId":native}
     elif op == "stage_files":
         files = [pathlib.Path(path) for path in call["files"]]
@@ -75,11 +84,16 @@ for raw in sys.stdin:
             continue
         data = [{"path":"/tmp/uploads/upload/entry/note.bin","size":3}]
     elif op == "send":
-        assert call["clientMessageId"] == "client-submission" and call["text"] == "App follow-up"
-        assert call["stagedFiles"] == [{"path":"/tmp/uploads/upload/entry/note.bin","size":3}]
-        queue.append(queued("app", "App follow-up", call["clientMessageId"]))
-        queue[-1]["attachments"] = [call["stagedFiles"][0]["path"]]
-        data = {"turnId":"app"}
+        if call["text"] == "Direct evidence unknown":
+            assert call["clientMessageId"].startswith("submission:")
+            pathlib.Path(__file__).with_name("direct-client-id").write_text(call["clientMessageId"])
+            data = {"turnId":"direct-evidence"}
+        else:
+            assert call["clientMessageId"] == "client-submission" and call["text"] == "App follow-up"
+            assert call["stagedFiles"] == [{"path":"/tmp/uploads/upload/entry/note.bin","size":3}]
+            queue.append(queued("app", "App follow-up", call["clientMessageId"]))
+            queue[-1]["attachments"] = [call["stagedFiles"][0]["path"]]
+            data = {"turnId":"app"}
     elif op == "steer_turn":
         assert call["turnId"] == "web" and not queue[0]["pendingSteer"]
         queue[0]["pendingSteer"] = True
@@ -107,13 +121,32 @@ for raw in sys.stdin:
         raise AssertionError(call)
     with pathlib.Path(__file__).with_name("commands").open("a") as log:
         log.write(native+" "+op+"\n")
+    direct_evidence = op == "send" and call["text"] == "Direct evidence unknown"
     update = {"nativeId":native,"title":"Cloud session","turnRunning":True,
-        "turnId":"external","activeTurnStatus":status,"queuedMessages":queue}
+        "turnId":"direct-evidence" if direct_evidence else "external",
+        "activeTurnStatus":status,"queuedMessages":queue}
+    if direct_evidence:
+        update["userMessage"] = {"id":"cohub-user:direct-evidence","role":"user","completed":True,
+            "blocks":[{"kind":"text","text":call["text"]}]}
+        update["messageIdentityConfirmations"] = [{"previousId":call["clientMessageId"],
+            "currentId":"cohub-user:direct-evidence"}]
     if op == "init":
         emit({"type":"event","event":"snapshot","snapshot":{**update,"messages":[],"executions":{"records":[]}}})
+    elif direct_evidence:
+        def publish_direct_evidence():
+            release = pathlib.Path(__file__).with_name("release-direct-evidence")
+            deadline = time.monotonic() + 10
+            while not release.exists() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            if release.exists():
+                emit({"type":"event","event":"stream_update","update":update})
+        threading.Thread(target=publish_direct_evidence, daemon=True).start()
     elif op != "shutdown":
         emit({"type":"event","event":"stream_update","update":update})
-    emit({"type":"response","id":call["id"],"ok":True,"data":data})
+    if direct_evidence:
+        emit({"type":"response","id":call["id"],"ok":False,"error":"Cohub 回执在写入后丢失"})
+    else:
+        emit({"type":"response","id":call["id"],"ok":True,"data":data})
     if op == "shutdown":
         break
 "#).unwrap();
@@ -278,6 +311,7 @@ fn cohub_queue_intent_controls_cold_history_and_keeps_cloud_work_on_close() {
     };
     let steer = |id: &str, text| {
         execute(Command::SteerTurn {
+            submission_id: None,
             runtime_id: "cloud".into(),
             conversation_id: id.into(),
             turn: turn(text),
@@ -510,6 +544,183 @@ fn cohub_queue_intent_controls_cold_history_and_keeps_cloud_work_on_close() {
             "space/other cancel",
         ]
     );
+}
+
+fn manage_composer(
+    app: &ApplicationService,
+    view: &ClientViewId,
+    operation: ComposerInputOperation,
+) -> velune_application_api::ComposerInputUpdate {
+    let Response::ManageComposerInputs(update) = app
+        .execute(view.clone(), Command::ManageComposerInputs { operation })
+        .unwrap()
+    else {
+        panic!("composer update")
+    };
+    update
+}
+
+fn register_cohub_submission(
+    app: &ApplicationService,
+    view: &ClientViewId,
+    conversation_id: &str,
+    text: &str,
+) -> String {
+    let Response::ReadComposerOwner(owner_id) = app
+        .execute(view.clone(), Command::ReadComposerOwner)
+        .unwrap()
+    else {
+        panic!("composer owner")
+    };
+    let context = ComposerContextKey::Conversation {
+        owner_id,
+        conversation_id: conversation_id.into(),
+    };
+    let content = ComposerInputContent {
+        text: text.into(),
+        attachments: vec![],
+    };
+    manage_composer(
+        app,
+        view,
+        ComposerInputOperation::Ensure {
+            context: context.clone(),
+            input_id: "00000000-0000-4000-8000-000000000201".into(),
+            seed: content.clone(),
+        },
+    );
+    let state = manage_composer(
+        app,
+        view,
+        ComposerInputOperation::Read {
+            since_revision: None,
+        },
+    )
+    .state
+    .unwrap();
+    let binding = state
+        .bindings
+        .iter()
+        .find(|binding| binding.context == context)
+        .unwrap();
+    let input = state
+        .inputs
+        .iter()
+        .find(|input| input.id == binding.input_id)
+        .unwrap();
+    manage_composer(
+        app,
+        view,
+        ComposerInputOperation::Save {
+            input_id: input.id.clone(),
+            expected_revision: Some(input.revision),
+            content: content.clone(),
+        },
+    );
+    let input_id = input.id.clone();
+    let state = manage_composer(
+        app,
+        view,
+        ComposerInputOperation::Read {
+            since_revision: None,
+        },
+    )
+    .state
+    .unwrap();
+    let revision = state
+        .inputs
+        .iter()
+        .find(|input| input.id == input_id)
+        .unwrap()
+        .revision;
+    let submission_id = velune_application_api::composer_submission_id(
+        "00000000-0000-4000-8000-000000000202".into(),
+    );
+    let registered = manage_composer(
+        app,
+        view,
+        ComposerInputOperation::RegisterSubmission {
+            registration: ComposerSubmissionRegistration {
+                submission_id: submission_id.clone(),
+                context,
+                input_id,
+                expected_revision: revision,
+                content,
+            },
+        },
+    );
+    assert_eq!(
+        registered.submission.unwrap().status,
+        ComposerSubmissionStatus::Registered
+    );
+    submission_id
+}
+
+#[test]
+fn cohub_direct_message_identity_settles_unknown_without_content_matching() {
+    let root = TempRoot::new("cohub-direct-submission-evidence");
+    let app = open_server_queue(&root);
+    let view = ClientViewId("cohub-queue-tab".into());
+    let execute = |command| app.execute(view.clone(), command);
+    let id = "cloud:space/idle";
+    let Response::OpenConversation(opened) = execute(Command::OpenConversation {
+        runtime_id: "cloud".into(),
+        conversation_id: id.into(),
+    })
+    .unwrap() else {
+        panic!("open idle Cohub session")
+    };
+    assert_eq!(opened.snapshot.unwrap().run_state, RunState::Idle);
+    let text = "Direct evidence unknown";
+    let submission = register_cohub_submission(&app, &view, id, text);
+    let error = execute(Command::SendTurn {
+        submission_id: Some(submission.clone()),
+        source_runtime_id: "cloud".into(),
+        conversation_id: id.into(),
+        target_runtime_id: "cloud".into(),
+        selection: None,
+        turn: ComposedTurn {
+            ignore_daily_limit: false,
+            text: text.into(),
+            effort: None,
+            permission_mode: None,
+            attachments: vec![],
+        },
+    })
+    .err()
+    .expect("the helper loses the direct send receipt after recording the input");
+    assert_eq!(error.class(), crate::FailureClass::OutcomeUnknown);
+    assert_eq!(
+        fs::read_to_string(root.join("direct-client-id")).unwrap(),
+        submission,
+        "direct Cohub sends must carry the composer submission ID, not an internal operation ID"
+    );
+    let status = |expected| {
+        let update = manage_composer(
+            &app,
+            &view,
+            ComposerInputOperation::QuerySubmission {
+                submission_id: submission.clone(),
+                original: None,
+            },
+        );
+        (update.submission.map(|receipt| receipt.status) == Some(expected)).then_some(())
+    };
+    until(|| status(ComposerSubmissionStatus::Unknown));
+    let home = root.to_path_buf();
+    let scans = crate::service::tracked_submission::submission_evidence_scan_count(&home);
+    app.session_waker.wake_by_ref();
+    until(|| {
+        (crate::service::tracked_submission::submission_evidence_scan_count(&home) > scans)
+            .then_some(())
+    });
+    assert!(
+        status(ComposerSubmissionStatus::Unknown).is_some(),
+        "an older message with identical text must not settle a different submission"
+    );
+    root.write("release-direct-evidence", b"");
+    until(|| status(ComposerSubmissionStatus::Accepted));
+    app.close(false).unwrap();
 }
 
 #[test]

@@ -67,11 +67,11 @@ enum QueuedDeliveryResolution { case retry, discard }
 
     private var next: NextTurn {
         let runtime = store.device.runtimeInstances.first { $0.id == runtimeID }
-        let catalog = store.modelCatalog(for: runtimeID)?.models
-        var target = resolveNextTurn(input: NextTurnInput(
+        let catalog = store.modelCatalog(for: runtimeID)?.planningObservation
+        var target = resolveObservedNextTurn(input: NextTurnInput(
             runtimeId: runtimeID, runtimeType: store.device.runtimeTypes.first { $0.id == runtime?.typeId },
-            providers: store.device.gateway.providers, catalog: catalog, kept: choice,
-            newConversation: .chosen(choice: TurnChoice()), routes: store.device.gateway.routes))
+            providers: store.device.gateway.providers, catalog: nil, kept: choice,
+            newConversation: .chosen(choice: TurnChoice()), routes: store.device.gateway.routes), observation: catalog)
         if !executionChanged { target.effectiveEffort = originalChoice.effort }
         return target
     }
@@ -124,7 +124,7 @@ enum QueuedDeliveryResolution { case retry, discard }
 
     private func retainedModelName(in target: NextTurn) -> String? {
         guard !executionChanged, let selection = originalChoice.model,
-              !target.models.contains(where: { $0.selection == selection }) else { return nil }
+              runtimeModelEntry(selection: selection, models: target.models) == nil else { return nil }
         switch selection {
         case .native(_, let modelID):
             return modelID

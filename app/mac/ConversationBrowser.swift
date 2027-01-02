@@ -88,26 +88,17 @@ struct ConversationBrowser {
     }
 
     static func orderable(_ key: ConversationGroupKey) -> Bool {
-        switch key { case .project, .runtime: true; case .pinned, .all, .status: false }
+        conversationGroupAllowsMove(group: key)
     }
     mutating func setGroupSort(_ value: GroupSort, shown: [ConversationGroupKey]) {
-        if value == .manual { groupOrder += shown.filter { Self.orderable($0) && !groupOrder.contains($0) } }
+        if value == .manual { groupOrder = conversationGroupOrderForManualSort(stored: groupOrder, shown: shown) }
         groupSort = value
     }
 
     mutating func move(_ key: ConversationGroupKey, before target: ConversationGroupKey?, shown: [ConversationGroupKey]) {
-        let shown = shown.filter(Self.orderable)
-        guard shown.contains(key), key != target else { return }
-        var moved = shown.filter { $0 != key }
-        moved.insert(key, at: target.flatMap { moved.firstIndex(of: $0) } ?? moved.count)
-        guard moved != shown else { return }
-        if groupSort == .manual {
-            let order = groupOrder + shown.filter { !groupOrder.contains($0) }
-            var next = moved.makeIterator()
-            groupOrder = order.map { shown.contains($0) ? next.next()! : $0 }
-        } else {
-            groupOrder = moved + groupOrder.filter { !shown.contains($0) }
-        }
+        guard let order = conversationGroupOrderAfterMove(stored: groupOrder, shown: shown, sortedManually: groupSort == .manual,
+                                                          moving: key, before: target) else { return }
+        groupOrder = order
         groupSort = .manual
     }
 

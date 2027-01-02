@@ -67,7 +67,9 @@ import app.velune.bindings.application.NewConversationChoice
 import app.velune.bindings.application.RuntimeModel
 import app.velune.bindings.application.SendQueueOperation
 import app.velune.bindings.application.TurnChoice
-import app.velune.bindings.application.resolveNextTurn
+import app.velune.bindings.application.resolveObservedNextTurn
+import app.velune.bindings.application.RuntimeModelReadMode
+import app.velune.bindings.application.runtimeModelEntry
 import app.velune.bindings.conversation.ModelSelection
 import app.velune.bindings.conversation.QueuedMessage
 import app.velune.bindings.conversation.QueuedMessageEditContext
@@ -166,24 +168,31 @@ internal fun ConversationQueueSheet(
             val differing = state.queue.messages.mapNotNull { it.editContext }.filter(state::queuedExecutionDiffers)
             val runtimes = differing.filter { context ->
                 state.execution.selectedRuntimeId != context.runtimeId ||
-                    state.execution.nextTurn?.models?.none { it.selection == context.selection } != false
+                    runtimeModelEntry(context.selection, state.execution.nextTurn?.models.orEmpty()) == null
             }.map { it.runtimeId }.distinct()
             val loadOptions by rememberUpdatedState(actions.executionOptions)
             val catalogs by produceState(emptyMap<String, List<RuntimeModel>>(), runtimes, state.conversation?.id) {
-                value = coroutineScope {
-                    runtimes.map { runtime ->
-                        async {
-                            val models = try {
-                                loadOptions(runtime).input.catalog.orEmpty()
-                            } catch (error: CancellationException) {
-                                throw error
-                            } catch (_: Exception) {
-                                emptyList()
+                var observations = emptyMap<String, HistoryEditOptions>()
+                suspend fun read(mode: RuntimeModelReadMode) {
+                    val previous = observations
+                    observations = coroutineScope {
+                        runtimes.map { runtime ->
+                            async {
+                                val options = try {
+                                    previous[runtime]?.let { actions.refreshCatalog(it, mode) } ?: loadOptions(runtime)
+                                } catch (error: CancellationException) {
+                                    throw error
+                                } catch (_: Exception) {
+                                    previous[runtime]
+                                }
+                                options?.let { runtime to it }
                             }
-                            runtime to models
-                        }
-                    }.map { it.await() }.toMap()
+                        }.mapNotNull { it.await() }.toMap()
+                    }
+                    value = observations.mapValues { it.value.observation?.lastGood?.models.orEmpty() }
                 }
+                read(RuntimeModelReadMode.AUTOMATIC)
+                actions.catalogChanges.collect { read(RuntimeModelReadMode.OBSERVE) }
             }
             val queue = state.queue
             val messageOrder = queue.messages.map { it.id }
@@ -282,7 +291,7 @@ private fun QueuedMessage.firstLine() = text.lineSequence().firstOrNull { it.isN
     ?: attachments.firstOrNull()?.let(::lastPathComponent) ?: L10n.text("排队消息")
 
 private fun QueuedMessageEditContext.displayModel(models: List<RuntimeModel>): String =
-    models.firstOrNull { if (selection == null) it.isDefault else it.selection == selection }
+    (if (selection == null) models.firstOrNull { it.isDefault } else runtimeModelEntry(selection, models))
         ?.name?.let(::compactModelName)
         ?: when (val model = selection) {
             is ModelSelection.Native -> compactModelName(model.modelId)
@@ -422,11 +431,11 @@ private fun QueuedMessageEditor(
     val openAfterKeyboard = rememberOpenAfterKeyboardDismissal()
     val copy = rememberCopy()
     val loaded = options?.input?.takeIf { it.runtimeId == activeRuntime }
-    val next = remember(loaded, choice) {
+    val next = remember(options, loaded, choice) {
         loaded?.let {
-            resolveNextTurn(it.copy(
+            resolveObservedNextTurn(it.copy(
                 kept = choice, runtimeChoices = null, newConversation = NewConversationChoice.Chosen(choice),
-            ))
+            ), options?.planningObservation)
         }
     }
     val agent = listing.harnessLabels[activeRuntime]
@@ -444,14 +453,17 @@ private fun QueuedMessageEditor(
         (text.isNotBlank() || retained.isNotEmpty() || added.isNotEmpty()) &&
         (!changedExecution || next?.canStart == true)
     LaunchedEffect(activeRuntime, attempt) {
-        options = null
         configFailure = null
         try {
-            options = actions.executionOptions(activeRuntime)
+            options = options?.takeIf { it.input.runtimeId == activeRuntime }?.let { actions.refreshCatalog(it, RuntimeModelReadMode.REFRESH) } ?: actions.executionOptions(activeRuntime)
         } catch (error: CancellationException) {
             throw error
         } catch (error: Exception) {
             configFailure = error.describe()
+        }
+        actions.catalogChanges.collect {
+            val current = options?.takeIf { it.input.runtimeId == activeRuntime } ?: return@collect
+            options = actions.refreshCatalog(current, RuntimeModelReadMode.OBSERVE)
         }
     }
     val editorScroll = rememberScrollState()
@@ -464,7 +476,8 @@ private fun QueuedMessageEditor(
                 next = next,
                 locked = busyOrOffline,
                 loading = loaded == null && configFailure == null,
-                catalogFailure = configFailure,
+                catalogFailure = configFailure ?: options?.catalogReadFailure,
+                observation = options?.observation,
                 providers = loaded?.providers.orEmpty(),
             ),
             listing,

@@ -109,9 +109,15 @@ else
   cargo_started=true
   rust_cache_status="$cache_status"
   write_rust_receipt
-  cargo build --locked --profile "$profile" -p velune-bindings --lib -p velune-mcp --bin velune --features velune-mcp/stdio
-  native_library="target/$native_configuration/libvelune_bindings.dylib"
-  helper_source="target/$native_configuration/velune"
+  if [[ "${VELUNE_APPLE_REMOTE_BUILD:-}" == 1 && -n "${VELUNE_APPLE_REMOTE_HOST:-}" ]]; then
+    python3 -B scripts/remote_apple.py macos
+    native_library="build-output/apple-native/linked/libvelune_bindings.dylib"
+    helper_source="build-output/apple-native/linked/velune"
+  else
+    cargo build --locked --profile "$profile" -p velune-bindings --lib -p velune-mcp --bin velune --features velune-mcp/stdio
+    native_library="target/$native_configuration/libvelune_bindings.dylib"
+    helper_source="target/$native_configuration/velune"
+  fi
 fi
 [[ -f "$native_library" && -x "$helper_source" ]] || { echo 'Rust 原生产物不完整' >&2; exit 1; }
 # Keep the helper from the selected native artifacts before later build steps can replace target/.
@@ -119,7 +125,7 @@ python3 scripts/build-support.py copy "$helper_source" "$app/Contents/Helpers/ve
 if [[ "$cache_status" == hit ]]; then
   [[ -f "$cache_licenses" ]] || { echo '缓存的 Rust 许可清单不完整' >&2; exit 1; }
   python3 scripts/build-support.py copy "$cache_licenses" "$licenses"
-else
+elif [[ "${VELUNE_APPLE_REMOTE_BUILD:-}" != 1 || -z "${VELUNE_APPLE_REMOTE_HOST:-}" ]]; then
   python3 -I scripts/android-licenses.py local-runtime,remote "$licenses" "$(rustc -vV | awk '/^host:/ {print $2}')"
 fi
 end_stage
@@ -269,7 +275,7 @@ plist['CFBundleGetInfoString']=version
 sys.stdout.buffer.write(plistlib.dumps(plist))
 PY
 python3 - "$profile" "$purpose" "$app/Contents/Info.plist" "$product_version" "$hapi_tunwg" "$swiftpm_version" <<'PY' | python3 scripts/build-support.py write "$resources/build-manifest.json"
-import hashlib,json,platform,plistlib,re,subprocess,sys
+import hashlib,json,os,platform,plistlib,re,subprocess,sys
 from pathlib import Path
 def cmd(*args): return subprocess.check_output(args,text=True).strip()
 profile,purpose=sys.argv[1:3]
@@ -279,6 +285,11 @@ provenance=json.loads(cmd('python3','scripts/build-support.py','source-provenanc
 schema=int(re.search(r'const CURRENT_SCHEMA_VERSION: u32 = (\d+);', Path('packages/application/src/repository.rs').read_text()).group(1))
 manifest={'source_commit':provenance['source_commit'],'dirty':provenance['dirty'],'lock_sha256':hashlib.sha256(Path('Cargo.lock').read_bytes()).hexdigest(),'bindings_version':'0.1.0','uniffi_version':'0.32.2','ui_version':version,'simulation':False,'control_transport':'uniffi','language_contract':'typed','config_schema_version':schema,'supported_modes':['conversation_projection','llm_gateway','runtime_instances','synthetic_preview'],'native_verified':False,'rust':cmd('rustc','--version'),'swift':cmd('xcrun','swiftc','--version'),'xcode':cmd('xcodebuild','-version'),'architecture':platform.machine(),'macos':platform.mac_ver()[0],'build_command':f'bash scripts/build-macos.sh --profile {profile} --purpose {purpose}','profile':profile,'purpose':purpose,'execution_context':context}
 manifest['go']=cmd('go','version')
+if os.environ.get('VELUNE_APPLE_REMOTE_BUILD') == '1' and os.environ.get('VELUNE_APPLE_REMOTE_IDENTITY'):
+    native_toolchain=json.loads(os.environ['VELUNE_APPLE_REMOTE_IDENTITY'])
+    manifest['native_toolchain']=native_toolchain
+    manifest['rust']=native_toolchain['rust_go'].splitlines()[0]
+    manifest['go']=native_toolchain['rust_go'].splitlines()[-1]
 manifest['swiftpm']=sys.argv[6]
 manifest['xurl_revision']=Path('build-output/runtime-support/xurl/REVISION').read_text().strip()
 manifest['hapi_tunwg_revision']=Path(sys.argv[5]).parent.name

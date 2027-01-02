@@ -36,9 +36,12 @@ internal fun RetainedDraftSheet(
             LazyColumn(Modifier.weight(1f, fill = false).padding(bottom = 16.dp)) {
                 items(state.composer.drafts, key = { it.inputId }) { draft ->
                     val detail = listOfNotNull(
-                        if (draft.source == ComposerDraftSource.CODEX) L10n.text("来自 Codex 的草稿") else L10n.text("搁置草稿"),
-                        draft.conversationTitle,
-                        L10n.text("上次发送结果待确认。再次发送前，请先查看会话记录。").takeIf { state.composer.retainedInputs.any { record -> record.inputId == draft.inputId && record.outcomeUnknown } },
+                        when (draft.source) {
+                            ComposerDraftSource.CODEX -> L10n.text("来自 Codex 的草稿")
+                            ComposerDraftSource.RETAINED -> L10n.text("搁置草稿")
+                            ComposerDraftSource.SUBMISSION_UNKNOWN -> L10n.text("发送结果未知")
+                        },
+                        L10n.text("上次发送结果待确认。再次发送前，请先查看会话记录。").takeIf { draft.source == ComposerDraftSource.SUBMISSION_UNKNOWN },
                         draft.updatedAtUnixMs.takeIf { it > 0 }?.let { DateFormat.getDateTimeInstance().format(Date(it)) },
                     ).joinToString(L10n.text("，"))
                     ListItem(

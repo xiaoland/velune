@@ -69,17 +69,6 @@ def enabled(ancestors, terminal=None):
     return not (controlling_terminal() if terminal is None else terminal)
 
 
-BANNED = 75
-
-
-def agent_build_banned(label):
-    """Ask the same script the installed cargo, Swift and Gradle entries ask; it prints the reason."""
-    if platform.system() != "Darwin" or os.environ.get("VELUNE_ADMISSION_DIR"):
-        return False  # isolated admission fixtures run stand-in commands
-    ban = SCRIPT.with_name("local-build-ban")
-    return ban.is_file() and subprocess.run([sys.executable, "-B", str(ban), label]).returncode == BANNED
-
-
 def lock_path():
     if path := os.environ.get("VELUNE_BUILD_LOCK_PATH"):
         path = Path(path)

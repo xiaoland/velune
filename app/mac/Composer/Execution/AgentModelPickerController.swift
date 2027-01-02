@@ -103,13 +103,12 @@ import VeluneBindings
         effort.setAccessibilityValue(context.displayedEffort)
         if !context.executionChoicesEditable {
             effort.toolTip = readOnly(context)
-        } else if context.reasoningEffortOptions.isEmpty {
-            effort.toolTip = context.store.effortPreparationIssue(for: context.nextTurn) ?? L10n.text("此模型暂无可选推理档位")
         } else {
-            effort.toolTip = L10n.text("选择推理强度")
+            effort.toolTip = context.nextTurn?.effortObservationCaption
+                ?? context.store.effortPreparationIssue(for: context.nextTurn) ?? L10n.text("选择推理强度")
         }
         effort.setAccessibilityHelp(effort.toolTip)
-        effort.isEnabled = context.executionChoicesEditable && !context.reasoningEffortOptions.isEmpty
+        effort.isEnabled = context.executionChoicesEditable && (!context.reasoningEffortOptions.isEmpty || context.nextTurn?.choice.effort != nil)
         let mode = context.effectivePermissionMode
         permission.title = mode?.localizedLabel ?? L10n.text("权限模式")
         permission.setAccessibilityValue(mode?.localizedLabel)
@@ -156,7 +155,7 @@ import VeluneBindings
     private func renderList(resetScroll: Bool = false) {
         guard let context = input?() else { return }
         let catalog = context.modelCatalog
-        let visibleModels = context.modelChoices
+        let visibleModels = catalog?.models == nil ? [] : context.modelChoices
         let selected = context.chosenModel
         let next = context.nextTurn
         let inherited = next?.hasCurrent == true
@@ -168,8 +167,13 @@ import VeluneBindings
             enabled: context.canSwitchModel && context.store.loadedParentConversationID == nil,
             checked: context.chosenModel == nil
         )]
-        if let retained = context.retainedQueueModelName, context.chosenModelUnavailable {
+        if let retained = context.retainedQueueModelName {
             defaults.append(.init(id: Choice.recorded, title: retained + L10n.text("（原配置）"), detail: L10n.text("保存时保留原配置"), enabled: false, checked: true))
+        }
+        if let selected, !context.chosenModelUnavailable, context.retainedQueueModelName == nil,
+           runtimeModelEntry(selection: selected, models: visibleModels) == nil {
+            defaults.append(.init(id: Choice.recorded, title: next?.modelName ?? L10n.text("所选模型"),
+                                  detail: L10n.text("已选模型，尚未确认"), enabled: false, checked: true))
         }
         let gateway = context.store.device.gateway
         let providers = Dictionary(gateway.providers.flatMap { provider in
@@ -248,26 +252,15 @@ import VeluneBindings
                 rows.append(row)
             }
         }
-        if context.store.manualModelReloadPhase == .reading {
-            notice(.catalog, L10n.text("正在读取代理的模型…"))
-        } else if context.store.manualModelReloadPhase == .done && !visibleModels.isEmpty {
-            notice(.catalog, L10n.text("已刷新"))
-        } else if let error = catalog?.failure {
-            notice(.catalog, L10n.text("无法读取代理的模型：{value}", error),
-                   retry: context.canSwitchModel ? L10n.text("重新读取模型") : nil)
-        } else if catalog?.isLoading == true {
-            notice(.catalog, L10n.text("正在读取代理的模型…"))
-        } else if let note = catalog?.staleNote {
-            notice(.catalog, note, retry: context.canSwitchModel ? L10n.text("重新读取模型") : nil)
-        } else if visibleModels.isEmpty && context.canSwitchModel && query.isEmpty {
-            notice(.catalog, L10n.text("代理未提供可选模型。"), retry: L10n.text("重新读取模型"))
+        if let caption = (catalog ?? .unread).caption {
+            notice(.catalog, caption, retry: context.canSwitchModel && catalog?.isLoading != true ? L10n.text("重新读取模型") : nil)
         }
         appendGroup(L10n.text("代理原生"), native)
         appendGroup(L10n.text("Velune 管理"), managed)
         if acceptsNativeID(query, context: context) && !rows.contains(where: { $0.kind == .choice }) {
             rows.append(.init(id: Choice.nativeID(query), title: query, detail: L10n.text("按模型 ID 选择"), enabled: true, checked: false))
         }
-        if !rows.contains(where: { $0.kind == .choice }) && catalog?.isLoading != true && catalog?.failure == nil {
+        if !rows.contains(where: { $0.kind == .choice }) && catalog?.models != nil && catalog?.isLoading != true && catalog?.failure == nil && !query.isEmpty {
             notice(.noMatches, L10n.text("没有匹配的模型。"))
         }
         list.replace(rows, resetScroll: resetScroll)
@@ -324,14 +317,20 @@ import VeluneBindings
 
     private func effortMenu() -> NSMenu? {
         guard let currentInput = input, let context = currentInput(), context.executionChoicesEditable,
-              !context.reasoningEffortOptions.isEmpty else { return nil }
+              !context.reasoningEffortOptions.isEmpty || context.nextTurn?.choice.effort != nil else { return nil }
         let menu = ExecutionMenuItem.menu()
         let model = context.nextTurnModel
+        if context.nextTurn?.choice.effort != nil {
+            menu.addItem(ExecutionMenuItem(L10n.text("沿用会话 / 代理默认"), checked: false, enabled: true) { [weak self] in
+                guard let current = currentInput(), current.executionChoicesEditable, current.nextTurnModel == model else { return }
+                current.selectEffort(nil)
+                self?.finishSelection?()
+            })
+        }
         for level in context.reasoningEffortOptions {
             menu.addItem(ExecutionMenuItem(level, checked: level == context.displayedEffort,
                                            enabled: context.executionChoicesEditable) { [weak self] in
-                guard let current = currentInput(), current.executionChoicesEditable, current.nextTurnModel == model,
-                      current.reasoningEffortOptions.contains(level) else { return }
+                guard let current = currentInput(), current.executionChoicesEditable, current.nextTurnModel == model else { return }
                 current.selectEffort(level)
                 self?.finishSelection?()
             })

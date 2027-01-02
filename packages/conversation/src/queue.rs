@@ -135,6 +135,10 @@ pub struct ContextPreparation {
     pub is_dispatching: bool,
     pub can_edit_message: bool,
     pub can_retry_summary: bool,
+    /// Why the last preparation attempt failed; absent while running or after a cancellation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[uniffi(default = None)]
+    pub failure: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, uniffi::Enum)]

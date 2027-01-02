@@ -116,6 +116,7 @@ fn history(core: &mut CoreRuntime, gateway: bool) {
         role: MessageRole::User,
         completed: true,
         timestamp_unix_ms: None,
+        timestamp_is_observed: false,
         blocks: vec![MessageBlock::Text {
             text: "synthetic".into(),
         }],
@@ -596,7 +597,7 @@ fn same_account_edited_resend_and_fork_use_original_provider() {
                 managed("target")
             });
             let result = core
-                .edit_message_with_revision(
+                .edit_message_for_test(
                     "codex",
                     CONVERSATION,
                     &user.id,
@@ -629,6 +630,35 @@ fn same_account_edited_resend_and_fork_use_original_provider() {
             assert_eq!(prompts[0]["threadId"], target.split_once(':').unwrap().1);
             assert_eq!(prompts[0]["model"], "model-b");
             app.close_stopping_work().unwrap();
+        }
+    }
+}
+
+#[test]
+fn handoff_summary_admits_the_same_subscription_account_and_preserves_thread_provider() {
+    for same_account in [true, false] {
+        let root = TempRoot::new("handoff-summary-account");
+        let (mut app, runtime) = account_fixture(&root, same_account);
+        history(&mut app.runtime, false);
+        let expected: &[&str] = if same_account {
+            &["original", "target"]
+        } else {
+            &[]
+        };
+        await_account_keys(&app.runtime, &runtime, expected);
+        let selected = app.runtime.handoff_summary_native_model(
+            &runtime,
+            CONVERSATION,
+            "openai",
+            &managed("target"),
+            true,
+        );
+        if same_account {
+            let model = selected.expect("the subscription uses the source thread account");
+            assert_eq!(model.provider_id.as_deref(), Some("openai"));
+            assert_eq!(model.id, "model-b");
+        } else {
+            assert!(selected.is_none());
         }
     }
 }

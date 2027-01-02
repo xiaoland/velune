@@ -654,7 +654,11 @@ class BuildSupportChecks(BuildSupportFixture):
         args = argparse.Namespace(platform='macos', profile='dev', purpose='development', reuse_macos_build=True)
 
         selected_signer = {'VELUNE_MACOS_SIGNING_SELECTOR': 'A' * 40}
-        with patch.object(macos_build.sys, 'platform', 'darwin'), \
+        # A fixture inside a checkout must ignore the enclosing checkout's Cargo config.
+        external_configs = {parent / '.cargo' / name for parent in root.parents for name in ('config', 'config.toml')}
+        exists = Path.exists
+        with patch.object(Path, 'exists', lambda path: path not in external_configs and exists(path)), \
+                patch.object(macos_build.sys, 'platform', 'darwin'), \
                 patch.object(macos_build.Path, 'home', return_value=root), \
                 patch.object(macos_build, 'is_git_checkout', return_value=True), \
                 patch.object(macos_build, 'source_provenance', return_value={'source_commit': 'same'}), \
@@ -664,6 +668,12 @@ class BuildSupportChecks(BuildSupportFixture):
             self.assertIsNotNone(baseline)
             rotated = dict(selected_signer, VELUNE_MACOS_SIGNING_SELECTOR='B' * 40)
             self.assertNotEqual(baseline, macos_build.macos_build_inputs(root, args, rotated))
+            # Admission adds this directory; counting it made every pre-admission app reuse miss.
+            gate = str(Path(macos_build.__file__).resolve().parent / 'admission-bin')
+            before = macos_build.macos_build_inputs(root, args, dict(selected_signer, PATH=os.environ['PATH']))
+            self.assertIsNotNone(before)
+            self.assertEqual(before, macos_build.macos_build_inputs(
+                root, args, dict(selected_signer, PATH=gate + os.pathsep + os.environ['PATH'])))
             goroot = root / 'go-default'
             (goroot / 'bin').mkdir(parents=True)
             (goroot / 'bin/go').touch(mode=0o700)

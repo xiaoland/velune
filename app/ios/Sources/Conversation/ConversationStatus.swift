@@ -35,8 +35,7 @@ struct ConversationStatus: Equatable {
         let connection = model.snapshot?.followUp.guestConnectionLost == true
             ? L10n.text("与客机的连接已断开。客机可能仍在执行。") : connection
         recovery = model.runtimeRecovery
-        // A catalog failure belongs to the composer, which offers the retry.
-        let shown = model.failure == model.composer.catalog.catalogFailure ? nil : model.failure
+        let shown = model.observationFailure ?? model.failure
         let hide = dismissed == Notice(connection: connection, failure: shown)
         self.connection = hide ? nil : connection
         failure = hide ? nil : shown

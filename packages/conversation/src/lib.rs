@@ -5,7 +5,9 @@ pub mod bytes;
 pub mod resources;
 pub use background::*;
 mod runtime_kind;
-pub use runtime_kind::{NativeModelProvider, RuntimeKind};
+pub use runtime_kind::{
+    CLAUDE_EFFORT_LEVELS, NativeModelProvider, PI_THINKING_LEVELS, RuntimeKind,
+};
 
 pub mod model_variant;
 
@@ -28,6 +30,8 @@ mod queue;
 pub use queue::*;
 mod message;
 pub use message::*;
+mod failure_text;
+pub use failure_text::*;
 mod sub_agent_live;
 pub use sub_agent_live::*;
 mod settings;

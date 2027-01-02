@@ -1,5 +1,6 @@
 package app.velune.android
 
+import app.velune.bindings.application.ConversationObservation
 import app.velune.bindings.conversation.EditableMessage
 import app.velune.bindings.conversation.TranscriptLive
 
@@ -22,6 +23,8 @@ data class TranscriptState(
     val canFork: Boolean = false,
     val failure: String? = null,
     val readPending: Boolean = false,
+    val observationCursor: ULong = 0uL,
+    val observationFailure: String? = null,
     val disconnected: Boolean = false,
     val historyPaging: HistoryPagingState? = null,
     val payloadRequests: Map<String, PayloadRequest> = emptyMap(),
@@ -33,6 +36,13 @@ data class TranscriptState(
             else payloadRequests + (messageId to request.copy(failure = failure))
         return copy(payloadRequests = remaining)
     }
+
+    internal fun withObservation(observation: ConversationObservation) = copy(
+        observationCursor = observation.cursor,
+        observationFailure = observation.failure?.let {
+            L10n.text("会话内容可能过期") + "\n" + L10n.diagnostic(it.message)
+        },
+    )
 
     internal fun readSucceeded() = copy(failure = null, readPending = false, disconnected = false, accessBlock = null)
 

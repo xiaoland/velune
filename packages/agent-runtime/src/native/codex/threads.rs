@@ -246,9 +246,10 @@ impl NativeSession {
                 {
                     return Err(Error::new("无法确认这条消息之前的 Codex 轮次"));
                 }
-                let result = self.rpc.request(
+                let result = self.rpc.request_classified(
                     "thread/revert",
                     &json!({"threadId": thread, "beforeTurnId": turn}),
+                    rewind_failure_code,
                 )?;
                 self.codex.rollout_path = result["thread"]["path"].as_str().map(str::to_owned);
                 self.truncate_snapshot(index);
@@ -303,7 +304,9 @@ impl NativeSession {
         options["excludeTurns"] = json!(true);
         let result = self
             .rpc
-            .request_classified("thread/fork", &options, |_| Some("fork_rejected"))
+            .request_classified("thread/fork", &options, |error| {
+                rewind_failure_code(error).map(|_| "fork_rejected")
+            })
             .map_err(|error| {
                 if error.code() == "fork_rejected" {
                     error
@@ -360,9 +363,27 @@ pub(super) fn resume_failure_code(error: &Value, id: &str) -> Option<&'static st
         .then_some("config_invalid")
 }
 
+/// 请求在校验阶段被拒绝时，原会话没有改动。内部错误可能发生在写入之后，保持未分类。
+fn rewind_failure_code(error: &Value) -> Option<&'static str> {
+    matches!(error["code"].as_i64(), Some(-32602..=-32600)).then_some("rewind_rejected")
+}
+
 #[cfg(test)]
 mod resume_failure_tests {
     use super::*;
+
+    #[test]
+    fn only_rejected_rewinds_establish_an_unchanged_conversation() {
+        for code in [-32600, -32601, -32602] {
+            let error = Error::with_code(
+                "refused",
+                rewind_failure_code(&json!({"code": code})).unwrap(),
+            );
+            assert!(error.rewind_safe_to_rebuild(), "{code}");
+        }
+        assert_eq!(rewind_failure_code(&json!({"code": -32603})), None);
+        assert_eq!(rewind_failure_code(&json!({})), None);
+    }
 
     #[test]
     fn resume_rejections_are_told_apart_by_cause() {

@@ -80,6 +80,9 @@ pub(super) fn is_presentation(command: &Command) -> bool {
 }
 
 pub(super) fn writes_composer(command: &Command) -> bool {
+    if super::tracked_submission::tracked_id(command).is_some() {
+        return true;
+    }
     match command {
         Command::ManageComposerInputs { operation } => {
             !matches!(operation, ComposerInputOperation::Read { .. })
@@ -122,7 +125,7 @@ impl Owner {
         }
         let context = self.application.composer.deleted_context(conversation_id);
         self.storage.composer_pending = true;
-        let write = self.application.composer.prepare_forget(context);
+        let write = self.application.composer.prepare_forget(context, true);
         self.schedule_storage(write, move |owner, cleanup| {
             match cleanup {
                 Ok(next) => owner.application.composer.install_cleanup(next),
@@ -153,7 +156,7 @@ impl Owner {
     ) {
         let remote = delivery.context.is_some();
         self.storage.composer_pending = true;
-        let write = self.application.composer.prepare_forget(context);
+        let write = self.application.composer.prepare_forget(context, false);
         self.schedule_storage(
             move || {
                 let next = write()?;
@@ -182,6 +185,7 @@ impl Owner {
         // Execution replies held behind the composer write can now settle.
         self.finish_execution_commands();
         self.resume_user_intents();
+        self.observe_submission_queue(false);
         self.signal(crate::local::OwnerEvent::Changes);
     }
 

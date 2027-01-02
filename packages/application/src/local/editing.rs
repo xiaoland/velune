@@ -11,6 +11,10 @@ mod native_edit;
 pub(super) use native_edit::EditCompletion;
 pub(crate) use native_edit::{EditRead, LoadedEditRead};
 mod pi_async;
+mod planning;
+#[cfg(test)]
+use planning::verify_execution_fork;
+use planning::{HistoryOperation, HistoryOperationPlan, NativeHistoryPoint};
 mod sources;
 pub(crate) use sources::LoadedEditSources;
 mod translation;
@@ -21,11 +25,9 @@ use crate::conversation::{
 };
 use crate::local::model_selection::TurnOptions;
 use baseline::{EditRevision, edit_history_changed, native_edit_message, same_edit_history};
-#[cfg(all(test, unix))]
-use fork::codex_fork_point;
+use fork::fork_source_changed;
 #[cfg(test)]
 use fork::fork_title;
-use fork::{ForkBoundary, fork_source_changed};
 pub(super) use pi_async::{PiControl, PiEdit, PiEditIoValue, PiSubmission};
 use velune_agent_runtime::creation::{DataRetention, Retained};
 
@@ -40,6 +42,7 @@ pub(super) struct InPlaceEdit {
     message_id: String,
     prompt: EditPrompt,
     cancellation: Option<ProbeCancellation>,
+    plan: HistoryOperationPlan,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -47,11 +50,6 @@ enum Branching {
     Codex,
     Claude,
     Pi,
-}
-
-struct EditingChoice {
-    public: EditableMessage,
-    native: bool,
 }
 
 impl Branching {
@@ -132,93 +130,6 @@ fn claude_fork_user_index(
     .then_some(ordinal)
 }
 
-fn verify_execution_fork(
-    current: &ConversationSnapshot,
-    message_id: &str,
-    fresh: &ConversationSnapshot,
-    selected: &str,
-    users: &[&Message],
-    branching: Branching,
-) -> Result<(), RuntimeError> {
-    let (from, to) = match branching {
-        Branching::Codex => {
-            let end = CodexForkPoints::new(current)
-                .through(message_id)
-                .ok_or_else(fork_source_changed)?;
-            if CodexForkPoints::new(fresh).through(selected) != Some(end) {
-                return Err(fork_source_changed());
-            }
-            (
-                current
-                    .executions
-                    .record(message_id)
-                    .ok_or_else(fork_source_changed)?,
-                fresh
-                    .executions
-                    .record(selected)
-                    .ok_or_else(fork_source_changed)?,
-            )
-        }
-        Branching::Claude | Branching::Pi => {
-            let shown = current.execution_ends();
-            let read = fresh.execution_ends();
-            let from = shown
-                .get(message_id)
-                .ok_or_else(fork_source_changed)?
-                .record;
-            let to = read.get(selected).ok_or_else(fork_source_changed)?.record;
-            if (branching == Branching::Pi && from.replay_through.is_none())
-                || from
-                    .replay_through
-                    .as_ref()
-                    .is_some_and(|anchor| Some(anchor) != to.replay_through.as_ref())
-            {
-                return Err(fork_source_changed());
-            }
-            (from, to)
-        }
-    };
-    // The same selected input can survive a change to an earlier member
-    // of this execution. Verify every consumed input, in the order shown.
-    let shown: std::collections::HashSet<_> = from.message_ids.iter().collect();
-    let read: std::collections::HashSet<_> = to.message_ids.iter().collect();
-    let mut consumed = users
-        .iter()
-        .enumerate()
-        .filter(|(_, native)| read.contains(&native.id));
-    let namespace = message_id
-        .strip_suffix(selected)
-        .filter(|s| s.starts_with("segment-"));
-    for (ordinal, expected) in current
-        .messages
-        .iter()
-        .filter(|m| m.role == MessageRole::User)
-        .enumerate()
-        .filter(|(_, m)| shown.contains(&m.id))
-    {
-        let (index, native) = consumed.next().ok_or_else(fork_source_changed)?;
-        let matches = match namespace {
-            Some(prefix) => {
-                expected.id.strip_prefix(prefix) == Some(native.id.as_str())
-                    && expected
-                        .input_content_evidence()
-                        .matches(&native.input_content_evidence(), true)
-            }
-            None if branching == Branching::Claude && expected.id != native.id => {
-                claude_fork_user_index(current, users, ordinal, expected) == Some(index)
-            }
-            None => expected.id == native.id && expected.same_input_content(native),
-        };
-        if !matches {
-            return Err(fork_source_changed());
-        }
-    }
-    if consumed.next().is_some() {
-        return Err(fork_source_changed());
-    }
-    Ok(())
-}
-
 pub(super) fn segment_message_id(message_id: &str, segment_count: usize) -> Option<(usize, &str)> {
     let rest = message_id.strip_prefix("segment-")?;
     let (index, id) = rest.split_once(':')?;
@@ -252,17 +163,31 @@ impl CoreRuntime {
         &self,
         snapshot: &ConversationSnapshot,
     ) -> Vec<EditableMessage> {
-        if self.edit_unavailable_reason(snapshot).is_some() {
-            return Vec::new();
-        }
         let following_turns = following_edit_turns(snapshot);
-        self.editing_choices(snapshot)
-            .into_iter()
-            .map(|mut choice| {
-                choice.public.following_turns = following_turns
-                    .get(choice.public.message_id.as_str())
-                    .copied();
-                choice.public
+        let revision = self.edit_revision(snapshot);
+        let deletion = self.deletion_plan(snapshot);
+        let edits = self.edit_planning(snapshot);
+        snapshot
+            .messages
+            .iter()
+            .filter(|m| m.role == MessageRole::User)
+            .filter_map(|message| {
+                let id = &message.id;
+                let fork = edits.operation(id, EditPlacement::Fork, None);
+                let in_place = edits.operation(id, EditPlacement::InPlace, None);
+                if fork.target().is_err() && in_place.target().is_err() {
+                    return None;
+                }
+                let delete_only = deletion.operation(id, false).target().is_ok();
+                let delete_following = deletion.operation(id, true).target().is_ok();
+                Some(EditableMessage {
+                    message_id: id.clone(),
+                    in_place: in_place.target().is_ok(),
+                    delete_only,
+                    delete_following,
+                    revision: revision.clone(),
+                    following_turns: following_turns.get(id.as_str()).copied(),
+                })
             })
             .collect()
     }
@@ -271,16 +196,19 @@ impl CoreRuntime {
         &self,
         snapshot: &ConversationSnapshot,
     ) -> Option<String> {
+        self.history_edit_unavailable(snapshot)
+            .map(|failure| failure.message.clone())
+    }
+
+    fn history_edit_unavailable(&self, snapshot: &ConversationSnapshot) -> Option<crate::Failure> {
         if snapshot.conversation.parent_conversation_id.is_some() {
-            Some("子代理会话仅供查看".into())
+            Some(RuntimeError::invalid("子代理会话仅供查看").into())
         } else if self.has_cohub_history(snapshot) {
-            Some("此会话包含 Cohub 历史，无法编辑消息".into())
+            Some(RuntimeError::invalid("此会话包含 Cohub 历史，不能编辑消息").into())
         } else if snapshot.messages.iter().any(continuation::is_segment_gap) {
-            Some("会话历史暂时无法完整读取，无法确认消息编辑状态".into())
+            Some(RuntimeError::invalid("会话历史暂时无法完整读取，无法确认消息编辑状态").into())
         } else {
-            self.check_handoff_input(snapshot)
-                .err()
-                .map(|error| error.to_string())
+            self.check_handoff_input(snapshot).err().map(Into::into)
         }
     }
 
@@ -290,60 +218,7 @@ impl CoreRuntime {
             &snapshot.context_runtime_id,
         ]
         .into_iter()
-        .any(|id| {
-            self.resolve_runtime_address(id)
-                .configured_instance()
-                .is_ok_and(|runtime| runtime.type_id == RuntimeKind::Cohub)
-        })
-    }
-
-    fn editing_choices(&self, snapshot: &ConversationSnapshot) -> Vec<EditingChoice> {
-        if snapshot.conversation.parent_conversation_id.is_some()
-            || self.has_cohub_history(snapshot)
-        {
-            return Vec::new();
-        }
-        let replaceable =
-            snapshot.actions.input_access == crate::conversation::InputAccess::Editable;
-        let simple_source = self.simple_source(&snapshot.conversation.id);
-        let branching = self
-            .resolve_runtime_address(&snapshot.conversation.runtime_id)
-            .configured_instance()
-            .ok()
-            .and_then(|runtime| Branching::of(runtime.type_id));
-        let revision = self.edit_revision(snapshot);
-        let deletion = self.deletion_plan(snapshot);
-        let points = (simple_source && branching == Some(Branching::Codex))
-            .then(|| CodexForkPoints::new(snapshot));
-        snapshot
-            .messages
-            .iter()
-            .filter(|message| message.role == MessageRole::User)
-            .enumerate()
-            .map(|(ordinal, message)| {
-                let native = simple_source
-                    && match branching {
-                        Some(Branching::Codex) => points
-                            .as_ref()
-                            .is_some_and(|points| points.can_rewind(&message.id)),
-                        Some(Branching::Claude) => ordinal > 0 && message.branch_point.is_some(),
-                        Some(Branching::Pi) => true,
-                        None => false,
-                    };
-                let (delete_only, delete_following) = deletion.flags_for(&message.id);
-                EditingChoice {
-                    native,
-                    public: EditableMessage {
-                        message_id: message.id.clone(),
-                        in_place: replaceable,
-                        delete_only,
-                        delete_following,
-                        revision: revision.clone(),
-                        following_turns: None,
-                    },
-                }
-            })
-            .collect()
+        .any(|id| self.is_cohub_runtime(id))
     }
 
     pub(super) fn mcp_editing_runtime(
@@ -352,47 +227,8 @@ impl CoreRuntime {
         message: &str,
         placement: EditPlacement,
     ) -> Result<String, RuntimeError> {
-        let unsupported = || RuntimeError::unsupported("当前 Harness 不支持此消息编辑方式".into());
-        let choice = self
-            .editing_choices(snapshot)
-            .into_iter()
-            .find(|choice| choice.public.message_id == message)
-            .ok_or_else(unsupported)?;
-        let runtime = if choice.native {
-            &snapshot.conversation.runtime_id
-        } else {
-            &snapshot.context_runtime_id
-        };
-        if Branching::of(
-            self.resolve_runtime_address(runtime)
-                .require_configured()?
-                .instance()
-                .type_id,
-        )
-        .is_none()
-            || (placement == EditPlacement::InPlace && !choice.public.in_place)
-        {
-            return Err(unsupported());
-        }
-        Ok(runtime.clone())
-    }
-
-    fn translatable(&self, snapshot: &ConversationSnapshot) -> bool {
-        self.resolve_runtime_address(&snapshot.context_runtime_id)
-            .configured_instance()
-            .is_ok_and(|runtime| {
-                self.runtime_execution_enabled(runtime) && Branching::of(runtime.type_id).is_some()
-            })
-            && self.link_of(&snapshot.conversation.id).is_some_and(|link| {
-                !link.segments.is_empty()
-                    && link.segments.iter().all(|segment| {
-                        !segment.deleted
-                            && self
-                                .resolve_runtime_address(&segment.runtime_instance_id)
-                                .configured_instance()
-                                .is_ok_and(|runtime| self.runtime_execution_enabled(runtime))
-                    })
-            })
+        let plan = self.history_edit_plan(snapshot, message, placement, None);
+        Ok(plan.target()?.runtime_id().to_owned())
     }
 
     #[allow(
@@ -413,6 +249,7 @@ impl CoreRuntime {
     ) -> Result<crate::SnapshotResult, RuntimeError> {
         let source = self.conversation_source_address(runtime_id, conversation_id)?;
         let runtime_id = source.source_runtime_id.as_str();
+        self.confirm_loaded_edit_identities(conversation_id);
         let current = self
             .current_snapshot()
             .filter(|snapshot| {
@@ -423,35 +260,15 @@ impl CoreRuntime {
         let confirmed_id =
             confirmed_message_id(message_id, &current.message_identity_confirmations).to_owned();
         let message_id = confirmed_id.as_str();
-        self.check_handoff_input(&current)?;
-        if self.has_cohub_history(&current) {
-            return Err(RuntimeError::invalid("这条消息当前不能编辑"));
-        }
         let revision = self.check_scoped_edit_revision(
             &current,
             expected_revision,
             Some(message_id),
             placement == EditPlacement::Fork,
         )?;
-        let choice = self
-            .editing_choices(&current)
-            .into_iter()
-            .find(|choice| choice.public.message_id == message_id)
-            .ok_or_else(|| RuntimeError::invalid("这条消息当前不能编辑"))?;
-        if placement == EditPlacement::InPlace && !choice.public.in_place {
-            return Err(RuntimeError::invalid(
-                "此运行时不能在原会话中替换这条消息，请在新会话中继续",
-            ));
-        }
-        let default_runtime_id = if choice.native {
-            runtime_id
-        } else {
-            &current.context_runtime_id
-        };
-        let target_runtime_id = requested_runtime_id.unwrap_or(default_runtime_id);
-        let changes_runtime = target_runtime_id != default_runtime_id;
-        self.resolve_runtime_address(target_runtime_id)
-            .require_available()?;
+        let plan = self.history_edit_plan(&current, message_id, placement, requested_runtime_id);
+        let target_runtime_id = plan.target()?.runtime_id().to_owned();
+        let target_runtime_id = target_runtime_id.as_str();
         let runtime = self
             .resolve_runtime_address(target_runtime_id)
             .require_configured()?
@@ -468,10 +285,11 @@ impl CoreRuntime {
             placement == EditPlacement::Fork && turn.ignore_daily_limit,
         )?;
         if placement == EditPlacement::InPlace
-            && !changes_runtime
+            && let HistoryOperationPlan::Native(point) = &plan
+            && point.pi_entry().is_some()
             && let Some(result) = self.try_start_pi_mutation(
                 &current,
-                message_id,
+                point,
                 &runtime,
                 &revision,
                 pi_async::PiMutation::Replace {
@@ -506,6 +324,7 @@ impl CoreRuntime {
                     options,
                 },
                 current,
+                plan,
                 cancellation: self
                     .submission_cancellation
                     .as_ref()
@@ -513,7 +332,7 @@ impl CoreRuntime {
             };
             return self.start_in_place_edit(edit);
         }
-        if !choice.native || changes_runtime {
+        if matches!(plan, HistoryOperationPlan::Rebuild(_)) {
             let work = self.prepare_translation(
                 current.clone(),
                 message_id,
@@ -527,11 +346,6 @@ impl CoreRuntime {
             return self.translated_edit(work, revision);
         }
         let branching = Branching::of(runtime.type_id).expect("native editing runtime");
-        let expected = current
-            .messages
-            .iter()
-            .find(|message| message.role == MessageRole::User && message.id == message_id)
-            .expect("editable user message");
         let native_id = self
             .session
             .logical_projection
@@ -555,60 +369,43 @@ impl CoreRuntime {
             }
             None => self.read_history(runtime_id, &native_id)?,
         };
-        let mut users = fresh
-            .messages
-            .iter()
-            .filter(|message| message.role == MessageRole::User)
-            .enumerate();
-        let source_id = if self.link_of(conversation_id).is_some() {
-            message_id.strip_prefix("segment-0:").unwrap_or(message_id)
-        } else {
-            message_id
+        let plan =
+            self.resolve_read_edit_plan(&plan, &fresh, runtime.type_id, selection.as_ref())?;
+        let HistoryOperationPlan::Native(point) = plan else {
+            let work = self.prepare_translation(
+                current.clone(),
+                message_id,
+                target_runtime_id,
+                translation::TranslationAction::Edit(Box::new(translation::TranslatedEdit {
+                    options,
+                    turn,
+                    staged,
+                })),
+            )?;
+            return self.translated_edit(work, revision);
         };
-        let (ordinal, original) = users
-            .find(|(_, message)| {
-                message.id == source_id
-                    && message.branch_point == expected.branch_point
-                    && message
-                        .input_content_evidence()
-                        .matches(&expected.input_content_evidence(), true)
-            })
-            .ok_or_else(|| edit_history_changed("source_read"))?;
-        // A native task can precede the first visible user message.
-        let first = if branching == Branching::Codex {
-            CodexForkPoints::new(&fresh).starts_history(&original.id)
-        } else {
-            ordinal == 0
-        };
+        let first = point.starts_history();
 
         if !first || branching == Branching::Pi {
-            let copy =
-                self.prepare_fork_copy(&fresh, &original.id, selection.clone(), None, true)?;
+            let copy = self.prepare_edit_fork_copy(&fresh, point, selection.clone())?;
             if self.submission_scope(super::execution_workers::ExecutionCommandKind::Edit) {
-                let fallback = if branching == Branching::Claude {
-                    Some(self.prepare_translation(
-                        current.clone(),
-                        message_id,
-                        target_runtime_id,
-                        translation::TranslationAction::Edit(Box::new(
-                            translation::TranslatedEdit {
-                                options: options.clone(),
-                                turn: turn.clone(),
-                                staged: staged.clone(),
-                            },
-                        )),
-                    )?)
-                } else {
-                    None
-                };
+                let fallback = self.prepare_translation(
+                    current.clone(),
+                    message_id,
+                    target_runtime_id,
+                    translation::TranslationAction::Edit(Box::new(translation::TranslatedEdit {
+                        options: options.clone(),
+                        turn: turn.clone(),
+                        staged: staged.clone(),
+                    })),
+                );
                 self.start_checked_edit(LiveOperation::ForkEdit, move || match copy.load() {
-                    Ok(copy) => Ok(EditCompletion::Fork(copy, current, revision, options, turn, staged)),
-                    Err(error) if matches!(&error.error, RuntimeError::Contract(failure) if failure.code == "claude_replay_boundary_unavailable") => {
-                        match fallback {
-                            Some(work) => work.load().map(|loaded| EditCompletion::Translate(loaded, revision)),
-                            None => Err(error.error),
-                        }
-                    }
+                    Ok(copy) => Ok(EditCompletion::Fork(
+                        copy, current, revision, options, turn, staged,
+                    )),
+                    Err(error) if error.can_rebuild() => fallback?
+                        .load()
+                        .map(|loaded| EditCompletion::Translate(loaded, revision)),
                     Err(error) => Err(error.error),
                 })?;
                 return self.snapshot_result();
@@ -618,8 +415,7 @@ impl CoreRuntime {
                     self.install_fork_copy(copy)?;
                     return self.send_edited_fork(&current, options, turn, staged);
                 }
-                Err(error) if matches!(&error.error, RuntimeError::Contract(failure) if failure.code == "claude_replay_boundary_unavailable") =>
-                {
+                Err(error) if error.can_rebuild() => {
                     let work = self.prepare_translation(
                         current.clone(),
                         message_id,
@@ -698,6 +494,7 @@ impl CoreRuntime {
             message: Some(prompt.message),
             options: prompt.options,
             codex_mode: None,
+            submission_id: None,
         })
     }
 }

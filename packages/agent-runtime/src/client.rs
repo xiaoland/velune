@@ -42,6 +42,8 @@ pub enum Error {
     StopTargetChanged,
     #[error("Pi RPC response failed: {0}")]
     CommandFailed(String),
+    #[error("Pi RPC command rejected: {0}")]
+    CommandRejected(String),
     #[error("Pi RPC transport ended without a confirmed result: {0}")]
     Transport(String),
     #[error("Pi SDK 接入失败: {0}")]
@@ -54,6 +56,16 @@ pub enum Error {
     Io(#[from] std::io::Error),
     #[error(transparent)]
     Json(#[from] serde_json::Error),
+}
+
+impl Error {
+    /// 明确未执行或被 Pi 拒绝的回退，可以从已核对的历史重建。
+    pub fn rewind_safe_to_rebuild(&self) -> bool {
+        matches!(
+            self,
+            Self::CommandFailed(_) | Self::CommandRejected(_) | Self::NotStarted
+        )
+    }
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -251,8 +263,7 @@ fn read_record(reader: &mut impl BufRead) -> std::io::Result<Option<Vec<u8>>> {
     }
 }
 
-pub const PI_THINKING_LEVELS: [&str; 7] =
-    ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+pub use velune_conversation::PI_THINKING_LEVELS;
 
 pub struct Client {
     port: Option<port::Port>,
@@ -262,7 +273,7 @@ pub struct Client {
     incoming: Receiver<Incoming>,
     pending: crate::transport::DeferredRecords,
     prepared_snapshot: Option<Value>,
-    startup_model: Option<(velune_conversation::ModelSelection, bool)>,
+    startup_model: Option<(velune_conversation::ModelSelection, bool, i64)>,
     next_id: u64,
     stderr: ClientStderr,
     terminal_error: Option<String>,
@@ -513,11 +524,13 @@ impl Client {
                         id: id.into(),
                         name: model["name"].as_str().unwrap_or(id).into(),
                     },
-                    reasoning_efforts: if model["reasoning"] == true {
-                        PI_THINKING_LEVELS.map(str::to_owned).to_vec()
-                    } else {
-                        Vec::new()
-                    },
+                    reasoning_efforts: model["reasoning"].as_bool().map(|reasoning| {
+                        if reasoning {
+                            PI_THINKING_LEVELS.map(str::to_owned).to_vec()
+                        } else {
+                            Vec::new()
+                        }
+                    }),
                     is_default: default["id"].as_str() == Some(id)
                         && default["provider"].as_str() == model["provider"].as_str(),
                 })
@@ -561,15 +574,7 @@ impl Client {
     pub fn state(&mut self) -> Result<(Value, Value)> {
         let mut state = self.startup_state()?;
         let model = &state["data"]["model"];
-        self.startup_model = (|| {
-            Some((
-                velune_conversation::ModelSelection::Native {
-                    provider_id: Some(model["provider"].as_str()?.to_owned()),
-                    model_id: model["id"].as_str()?.to_owned(),
-                },
-                model["reasoning"].as_bool()?,
-            ))
-        })();
+        self.observe_model(model);
         let request_id = format!("velune-snapshot-{}", self.next_id);
         let metadata = self.request_with_timeout(
             json!({"id":request_id,"type":"prompt","message":format!("/velune-projection-sync {request_id}")}),
@@ -588,10 +593,25 @@ impl Client {
         Ok((state, messages))
     }
 
-    pub(crate) fn startup_model(&self) -> Option<(&velune_conversation::ModelSelection, bool)> {
+    pub(crate) fn observe_model(&mut self, model: &Value) {
+        self.startup_model = (|| {
+            Some((
+                velune_conversation::ModelSelection::Native {
+                    provider_id: Some(model["provider"].as_str()?.to_owned()),
+                    model_id: model["id"].as_str()?.to_owned(),
+                },
+                model["reasoning"].as_bool()?,
+                crate::creation::unix_ms_now(),
+            ))
+        })();
+    }
+
+    pub(crate) fn startup_model(
+        &self,
+    ) -> Option<(&velune_conversation::ModelSelection, bool, i64)> {
         self.startup_model
             .as_ref()
-            .map(|(model, reasoning)| (model, *reasoning))
+            .map(|(model, reasoning, at)| (model, *reasoning, *at))
     }
 
     pub(crate) fn projection_snapshot(metadata_event: &Value, request_id: &str) -> Result<Value> {

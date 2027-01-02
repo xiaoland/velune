@@ -81,6 +81,7 @@ internal fun ConversationContent(
     sessionMenu: SessionPageCommands? = null,
     menuOwner: ConversationMenuOwner = ConversationMenuOwner(null, state.contextRuntimeId, header.conversationId),
     reading: ConversationReadingState = remember(header.conversationId) { ConversationReadingState() },
+    outbox: (@Composable () -> Unit)? = null,
 ) {
     var followLatest by reading.followLatest
     val expandedWork = reading.expandedWork
@@ -96,7 +97,7 @@ internal fun ConversationContent(
             refreshCompleted = false
         } else if (refreshWasRunning) {
             refreshWasRunning = false
-            if (state.failure == null && state.transcript.failure == null) {
+            if (state.failure == null && state.transcript.failure == null && state.transcript.observationFailure == null) {
                 refreshCompleted = true
                 delay(1200)
                 refreshCompleted = false
@@ -264,6 +265,11 @@ internal fun ConversationContent(
     }
     var editing by remember(header.conversationId) { mutableStateOf<DeliveredMessage?>(null) }
     var replacementId by remember(header.conversationId) { mutableStateOf<String?>(null) }
+    PreserveReadingPosition(
+        list, state.transcript.entries, transcript, leadingOffset,
+        reading = !followLatest && !finding && followedBeforeFind == null && toolEditTarget == null &&
+            outlineTarget == null && replacementId == null && state.outgoing == null,
+    )
     LaunchedEffect(replacementId, transcript, showWorking, state.outgoing != null) {
         val id = replacementId ?: return@LaunchedEffect
         val index = transcript.indexOfFirst { it is TranscriptRow.Message && it.value.message.id == id }
@@ -320,7 +326,7 @@ internal fun ConversationContent(
 
     val notices = remember(
         transcript, header.connection, runNotice, finding, editing != null,
-        state.transcript.failure, state.failure, state.composer.failure, state.controls.guestConnectionLost,
+        state.transcript.observationFailure, state.transcript.failure, state.failure, state.composer.failure, state.controls.guestConnectionLost,
     ) {
         state.transcriptNotices(transcript, header.connection, runNotice, finding, editing != null)
     }
@@ -496,9 +502,11 @@ internal fun ConversationContent(
             }
             snackbars.host()
             if (page == NewConversationPage.COMPOSE && !finding) {
+                outbox?.invoke()
                 ConversationComposer(
                     state, actions.composer, listing, header.connectionInterrupted,
-                    inputUnavailable = header.connection.inputUnavailable,
+                    canDefer = existing && header.connection.canDefer,
+                    dispatchPending = header.dispatchPending,
                     newConversation = setup != null, destinationPending = destination != null,
                     projectUnavailable = setup?.requiresProjectRepair() == true,
                     openExecutionSettings = openExecutionSettings,

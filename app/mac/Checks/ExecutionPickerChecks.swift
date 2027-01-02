@@ -100,7 +100,7 @@ import VeluneBindings
     guard let levels = (effort as? NSPopUpButton)?.menu else { preconditionFailure("推理强度应能展开选项") }
     // AppKit asks the delegate for current choices when tracking starts. update() only validates existing items.
     levels.delegate?.menuNeedsUpdate?(levels)
-    precondition(levels.items.dropFirst().map(\.title) == models[1].reasoningEfforts && levels.items[2].state == .on,
+    precondition(levels.items.dropFirst().map(\.title) == (models[1].reasoningEfforts ?? []) && levels.items[2].state == .on,
                  "重新打开强度菜单后，应显示当前模型的全部档位和选中项")
     levels.performActionForItem(at: 3)
     precondition(finishes == 1 && source.store.nextTurn?.effectiveEffort == "xhigh")
@@ -127,11 +127,9 @@ import VeluneBindings
     refresh(source)
     let failure = "原生模型目录连接失败，当前运行时版本不在兼容范围内。请选择对应版本的运行时类型。"
     setCatalog(.failed(failure))
-    guard let error = list.checkRows.firstIndex(where: { $0.title.contains(failure) }),
-          let managed = list.checkRows.firstIndex(where: { $0.title == L10n.text("Velune 管理") }) else {
-        preconditionFailure("读取代理目录失败时仍要显示托管模型")
-    }
-    precondition(error == 1 && error < managed && !list.checkRows[error].selectable && list.checkRows[managed + 1].selectable)
+    precondition(list.checkRows.contains { $0.title.contains(failure) })
+    precondition(!list.checkRows.contains { $0.title == L10n.text("代理未提供可选模型。") })
+    precondition(source.store.nextTurn?.canStart == true, "失败且无旧目录时仍允许发送")
     var turn = source.store.nextTurn!
     let mode = PermissionMode(id: "full-access", label: "完全访问", detail: "合成权限")
     turn.permissionModes = [mode]
@@ -191,6 +189,7 @@ import VeluneBindings
         precondition(abs(y - initialY) < 1, "插入或移除目录消息后，选中模型在可视区域的位置不变")
     }
     setCatalog(.refreshing(models))
+    precondition(source.store.nextTurn?.canStart == true)
     verifyAnchor()
     var refreshed = models
     refreshed[12].name = "合成目录模型 12（更新）"
@@ -199,12 +198,15 @@ import VeluneBindings
     precondition(list.checkRows.contains { $0.title == "合成目录模型 12（更新）" })
     captureExecutionPicker(who.view, in: chooserWindow, name: "execution-agent-model.png", directory: directory)
     setCatalog(.refreshFailed("合成读取失败", refreshed))
+    precondition(source.store.nextTurn?.canStart == true)
     verifyAnchor()
     precondition(list.checkRows.contains { $0.title.contains("合成读取失败") })
     list.checkSearch("")
 
     let removed = models[17].selection
     workspace.composerContext(for: source).selectModel(removed)
+    setCatalog(.refreshFailed("合成读取失败", models.filter { $0.selection != removed }))
+    precondition(source.store.nextTurn?.canStart == true && source.store.chosenModelUnavailable == false)
     setCatalog(.ready(models.filter { $0.selection != removed }))
     precondition(source.store.nextTurn?.chosenModelUnavailable == true)
     precondition(list.checkRows.contains { $0.title == L10n.text("所选模型不可用，请重新选择。") })

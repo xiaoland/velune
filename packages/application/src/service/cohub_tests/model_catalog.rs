@@ -1,6 +1,7 @@
 use super::history_intents::history_intent_fixture;
 use super::*;
 use crate::service::intent_tests::enqueue;
+use velune_application_api::RuntimeModelReadMode;
 
 fn read_models(runtime: &str) -> Command {
     Command::ReadRuntimeModels {
@@ -8,6 +9,7 @@ fn read_models(runtime: &str) -> Command {
         conversation_id: Some(format!("{runtime}:space/session")),
         project: None,
         model_id: None,
+        mode: Default::default(),
     }
 }
 
@@ -23,7 +25,12 @@ fn names(response: Response) -> Vec<String> {
     let Response::ReadRuntimeModels(models) = response else {
         panic!("expected runtime models");
     };
-    models.models.into_iter().map(|model| model.name).collect()
+    models
+        .retained_models()
+        .unwrap_or_default()
+        .iter()
+        .map(|model| model.name.clone())
+        .collect()
 }
 
 /// Fails when each client asking for the same catalog starts its own probe.
@@ -117,7 +124,14 @@ fn a_restart_keeps_the_last_observation_and_refreshes_behind_it() {
     let app = history_intent_fixture(&root);
     let view = ClientViewId("picker".into());
     let first = catalog(app.execute(view.clone(), read_models("cloud")).unwrap());
-    assert!(first.observed_at_ms.is_some() && !first.refreshing);
+    assert!(
+        first
+            .last_good
+            .as_ref()
+            .map(|known| known.observed_at_ms)
+            .is_some()
+            && !first.attempt.is_some()
+    );
     app.close(false).unwrap();
 
     fs::write(root.join("block-models"), []).unwrap();
@@ -129,9 +143,20 @@ fn a_restart_keeps_the_last_observation_and_refreshes_behind_it() {
             .unwrap()
             .response,
     );
-    assert_eq!(reopened.models, first.models);
-    assert_eq!(reopened.observed_at_ms, first.observed_at_ms);
-    assert!(reopened.refreshing);
+    assert_eq!(
+        reopened.retained_models().unwrap_or_default(),
+        first.retained_models().unwrap_or_default()
+    );
+    assert_eq!(
+        reopened
+            .last_good
+            .as_ref()
+            .map(|known| known.observed_at_ms),
+        first.last_good.as_ref().map(|known| known.observed_at_ms)
+    );
+    assert!(reopened.attempt.is_some());
+    assert!(!reopened.last_good.as_ref().unwrap().fresh);
+    assert_ne!(first.observation_epoch, reopened.observation_epoch);
     until(|| root.join("models-started").exists().then_some(()));
     fs::write(root.join("release-models"), []).unwrap();
     until(|| (probes(&root) == 2).then_some(()));
@@ -169,16 +194,25 @@ fn a_refresh_that_finds_the_same_list_still_ends_with_an_announcement() {
     let app = history_intent_fixture(&root);
     let view = ClientViewId("picker".into());
     let cursor = watch_models(&app, 0).expect("initial cursor");
-    assert!(!catalog(app.execute(view.clone(), read_models("cloud")).unwrap()).refreshing);
+    assert!(
+        !catalog(app.execute(view.clone(), read_models("cloud")).unwrap())
+            .attempt
+            .is_some()
+    );
+    let cursor = watch_models(&app, cursor).expect("initial settlement");
     std::thread::sleep(Duration::from_millis(600));
-    assert!(catalog(app.execute(view.clone(), read_models("cloud")).unwrap()).refreshing);
+    assert!(
+        catalog(app.execute(view.clone(), read_models("cloud")).unwrap())
+            .attempt
+            .is_some()
+    );
     assert!(
         watch_models(&app, cursor).is_some(),
         "the refresh ended without telling the clients"
     );
     let settled = catalog(app.execute(view, read_models("cloud")).unwrap());
-    assert!(!settled.refreshing);
-    assert_eq!(settled.refresh_failure, None);
+    assert!(!settled.attempt.is_some());
+    assert_eq!(settled.failure, None);
     app.close(false).unwrap();
 }
 
@@ -195,6 +229,7 @@ fn a_refresh_that_finds_a_different_list_is_pushed() {
         names(app.execute(view.clone(), read_models("cloud")).unwrap()),
         ["Synthetic"]
     );
+    let cursor = watch(cursor).expect("initial settlement");
     std::thread::sleep(Duration::from_millis(600));
     fs::write(root.join("newer-models"), []).unwrap();
     assert_eq!(
@@ -235,7 +270,7 @@ fn cohub_space_never_read_reports_its_failure() {
     let app = open_cohub_agent_fixture(&root);
     let agent = import_cohub_fixture_agent(&root, &app, &view);
     root.touch("unreadable-address-space");
-    let failure = app
+    let response = app
         .execute(
             view,
             Command::ReadRuntimeModels {
@@ -243,12 +278,195 @@ fn cohub_space_never_read_reports_its_failure() {
                 conversation_id: Some("cohub-1:space/session".into()),
                 project: None,
                 model_id: None,
+                mode: Default::default(),
             },
         )
-        .err()
-        .expect("nothing was ever read, so there is no list to keep");
+        .unwrap();
+    let observed = catalog(response);
+    assert!(observed.last_good.is_none());
+    let failure = observed.failure.unwrap().cause;
     assert_eq!(failure.class(), FailureClass::Unavailable);
     assert_eq!(failure.code, "cohub_capabilities_space_access_denied");
     assert_eq!(failure.phase, "cohub_space_runtime_read");
     assert!(failure.message.contains("访问权限"));
+}
+
+#[test]
+fn first_model_read_settles_for_other_views() {
+    let root = TempRoot::new("cohub-model-first-settlement");
+    let app = history_intent_fixture(&root);
+    let cursor = watch_models(&app, 0).expect("initial cursor");
+    let response = app
+        .execute(ClientViewId("reader".into()), read_models("cloud"))
+        .unwrap();
+    assert_eq!(names(response), ["Synthetic"]);
+    assert!(
+        watch_models(&app, cursor).is_some(),
+        "first model read did not publish its settlement"
+    );
+    app.close(false).unwrap();
+}
+
+fn model_mode(mode: RuntimeModelReadMode, space: &str) -> Command {
+    Command::ReadRuntimeModels {
+        runtime_id: "cloud".into(),
+        conversation_id: Some(format!("cloud:{space}/session")),
+        project: None,
+        model_id: None,
+        mode,
+    }
+}
+
+fn set_clock(app: &ApplicationService, at: Instant, at_ms: i64) {
+    app.sender
+        .send(Job::ExecutableContinuation(Box::new(move |owner| {
+            owner.application.runtime.set_catalog_clock((at, at_ms));
+        })))
+        .unwrap();
+}
+
+#[test]
+fn model_observation_distinguishes_never_pending_empty_and_failed() {
+    let root = TempRoot::new("cohub-model-observation");
+    let app = history_intent_fixture(&root);
+    let read = |view: &str, mode| {
+        catalog(
+            app.execute(ClientViewId(view.into()), model_mode(mode, "space"))
+                .unwrap(),
+        )
+    };
+    let cursor = watch_models(&app, 0).unwrap();
+    let start = Instant::now();
+    set_clock(&app, start, 1000);
+    let never = read("one", RuntimeModelReadMode::Observe);
+    assert!(never.last_good.is_none() && never.attempt.is_none() && never.failure.is_none());
+    assert_eq!(probes(&root), 0);
+    root.touch("block-models");
+    root.touch("fail-models");
+    let pending = read("one", RuntimeModelReadMode::Refresh);
+    assert!(pending.last_good.is_none() && pending.attempt.is_some() && pending.failure.is_none());
+    assert_eq!(read("two", RuntimeModelReadMode::Observe), pending);
+    let joined = enqueue(
+        &app,
+        &ClientViewId("two".into()),
+        model_mode(RuntimeModelReadMode::Automatic, "space"),
+    );
+    assert_eq!(
+        catalog(
+            joined
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap()
+                .unwrap()
+                .response
+        ),
+        pending
+    );
+    root.touch("release-models");
+    let cursor = watch_models(&app, cursor).unwrap();
+    let failed = read("two", RuntimeModelReadMode::Automatic);
+    assert!(failed.last_good.is_none() && failed.attempt.is_none() && failed.failure.is_some());
+    assert!(failed.version > pending.version);
+    assert_eq!(probes(&root), 1);
+    set_clock(&app, start + Duration::from_secs(1), 2000);
+    assert_eq!(read("two", RuntimeModelReadMode::Observe), failed);
+    fs::remove_file(root.join("fail-models")).unwrap();
+    let _ = read("one", RuntimeModelReadMode::Refresh);
+    let cursor = watch_models(&app, cursor).unwrap();
+    let good = read("two", RuntimeModelReadMode::Observe);
+    assert!(good.last_good.as_ref().unwrap().fresh);
+    assert_eq!(
+        good.last_good.as_ref().map(|known| known.observed_at_ms),
+        Some(2000)
+    );
+    set_clock(&app, start + Duration::from_secs(2), 3000);
+    root.touch("fail-models");
+    let refreshing = read("one", RuntimeModelReadMode::Automatic);
+    assert!(refreshing.attempt.is_some() && !refreshing.last_good.as_ref().unwrap().fresh);
+    let next = watch_models(&app, cursor).unwrap();
+    assert_eq!(next, cursor.wrapping_add(1));
+    let stale = read("two", RuntimeModelReadMode::Automatic);
+    assert_eq!(
+        stale.retained_models().unwrap_or_default(),
+        good.retained_models().unwrap_or_default()
+    );
+    assert_eq!(
+        stale.last_good.as_ref().map(|known| known.observed_at_ms),
+        good.last_good.as_ref().map(|known| known.observed_at_ms)
+    );
+    assert!(!stale.last_good.as_ref().unwrap().fresh && stale.fresh_models().is_none());
+    assert_eq!(stale.failure.as_ref().unwrap().at_ms, 3000);
+    assert!(stale.attempt.is_none());
+    assert_eq!(probes(&root), 3, "cooldown must suppress automatic retries");
+    set_clock(&app, start + Duration::from_secs(3), 4000);
+    assert_eq!(read("two", RuntimeModelReadMode::Observe), stale);
+    fs::remove_file(root.join("fail-models")).unwrap();
+    root.touch("empty-models");
+    let _ = read("one", RuntimeModelReadMode::Refresh);
+    let cursor = watch_models(&app, next).unwrap();
+    assert_eq!(cursor, next.wrapping_add(1));
+    let empty = read("two", RuntimeModelReadMode::Observe);
+    assert!(
+        empty
+            .last_good
+            .as_ref()
+            .is_some_and(|known| known.fresh && known.models.is_empty())
+    );
+    assert!(empty.failure.is_none() && empty.attempt.is_none());
+    app.close(false).unwrap();
+}
+
+#[test]
+fn model_queue_failure_settles_with_and_without_waiters() {
+    let root = TempRoot::new("cohub-model-queue-failure");
+    let app = history_intent_fixture(&root);
+    let view = ClientViewId("reader".into());
+    let cursor = watch_models(&app, 0).unwrap();
+    let good = catalog(app.execute(view.clone(), read_models("cloud")).unwrap());
+    let cursor = watch_models(&app, cursor).unwrap();
+    app.sender
+        .send(Job::ExecutableContinuation(Box::new(|owner| {
+            owner.catalogs.stop_for_test()
+        })))
+        .unwrap();
+    let pending = catalog(
+        app.execute(
+            view.clone(),
+            model_mode(RuntimeModelReadMode::Refresh, "space"),
+        )
+        .unwrap(),
+    );
+    assert!(pending.attempt.is_some());
+    let next = watch_models(&app, cursor).unwrap();
+    assert_eq!(next, cursor.wrapping_add(1));
+    let stale = catalog(
+        app.execute(
+            view.clone(),
+            model_mode(RuntimeModelReadMode::Observe, "space"),
+        )
+        .unwrap(),
+    );
+    assert_eq!(
+        stale.retained_models().unwrap_or_default(),
+        good.retained_models().unwrap_or_default()
+    );
+    assert_eq!(
+        stale.last_good.as_ref().map(|known| known.observed_at_ms),
+        good.last_good.as_ref().map(|known| known.observed_at_ms)
+    );
+    assert!(stale.attempt.is_none());
+    assert_eq!(
+        stale.failure.unwrap().cause.code,
+        "model_catalog_worker_stopped"
+    );
+    let failed = catalog(
+        app.execute(view, model_mode(RuntimeModelReadMode::Automatic, "another"))
+            .unwrap(),
+    );
+    assert!(failed.last_good.is_none() && failed.attempt.is_none());
+    assert_eq!(
+        failed.failure.unwrap().cause.code,
+        "model_catalog_worker_stopped"
+    );
+    assert_eq!(watch_models(&app, next), Some(next.wrapping_add(1)));
+    app.close(false).unwrap();
 }

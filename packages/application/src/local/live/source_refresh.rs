@@ -1,26 +1,39 @@
 use super::*;
 
+pub(crate) enum SourceRefreshOutcome {
+    Succeeded,
+    Postponed,
+    Failed,
+}
+
 impl CoreRuntime {
     pub(in crate::local) fn session_store(
         &self,
         runtime: &RuntimeInstance,
     ) -> Option<SessionStore> {
         let format = SessionFormat::for_runtime(runtime.type_id)?;
-        let context = self.history_source_context(runtime).ok()?;
-        if !context.target.is_local()
-            || !context.target.capabilities().external_activity_observation
+        let execution = self.resolve_runtime_execution(runtime).ok()?;
+        if !execution.target.is_local()
+            || !execution
+                .target
+                .capabilities()
+                .external_activity_observation
         {
             return None;
         }
+        let (target, home) = self.runtime_location_from(runtime, &execution).ok()?;
+        let agent_dir =
+            Self::native_agent_directory_from(runtime, &target, &execution.home, home.as_deref())
+                .ok()??;
         let sessions = match format {
-            SessionFormat::Codex => context.agent_dir.join("sessions"),
-            SessionFormat::ClaudeCode => context.agent_dir.join("projects"),
+            SessionFormat::Codex => agent_dir.join("sessions"),
+            SessionFormat::ClaudeCode => agent_dir.join("projects"),
             SessionFormat::Pi => setting_path_optional(runtime, "sessionDir")
-                .unwrap_or_else(|| context.agent_dir.join("sessions")),
+                .unwrap_or_else(|| agent_dir.join("sessions")),
         };
         Some(SessionStore {
             format,
-            agent_dir: context.agent_dir,
+            agent_dir,
             sessions,
         })
     }
@@ -96,8 +109,9 @@ impl CoreRuntime {
                 .cohub_details_pending
                 .is_some_and(|since| now < since + COHUB_DETAILS_PATIENCE);
             let watch = self.session.source.as_mut().expect("watch");
-            let idle =
-                !watch.refresh_requested && !watch.refresh_pending && now >= watch.next_check;
+            let idle = !watch.refresh_requested
+                && watch.refresh_pending.is_none()
+                && now >= watch.next_check;
             if transitioned || (running && idle) {
                 watch.request_refresh(now);
                 watch.next_check = now + COHUB_LIVENESS_INTERVAL;
@@ -177,12 +191,23 @@ impl CoreRuntime {
             })?
             .runtime_id
             .clone();
+        if self.cage_history_blocked(&runtime_id)
+            || self
+                .session
+                .conversation_id()
+                .is_some_and(|id| self.detached_turns.contains(id))
+        {
+            return None;
+        }
         let watch = self.session.source.as_mut()?;
-        if !watch.refresh_requested || watch.refresh_pending || Instant::now() < watch.refresh_due {
+        if !watch.refresh_requested
+            || watch.refresh_pending.is_some()
+            || Instant::now() < watch.refresh_due
+        {
             return None;
         }
         watch.refresh_requested = false;
-        watch.refresh_pending = true;
+        watch.refresh_pending = Some(watch.refresh_generation);
         Some((
             watch.conversation_id.clone(),
             runtime_id,
@@ -190,10 +215,20 @@ impl CoreRuntime {
         ))
     }
 
+    #[cfg(test)]
     pub(crate) fn finish_source_refresh(
         &mut self,
         loaded: LoadedConversationHistory,
         generation: u64,
+    ) -> Result<SnapshotResult, RuntimeError> {
+        self.finish_source_refresh_with_intent(loaded, generation, false)
+    }
+
+    pub(crate) fn finish_source_refresh_with_intent(
+        &mut self,
+        loaded: LoadedConversationHistory,
+        generation: u64,
+        explicit: bool,
     ) -> Result<SnapshotResult, RuntimeError> {
         let Some(current_generation) = self
             .session
@@ -201,21 +236,48 @@ impl CoreRuntime {
             .as_ref()
             .map(|watch| watch.refresh_generation)
         else {
-            return self.snapshot_result();
+            return if explicit {
+                Err(browsing::history_read_changed())
+            } else {
+                self.snapshot_result()
+            };
         };
-        if let Some(watch) = self.session.source.as_mut() {
-            watch.refresh_pending = false;
+        if let Some(watch) = self.session.source.as_mut()
+            && watch.refresh_pending == Some(generation)
+        {
+            watch.refresh_pending = None;
         }
-        if current_generation != generation || self.session.cohub_observation.is_live() {
-            return self.snapshot_result();
+        if current_generation != generation
+            || !self.session.presents(loaded.id())
+            || self.session.cohub_observation.is_live()
+            || loaded.verify_source(self).is_err()
+        {
+            return if explicit {
+                Err(browsing::history_read_changed())
+            } else {
+                self.snapshot_result()
+            };
         }
         let stale = self.session.owns_native_control()
             || self.session.native_controls.enabled
             || self.session.native_controls.cleanup_required;
-        if stale || self.session.executing() || self.session.requires_live_connection() {
+        if stale
+            || self.session.executing()
+            || self.session.requires_live_connection()
+            || (loaded.validates_external_source()
+                && self.history_needs_full_view(loaded.runtime_id(), loaded.id())?)
+            || self.detached_turns.contains(loaded.id())
+        {
             if let Some(watch) = self.session.source.as_mut() {
-                watch.refresh_requested = true;
-                watch.refresh_due = Instant::now() + SOURCE_REFRESH_RETRY_INTERVAL;
+                watch.postpone_refresh(Instant::now());
+            }
+            if explicit {
+                if let Some(error) = loaded.read_failure() {
+                    return Err(RuntimeError::from(error));
+                }
+                if self.session.history_validation_failure.is_some() {
+                    return Err(crate::local::conversation_history::history_refresh_busy());
+                }
             }
             return self.snapshot_result();
         }
@@ -238,27 +300,40 @@ impl CoreRuntime {
             if let Some(history) = self.session.history_mut() {
                 history.source_revision = snapshot.source_revision;
             }
+            self.session.history_requires_reload = false;
+            self.clear_history_validation();
             return self.snapshot_result();
         }
-        self.invalidate_execution()?;
         snapshot.revision = previous.revision.saturating_add(1);
         let watch = self.session.source.take();
-        self.present_history(snapshot, projection);
+        let result = self.install_submission_history(snapshot, projection, None);
         self.session.source = watch;
+        result?;
+        self.clear_history_validation();
         self.snapshot_result()
     }
 
+    pub(crate) fn source_refresh_generation(&self, id: &str) -> Option<u64> {
+        self.session
+            .source
+            .as_ref()
+            .filter(|watch| watch.conversation_id == id)
+            .map(|watch| watch.refresh_generation)
+    }
+
+    #[cfg(test)]
     pub(crate) fn fail_source_refresh(&mut self, generation: u64) {
         if let Some(watch) = self.session.source.as_mut() {
-            Self::defer_source_refresh(watch, generation);
+            Self::settle_source_refresh(watch, generation, SourceRefreshOutcome::Failed);
         }
     }
 
-    pub(crate) fn fail_source_refresh_for(
+    pub(crate) fn settle_source_refresh_for(
         &mut self,
         runtime_id: &str,
         conversation_id: &str,
         generation: u64,
+        outcome: SourceRefreshOutcome,
     ) {
         let session = std::iter::once(&mut self.session)
             .chain(&mut self.parked)
@@ -274,15 +349,36 @@ impl CoreRuntime {
         if let Some(watch) = session.and_then(|session| session.source.as_mut())
             && watch.conversation_id == conversation_id
         {
-            Self::defer_source_refresh(watch, generation);
+            Self::settle_source_refresh(watch, generation, outcome);
         }
     }
 
-    fn defer_source_refresh(watch: &mut SourceWatch, generation: u64) {
-        watch.refresh_pending = false;
+    fn settle_source_refresh(
+        watch: &mut SourceWatch,
+        generation: u64,
+        outcome: SourceRefreshOutcome,
+    ) {
+        if watch.refresh_pending == Some(generation) {
+            watch.refresh_pending = None;
+        }
         if watch.refresh_generation == generation {
-            watch.refresh_requested = true;
-            watch.refresh_due = Instant::now() + SOURCE_REFRESH_RETRY_INTERVAL;
+            match outcome {
+                SourceRefreshOutcome::Succeeded => {}
+                SourceRefreshOutcome::Postponed => watch.postpone_refresh(Instant::now()),
+                SourceRefreshOutcome::Failed => watch.defer_refresh(Instant::now()),
+            }
+        }
+    }
+
+    pub(in crate::local) fn retry_history_validation(&mut self, id: &str) {
+        let now = Instant::now();
+        SourceWatch::for_session(&mut self.session, id, now).defer_refresh(now);
+    }
+
+    pub(in crate::local) fn clear_history_validation(&mut self) {
+        self.session.history_validation_failure = None;
+        if let Some(watch) = self.session.source.as_mut() {
+            watch.reset_retry(Instant::now());
         }
     }
 

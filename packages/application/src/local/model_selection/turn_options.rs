@@ -243,7 +243,7 @@ impl CoreRuntime {
                         intent.selection.is_none() || turn.model_selection == choice.model
                     })
                     .and_then(|turn| turn.effort.clone())
-                    .filter(|effort| accepts_effort(runtime.type_id, effort));
+                    .filter(|effort| runtime.type_id.accepts_effort(effort));
             }
             defaults.kept = Some(choice);
             choice = defaults.configured_choice();
@@ -276,11 +276,13 @@ impl CoreRuntime {
                         .and_then(|settings| settings.model_selection.clone())
                 });
             if current.as_ref() != Some(selected)
-                && matches!(
-                    self.observed_model_catalog(runtime, cohub_space.clone(), Some(agent.clone()), None),
-                    CatalogLookup::Fresh(observed) if observed.failed.is_none()
-                        && !observed.models.iter().any(|model| &model.selection == selected)
-                )
+                && self
+                    .observed_model_catalog(runtime, cohub_space.clone(), Some(agent.clone()), None)
+                    .is_some_and(|observed| {
+                        observed.fresh_models().is_some_and(|models| {
+                            !models.iter().any(|model| &model.selection == selected)
+                        })
+                    })
             {
                 return Err(RuntimeError::invalid_message(format!(
                     "Cohub Space「{}」未提供所选代理的模型，请刷新目录并重新选择模型",

@@ -200,7 +200,7 @@ impl NativeSession {
                         id: pair[1].clone(),
                         name: value["name"].as_str().unwrap_or(&pair[1]).into(),
                     },
-                    reasoning_efforts: Vec::new(),
+                    reasoning_efforts: Some(Vec::new()),
                     is_default: false,
                 });
             }

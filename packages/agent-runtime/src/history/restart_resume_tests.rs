@@ -7,6 +7,7 @@ fn digest_covers_tool_state_message_order_and_input_free_turns() {
         completed: true,
         role: MessageRole::Tool,
         timestamp_unix_ms: None,
+        timestamp_is_observed: false,
         blocks: vec![MessageBlock::Tool {
             tool_id: Some("tool".into()),
             title: "Synthetic tool".into(),

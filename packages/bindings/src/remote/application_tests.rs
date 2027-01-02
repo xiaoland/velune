@@ -1,9 +1,9 @@
 use super::*;
-use velune_application_api::FailureClass;
 use velune_application_api::{
     CommandKind, ComposerContextKey, ComposerTarget, ComposerTargetBasis, ComposerTargetChoices,
     ComposerTargetRequest, NextTurnInput, PermissionOptions, RuntimeUpdate,
 };
+use velune_application_api::{FailureClass, ManagedModelUnavailableReason};
 use velune_test_support::TempRoot;
 
 #[path = "application_tests/linked_file.rs"]
@@ -92,7 +92,6 @@ impl velune_remote::Handler for RecordingOwner {
                         owner_id,
                         context,
                         default_runtime_id: runtime_id.clone(),
-                        validated_managed_effort: None,
                         history_input: None,
                         input: NextTurnInput {
                             runtime_id,
@@ -114,6 +113,17 @@ impl velune_remote::Handler for RecordingOwner {
                             routes: vec![],
                         },
                     })
+                }
+                Command::ReadReasoningEfforts {
+                    model_record_key, ..
+                } => {
+                    let reason = match model_record_key.as_str() {
+                        "provider-disabled" => ManagedModelUnavailableReason::ProviderDisabled,
+                        "route-disabled" => ManagedModelUnavailableReason::RouteDisabled,
+                        "no-available-members" => ManagedModelUnavailableReason::NoAvailableMembers,
+                        _ => ManagedModelUnavailableReason::Missing,
+                    };
+                    return Err(reason.failure());
                 }
                 Command::ReadConfiguration => {
                     let mut failure =
@@ -354,6 +364,42 @@ fn remote_diagnostics_keep_the_business_phase_and_request_identity() {
         }) if code == "runtime_operation_indeterminate" && phase == "runtime_management"
             && request.sequence > 0 && !operation_id.is_empty()
     ));
+}
+
+#[test]
+fn remote_managed_model_failures_keep_the_typed_reason_across_the_wire() {
+    let fixture = Fixture::new();
+    let proxy = fixture.connect();
+    for (key, reason) in [
+        ("missing", ManagedModelUnavailableReason::Missing),
+        (
+            "provider-disabled",
+            ManagedModelUnavailableReason::ProviderDisabled,
+        ),
+        (
+            "route-disabled",
+            ManagedModelUnavailableReason::RouteDisabled,
+        ),
+        (
+            "no-available-members",
+            ManagedModelUnavailableReason::NoAvailableMembers,
+        ),
+    ] {
+        let Err(BindingError::Diagnostic {
+            code,
+            phase,
+            detail,
+            failure_class,
+            ..
+        }) = proxy.reasoning_efforts("runtime".into(), key.into())
+        else {
+            panic!("{key} unexpectedly succeeded")
+        };
+        assert_eq!(failure_class, FailureClass::RejectedInput, "{key}");
+        assert_eq!(code, reason.code(), "{key}");
+        assert_eq!(phase, "managed_model_selection", "{key}");
+        assert_eq!(detail, reason.message(), "{key}");
+    }
 }
 
 #[cfg(all(unix, feature = "local-runtime"))]

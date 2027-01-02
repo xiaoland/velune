@@ -74,6 +74,7 @@ impl Application {
                 files.as_ref(),
             )?),
             Turns::SteerTurn {
+                submission_id: _,
                 runtime_id,
                 conversation_id,
                 turn,
@@ -134,6 +135,7 @@ impl Application {
                 expected_revision,
                 selection,
                 turn,
+                ..
             } => Response::EditMessage(self.runtime.serve_live_control(
                 Focus::Conversation(conversation_id.clone()),
                 |core| {

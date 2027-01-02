@@ -15,6 +15,7 @@ mod prompt;
 pub(in crate::local) struct TurnSendPlan {
     pub(in crate::local) plan: SendPlan,
     prepare_execution: bool,
+    pub(in crate::local) native_later: bool,
 }
 
 enum SendTarget {
@@ -475,6 +476,7 @@ impl CoreRuntime {
             options,
             cohub_source: request.cohub_source,
             codex_mode,
+            submission_id: request.submission_id.clone(),
         };
         let source = self
             .session
@@ -567,9 +569,12 @@ impl CoreRuntime {
             } => true,
             _ => false,
         };
+        let native_later = matches!(&self.session.active_state,
+            ActiveState::Native(native) if native.can_queue_claude_later(&settings));
         Ok(TurnSendPlan {
             plan,
             prepare_execution,
+            native_later,
         })
     }
 

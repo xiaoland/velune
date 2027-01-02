@@ -9,6 +9,9 @@ BACKFILL_SECONDS = 400
 LIGHT_GIB = 1
 SWAPOUT_LIMIT = 32
 SWAP_LIMIT = 64
+# Swapping while the user types is what this host must avoid; an agent build can wait until they leave.
+USER_AWAY_SECONDS = 300
+USER_ACTIVE = "用户正在使用电脑"
 
 
 def rates(memory, previous, elapsed):
@@ -56,6 +59,11 @@ def resource_reason(job, current, memory, measured, room, *, darwin, pressure_ch
             swapout = measured["swapouts_mib_s"]
             if swapin + swapout >= SWAP_LIMIT or (current and swapout >= SWAPOUT_LIMIT):
                 return f"换页 {swapin + swapout:.0f} MiB/s"
+        if (not current and not job.get("priority") and not job.get("legacy_owner")
+                and memory.get("user_idle_s", USER_AWAY_SECONDS) < USER_AWAY_SECONDS
+                and memory["available"] < job["cost"] * GIB):
+            return (f"{USER_ACTIVE}，可用内存 {memory['available'] / GIB:.2f} GiB 放不下 {job['cost']:.2f} GiB，"
+                    f"等内存足够或用户离开 {USER_AWAY_SECONDS // 60} 分钟")
     if current:
         only_large = room >= 0 and sum(lease["cost"] for lease in current) <= LIGHT_GIB
         if room < job["cost"] * GIB and not only_large:
@@ -96,6 +104,8 @@ def choose(waiting, current, memory, measured, room, now, *, darwin, lock_availa
         if reason is None:
             return job["id"], reasons
         reasons[job["id"]] = reason
+        if reason.startswith(USER_ACTIVE):
+            continue  # This can last all day; small jobs that fit must not queue behind it.
         if not darwin or now - job["arrived"] >= BACKFILL_SECONDS:
             reasons.update((later["id"], "队首等待已达上限，等待排空" if darwin else "等待先到的任务")
                            for later in candidates if later["id"] not in reasons)

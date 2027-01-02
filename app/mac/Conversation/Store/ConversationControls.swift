@@ -80,8 +80,31 @@ extension ConversationStore {
         guard let transport else { recordProblem(L10n.text("本地核心未配置")); return }
         requestStop(runtimeID: runtimeID, conversationID: conversationID, transport: transport)
     }
+    var deferredPeer: String? {
+        guard !isDraft, !isSideChat, !isPreview, let id = loadedConversationID, let peer = device.peerID,
+              let state = DeviceHub.shared?.state,
+              let contact = state.contacts.first(where: { $0.peerId == peer }),
+              contact.hostsSessions, !contact.paused, case .confirmed = contact.confirmation else { return nil }
+        let phase = state.controllers.first { $0.peerId == peer }?.phase
+        guard phase != .blocked else { return nil }
+        if phase != .connected || state.outbox.contains(where: {
+            $0.peerId == peer && $0.conversationId == id && !$0.needsAttention
+        }) { return peer }
+        return nil
+    }
+
     func requestStop(runtimeID: String, conversationID: String, transport: Transport) {
         guard let target = snapshot?.stopTarget else { return }
+        if let peer = deferredPeer, let hub = DeviceHub.shared {
+            stopRequested = true
+            hub.deferAction(peer: peer, title: selectedConversationTitle ?? conversationID, command: .cancelObservedTurn(
+                runtimeId: runtimeID, conversationId: conversationID, turnId: target)) { [weak self] saved in
+                guard let self, self.loadedConversationID == conversationID else { return }
+                self.stopRequested = false
+                if !saved { self.recordProblem(hub.failure ?? L10n.text("未执行")) }
+            }
+            return
+        }
         if requestControl(.stop, key: .execution, operation: {
             try transport.cancelObserved(runtimeID: runtimeID, conversationID: conversationID, stopTarget: target)
         }, consumeReceipt: { [weak self] _ in self?.stopRequested = false }) {

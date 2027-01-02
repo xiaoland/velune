@@ -11,6 +11,7 @@ use std::{
 mod claude_children;
 use claude_children::read_session_facts;
 mod tail;
+pub(crate) use tail::record_unix_ms;
 use tail::unfinished;
 pub use tail::{LastTurnFailure, last_turn_failed, scan_last_turn_failure};
 

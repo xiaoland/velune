@@ -113,3 +113,31 @@ fn codex_resolved_requests_are_settled_before_parent_child_and_old_turn_filters(
     );
     assert_eq!(pending(session)[0].id, "codex-async:unrelated-async");
 }
+
+#[test]
+fn message_time_codex_prefers_later_native_time() {
+    let mut f = Fixture::new();
+    let session = &mut f.session;
+    let item =
+        json!({"type":"userMessage","id":"input","content":[{"type":"text","text":"hello"}]});
+    session.codex_item(&item, Some("turn"));
+    assert!(
+        session.snapshot().unwrap().messages[0]
+            .timestamp_unix_ms
+            .is_some()
+    );
+    session
+        .codex_handle_record(json!({"method":"item/completed","params":{
+            "threadId":"parent","turnId":"turn","item":item,"startedAtMs":1234
+        }}))
+        .unwrap();
+    assert_eq!(
+        session.snapshot().unwrap().messages[0].timestamp_unix_ms,
+        Some(1234)
+    );
+    session.codex_item(&item, Some("turn"));
+    assert_eq!(
+        session.snapshot().unwrap().messages[0].timestamp_unix_ms,
+        Some(1234)
+    );
+}

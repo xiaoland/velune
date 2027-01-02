@@ -161,6 +161,7 @@ impl Client {
             }
             let (options, ownership) = result?.into_parts();
             client.options = options;
+            client.options_observed_at_ms = Some(crate::creation::unix_ms_now());
             client._options_data = Some(crate::creation::Retained::from_parts((), ownership));
             client.config_unconfirmed = false;
             if client

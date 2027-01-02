@@ -91,6 +91,7 @@ pub(super) fn apply_tool_result(
                 .unwrap_or_else(|| format!("tool-result-{}", messages.len())),
             role: MessageRole::Tool,
             timestamp_unix_ms: native["timestamp"].as_i64(),
+            timestamp_is_observed: false,
             blocks,
         });
     } else {

@@ -30,6 +30,7 @@ impl LocalizedText {
 pub enum RecoveryAction {
     Retry,
     Refresh,
+    Reconnect,
     OpenSettings { target: String },
     SignIn { target: String },
     StopWork { conversation_id: String },
@@ -138,14 +139,20 @@ impl UserFacing {
             failure.rejected_field.as_deref(),
             context,
         );
-        copy.apply_outcome(&failure.code, context);
+        copy.apply_outcome(failure.class(), &failure.code, &failure.phase, context);
         if let Some(message) = &failure.external_message {
             copy.explanation = LocalizedText::new("外部服务报告：{0}", [message.clone()]);
         }
         copy
     }
 
-    pub fn apply_outcome(&mut self, code: &str, context: RecoveryContext<'_>) {
+    pub fn apply_outcome(
+        &mut self,
+        class: FailureClass,
+        code: &str,
+        phase: &str,
+        context: RecoveryContext<'_>,
+    ) {
         if matches!(code, "share.unmounted" | "cage_share_required") {
             self.explanation = LocalizedText::plain(
                 "Cage 的下载共享已断开。重新连接需要重启 Cage，会中断正在运行的会话。",
@@ -158,6 +165,31 @@ impl UserFacing {
                 "无法连接 Cage 客机。已缓存的会话仍可查看，连接恢复后会自动更新。",
             );
             self.recovery.clear();
+            return;
+        }
+        if code == "history_read_pending" || code == "portable_summary_required" {
+            if !self.recovery.contains(&RecoveryAction::Retry) {
+                self.recovery.push(RecoveryAction::Retry);
+            }
+            return;
+        }
+        if code == "cohub_runtime_offline" || code.starts_with("cohub_capabilities_") {
+            self.recovery = vec![RecoveryAction::Refresh];
+            return;
+        }
+        if phase == "remote"
+            && matches!(
+                code,
+                "unavailable" | "timeout" | "server_restarted" | "closed"
+            )
+        {
+            if class == FailureClass::OutcomeUnknown {
+                if !self.recovery.contains(&RecoveryAction::Reconnect) {
+                    self.recovery.push(RecoveryAction::Reconnect);
+                }
+            } else {
+                self.recovery = vec![RecoveryAction::Reconnect];
+            }
             return;
         }
         let explanation = match code {
@@ -184,5 +216,82 @@ impl UserFacing {
             .into_iter()
             .collect();
         self.recovery.push(RecoveryAction::Refresh);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn contextual_failures_carry_the_actions_clients_need() {
+        let mut portable = UserFacing::for_class(
+            LocalizedText::plain("发送"),
+            FailureClass::Unsupported,
+            None,
+            RecoveryContext::default(),
+        );
+        portable.apply_outcome(
+            FailureClass::Unsupported,
+            "portable_summary_required",
+            "",
+            RecoveryContext::default(),
+        );
+        assert_eq!(portable.recovery, [RecoveryAction::Retry]);
+
+        for code in ["cohub_runtime_offline", "cohub_capabilities_unreported"] {
+            let mut permission = UserFacing::for_class(
+                LocalizedText::plain("准备输入目标"),
+                FailureClass::Unavailable,
+                None,
+                RecoveryContext::default(),
+            );
+            permission.apply_outcome(
+                FailureClass::Unavailable,
+                code,
+                "cohub_permission_read",
+                RecoveryContext::default(),
+            );
+            assert_eq!(permission.recovery, [RecoveryAction::Refresh], "{code}");
+        }
+
+        let mut remote = UserFacing::for_class(
+            LocalizedText::plain("读取会话"),
+            FailureClass::Closed,
+            None,
+            RecoveryContext::default(),
+        );
+        remote.apply_outcome(
+            FailureClass::Closed,
+            "closed",
+            "remote",
+            RecoveryContext::default(),
+        );
+        assert_eq!(remote.recovery, [RecoveryAction::Reconnect]);
+
+        let mut unknown = UserFacing::for_class(
+            LocalizedText::plain("发送"),
+            FailureClass::OutcomeUnknown,
+            None,
+            RecoveryContext {
+                conversation_id: Some("conversation"),
+                ..RecoveryContext::default()
+            },
+        );
+        unknown.apply_outcome(
+            FailureClass::OutcomeUnknown,
+            "timeout",
+            "remote",
+            RecoveryContext::default(),
+        );
+        assert_eq!(
+            unknown.recovery,
+            [
+                RecoveryAction::ViewConversation {
+                    conversation_id: "conversation".into()
+                },
+                RecoveryAction::Reconnect
+            ]
+        );
     }
 }
