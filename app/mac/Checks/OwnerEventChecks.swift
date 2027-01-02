@@ -328,7 +328,7 @@ private func awaitData(_ transport: Transport, _ cursor: inout DataCursor,
               $0.code == "probe_timeout" && $0.phase == "executable_resolution" && $0.resolvedAt == nil &&
               $0.detail.contains("/synthetic/cage/claude") && !$0.detail.contains("ProbeTimeout")
           }),
-          records.filter { $0.detail != "legacy journal item" }.allSatisfy({ $0.subject?.contains(runtime.name) == true }) else {
+          records.filter({ $0.detail != "legacy journal item" }).allSatisfy({ $0.subject?.contains(runtime.name) == true }) else {
         throw TransportError.rejected("history problem replay lost a stage, cause, runtime, or recovery")
     }
     print("PASS history journal replay preserves independently resolved sources, stages and structured Cage probe timeout")

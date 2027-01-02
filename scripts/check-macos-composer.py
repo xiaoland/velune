@@ -586,6 +586,8 @@ def run_check(args, app, output, receipt, started):
             'admission': ['--check-message-experience', '--experience-admission-only'],
             'navigation': ['--check-message-experience', '--experience-navigation-only'],
             'group-creation': ['--check-group-creation'],
+            'telemetry-shutdown': ['--check-telemetry-shutdown'],
+            'problem-journal': ['--check-problem-journal'],
         }
         if args.check in named_flags:
             flags = named_flags[args.check]
@@ -692,8 +694,6 @@ def run_check(args, app, output, receipt, started):
             flags = ['--check-pane-headers']
         if args.check == 'sidebar-toolbar':
             flags = ['--check-sidebar-toolbar']
-        if args.check in ('telemetry-shutdown', 'problem-journal'):
-            flags = [f'--check-{args.check}']
         if args.check == 'transcript':
             flags = ['--check-message-experience', '--experience-native-row-order-only']
         elif args.check == 'shell-motion':
